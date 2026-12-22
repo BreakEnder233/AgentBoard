@@ -3,10 +3,12 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Paseo;
+using AgentBoard.Adapters.Prompts;
 using AgentBoard.Adapters.RemoteBridge;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
@@ -15,6 +17,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
@@ -772,7 +775,355 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         public HttpClient CreateClient(string name) => client;
     }
 
-    private sealed class StubHttpHandler(Action<string> onBody) : HttpMessageHandler
+    // 行为: AgentBoard/PlanOnly默认以full-access模式拉起全5大Harness会话（含休眠续跑新会话）且不强制切换可写会话
+    [Fact]
+    public async Task PlanOnlyDefault_LaunchesFullAccessAcrossAllFiveHarnesses_AndHibernateResume()
+    {
+        // 1) 配置默认值与显式回退开关校验
+        Assert.False(new BoardProjectConfig().EnforceReadOnlyInPlanOnly);
+
+        string cfgDefaultDir = Path.Combine(_tempRoot, "cfg-default");
+        Directory.CreateDirectory(cfgDefaultDir);
+        File.WriteAllText(Path.Combine(cfgDefaultDir, ".agentboard.json"), """{"repositoryName":"DefaultPlanRepo"}""", Encoding.UTF8);
+        Assert.False(BoardConfigLoader.Load(cfgDefaultDir).EnforceReadOnlyInPlanOnly);
+
+        string cfgOptInDir = Path.Combine(_tempRoot, "cfg-optin");
+        Directory.CreateDirectory(cfgOptInDir);
+        File.WriteAllText(Path.Combine(cfgOptInDir, ".agentboard.json"), """{"repositoryName":"OptInPlanRepo","enforceReadOnlyInPlanOnly":true}""", Encoding.UTF8);
+        Assert.True(BoardConfigLoader.Load(cfgOptInDir).EnforceReadOnlyInPlanOnly);
+
+        // 2) 全 5 大 Harness PromptProfile 在默认 PlanOnly 下仅提示服务端树指纹强校验，不声称已启用 Harness 只读沙箱
+        string repoDir = Path.Combine(_tempRoot, "plan-full-repo");
+        string dataDir = Path.Combine(_tempRoot, "plan-full-data");
+        Directory.CreateDirectory(Path.Combine(repoDir, "Src"));
+        Directory.CreateDirectory(dataDir);
+        File.WriteAllText(Path.Combine(repoDir, "Src", "App.cs"), "public class App {}\n", Encoding.UTF8);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-plan-full",
+            RepositoryName = "PlanFullRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = Path.Combine(_tempRoot, "plan-full-wt"),
+            VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
+            DefaultAdapter = AdapterConsts.ADAPTER_PASEO
+        };
+        Assert.False(cfg.EnforceReadOnlyInPlanOnly);
+
+        TaskDetailSnapshot promptDetail = new()
+        {
+            Task = new TaskItem
+            {
+                Id = 80,
+                Title = "默认 FullAccess 方案单",
+                Description = "测试全量 Harness 默认 full-access 拉起",
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                AllowedScopes = ["Src/**"]
+            },
+            StorageDirPath = Path.Combine(dataDir, "task-80"),
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+        foreach (HarnessPromptProfile profile in new[]
+        {
+            HarnessPromptProfile.Paseo,
+            HarnessPromptProfile.Antigravity,
+            HarnessPromptProfile.ClaudeCode,
+            HarnessPromptProfile.Codex,
+            HarnessPromptProfile.RemoteBridge
+        })
+        {
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(promptDetail, cfg, null, null, promptProfile: profile);
+            Assert.Contains("服务端树指纹强校验", prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("已启用只读保护与服务端树指纹强校验", prompt, StringComparison.Ordinal);
+        }
+
+        // 3) 装配全 5 大真实 Harness 适配器
+        DispatchingPaseoRunner paseoRunner = new();
+        PaseoHarnessAdapter paseoAdapter = new(paseoRunner, repoDir);
+
+        string? capturedAgBody = null;
+        AntigravityConnectionStore agStore = new(Path.Combine(_tempRoot, "ag-full-conn.json"));
+        agStore.Update("127.0.0.1:52000", "csrf-plan-full", projectId: "proj-1");
+        using HttpClient agHttp = new(new StubHttpHandler(
+            body => capturedAgBody = body,
+            """{"conversation":{"id":"ag-plan-full-1"}}"""));
+        AntigravityHarnessAdapter agAdapter = new(agStore, agHttp);
+
+        string claudeCapture = Path.Combine(_tempRoot, "claude-plan-full.txt");
+        string claudeStub = CreateLightweightCaptureScript("stub-claude-plan-full", claudeCapture);
+        CliHarnessAdapter claudeAdapter = new(CliHarnessProfile.CreateClaudeCodeProfile(executable: claudeStub), repoDir);
+
+        string codexCapture = Path.Combine(_tempRoot, "codex-plan-full.txt");
+        string codexStub = CreateLightweightCaptureScript("stub-codex-plan-full", codexCapture);
+        CliHarnessAdapter codexAdapter = new(CliHarnessProfile.CreateCodexProfile(executable: codexStub), repoDir);
+
+        string? capturedBridgeBody = null;
+        using HttpClient bridgeHttp = new(new StubHttpHandler(
+            body => capturedBridgeBody = body,
+            """{"sessionId":"dsh-plan-full-1"}"""));
+        RemoteBridgeHarnessAdapter bridgeAdapter = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "dsh-plan-full",
+                DisplayName = "DSH Plan Full",
+                BaseUrl = "http://127.0.0.1:49877"
+            },
+            new StubHttpClientFactory(bridgeHttp));
+
+        string dbPath = cfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, cfg, notifier);
+        TaskStorageService storage = new(taskRepo, cfg, notifier, att);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, attachmentService: att, storageService: storage, governanceService: gov);
+        DirectorySnapshotWorkspaceProvider vcs = new(cfg);
+        HarnessAdapterRegistry registry = new([paseoAdapter, agAdapter, claudeAdapter, codexAdapter, bridgeAdapter]);
+        TaskExecutionCoordinator coordinator = new(
+            board,
+            gitManager: null,
+            registry,
+            new SessionWakeHub(notifier),
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            vcsProvider: vcs,
+            governanceService: gov);
+
+        async Task<TaskItem> DispatchPlanTaskAsync(string title, string adapterName, string model = "")
+        {
+            TaskItem created = board.CreateTask(new CreateTaskRequest
+            {
+                Title = title,
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                AdapterName = adapterName,
+                Model = model,
+                PublishImmediately = true
+            });
+            TaskItem claimed = board.TryClaimNextQueuedTask(x => x.Id == created.Id)!;
+            await coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+            return board.GetTaskDetail(created.Id)!.Task;
+        }
+
+        // 3a) Paseo (default Antigravity provider = pro)
+        TaskItem paseoAgTask = await DispatchPlanTaskAsync("Paseo-AG-Plan", AdapterConsts.ADAPTER_PASEO, "pro");
+        Assert.False(paseoAgTask.SessionLaunchedReadOnly);
+        IReadOnlyList<string> paseoAgRun = Assert.Single(paseoRunner.GetRunInvocations());
+        AssertPaseoFullAccessRunArgs(paseoAgRun);
+
+        // 3b) Paseo (codex/gpt-5.4)
+        TaskItem paseoCodexTask = await DispatchPlanTaskAsync("Paseo-Codex-Plan", AdapterConsts.ADAPTER_PASEO, "codex/gpt-5.4");
+        Assert.False(paseoCodexTask.SessionLaunchedReadOnly);
+        Assert.Equal(2, paseoRunner.GetRunInvocations().Count);
+        AssertPaseoFullAccessRunArgs(paseoRunner.GetRunInvocations()[1]);
+
+        // 3c) Antigravity LS RPC
+        TaskItem agTask = await DispatchPlanTaskAsync("AG-Plan", AdapterConsts.ADAPTER_ANTIGRAVITY, "pro");
+        Assert.False(agTask.SessionLaunchedReadOnly);
+        Assert.NotNull(capturedAgBody);
+        using (JsonDocument agDoc = JsonDocument.Parse(capturedAgBody!))
+        {
+            string sentText = agDoc.RootElement.GetProperty("prompt")[0].GetProperty("text").GetString()!;
+            Assert.DoesNotContain("[只读模式（InteractiveCli）]", sentText, StringComparison.Ordinal);
+        }
+
+        // 3d) Claude Code CLI
+        TaskItem claudeTask = await DispatchPlanTaskAsync("Claude-Plan", AdapterConsts.ADAPTER_CLAUDE_CODE, "sonnet");
+        Assert.False(claudeTask.SessionLaunchedReadOnly);
+        string claudeCaptured = await WaitForFileTextAsync(claudeCapture, TimeSpan.FromSeconds(15));
+        Assert.Contains("--allowedTools", claudeCaptured, StringComparison.Ordinal);
+        Assert.Contains("Bash(agentboard *)", claudeCaptured, StringComparison.Ordinal);
+        Assert.DoesNotContain("dontAsk", claudeCaptured, StringComparison.Ordinal);
+        Assert.DoesNotContain("--disallowedTools", claudeCaptured, StringComparison.Ordinal);
+
+        // 3e) Codex CLI
+        TaskItem codexTask = await DispatchPlanTaskAsync("Codex-Plan", AdapterConsts.ADAPTER_CODEX, "gpt-5.4");
+        Assert.False(codexTask.SessionLaunchedReadOnly);
+        string codexCaptured = await WaitForFileTextAsync(codexCapture, TimeSpan.FromSeconds(15));
+        Assert.Contains("workspace-write", codexCaptured, StringComparison.Ordinal);
+        Assert.Contains("sandbox_workspace_write.network_access=true", codexCaptured, StringComparison.Ordinal);
+        Assert.DoesNotContain("[只读模式（InteractiveCli）]", codexCaptured, StringComparison.Ordinal);
+
+        // 3f) RemoteBridge / DSH
+        TaskItem dshTask = await DispatchPlanTaskAsync("DSH-Plan", "dsh-plan-full", "deepseek-chat");
+        Assert.False(dshTask.SessionLaunchedReadOnly);
+        Assert.NotNull(capturedBridgeBody);
+        using (JsonDocument dshDoc = JsonDocument.Parse(capturedBridgeBody!))
+        {
+            Assert.Equal("PlanOnly", dshDoc.RootElement.GetProperty("executionMode").GetString());
+            Assert.False(dshDoc.RootElement.GetProperty("readOnlyMode").GetBoolean());
+            Assert.Equal("None", dshDoc.RootElement.GetProperty("readOnlyModeKind").GetString());
+        }
+
+        // 4) 休眠兜底新会话续跑：默认 PlanOnly 同样必须以 full-access 拉起
+        await paseoAdapter.ProbeAsync(clearOnFailure: false, CancellationToken.None);
+        board.MarkTaskUserPaused(paseoAgTask.Id, "模拟休眠", "test");
+        TaskResumeAttemptResult resumeResult = await coordinator.ResumeUserPausedTaskAsync(
+            paseoAgTask.Id,
+            "休眠恢复验证",
+            CancellationToken.None);
+        Assert.True(resumeResult.Resumed, resumeResult.Error ?? resumeResult.Note);
+        Assert.False(resumeResult.InPlace);
+        Assert.Equal(3, paseoRunner.GetRunInvocations().Count);
+        AssertPaseoFullAccessRunArgs(paseoRunner.GetRunInvocations()[2]);
+        Assert.False(board.GetTaskDetail(paseoAgTask.Id)!.Task.SessionLaunchedReadOnly);
+
+        // 5) 提交方案后调用 StartImplementationAsync(launchNewSession: false) 不强制新开第二会话
+        board.MarkPlanSubmitted(paseoAgTask.Id, "方案已提交", "plan.md", "# Plan", ["Src/**"]);
+        int runsBeforeStart = paseoRunner.GetRunInvocations().Count;
+        TaskItem started = await coordinator.StartImplementationAsync(paseoAgTask.Id, launchNewSession: false, CancellationToken.None);
+        Assert.Equal(runsBeforeStart, paseoRunner.GetRunInvocations().Count);
+        Assert.False(started.SessionLaunchedReadOnly);
+    }
+
+    // 行为: AgentBoard/PlanOnly默认full-access拉起后仍全6大VCS模式强制校验工作区零篡改门禁
+    [Theory]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    public async Task PlanOnlyDefault_FullAccessLaunch_StillEnforcesZeroTamperGateAcrossSixVcsModes(
+        Enum_VcsKind vcsKind,
+        Enum_WorkspaceIsolationMode isolationMode)
+    {
+        string caseDir = Path.Combine(_tempRoot, $"plan-full-vcs-{vcsKind}-{isolationMode}");
+        string repoDir = Path.Combine(caseDir, "repo");
+        string dataDir = Path.Combine(caseDir, "data");
+        Directory.CreateDirectory(Path.Combine(repoDir, "Src"));
+        Directory.CreateDirectory(dataDir);
+
+        string sourceFile = Path.Combine(repoDir, "Src", "Feature.cs");
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 1; }\n", Encoding.UTF8);
+
+        if (vcsKind == Enum_VcsKind.Git)
+        {
+            Directory.CreateDirectory(Path.Combine(repoDir, ".git", "refs", "heads"));
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n", Encoding.UTF8);
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".git", "refs", "heads", "main"), "1111111111111111111111111111111111111111\n", Encoding.UTF8);
+        }
+        else if (vcsKind == Enum_VcsKind.Svn)
+        {
+            Directory.CreateDirectory(Path.Combine(repoDir, ".svn"));
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".svn", "entries"), "12\n", Encoding.UTF8);
+        }
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = $"repo-full-{vcsKind}-{isolationMode}",
+            RepositoryName = "PlanFullSixVcsRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            VcsKind = vcsKind,
+            WorkspaceIsolationMode = isolationMode,
+            DefaultAdapter = "fake-full"
+        };
+        Assert.False(cfg.EnforceReadOnlyInPlanOnly);
+
+        string dbPath = cfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, cfg, notifier);
+        TaskStorageService storage = new(taskRepo, cfg, notifier, att);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, attachmentService: att, storageService: storage, governanceService: gov);
+
+        SummaryOnlyArbiterAdapter fakeAdapter = new("fake-full");
+        HarnessAdapterRegistry registry = new([fakeAdapter]);
+        VcsCapabilities caps = (vcsKind switch
+        {
+            Enum_VcsKind.Svn => VcsCapabilities.SvnDefault,
+            Enum_VcsKind.Directory => VcsCapabilities.DirectoryDefault,
+            _ => VcsCapabilities.GitDefault
+        }).WithIsolationMode(isolationMode, "matrix");
+        StubReadOnlyVcsProvider vcsStub = new(caps);
+        TaskExecutionCoordinator coordinator = new(
+            board,
+            gitManager: null,
+            registry,
+            new SessionWakeHub(notifier),
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            vcsProvider: vcsStub,
+            governanceService: gov);
+
+        TaskItem planTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = $"PlanFull-{vcsKind}-{isolationMode}",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "fake-full",
+            PublishImmediately = true
+        });
+        TaskItem claimed = board.TryClaimNextQueuedTask(t => t.Id == planTask.Id)!;
+        await coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        AdapterLaunchRequest launchReq = Assert.Single(fakeAdapter.Launches);
+        Assert.Equal(Enum_ReadOnlyModeKind.None, launchReq.ReadOnlyModeKind);
+        Assert.False(launchReq.ReadOnlyMode);
+        Assert.False(board.GetTaskDetail(planTask.Id)!.Task.SessionLaunchedReadOnly);
+
+        // 篡改源码后即使会话是 full-access 启动，MarkPlanSubmitted 仍必须拦截 READ_ONLY_WORKSPACE_MUTATED
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 999; }\n", Encoding.UTF8);
+        GovernanceGateException ex = Assert.Throws<GovernanceGateException>(() =>
+            board.MarkPlanSubmitted(planTask.Id, "提交方案", "plan.md", "# Plan", ["Src/Feature.cs"]));
+        Assert.Equal("READ_ONLY_WORKSPACE_MUTATED", ex.Code);
+        Assert.Equal(Enum_TaskStatus.Planning, board.GetTaskDetail(planTask.Id)!.Task.Status);
+
+        // 还原源码后允许正常提交
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 1; }\n", Encoding.UTF8);
+        TaskItem submitted = board.MarkPlanSubmitted(planTask.Id, "干净提交方案", "plan.md", "# Clean Plan", ["Src/Feature.cs"]);
+        Assert.Equal(Enum_TaskStatus.PlanReady, submitted.Status);
+    }
+
+    private static void AssertPaseoFullAccessRunArgs(IReadOnlyList<string> args)
+    {
+        List<string> list = args.ToList();
+        int modeIdx = list.IndexOf("--mode");
+        Assert.True(modeIdx >= 0 && modeIdx + 1 < list.Count, "paseo run 应显式传递 --mode full-access");
+        Assert.Equal(AdapterConsts.PASEO_DEFAULT_MODE, list[modeIdx + 1]);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, list);
+        Assert.DoesNotContain($"{AdapterConsts.PASEO_READ_ONLY_LABEL_KEY}=true", list);
+        Assert.DoesNotContain(list, a => a.StartsWith($"{AdapterConsts.PASEO_READ_ONLY_KIND_LABEL_KEY}=", StringComparison.Ordinal));
+    }
+
+    private sealed class DispatchingPaseoRunner : IPaseoCliRunner
+    {
+        private int _runSeq;
+        public List<IReadOnlyList<string>> Invocations { get; } = [];
+        public bool IsCliInstalled => true;
+        public bool SupportsDirectMultiLineArgs => true;
+        public string? ResolvedCliPath => "paseo";
+
+        public IReadOnlyList<IReadOnlyList<string>> GetRunInvocations() =>
+            Invocations.Where(args => args.Count > 0 && string.Equals(args[0], "run", StringComparison.Ordinal)).ToList();
+
+        public Task<PaseoCliResult> RunAsync(IReadOnlyList<string> arguments, string? workingDirectory, CancellationToken cancellationToken)
+        {
+            List<string> copy = arguments.ToList();
+            Invocations.Add(copy);
+            string cmd = copy.Count > 0 ? copy[0] : string.Empty;
+            string sub = copy.Count > 1 ? copy[1] : string.Empty;
+            PaseoCliResult result = cmd switch
+            {
+                "daemon" when sub == "status" => new PaseoCliResult(0, """{"localDaemon":"ready","listen":"127.0.0.1:6768"}""", string.Empty),
+                "workspace" when sub == "ls" => new PaseoCliResult(0, """{"workspaces":[]}""", string.Empty),
+                "project" when sub == "ls" => new PaseoCliResult(0, """{"projects":[]}""", string.Empty),
+                "workspace" when sub == "create" => new PaseoCliResult(0, """{"workspaceId":"wks_plan_1"}""", string.Empty),
+                "run" => new PaseoCliResult(0, $$"""{"agentId":"ag_plan_{{Interlocked.Increment(ref _runSeq)}}"}""", string.Empty),
+                "send" => new PaseoCliResult(1, string.Empty, "simulated send failure"),
+                _ => new PaseoCliResult(0, "{}", string.Empty)
+            };
+            return Task.FromResult(result);
+        }
+    }
+
+    private sealed class StubHttpHandler(Action<string> onBody, string responseJson = """{"sessionId":"dsh-sess-1"}""") : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -782,7 +1133,7 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
             onBody(body);
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("""{"sessionId":"dsh-sess-1"}""", Encoding.UTF8, "application/json")
+                Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
             };
         }
     }

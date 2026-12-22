@@ -90,7 +90,13 @@ public sealed class BoardProjectConfig
     public bool SvnAutoCommit { get; set; } = false;
     public bool AutoStageInScopeChangesOnVerifyOrSubmit { get; set; } = true;
     public bool EnableWorkspaceGitHookGuards { get; set; } = true;
-    public bool EnforceReadOnlyInPlanOnly { get; set; } = true;
+    /// <summary>
+    /// 是否在 PlanOnly 叶子工单派发时强制使用各 Harness 的只读沙箱/规划模式启动会话。
+    /// 默认为 <c>false</c>：PlanOnly 会话默认以 full-access / turbo 等可自动执行模式启动，
+    /// 同时服务端仍会在提交方案（<c>plan submit</c>）前无条件执行 6-VCS 工作区零篡改强校验；
+    /// 设为 <c>true</c> 可显式切回 Harness 级只读沙箱。
+    /// </summary>
+    public bool EnforceReadOnlyInPlanOnly { get; set; } = false;
     public bool EnableTestProfiling { get; set; } = true;
     public bool AutoDetectSmartTestWhenUnconfigured { get; set; } = true;
     public bool VerifyFailFastInBatch { get; set; } = true;

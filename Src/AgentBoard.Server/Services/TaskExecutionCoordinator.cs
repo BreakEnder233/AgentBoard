@@ -489,18 +489,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
 
             IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
-            bool isPlanOnlyLeaf =
-                task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
-                detail.Subtasks.Count == 0 &&
-                _boardService.Config.EnforceReadOnlyInPlanOnly;
-            // sessionLaunchedReadOnly 标识适配器是否以只读沙箱启动；
-            // ReadOnlyModeKind 直接由 PlanOnly 叶子属性决定，使 Antigravity / RemoteBridge(DSH) 的只读提示降级守卫同步生效。
-            bool launchReadOnly =
-                isPlanOnlyLeaf &&
-                adapter.Capabilities.SupportsReadOnlyLaunchMode;
-            Enum_ReadOnlyModeKind readOnlyModeKind = isPlanOnlyLeaf
-                ? Enum_ReadOnlyModeKind.InteractiveCli
-                : Enum_ReadOnlyModeKind.None;
+            (bool isPlanOnlyLeaf, bool launchReadOnly, Enum_ReadOnlyModeKind readOnlyModeKind) =
+                ResolvePlanOnlyLaunchPolicy(task, detail.Subtasks.Count, adapter);
 
             if (isPlanOnlyLeaf)
             {
@@ -594,6 +584,26 @@ public sealed class TaskExecutionCoordinator : IDisposable
         {
             ExitInFlightDispatch(task.Id);
         }
+    }
+
+    private (bool IsPlanOnlyLeaf, bool LaunchReadOnly, Enum_ReadOnlyModeKind ReadOnlyModeKind) ResolvePlanOnlyLaunchPolicy(
+        TaskItem task,
+        int subtaskCount,
+        IHarnessAdapter adapter)
+    {
+        bool isPlanOnlyLeaf =
+            task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
+            subtaskCount == 0;
+        bool enforceReadOnlyLaunch =
+            isPlanOnlyLeaf &&
+            _boardService.Config.EnforceReadOnlyInPlanOnly;
+        bool launchReadOnly =
+            enforceReadOnlyLaunch &&
+            adapter.Capabilities.SupportsReadOnlyLaunchMode;
+        Enum_ReadOnlyModeKind readOnlyModeKind = enforceReadOnlyLaunch
+            ? Enum_ReadOnlyModeKind.InteractiveCli
+            : Enum_ReadOnlyModeKind.None;
+        return (isPlanOnlyLeaf, launchReadOnly, readOnlyModeKind);
     }
 
     private async Task ReleaseInPlaceOnDispatchFailureAsync(
@@ -2801,16 +2811,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _vcsProvider.Capabilities);
             string resumePrompt = $"{basePrompt}\n\n## 休眠断点续跑摘要\n{checkpointSummary}";
 
-            bool isPlanOnlyLeaf =
-                restored.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
-                latestDetail.Subtasks.Count == 0 &&
-                _boardService.Config.EnforceReadOnlyInPlanOnly;
-            bool launchReadOnly =
-                isPlanOnlyLeaf &&
-                adapter.Capabilities.SupportsReadOnlyLaunchMode;
-            Enum_ReadOnlyModeKind readOnlyModeKind = isPlanOnlyLeaf
-                ? Enum_ReadOnlyModeKind.InteractiveCli
-                : Enum_ReadOnlyModeKind.None;
+            (bool isPlanOnlyLeaf, bool launchReadOnly, Enum_ReadOnlyModeKind readOnlyModeKind) =
+                ResolvePlanOnlyLaunchPolicy(restored, latestDetail.Subtasks.Count, adapter);
 
             if (isPlanOnlyLeaf)
             {
