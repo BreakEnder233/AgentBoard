@@ -191,12 +191,12 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
         IReadOnlyList<McpToolSpec> specs = McpToolCatalog.GetToolSpecs();
         McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
 
-        Assert.Equal(50, specs.Count);
-        Assert.Equal(50, snapshot.TotalToolCount);
-        Assert.Equal(37, snapshot.ModelVisibleToolCount);
+        Assert.Equal(51, specs.Count);
+        Assert.Equal(51, snapshot.TotalToolCount);
+        Assert.Equal(38, snapshot.ModelVisibleToolCount);
         Assert.Equal(13, snapshot.AppOnlyToolCount);
         Assert.Equal(20, snapshot.EagerToolCount);
-        Assert.Equal(12, snapshot.WorkerToolCount);
+        Assert.Equal(13, snapshot.WorkerToolCount);
 
         // 按真实 JSON 序列化结果独立复算四层体积，确保快照与协议输出完全一致
         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(fullDefsFirst));
@@ -252,8 +252,8 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
 
         Assert.True(maxSingle <= McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES, $"单工具最大体积 {maxSingle} B > {McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES} B");
         Assert.True(eagerBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES, $"Eager 20 工具体积 {eagerBytes} B > {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} B");
-        Assert.True(modelVisibleBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES, $"模型可见 37 工具体积 {modelVisibleBytes} B > {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} B");
-        Assert.True(totalBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES, $"全量 50 工具体积 {totalBytes} B > {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} B");
+        Assert.True(modelVisibleBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES, $"模型可见 38 工具体积 {modelVisibleBytes} B > {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} B");
+        Assert.True(totalBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES, $"全量 51 工具体积 {totalBytes} B > {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} B");
     }
 
     // 行为: AgentBoard/HTTP submit-merge端点应拦截未确认紧急指令，携带acknowledgeMessages放行并透传selfReviewSummary/reviewFindings/skipTestCheck且兼容旧请求

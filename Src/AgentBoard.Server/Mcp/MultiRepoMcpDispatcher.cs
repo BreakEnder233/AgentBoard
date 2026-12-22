@@ -350,7 +350,7 @@ public sealed class MultiRepoMcpDispatcher
                     innerTool,
                     session.SessionId);
                 string forbiddenMsg =
-                    $"board_ui_call 拒绝调用未授权工具 '{innerTool}'（仅放行 40 项看板 UI 静态白名单工具）。";
+                    $"board_ui_call 拒绝调用未授权工具 '{innerTool}'（仅放行 {McpToolCatalog.UiAllowedToolNames.Count} 项看板 UI 静态白名单工具）。";
                 return WrapStructuredToolError(
                     CliErrorCodes.UI_TOOL_FORBIDDEN,
                     forbiddenMsg,
@@ -398,13 +398,18 @@ public sealed class MultiRepoMcpDispatcher
                 });
         }
 
+        string? mcpToolProfile = FirstNonEmpty(requestContext?.ToolProfile, session?.ToolProfile);
+        string? mcpRole = string.Equals(mcpToolProfile, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase)
+            ? ProtocolConsts.ROLE_WORKER
+            : null;
         ToolInvocationResult invocationResult = await InvokeToolAsync(
             toolName,
             args,
             new ToolInvocationContext(
                 Channel: ToolInvocationChannel.Mcp,
                 Session: session,
-                RequestContext: requestContext),
+                RequestContext: requestContext,
+                Role: mcpRole),
             cancellationToken).ConfigureAwait(false);
         return invocationResult.ToMcpProtocolResult();
     }
@@ -674,9 +679,19 @@ public sealed class MultiRepoMcpDispatcher
                 requestContext,
                 explicitTaskIdOverride: explicitTaskId,
                 explicitRepoOverride: explicitRepoId);
+            long? trustedBoundTaskId = ResolveTrustedBoundTaskId(
+                args,
+                targetContext,
+                session,
+                requestContext,
+                explicitRepoId);
             IRepoMcpToolExecutor executor = targetContext.McpDispatcher;
             McpToolExecutionResult execResult = await executor
-                .ExecuteToolAsync(toolName, args, new McpToolCallContext(boundTaskId, context.Channel), cancellationToken)
+                .ExecuteToolAsync(
+                    toolName,
+                    args,
+                    new McpToolCallContext(boundTaskId, context.Channel, context.Role, trustedBoundTaskId),
+                    cancellationToken)
                 .ConfigureAwait(false);
             sw.Stop();
 
@@ -1340,6 +1355,11 @@ public sealed class MultiRepoMcpDispatcher
         string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
         long? taskId = McpJsonArgReader.GetLong(args, "taskId");
 
+        if (action == "analytics" && !string.IsNullOrWhiteSpace(runId))
+        {
+            return false;
+        }
+
         if (taskId.HasValue)
         {
             return true;
@@ -1404,6 +1424,50 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         return false;
+    }
+
+    private long? ResolveTrustedBoundTaskId(
+        JsonElement args,
+        BoardRepositoryContext targetContext,
+        McpSessionState? session,
+        McpRequestContext? requestContext,
+        string? explicitRepoId)
+    {
+        string? boundAdapterSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
+        string? clientCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
+        long? sessionOrCwdTaskId = targetContext.TryResolveTaskIdBySessionOrWorkspace(boundAdapterSessionId, clientCwd);
+        if (sessionOrCwdTaskId is > 0)
+        {
+            return sessionOrCwdTaskId.Value;
+        }
+
+        long? resolved = BoardRequestContextResolver.ResolveBoundTaskId(
+            _repoManager,
+            args,
+            targetContext,
+            session,
+            requestContext,
+            explicitTaskIdOverride: null,
+            explicitRepoOverride: explicitRepoId);
+        if (resolved is > 0)
+        {
+            return resolved.Value;
+        }
+
+        if (requestContext?.TaskId is > 0)
+        {
+            string? headerRepo = FirstNonEmpty(requestContext.RepoId, session?.DefaultRepoId);
+            if (string.IsNullOrWhiteSpace(headerRepo)
+                || string.Equals(
+                    _repoManager.TryGetContext(headerRepo)?.Config.RepositoryId ?? headerRepo,
+                    targetContext.Config.RepositoryId,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return requestContext.TaskId.Value;
+            }
+        }
+
+        return null;
     }
 
     private static string? FirstNonEmpty(params string?[] values)

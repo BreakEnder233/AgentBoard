@@ -57,7 +57,7 @@ public sealed class CliInvokeEndpointTests : IDisposable
         }
     }
 
-    // 行为: AgentBoard/POST /api/cli/invoke 严格放行37模型可见工具、全拒13 appOnly工具返回403 CLI_TOOL_FORBIDDEN并附带X-AgentBoard-Boot-Id
+    // 行为: AgentBoard/POST /api/cli/invoke 严格放行38模型可见工具、全拒13 appOnly工具返回403 CLI_TOOL_FORBIDDEN并附带X-AgentBoard-Boot-Id
     [Fact]
     public async Task CliInvoke_Enforces37ToolWhitelist_RejectsAll13AppOnlyTools_AndReturnsBootIdHeader()
     {
@@ -69,9 +69,9 @@ public sealed class CliInvokeEndpointTests : IDisposable
             .Select(s => s.Name)
             .ToList();
 
-        Assert.Equal(37, modelVisible.Count);
-        Assert.Equal(27, orchestrator.Count);
-        Assert.Equal(12, worker.Count);
+        Assert.Equal(38, modelVisible.Count);
+        Assert.Equal(28, orchestrator.Count);
+        Assert.Equal(13, worker.Count);
         Assert.Equal(13, appOnlyTools.Count);
 
         string userHome = Path.Combine(_tempRoot, "home-whitelist");
@@ -99,7 +99,7 @@ public sealed class CliInvokeEndpointTests : IDisposable
             }
         }
 
-        // 2) 全部 37 个模型可见工具都不应触发 CLI_TOOL_FORBIDDEN（白名单全放行）
+        // 2) 全部 38 个模型可见工具都不应触发 CLI_TOOL_FORBIDDEN（白名单全放行）
         foreach (string allowedTool in modelVisible)
         {
             // 对会修改状态或需必填参数的工具传入空参数，仅校验不被白名单拦成 CLI_TOOL_FORBIDDEN；对只读工具同步校验 HTTP 200
@@ -134,7 +134,7 @@ public sealed class CliInvokeEndpointTests : IDisposable
         }
     }
 
-    // 行为: AgentBoard/POST /api/cli/invoke 角色门禁只收窄绝不提权（worker限12工具+4治理动作、orchestrator限27工具、双头取最窄）
+    // 行为: AgentBoard/POST /api/cli/invoke 角色门禁只收窄绝不提权（worker限13工具+4治理动作、orchestrator限28工具、双头取最窄）
     [Fact]
     public async Task CliInvoke_RoleGating_EnforcesWorkerAndOrchestratorBoundaries_AndNeverEscalates()
     {
@@ -218,7 +218,7 @@ public sealed class CliInvokeEndpointTests : IDisposable
             Assert.Equal(CliErrorCodes.CLI_ROLE_FORBIDDEN, narrowBody.GetProperty("error").GetProperty("code").GetString());
         }
 
-        // 4) orchestrator 放行 27 工具（含 board_list_tasks），拒绝纯 Ops 工具（board_manage_repositories / board_manage_adapter）
+        // 4) orchestrator 放行 28 工具（含 board_list_tasks），拒绝纯 Ops 工具（board_manage_repositories / board_manage_adapter）
         (HttpResponseMessage orchOkResp, JsonElement orchOkBody) = await PostCliInvokeAsync(
             host.Client,
             new { tool = "board_list_tasks", args = new { }, repoId = repo.Id },

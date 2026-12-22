@@ -266,8 +266,10 @@ public static class WorkflowApiEndpoints
 
         app.MapGet("/api/workflows/analytics", (
             string? workflowId,
+            string? runId,
             int? limit,
             string? carrier,
+            bool? includeRounds,
             HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
@@ -276,7 +278,9 @@ public static class WorkflowApiEndpoints
                     workflowId,
                     limit ?? 50,
                     carrier,
-                    repoSelector);
+                    repoSelector,
+                    runId,
+                    includeRounds ?? false);
                 return Results.Ok(analytics);
             }));
 

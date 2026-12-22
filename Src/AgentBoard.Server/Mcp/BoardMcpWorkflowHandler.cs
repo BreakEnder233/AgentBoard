@@ -80,7 +80,7 @@ public sealed class BoardMcpWorkflowHandler
             "list_skills" => HandleListSkills(args, ctx),
             "describe_schema" => DescribeSchemaInternal(ctx),
             "simulate" => HandleSimulateWorkflow(args, ctx),
-            "analytics" => HandleAnalytics(args, ctx),
+            "analytics" => HandleAnalytics(args, repoSelector),
             _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics）。")
         };
 
@@ -809,6 +809,14 @@ public sealed class BoardMcpWorkflowHandler
                     "包含 verify(mode: command) 的工作流不支持在 session_local 模式运行。"));
             }
 
+            if (compileResult.Graph.HasParallel)
+            {
+                sessionLocalDiagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_PARALLEL_DEGRADED",
+                    "包含 kind: parallel 步骤的工作流在 session_local 模式下将降级为同会话多 Token 串行分支推进（无法跨会话并发）。",
+                    IsWarning: true));
+            }
+
             sessionLocalDiagnostics.AddRange(
                 WorkflowGuardEvaluator.ValidateCarrierCompatibility(compileResult.Graph, WorkflowCarrierKind.SessionLocal));
         }
@@ -1110,33 +1118,45 @@ public sealed class BoardMcpWorkflowHandler
             Inputs = inputs,
             ScriptedOutcomes = scriptedOutcomes,
             StepRoutingResolver = routingResolver,
-            AdditionalGovernancePrecheck = extraPrecheck
+            AdditionalGovernancePrecheck = extraPrecheck,
+            SkillResolver = library.SkillStore
         });
     }
 
-    private object HandleAnalytics(JsonElement args, BoardRepositoryContext? ctx)
+    private object HandleAnalytics(JsonElement args, string? repoSelector)
     {
         string? workflowId = McpJsonArgReader.GetString(args, "workflowId");
+        string? runId = McpJsonArgReader.GetString(args, "runId");
         int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
         string? carrier = McpJsonArgReader.GetString(args, "carrier");
-        return GetAnalyticsInternal(workflowId, limit, carrier, ctx);
+        bool includeRounds = McpJsonArgReader.GetBool(args, "includeRounds") ?? false;
+        return GetAnalyticsInternal(workflowId, limit, carrier, repoSelector, runId, includeRounds);
     }
 
     internal WorkflowAnalyticsResult GetAnalyticsInternal(
         string? workflowId,
         int limit,
         string? carrier,
-        string? repoSelector)
+        string? repoSelector,
+        string? runId = null,
+        bool includeRounds = false)
     {
+        string? normalizedRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
+        if (normalizedRunId is not null)
+        {
+            return GetSingleRunAnalyticsInternal(normalizedRunId, workflowId, carrier, repoSelector, includeRounds);
+        }
+
         BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
-        return GetAnalyticsInternal(workflowId, limit, carrier, ctx);
+        return GetAnalyticsInternal(workflowId, limit, carrier, ctx, includeRounds);
     }
 
     internal WorkflowAnalyticsResult GetAnalyticsInternal(
         string? workflowId,
         int limit,
         string? carrier,
-        BoardRepositoryContext? ctx)
+        BoardRepositoryContext? ctx,
+        bool includeRounds = false)
     {
         int clampedLimit = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
         string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
@@ -1181,7 +1201,60 @@ public sealed class BoardMcpWorkflowHandler
             .Take(clampedLimit)
             .ToList();
 
-        return WorkflowAnalyticsAggregator.Aggregate(ordered, normalizedFilter);
+        return WorkflowAnalyticsAggregator.Aggregate(
+            ordered,
+            workflowIdFilter: normalizedFilter,
+            runIdFilter: null,
+            includeRounds: includeRounds);
+    }
+
+    private WorkflowAnalyticsResult GetSingleRunAnalyticsInternal(
+        string normalizedRunId,
+        string? workflowId,
+        string? carrier,
+        string? repoSelector,
+        bool includeRounds)
+    {
+        string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
+        bool includeTaskBound = normalizedCarrier is "all" or "task_bound" or "taskbound";
+        bool includeSessionLocal = normalizedCarrier is "all" or "session_local" or "sessionlocal";
+        if (!includeTaskBound && !includeSessionLocal)
+        {
+            throw new ArgumentException($"无效的 carrier 参数：{carrier}（允许值：all / task_bound / session_local）。");
+        }
+
+        string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+        List<WorkflowRunAnalyticsInput> inputs = [];
+
+        if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+        {
+            if (includeSessionLocal)
+            {
+                SessionLocalWorkflowRunSnapshot snapshot = _sessionLocalService.GetRunSnapshotRequired(normalizedRunId);
+                inputs.Add(new WorkflowRunAnalyticsInput(snapshot.Run, snapshot.Executions));
+            }
+        }
+        else if (normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            if (includeTaskBound)
+            {
+                BoardRepositoryContext ownerCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                WorkflowRunRecord run = ownerCtx.WorkflowRunRepository.GetRun(normalizedRunId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = ownerCtx.WorkflowRunRepository.GetStepExecutions(normalizedRunId);
+                inputs.Add(new WorkflowRunAnalyticsInput(run, executions));
+            }
+        }
+        else
+        {
+            throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        return WorkflowAnalyticsAggregator.Aggregate(
+            inputs,
+            workflowIdFilter: normalizedFilter,
+            runIdFilter: normalizedRunId,
+            includeRounds: includeRounds);
     }
 
     internal static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesFromJson(
@@ -1686,7 +1759,7 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         if (resolvedStep is not null
-            && resolvedStep.Kind is WorkflowStepKind.Approval or WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
+            && resolvedStep.Kind is WorkflowStepKind.Approval or WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish or WorkflowStepKind.Parallel)
         {
             return true;
         }
@@ -1789,7 +1862,7 @@ public sealed class BoardMcpWorkflowHandler
             prompt = prompt?.RenderedPrompt,
             fullPrompt = waitingApproval
                 ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
-                : suppressToken
+                : suppressToken && currentStep?.Kind != WorkflowStepKind.Parallel
                     ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
                     : prompt?.FullPrompt,
             outputs = prompt?.RenderedOutputs,
@@ -2143,6 +2216,12 @@ public sealed class BoardMcpWorkflowHandler
             step.Args ??= [];
             step.Checks ??= [];
             step.Branches ??= [];
+            step.ParallelBranches ??= [];
+            foreach (WorkflowParallelBranchDefinition parallelBranch in step.ParallelBranches)
+            {
+                parallelBranch.Skills ??= [];
+                parallelBranch.Outputs ??= [];
+            }
             step.With ??= new Dictionary<string, string>(StringComparer.Ordinal);
             step.Exits ??= new Dictionary<string, string>(StringComparer.Ordinal);
             if (step.Check is not null)

@@ -10,7 +10,7 @@ namespace AgentBoard.Server.Endpoints;
 
 /// <summary>
 /// agentboard CLI 统一工具调用入口（POST /api/cli/invoke）：
-/// 仅放行本机回环；强制 37 工具模型可见白名单（强拒 13 个 appOnly 工具）、角色只收窄绝不提权，
+/// 仅放行本机回环；强制模型可见工具白名单（强拒 appOnly 工具）、角色只收窄绝不提权，
 /// 并复用 MultiRepoMcpDispatcher.InvokeToolAsync 与 BoardRequestContextResolver 实现零重复逻辑。
 /// </summary>
 public static class CliApiEndpoints
@@ -102,7 +102,7 @@ public static class CliApiEndpoints
                 argsElement = request.Args.Value;
             }
 
-            // 1. 强白名单：仅放行 37 个模型可见工具；13 个 appOnly 工具与未授权/未知工具一律 403 CLI_TOOL_FORBIDDEN。
+            // 1. 强白名单：仅放行模型可见工具；appOnly 工具与未授权/未知工具一律 403 CLI_TOOL_FORBIDDEN。
             if (McpToolCatalog.IsAppOnlyTool(toolName) ||
                 string.Equals(toolName, McpToolCatalog.UI_CALL_TOOL_NAME, StringComparison.Ordinal) ||
                 !McpToolCatalog.IsModelVisibleTool(toolName))
@@ -110,7 +110,7 @@ public static class CliApiEndpoints
                 string message = McpToolCatalog.IsAppOnlyTool(toolName) ||
                     string.Equals(toolName, McpToolCatalog.UI_CALL_TOOL_NAME, StringComparison.Ordinal)
                     ? $"工具 '{toolName}' 仅限人类看板 UI 渠道调用，CLI 禁止调用 app-only 工具。"
-                    : $"工具 '{toolName}' 不在 CLI 允许调用的 37 项模型可见工具白名单内。";
+                    : $"工具 '{toolName}' 不在 CLI 允许调用的 {McpToolCatalog.GetModelVisibleToolNames().Count} 项模型可见工具白名单内。";
                 return BuildErrorResult(
                     StatusCodes.Status403Forbidden,
                     tool: toolName,
@@ -253,7 +253,7 @@ public static class CliApiEndpoints
         {
             if (!McpToolCatalog.IsWorkerTool(toolName))
             {
-                return $"角色 'worker' 仅允许调用 12 项施工核心工具，已拒绝越权调用 '{toolName}'。";
+                return $"角色 'worker' 仅允许调用 {McpToolCatalog.GetWorkerProfileToolNames().Count} 项施工核心工具，已拒绝越权调用 '{toolName}'。";
             }
 
             if (string.Equals(toolName, "board_manage_governance", StringComparison.Ordinal))
@@ -272,7 +272,7 @@ public static class CliApiEndpoints
         {
             if (!McpToolCatalog.IsOrchestratorTool(toolName))
             {
-                return $"角色 'orchestrator' 仅允许调用 27 项编排/施工工具，已拒绝调用纯运维工具 '{toolName}'。";
+                return $"角色 'orchestrator' 仅允许调用 {McpToolCatalog.GetOrchestratorToolNames().Count} 项编排/施工工具，已拒绝调用纯运维工具 '{toolName}'。";
             }
         }
 

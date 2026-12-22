@@ -40,6 +40,7 @@ public static class CliExitCodes
             if (code is CliErrorCodes.UNREGISTERED_WORKSPACE_REPO
                 or CliErrorCodes.GOVERNANCE_GATE
                 or CliErrorCodes.WORKFLOW_CONFLICT
+                or CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN
                 or CliErrorCodes.CONFLICT)
             {
                 return ConflictOrGovernanceGate;
@@ -82,6 +83,7 @@ public static class CliErrorCodes
     public const string UNREGISTERED_WORKSPACE_REPO = "UNREGISTERED_WORKSPACE_REPO";
     public const string GOVERNANCE_GATE = "GOVERNANCE_GATE";
     public const string WORKFLOW_CONFLICT = "WORKFLOW_CONFLICT";
+    public const string CHECKPOINT_ROLLBACK_FORBIDDEN = "CHECKPOINT_ROLLBACK_FORBIDDEN";
     public const string UI_CAPABILITY_REQUIRED = "UI_CAPABILITY_REQUIRED";
     public const string UI_TOOL_FORBIDDEN = "UI_TOOL_FORBIDDEN";
     public const string APPROVAL_UI_CAPABILITY_REQUIRED = "APPROVAL_UI_CAPABILITY_REQUIRED";

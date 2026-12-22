@@ -38,7 +38,7 @@ internal static class CliHelpText
 
         if (showWorker)
         {
-            Console.WriteLine("Worker 核心命令 (12 工具):");
+            Console.WriteLine("Worker 核心命令 (13 工具):");
             Console.WriteLine("  task get [taskId] [--full]                           查看工单详情与未读消息");
             Console.WriteLine("  task progress [taskId] [--budget-bytes N]            查看定长进度摘要");
             Console.WriteLine("  test [run] [taskId] [--preset P] [--filter F] [--wait] 提交托管测试（--wait 单步阻塞等待）");
@@ -46,6 +46,7 @@ internal static class CliHelpText
             Console.WriteLine("  complete [taskId] [-m <s|@file>]                     直接完成工单（别名 task complete）");
             Console.WriteLine("  block [taskId] --reason <r|@file>                    上报阻塞并通知人工（别名 task block）");
             Console.WriteLine("  gov get|check-scope|request-expand|record-review     治理门禁查询/扩范围/自审（别名 scope expand）");
+            Console.WriteLine("  checkpoint save|list|diff|rollback [taskId]          管理工单仓外检查点（保存/列表/Diff/回滚）");
             Console.WriteLine("  msg send <targetTaskId> -m <c|@file>                 向工单发送消息或附件");
             Console.WriteLine("  msg list [taskId] [--unread] [--no-mark-read]        读取工单信箱消息");
             Console.WriteLine("  file list|import|upload|write|edit|read|download|delete|open-folder  管理工单存储文件");
@@ -120,6 +121,22 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard gov record-parent-audit [taskId] --verdict Passed|NeedsChanges|Blocked --auditor-id A [--findings ...] (别名: audit record)");
                 Console.WriteLine("  agentboard gov export-report [taskId] [--output-path P] [--write-walkthrough-skeleton]");
                 Console.WriteLine("  agentboard gov grant-scale-waiver [taskId] [--reason R] [--max-added-test-methods N] [--max-added-test-lines N] [--allow-unbounded]");
+                break;
+
+            case "checkpoint":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard checkpoint save [taskId] [--label <text>] [--task-id <id>]");
+                Console.WriteLine("  agentboard checkpoint list [taskId] [--task-id <id>]");
+                Console.WriteLine("  agentboard checkpoint diff [taskId] [--from <cpId>] [--id <cpId>] [--max-bytes <N>] [--task-id <id>]");
+                Console.WriteLine("  agentboard checkpoint rollback [taskId] <cpId> | --id <cpId> [--task-id <id>]");
+                break;
+
+            case "wf":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard wf start <workflowId> [--inputs <json>] [--adapter A] [--model M]");
+                Console.WriteLine("  agentboard wf status|prompt|advance|cancel <runId> ...");
+                Console.WriteLine("  agentboard wf analytics [workflowId] [--run <runId>] [--include-rounds] [--carrier all|task_bound|session_local] [--limit N]");
+                Console.WriteLine("  agentboard wf list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate ...");
                 break;
 
             case "wait":

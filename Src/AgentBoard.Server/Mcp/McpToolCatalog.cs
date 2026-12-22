@@ -59,7 +59,7 @@ public static class McpToolCatalog
     };
 
     /// <summary>
-    /// board_ui_call 静态 40 工具白名单（精确覆盖 McpAppUi 前端调用集合；显式排除 board_ui_call 防递归、排除 open_agent_board 与纯 AI 工具）。
+    /// board_ui_call 静态 41 工具白名单（精确覆盖 McpAppUi 前端调用集合；显式排除 board_ui_call 防递归、排除 open_agent_board 与纯 AI 工具）。
     /// </summary>
     public static IReadOnlySet<string> UiAllowedToolNames { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -83,6 +83,7 @@ public static class McpToolCatalog
         "board_manage_adapter",
         "board_manage_antigravity",
         "board_manage_attachments",
+        "board_manage_checkpoints",
         "board_manage_governance",
         "board_manage_performance_plans",
         "board_manage_repositories",
@@ -164,6 +165,7 @@ public static class McpToolCatalog
         "board_get_progress",
         "board_run_tests",
         "board_manage_governance",
+        "board_manage_checkpoints",
         "board_submit_for_merge",
         "board_complete_task",
         "board_wait_tasks",
@@ -264,12 +266,12 @@ public static class McpToolCatalog
     public static IReadOnlyList<string> GetEagerModelVisibleToolNames() => Cache.Value.EagerModelVisibleToolNames;
 
     /// <summary>
-    /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（12 个）。
+    /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（13 个，其中 board_manage_checkpoints 为 Lazy 加载）。
     /// </summary>
     public static IReadOnlyList<string> GetWorkerProfileToolNames() => Cache.Value.WorkerProfileToolNames;
 
     /// <summary>
-    /// 返回统筹/编排角色（role="orchestrator"）允许调用的 27 个工具名称列表（Worker 12 + Orchestrator 15）。
+    /// 返回统筹/编排角色（role="orchestrator"）允许调用的 28 个工具名称列表（Worker 13 + Orchestrator 15）。
     /// </summary>
     public static IReadOnlyList<string> GetOrchestratorToolNames() => Cache.Value.OrchestratorToolNames;
 
@@ -1498,6 +1500,25 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_manage_checkpoints",
+                description = "管理工单检查点",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "action" },
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "save", "list", "diff", "rollback" } },
+                        taskId = new { type = "integer" },
+                        checkpointId = new { type = "string" },
+                        fromCheckpointId = new { type = "string" },
+                        label = new { type = "string" },
+                        maxBytes = new { type = "integer" }
+                    }
+                }
+            },
+            new
+            {
                 name = "board_get_progress",
                 description = "工单定长进度摘要",
                 inputSchema = new
@@ -1584,7 +1605,8 @@ public static class McpToolCatalog
                         carrier = new { type = "string", @enum = new[] { "session_local", "task_bound" } },
                         inputs = new { type = "object" },
                         scriptedOutcomes = new { type = "object" },
-                        limit = new { type = "integer" }
+                        limit = new { type = "integer" },
+                        includeRounds = new { type = "boolean" }
                     }
                 }
             },

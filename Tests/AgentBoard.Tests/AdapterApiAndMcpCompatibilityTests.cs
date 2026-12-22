@@ -306,18 +306,18 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
                 $"MCP 工具 {name} 的 schema 体积为 {bytes} bytes，超过 2200 bytes 安全阈值，可能被 Antigravity 静默丢弃。");
         }
 
-        Assert.Equal(50, toolCount);
-        Assert.Equal(37, modelVisibleSet.Count);
+        Assert.Equal(51, toolCount);
+        Assert.Equal(38, modelVisibleSet.Count);
         Assert.Equal(20, eagerSet.Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
         Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
-        Assert.Equal(40, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.Equal(41, McpToolCatalog.UiAllowedToolNames.Count);
         Assert.True(
             eagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES,
             $"Eager 20 个 MCP 工具 schema 总体积为 {eagerSchemaBytes} bytes，超过 {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
         Assert.True(
             modelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES,
-            $"模型可见 37 个 MCP 工具 schema 总体积为 {modelVisibleSchemaBytes} bytes，超过 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
+            $"模型可见 38 个 MCP 工具 schema 总体积为 {modelVisibleSchemaBytes} bytes，超过 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
         Assert.True(
             totalParameterSchemaBytes <= 28000,
             $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 28000 bytes 安全阈值。");

@@ -66,6 +66,7 @@ internal static class CommandRouter
             "audit" => await HandleAuditAliasAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "msg" => await HandleMessageAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "file" => await HandleFileAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "checkpoint" => await HandleCheckpointAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "collab" => await HandleCollabAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "wf" => await HandleWorkflowAsync(client, context, args, cancellationToken).ConfigureAwait(false),
 
@@ -1027,10 +1028,30 @@ internal static class CommandRouter
         string? wfRunId = null;
         if (manageAction == "export_trace")
         {
-            wfRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            wfRunId = args.GetRawString("run-id", "run") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
             ParsedCommandArgs.SetIfNotNull(payload, "runId", wfRunId);
         }
-        else if (manageAction is "get" or "delete" or "simulate" or "validate" or "preview_graph" or "save" or "analytics")
+        else if (manageAction == "analytics")
+        {
+            wfRunId = args.GetRawString("run", "run-id");
+            string? wfId = args.GetRawString("workflow-id");
+            if (string.IsNullOrWhiteSpace(wfRunId) && string.IsNullOrWhiteSpace(wfId) && args.Positionals.Count > 2)
+            {
+                string pos2 = args.Positionals[2].Trim();
+                if (pos2.StartsWith("wft_", StringComparison.Ordinal) || pos2.StartsWith("wfl_", StringComparison.Ordinal))
+                {
+                    wfRunId = pos2;
+                }
+                else
+                {
+                    wfId = pos2;
+                }
+            }
+
+            ParsedCommandArgs.SetIfNotNull(payload, "runId", wfRunId);
+            ParsedCommandArgs.SetIfNotNull(payload, "workflowId", wfId);
+        }
+        else if (manageAction is "get" or "delete" or "simulate" or "validate" or "preview_graph" or "save")
         {
             ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
         }
@@ -1059,8 +1080,123 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "inputs", args.GetJsonNode("inputs"));
         ParsedCommandArgs.SetIfNotNull(payload, "scriptedOutcomes", args.GetJsonNode("scripted-outcomes"));
         ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+        ParsedCommandArgs.SetIfNotNull(payload, "includeRounds", args.GetBool("include-rounds"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleCheckpointAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard checkpoint <save|list|diff|rollback> [taskId] [--id <cpId>] [--from <cpId>] [--label <text>] [--task-id <id>] [--max-bytes <N>]");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        if (sub is not ("save" or "list" or "diff" or "rollback"))
+        {
+            throw new CliUsageException($"不支持的 checkpoint 子命令：'{sub}'（支持 save / list / diff / rollback）。");
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub;
+
+        long? positionalTaskId = null;
+        string? label = args.GetText("label");
+        string? checkpointId = args.GetRawString("id", "checkpoint-id");
+        string? fromCheckpointId = args.GetRawString("from", "from-checkpoint-id", "from-id");
+        int? maxBytes = args.GetInt("max-bytes");
+
+        switch (sub)
+        {
+            case "save":
+            {
+                positionalTaskId = args.TryParsePositionalLong(2);
+                if (!positionalTaskId.HasValue && string.IsNullOrWhiteSpace(label) && args.Positionals.Count > 2)
+                {
+                    label = args.ResolveAtFileOrLiteral(args.Positionals[2], "label");
+                }
+
+                ParsedCommandArgs.SetIfNotNull(payload, "label", label);
+                break;
+            }
+
+            case "list":
+            {
+                positionalTaskId = args.TryParsePositionalLong(2);
+                break;
+            }
+
+            case "diff":
+            {
+                if (args.Positionals.Count > 2)
+                {
+                    long? pos2Task = args.TryParsePositionalLong(2);
+                    if (pos2Task.HasValue && !args.Global.TaskId.HasValue)
+                    {
+                        positionalTaskId = pos2Task;
+                        if (string.IsNullOrWhiteSpace(fromCheckpointId) && args.Positionals.Count > 3)
+                        {
+                            fromCheckpointId = args.Positionals[3];
+                        }
+                    }
+                    else if (string.IsNullOrWhiteSpace(fromCheckpointId))
+                    {
+                        fromCheckpointId = args.Positionals[2];
+                    }
+                }
+
+                ParsedCommandArgs.SetIfNotNull(payload, "fromCheckpointId", fromCheckpointId ?? checkpointId);
+                ParsedCommandArgs.SetIfNotNull(payload, "maxBytes", maxBytes);
+                break;
+            }
+
+            case "rollback":
+            {
+                if (args.Positionals.Count > 3)
+                {
+                    positionalTaskId = args.TryParsePositionalLong(2);
+                    if (string.IsNullOrWhiteSpace(checkpointId))
+                    {
+                        checkpointId = args.Positionals[3];
+                    }
+                }
+                else if (args.Positionals.Count > 2)
+                {
+                    long? pos2Task = args.TryParsePositionalLong(2);
+                    if (!string.IsNullOrWhiteSpace(checkpointId) && pos2Task.HasValue)
+                    {
+                        positionalTaskId = pos2Task;
+                    }
+                    else if (string.IsNullOrWhiteSpace(checkpointId))
+                    {
+                        checkpointId = args.Positionals[2];
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(checkpointId))
+                {
+                    throw new CliUsageException("checkpoint rollback 缺少检查点 ID（可传位置参数或 --id <checkpointId>）。");
+                }
+
+                ParsedCommandArgs.SetIfNotNull(payload, "checkpointId", checkpointId);
+                break;
+            }
+        }
+
+        long? resolvedTaskId = args.GetLong("task-id", "task")
+            ?? args.Global.TaskId
+            ?? positionalTaskId
+            ?? context.TaskId;
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", resolvedTaskId);
+
+        return PrintInvokeResult(
+            await client.InvokeToolAsync("board_manage_checkpoints", payload, ct, taskIdOverride: resolvedTaskId).ConfigureAwait(false),
+            context);
     }
 
     private static async Task<int> HandleTaskAsync(

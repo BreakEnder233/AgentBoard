@@ -3,11 +3,13 @@ using System.Text.Json;
 namespace AgentBoard.Server.Mcp;
 
 /// <summary>
-/// 传递给单仓 MCP 工具执行器的调用上下文（例如由会话或工作区反查得到的默认工单编号与调用通道）。
+/// 传递给单仓 MCP 工具执行器的调用上下文（例如由会话或工作区反查得到的默认工单编号、调用通道与角色约束）。
 /// </summary>
 public readonly record struct McpToolCallContext(
     long? DefaultTaskId = null,
-    ToolInvocationChannel Channel = ToolInvocationChannel.Mcp);
+    ToolInvocationChannel Channel = ToolInvocationChannel.Mcp,
+    string? Role = null,
+    long? BoundTaskId = null);
 
 /// <summary>
 /// 单仓 MCP 工具直连执行的强类型结果，避免 MultiRepoMcpDispatcher 与 BoardMcpToolDispatcher 之间重复 JSON 编解码。

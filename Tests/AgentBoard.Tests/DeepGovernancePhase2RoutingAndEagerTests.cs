@@ -610,8 +610,12 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
 
         Assert.True(allModelVisible.Count > eagerTools.Count, "Eager 列表应明显瘦身于全量模型可见工具");
         Assert.Equal(20, eagerTools.Count);
-        Assert.Equal(12, workerTools.Count);
-        Assert.All(workerTools, name => Assert.Contains(name, eagerTools));
+        Assert.Equal(13, workerTools.Count);
+        Assert.All(workerTools, name => Assert.Contains(name, allModelVisible));
+        Assert.All(
+            workerTools.Where(name => !string.Equals(name, "board_manage_checkpoints", StringComparison.Ordinal)),
+            name => Assert.Contains(name, eagerTools));
+        Assert.DoesNotContain("board_manage_checkpoints", eagerTools);
 
         // 校验 profile=worker 经由 MultiRepoMcpDispatcher tools/list 实际生效（含会话级与单次请求级覆盖）
         string userHome = Path.Combine(_tempRoot, "user-home-profile");
@@ -684,12 +688,12 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         }
 
         Assert.True(verifiedSubmitProps);
-        Assert.Equal(37, allModelVisible.Count);
-        Assert.Equal(27, McpToolCatalog.GetOrchestratorToolNames().Count);
+        Assert.Equal(38, allModelVisible.Count);
+        Assert.Equal(28, McpToolCatalog.GetOrchestratorToolNames().Count);
         Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
         Assert.True(eagerSchemaBytes <= 15000, $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 15000 bytes 分层预算防线");
-        Assert.True(modelVisibleSchemaBytes <= 24000, $"模型可见 37 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 24000 bytes 分层预算防线");
+        Assert.True(modelVisibleSchemaBytes <= 24000, $"模型可见 38 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 24000 bytes 分层预算防线");
         Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");
     }
 

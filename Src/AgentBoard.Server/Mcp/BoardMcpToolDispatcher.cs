@@ -15,6 +15,8 @@ using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -278,6 +280,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
                 "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel).ConfigureAwait(false),
+                "board_manage_checkpoints" => await HandleManageCheckpointsAsync(args, cancellationToken, context).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_search_knowledge" => HandleSearchKnowledge(args, context.Channel),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
@@ -1514,6 +1517,257 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             default:
                 throw new ArgumentException($"不支持的治理操作：{action}。");
         }
+    }
+
+    private async Task<object> HandleManageCheckpointsAsync(
+        JsonElement args,
+        CancellationToken cancellationToken,
+        McpToolCallContext context)
+    {
+        if (_vcsProvider is null)
+        {
+            throw new InvalidOperationException("当前仓库未启用 VCS 工作区提供器，无法执行检查点操作。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? string.Empty).Trim().ToLowerInvariant();
+        if (action is not ("save" or "list" or "diff" or "rollback"))
+        {
+            throw new ArgumentException($"不支持的检查点操作：'{action}'（支持 save / list / diff / rollback）。");
+        }
+
+        long taskId = ResolveCheckpointTaskId(args, context);
+        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        return action switch
+        {
+            "save" => await ExecuteCheckpointSaveAsync(
+                task,
+                McpJsonArgReader.GetString(args, "label"),
+                _vcsProvider,
+                _boardService,
+                cancellationToken).ConfigureAwait(false),
+
+            "list" => await ExecuteCheckpointListAsync(
+                task,
+                _vcsProvider,
+                cancellationToken).ConfigureAwait(false),
+
+            "diff" => await ExecuteCheckpointDiffAsync(
+                task,
+                McpJsonArgReader.GetString(args, "fromCheckpointId") ?? McpJsonArgReader.GetString(args, "checkpointId"),
+                McpJsonArgReader.GetInt(args, "maxBytes"),
+                _vcsProvider,
+                cancellationToken).ConfigureAwait(false),
+
+            "rollback" => await ExecuteCheckpointRollbackAsync(
+                task,
+                McpJsonArgReader.RequireString(args, "checkpointId"),
+                _vcsProvider,
+                _boardService,
+                _coordinator.WorkflowStateProbe,
+                cancellationToken).ConfigureAwait(false),
+
+            _ => throw new ArgumentException($"不支持的检查点操作：'{action}'（支持 save / list / diff / rollback）。")
+        };
+    }
+
+    private static long ResolveCheckpointTaskId(JsonElement args, McpToolCallContext context)
+    {
+        long? explicitArgTaskId = McpJsonArgReader.GetLong(args, "taskId");
+        if (string.Equals(context.Role, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
+        {
+            long? workerBoundTaskId = context.BoundTaskId;
+            if (workerBoundTaskId is null or <= 0)
+            {
+                throw new UnauthorizedAccessException(
+                    $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] 角色 'worker' 操作 board_manage_checkpoints 仅允许操作自身绑定工单，当前上下文未绑定工单。");
+            }
+
+            if (explicitArgTaskId.HasValue && explicitArgTaskId.Value != workerBoundTaskId.Value)
+            {
+                throw new UnauthorizedAccessException(
+                    $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] 角色 'worker' 仅允许操作自身绑定工单 #{workerBoundTaskId.Value} 的检查点，已拒绝跨单访问工单 #{explicitArgTaskId.Value}。");
+            }
+
+            if (context.DefaultTaskId.HasValue && context.DefaultTaskId.Value != workerBoundTaskId.Value)
+            {
+                throw new UnauthorizedAccessException(
+                    $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] 角色 'worker' 仅允许操作自身绑定工单 #{workerBoundTaskId.Value} 的检查点，已拒绝跨单访问工单 #{context.DefaultTaskId.Value}。");
+            }
+
+            return workerBoundTaskId.Value;
+        }
+
+        return McpJsonArgReader.RequireLong(args, "taskId", context.DefaultTaskId);
+    }
+
+    internal static void EnsureCheckpointRollbackAllowed(
+        TaskItem task,
+        WorkflowRuntimeStateProbe? workflowStateProbe)
+    {
+        if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
+                task.Id,
+                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 工单 #{task.Id} 为 PlanOnly（只读方案）模式，严禁执行检查点回滚。");
+        }
+
+        WorkflowRuntimeStateProbe.TaskWorkflowProbeSnapshot? snapshot = workflowStateProbe?.GetSnapshot(task.Id);
+        if (snapshot is not null
+            && snapshot.RunStatus is not (WorkflowRunStatus.Completed or WorkflowRunStatus.Failed or WorkflowRunStatus.Cancelled or WorkflowRunStatus.Escalated)
+            && (snapshot.CurrentWorkspaceMode == WorkflowWorkspaceMode.ReadOnly
+                || snapshot.CurrentStepKind == WorkflowStepKind.Parallel))
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
+                task.Id,
+                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 工单 #{task.Id} 当前活跃工作流步骤 '{snapshot.CurrentStepId}' 处于只读模式（{snapshot.CurrentStepKind}/{snapshot.CurrentWorkspaceMode}），严禁执行检查点回滚。");
+        }
+    }
+
+    internal static async Task<object> ExecuteCheckpointSaveAsync(
+        TaskItem task,
+        string? label,
+        IVcsWorkspaceProvider vcsProvider,
+        TaskBoardService boardService,
+        CancellationToken cancellationToken)
+    {
+        if (vcsProvider.Capabilities.UsesInPlaceWorkspace
+            && boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+        {
+            throw new GovernanceGateException(
+                "CHECKPOINT_WORKSPACE_CONFLICT",
+                task.Id,
+                $"[CHECKPOINT_WORKSPACE_CONFLICT] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 无法保存检查点。");
+        }
+
+        try
+        {
+            VcsCheckpointInfo info = await vcsProvider
+                .SaveCheckpointAsync(task, label, cancellationToken)
+                .ConfigureAwait(false);
+            return new
+            {
+                taskId = task.Id,
+                checkpointId = info.CheckpointId,
+                checkpoint = info
+            };
+        }
+        catch (NotSupportedException ex)
+        {
+            throw new GovernanceGateException("CHECKPOINT_UNSUPPORTED", task.Id, ex.Message);
+        }
+    }
+
+    internal static async Task<object> ExecuteCheckpointListAsync(
+        TaskItem task,
+        IVcsWorkspaceProvider vcsProvider,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<VcsCheckpointInfo> checkpoints = await vcsProvider
+            .ListCheckpointsAsync(task, cancellationToken)
+            .ConfigureAwait(false);
+        return new
+        {
+            taskId = task.Id,
+            count = checkpoints.Count,
+            checkpoints
+        };
+    }
+
+    internal static async Task<object> ExecuteCheckpointDiffAsync(
+        TaskItem task,
+        string? fromCheckpointId,
+        int? maxBytes,
+        IVcsWorkspaceProvider vcsProvider,
+        CancellationToken cancellationToken)
+    {
+        int effectiveMaxBytes = maxBytes.HasValue
+            ? Math.Clamp(maxBytes.Value, 1024, 4 * 1024 * 1024)
+            : 131_072;
+        try
+        {
+            VcsCheckpointDiffResult diff = await vcsProvider
+                .DiffCheckpointAsync(task, fromCheckpointId, effectiveMaxBytes, cancellationToken)
+                .ConfigureAwait(false);
+            return new
+            {
+                taskId = task.Id,
+                mode = diff.Mode,
+                fromCheckpointId = diff.FromCheckpointId,
+                baselineId = diff.BaselineId,
+                fromGitHeadCommit = diff.FromGitHeadCommit,
+                currentGitHeadCommit = diff.CurrentGitHeadCommit,
+                files = diff.Files,
+                totalAddedLines = diff.TotalAddedLines,
+                totalRemovedLines = diff.TotalRemovedLines,
+                unifiedDiff = diff.UnifiedDiff,
+                truncated = diff.Truncated,
+                maxBytes = diff.MaxBytes
+            };
+        }
+        catch (NotSupportedException ex)
+        {
+            throw new GovernanceGateException("CHECKPOINT_UNSUPPORTED", task.Id, ex.Message);
+        }
+    }
+
+    internal static async Task<object> ExecuteCheckpointRollbackAsync(
+        TaskItem task,
+        string checkpointId,
+        IVcsWorkspaceProvider vcsProvider,
+        TaskBoardService boardService,
+        WorkflowRuntimeStateProbe? workflowStateProbe,
+        CancellationToken cancellationToken)
+    {
+        string trimmedId = (checkpointId ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmedId))
+        {
+            throw new ArgumentException("缺少必填参数：checkpointId。");
+        }
+
+        EnsureCheckpointRollbackAllowed(task, workflowStateProbe);
+
+        if (vcsProvider.Capabilities.UsesInPlaceWorkspace
+            && boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
+                task.Id,
+                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 严禁执行检查点回滚。");
+        }
+
+        VcsCheckpointRollbackResult result = await vcsProvider
+            .RollbackToCheckpointAsync(task, trimmedId, cancellationToken)
+            .ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            if (string.Equals(result.ErrorCode, "CHECKPOINT_NOT_FOUND", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new KeyNotFoundException(
+                    result.ErrorMessage ?? $"[CHECKPOINT_NOT_FOUND] 未找到工单 #{task.Id} 的检查点 '{trimmedId}'。");
+            }
+
+            throw new GovernanceGateException(
+                string.IsNullOrWhiteSpace(result.ErrorCode) ? "CHECKPOINT_ROLLBACK_FAILED" : result.ErrorCode,
+                task.Id,
+                result.ErrorMessage ?? $"工单 #{task.Id} 回滚检查点 '{trimmedId}' 失败。");
+        }
+
+        return new
+        {
+            taskId = task.Id,
+            succeeded = result.Succeeded,
+            checkpointId = result.CheckpointId,
+            restoredGitHeadCommit = result.RestoredGitHeadCommit,
+            restoredFiles = result.RestoredFiles,
+            deletedFiles = result.DeletedFiles,
+            unchangedFiles = result.UnchangedFiles,
+            missingBaselineFiles = result.MissingBaselineFiles,
+            rollback = result
+        };
     }
 
     private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
