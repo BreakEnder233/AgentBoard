@@ -101,4 +101,34 @@ public interface IVcsWorkspaceProvider
     Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)
         => Task.CompletedTask;
     void InvalidateIsolationModeCache() { }
+
+    Task<VcsCheckpointInfo> SaveCheckpointAsync(
+        TaskItem task,
+        string? label,
+        CancellationToken cancellationToken)
+        => throw new NotSupportedException($"[CHECKPOINT_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）未实现检查点保存能力。");
+
+    Task<IReadOnlyList<VcsCheckpointInfo>> ListCheckpointsAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<VcsCheckpointInfo>>([]);
+
+    Task<VcsCheckpointDiffResult> DiffCheckpointAsync(
+        TaskItem task,
+        string? fromCheckpointId,
+        int maxBytes,
+        CancellationToken cancellationToken)
+        => throw new NotSupportedException($"[CHECKPOINT_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）未实现检查点 Diff 能力。");
+
+    Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new VcsCheckpointRollbackResult
+        {
+            Succeeded = false,
+            CheckpointId = checkpointId,
+            ErrorCode = "CHECKPOINT_UNSUPPORTED",
+            ErrorMessage = $"[CHECKPOINT_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）未实现检查点回滚能力。"
+        });
 }

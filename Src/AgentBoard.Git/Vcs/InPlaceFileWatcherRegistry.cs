@@ -14,7 +14,7 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
     private readonly Lock _syncRoot = new();
     private int _disposed;
 
-    public void Start(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules)
+    public void Start(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules, bool clearExistingDirty = true)
     {
         Stop(taskId, clearDirtyPaths: false);
         if (Volatile.Read(ref _disposed) != 0)
@@ -25,7 +25,10 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
         ConcurrentDictionary<string, byte> dirtySet = _watchedDirtyPaths.GetOrAdd(
             taskId,
             _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
-        dirtySet.Clear();
+        if (clearExistingDirty)
+        {
+            dirtySet.Clear();
+        }
 
         FileSystemWatcher? watcher = null;
         try
@@ -126,6 +129,23 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
     public void ClearDirtyPaths(long taskId)
     {
         _watchedDirtyPaths.TryRemove(taskId, out _);
+    }
+
+    public void RemoveDirtyPaths(long taskId, IEnumerable<string> paths)
+    {
+        if (paths is null || !_watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? dirtySet))
+        {
+            return;
+        }
+
+        foreach (string rawPath in paths)
+        {
+            string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+            if (!string.IsNullOrEmpty(norm))
+            {
+                dirtySet.TryRemove(norm, out _);
+            }
+        }
     }
 
     public bool TryGetDirtyPaths(long taskId, out ConcurrentDictionary<string, byte>? dirtyPaths)

@@ -357,6 +357,7 @@ internal sealed class GitInPlaceWorkspaceManager
 
             manifest.IsRolledBack = true;
             SaveManifest(taskId, manifest);
+            VcsCheckpointStore.CleanupTaskCheckpoints(_config, Core.Enums.Enum_VcsKind.Git, taskId);
             ReleaseLock(taskId);
             return;
         }
@@ -422,6 +423,7 @@ internal sealed class GitInPlaceWorkspaceManager
             SaveManifest(taskId, manifest);
         }
 
+        VcsCheckpointStore.CleanupTaskCheckpoints(_config, Core.Enums.Enum_VcsKind.Git, taskId);
         ReleaseLock(taskId);
     }
 
@@ -522,7 +524,7 @@ internal sealed class GitInPlaceWorkspaceManager
         }
     }
 
-    private static bool IsUnchangedPreExistingUntracked(GitInPlaceManifest manifest, string relPath, string fullPath)
+    internal static bool IsUnchangedPreExistingUntracked(GitInPlaceManifest manifest, string relPath, string fullPath)
     {
         if (!manifest.PreExistingUntracked.TryGetValue(relPath, out GitStatSnapshot? snap))
         {

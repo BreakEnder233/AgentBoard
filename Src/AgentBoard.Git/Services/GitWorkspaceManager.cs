@@ -114,6 +114,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     internal IReadOnlyCollection<string> GetInPlaceProtectedUntrackedFiles(long taskId) =>
         _inPlaceManager.TryLoadManifest(taskId)?.PreExistingUntracked.Keys.ToList() ?? [];
 
+    internal GitInPlaceWorkspaceManager.GitInPlaceManifest? TryLoadInPlaceManifest(long taskId) =>
+        _inPlaceManager.TryLoadManifest(taskId);
+
     public Task<WorktreeLease> CreateInPlaceTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
     {
         return CreateInPlaceTaskWorktreeAsync(taskId, baseBranchOverride: null, cancellationToken);
@@ -385,6 +388,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 worktreePath,
                 deleteBranch,
                 cancellationToken).ConfigureAwait(false);
+            VcsCheckpointStore.CleanupTaskCheckpoints(_config, Enum_VcsKind.Git, taskId);
         }
         finally
         {

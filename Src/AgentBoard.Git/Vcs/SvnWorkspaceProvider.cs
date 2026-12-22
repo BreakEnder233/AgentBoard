@@ -29,6 +29,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
     private readonly DirectorySnapshotWorkspaceProvider _snapshotEngine;
+    private readonly VcsCheckpointStore _checkpointStore;
     private readonly ILogger<SvnWorkspaceProvider> _logger;
     private readonly Lock _probeLock = new();
     private readonly InPlaceLeaseLockStore _leaseLockStore;
@@ -45,6 +46,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         _processRunner = processRunner;
         _logger = logger ?? NullLogger<SvnWorkspaceProvider>.Instance;
         _snapshotEngine = new DirectorySnapshotWorkspaceProvider(config, VcsCapabilities.SvnDefault);
+        _checkpointStore = new VcsCheckpointStore(config, Enum_VcsKind.Svn);
         _leaseLockStore = new InPlaceLeaseLockStore(config, "active-svn-inplace.json");
     }
 
@@ -212,6 +214,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
             _watcherRegistry.ClearDirtyPaths(task.Id);
             CleanBackupFoldersSafe(inPlaceManifest);
+            VcsCheckpointStore.CleanupTaskCheckpoints(_config, Enum_VcsKind.Svn, task.Id);
             ReleaseInPlaceLock(task.Id);
             return;
         }
@@ -486,6 +489,428 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         }
 
         return entries.Count == 0;
+    }
+
+    public async Task<VcsCheckpointInfo> SaveCheckpointAsync(
+        TaskItem task,
+        string? label,
+        CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.SaveCheckpointAsync(task, label, cancellationToken).ConfigureAwait(false);
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
+
+        return await _checkpointStore.SaveAsync(
+            task.Id,
+            label,
+            Enum_WorkspaceIsolationMode.InPlaceBackup,
+            inPlaceManifest.BaselineId,
+            gitHeadCommit: null,
+            delta,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<IReadOnlyList<VcsCheckpointInfo>> ListCheckpointsAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return _snapshotEngine.ListCheckpointsAsync(task, cancellationToken);
+        }
+
+        return _checkpointStore.ListAsync(task.Id, cancellationToken);
+    }
+
+    public async Task<VcsCheckpointDiffResult> DiffCheckpointAsync(
+        TaskItem task,
+        string? fromCheckpointId,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.DiffCheckpointAsync(task, fromCheckpointId, maxBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
+
+        return await _checkpointStore.BuildDiffAsync(
+            task.Id,
+            fromCheckpointId,
+            maxBytes,
+            inPlaceManifest.BaselineId,
+            currentGitHeadCommit: null,
+            delta,
+            (rel, ct) => ExportBaselineBytesAsync(task, rel, ct),
+            (rel, ct) => ExportBytesAsync(task, rel, ct),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(checkpointId))
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = checkpointId ?? string.Empty,
+                ErrorCode = "CHECKPOINT_NOT_FOUND",
+                ErrorMessage = "检查点 ID 不能为空。"
+            };
+        }
+
+        string trimmedId = checkpointId.Trim();
+        VcsCheckpointStore.VcsCheckpointManifest? cp = await _checkpointStore
+            .LoadManifestAsync(task.Id, trimmedId, cancellationToken)
+            .ConfigureAwait(false);
+        if (cp is null)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "CHECKPOINT_NOT_FOUND",
+                ErrorMessage = $"[CHECKPOINT_NOT_FOUND] 未找到工单 #{task.Id} 的检查点 '{trimmedId}'。"
+            };
+        }
+
+        // Dry-Run 校验 CAS blob 与 PreExistingDirty 备份可用性（零写入）。
+        List<string> missingBlobs = [];
+        foreach (VcsCheckpointStore.VcsCheckpointDeltaEntry entry in cp.DeltaFromBaseline.Values)
+        {
+            if (entry.ChangeKind != VcsFileChangeKind.Deleted && !_checkpointStore.HasBlob(task.Id, entry.BlobSha256))
+            {
+                missingBlobs.Add(entry.RelativePath);
+            }
+        }
+
+        if (missingBlobs.Count > 0)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "CHECKPOINT_BLOB_MISSING",
+                ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 检查点 '{trimmedId}' 缺少以下文件的 CAS 内容对象：{string.Join("、", missingBlobs.Take(8))}",
+                MissingBaselineFiles = missingBlobs
+            };
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
+
+        List<string> missingBaselineFiles = [];
+        foreach (string rel in current.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            if (cp.DeltaFromBaseline.ContainsKey(rel))
+            {
+                continue;
+            }
+
+            if (inPlaceManifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty) &&
+                preDirty.ExistedOnDisk)
+            {
+                if (string.IsNullOrWhiteSpace(inPlaceManifest.PreExistingBackupRootPath) ||
+                    string.IsNullOrWhiteSpace(preDirty.BackupRelativePath))
+                {
+                    missingBaselineFiles.Add(rel);
+                    continue;
+                }
+
+                string preBackupFull = ResolveSafeTargetPath(inPlaceManifest.PreExistingBackupRootPath, preDirty.BackupRelativePath);
+                if (!File.Exists(preBackupFull))
+                {
+                    missingBaselineFiles.Add(rel);
+                }
+            }
+        }
+
+        if (missingBaselineFiles.Count > 0)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] SVN 原地备份模式回滚前预检失败：以下预存脏文件缺少备份副本（已中止且零写入）：{string.Join("、", missingBaselineFiles.Take(8))}",
+                MissingBaselineFiles = missingBaselineFiles
+            };
+        }
+
+        ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
+        List<string> restoredFiles = [];
+        List<string> deletedFiles = [];
+        List<string> unchangedFiles = [];
+        List<string> pathsToRemoveDirty = [];
+        List<string> svnRevertCleanTargets = [];
+
+        _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
+        try
+        {
+            foreach (string rel in current.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                if (cp.DeltaFromBaseline.ContainsKey(rel))
+                {
+                    continue;
+                }
+
+                VcsFileEntry curEntry = current.Files[rel];
+                string targetPath = ResolveSafeTargetPath(repoRoot, rel);
+
+                // 1) PreExistingDirty：严禁执行 svn revert，必须从 PreExistingBackupRootPath 拷贝还原并恢复原始 ticks。
+                if (inPlaceManifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty))
+                {
+                    if (preDirty.ExistedOnDisk &&
+                        !string.IsNullOrWhiteSpace(inPlaceManifest.PreExistingBackupRootPath) &&
+                        !string.IsNullOrWhiteSpace(preDirty.BackupRelativePath))
+                    {
+                        string preBackup = ResolveSafeTargetPath(inPlaceManifest.PreExistingBackupRootPath, preDirty.BackupRelativePath);
+                        string? parentDir = Path.GetDirectoryName(targetPath);
+                        if (!string.IsNullOrEmpty(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+                        if (File.Exists(targetPath))
+                        {
+                            ClearReadOnlyAttribute(targetPath);
+                        }
+                        File.Copy(preBackup, targetPath, overwrite: true);
+                        ClearReadOnlyAttribute(targetPath);
+                        if (preDirty.LastWriteTicksUtc > 0)
+                        {
+                            File.SetLastWriteTimeUtc(targetPath, new DateTime(preDirty.LastWriteTicksUtc, DateTimeKind.Utc));
+                        }
+                        restoredFiles.Add(rel);
+                    }
+                    else if (!preDirty.ExistedOnDisk && File.Exists(targetPath))
+                    {
+                        ClearReadOnlyAttribute(targetPath);
+                        File.Delete(targetPath);
+                        PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), repoRoot);
+                        deletedFiles.Add(rel);
+                    }
+
+                    pathsToRemoveDirty.Add(rel);
+                    continue;
+                }
+
+                // 2) 检查点后新建文件：删除前先 svn revert --depth=empty <rel> 清理潜在 svn add 调度态。
+                bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
+                                    !inPlaceManifest.ScopeBackups.ContainsKey(rel) &&
+                                    !inPlaceManifest.StatIndex.ContainsKey(rel);
+                if (isNewlyAdded)
+                {
+                    await RunSvnSafeAsync(["revert", "--depth=empty", rel], cancellationToken).ConfigureAwait(false);
+                    if (File.Exists(targetPath))
+                    {
+                        ClearReadOnlyAttribute(targetPath);
+                        File.Delete(targetPath);
+                        PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), repoRoot);
+                        deletedFiles.Add(rel);
+                    }
+                    pathsToRemoveDirty.Add(rel);
+                    continue;
+                }
+
+                // 3) 干净基线追踪文件：统一批处理 svn revert --depth=empty。
+                svnRevertCleanTargets.Add(rel);
+            }
+
+            if (svnRevertCleanTargets.Count > 0)
+            {
+                const int chunkSize = 100;
+                for (int i = 0; i < svnRevertCleanTargets.Count; i += chunkSize)
+                {
+                    List<string> chunk = svnRevertCleanTargets.Skip(i).Take(chunkSize).ToList();
+                    List<string> revertArgs = ["revert", "--depth=empty", .. chunk];
+                    await RunSvnSafeAsync(revertArgs, cancellationToken).ConfigureAwait(false);
+
+                    foreach (string rel in chunk)
+                    {
+                        string targetPath = ResolveSafeTargetPath(repoRoot, rel);
+                        if (inPlaceManifest.ScopeBackups.TryGetValue(rel, out var scopeEntry) &&
+                            !string.IsNullOrWhiteSpace(scopeEntry.BackupRelativePath) &&
+                            !string.IsNullOrWhiteSpace(inPlaceManifest.ScopeBackupRootPath))
+                        {
+                            string backupPath = ResolveSafeTargetPath(inPlaceManifest.ScopeBackupRootPath, scopeEntry.BackupRelativePath);
+                            if (File.Exists(backupPath))
+                            {
+                                bool needCopy = !File.Exists(targetPath) ||
+                                    !string.Equals(TaskGovernanceService.ComputeFileSha256(targetPath), scopeEntry.Sha256, StringComparison.OrdinalIgnoreCase);
+                                if (needCopy)
+                                {
+                                    string? parentDir = Path.GetDirectoryName(targetPath);
+                                    if (!string.IsNullOrEmpty(parentDir))
+                                    {
+                                        Directory.CreateDirectory(parentDir);
+                                    }
+                                    if (File.Exists(targetPath))
+                                    {
+                                        ClearReadOnlyAttribute(targetPath);
+                                    }
+                                    File.Copy(backupPath, targetPath, overwrite: true);
+                                    ClearReadOnlyAttribute(targetPath);
+                                }
+                            }
+
+                            if (File.Exists(targetPath) && scopeEntry.LastWriteTicksUtc > 0)
+                            {
+                                File.SetLastWriteTimeUtc(targetPath, new DateTime(scopeEntry.LastWriteTicksUtc, DateTimeKind.Utc));
+                            }
+                        }
+                        else if (inPlaceManifest.StatIndex.TryGetValue(rel, out var statEntry) &&
+                                 File.Exists(targetPath) &&
+                                 statEntry.LastWriteTicksUtc > 0)
+                        {
+                            File.SetLastWriteTimeUtc(targetPath, new DateTime(statEntry.LastWriteTicksUtc, DateTimeKind.Utc));
+                        }
+
+                        restoredFiles.Add(rel);
+                        pathsToRemoveDirty.Add(rel);
+                    }
+                }
+            }
+
+            // 4) 写回 cp.DeltaFromBaseline 中的检查点文件状态。
+            foreach (string rel in cp.DeltaFromBaseline.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                VcsCheckpointStore.VcsCheckpointDeltaEntry entry = cp.DeltaFromBaseline[rel];
+                string targetPath = ResolveSafeTargetPath(repoRoot, rel);
+
+                if (entry.ChangeKind == VcsFileChangeKind.Deleted)
+                {
+                    if (File.Exists(targetPath))
+                    {
+                        ClearReadOnlyAttribute(targetPath);
+                        File.Delete(targetPath);
+                        PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), repoRoot);
+                        deletedFiles.Add(rel);
+                    }
+                    else
+                    {
+                        unchangedFiles.Add(rel);
+                    }
+                    pathsToRemoveDirty.Add(rel);
+                    continue;
+                }
+
+                if (File.Exists(targetPath) &&
+                    !string.IsNullOrEmpty(entry.BlobSha256) &&
+                    string.Equals(TaskGovernanceService.ComputeFileSha256(targetPath), entry.BlobSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    unchangedFiles.Add(rel);
+                    continue;
+                }
+
+                byte[]? blobBytes = await _checkpointStore.ReadBlobBytesAsync(task.Id, entry.BlobSha256, cancellationToken).ConfigureAwait(false);
+                if (blobBytes is null)
+                {
+                    return new VcsCheckpointRollbackResult
+                    {
+                        Succeeded = false,
+                        CheckpointId = trimmedId,
+                        ErrorCode = "CHECKPOINT_BLOB_MISSING",
+                        ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 无法读取检查点文件 '{rel}' 的 CAS 内容对象。"
+                    };
+                }
+
+                string? parentDir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    Directory.CreateDirectory(parentDir);
+                }
+                if (File.Exists(targetPath))
+                {
+                    ClearReadOnlyAttribute(targetPath);
+                }
+                await File.WriteAllBytesAsync(targetPath, blobBytes, cancellationToken).ConfigureAwait(false);
+                if (entry.LastWriteTicksUtc > 0)
+                {
+                    File.SetLastWriteTimeUtc(targetPath, new DateTime(entry.LastWriteTicksUtc, DateTimeKind.Utc));
+                }
+                restoredFiles.Add(rel);
+            }
+        }
+        finally
+        {
+            _watcherRegistry.RemoveDirtyPaths(task.Id, pathsToRemoveDirty);
+            _watcherRegistry.Start(task.Id, repoRoot, ignoreRules, clearExistingDirty: false);
+        }
+
+        return new VcsCheckpointRollbackResult
+        {
+            Succeeded = true,
+            CheckpointId = trimmedId,
+            RestoredFiles = restoredFiles,
+            DeletedFiles = deletedFiles,
+            UnchangedFiles = unchangedFiles
+        };
+    }
+
+    private static Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> BuildSvnCheckpointDeltaMap(
+        VcsCandidateSnapshot current,
+        string repoRoot)
+    {
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string rel, VcsFileEntry entry) in current.Files)
+        {
+            if (entry.ChangeKind == VcsFileChangeKind.Deleted)
+            {
+                delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
+                    rel,
+                    VcsFileChangeKind.Deleted,
+                    null,
+                    0,
+                    0,
+                    entry.BaselineSha256);
+                continue;
+            }
+
+            string fullPath = ResolveSafeTargetPath(repoRoot, rel);
+            if (!File.Exists(fullPath))
+            {
+                delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
+                    rel,
+                    VcsFileChangeKind.Deleted,
+                    null,
+                    0,
+                    0,
+                    entry.BaselineSha256);
+                continue;
+            }
+
+            FileInfo fi = new(fullPath);
+            delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
+                rel,
+                entry.ChangeKind,
+                fullPath,
+                fi.Length,
+                fi.LastWriteTimeUtc.Ticks,
+                entry.BaselineSha256,
+                entry.Sha256);
+        }
+
+        return delta;
     }
 
     private async Task<VcsWorkspaceLease> IsolateInPlaceBackupAsync(

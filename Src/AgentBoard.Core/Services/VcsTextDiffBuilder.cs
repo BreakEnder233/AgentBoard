@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Core.Services;
@@ -9,7 +10,7 @@ namespace AgentBoard.Core.Services;
 /// 2) <see cref="BuildBoundedUnifiedDiff"/> 输出标准 Unified Diff（<c>--- a/...</c>、<c>+++ b/...</c>、<c>@@ ... @@</c>），
 ///    自动跳过二进制/含 NUL 字节文件，并严格按 UTF-8 字节上限安全截断。
 /// </summary>
-public static class VcsTextDiffBuilder
+public static partial class VcsTextDiffBuilder
 {
     private const int MAX_MYERS_EDIT_DISTANCE = 2048;
     private const int BINARY_SNIFF_BYTES = 8192;
@@ -244,6 +245,183 @@ public static class VcsTextDiffBuilder
         return TruncateUtf8WithNotice(raw, maxBytes);
     }
 
+    /// <summary>
+    /// 从标准 Unified Diff 文本中解析全部 <c>@@ -a,b +c,d @@</c> hunk 头并输出每段变动行区间
+    /// （如 <c>"12-18"</c>、<c>"42"</c>；纯删除 hunk 输出 <c>"-a-b"</c> 或 <c>"-a"</c>）。
+    /// </summary>
+    public static IReadOnlyList<string> ParseHunkChangedLineRanges(string? unifiedDiff)
+    {
+        if (string.IsNullOrEmpty(unifiedDiff))
+        {
+            return [];
+        }
+
+        List<string> ranges = [];
+        using StringReader reader = new(unifiedDiff);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (!line.StartsWith("@@ -", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            Match match = HunkHeaderRegex().Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            int oldStart = int.Parse(match.Groups["oldStart"].Value);
+            int oldCount = match.Groups["oldCount"].Success ? int.Parse(match.Groups["oldCount"].Value) : 1;
+            int newStart = int.Parse(match.Groups["newStart"].Value);
+            int newCount = match.Groups["newCount"].Success ? int.Parse(match.Groups["newCount"].Value) : 1;
+
+            if (newCount > 0)
+            {
+                ranges.Add(newCount == 1 ? $"{newStart}" : $"{newStart}-{newStart + newCount - 1}");
+            }
+            else if (oldCount > 0)
+            {
+                ranges.Add(oldCount == 1 ? $"-{oldStart}" : $"-{oldStart}-{oldStart + oldCount - 1}");
+            }
+        }
+
+        return ranges;
+    }
+
+    /// <summary>
+    /// 面向检查点 Diff 的统一构建器：对全部变更文件计算精确的 <see cref="VcsCheckpointFileLineChange"/>
+    /// （含 <c>AddedLines</c>、<c>RemovedLines</c> 及解析自 <c>@@ -a,b +c,d @@</c> 的 <c>ChangedLineRanges</c>），
+    /// 并同步输出受 <paramref name="maxBytes"/> 约束的 Unified Diff 文本与截断标记。
+    /// </summary>
+    public static (
+        string UnifiedDiff,
+        bool Truncated,
+        IReadOnlyList<VcsCheckpointFileLineChange> Files,
+        int TotalAddedLines,
+        int TotalRemovedLines) BuildBoundedCheckpointDiff(
+        IReadOnlyList<(string RelativePath, byte[]? OldBytes, byte[]? NewBytes, VcsFileChangeKind ChangeKind)> files,
+        int maxBytes,
+        int contextLines = 3)
+    {
+        if (files is null || files.Count == 0)
+        {
+            return (string.Empty, false, [], 0, 0);
+        }
+
+        int effectiveContext = Math.Max(0, contextLines);
+        int softStopChars = maxBytes > 0 ? Math.Max(maxBytes + 4096, maxBytes * 2) : 65536;
+        StringBuilder sb = new();
+        int accumulatedBytes = 0;
+        bool stoppedEarly = false;
+        bool anyNonEmptyDiff = false;
+        List<VcsCheckpointFileLineChange> fileChanges = new(files.Count);
+        int totalAdded = 0;
+        int totalRemoved = 0;
+
+        foreach ((string rawPath, byte[]? oldBytes, byte[]? newBytes, VcsFileChangeKind changeKind) in files)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                continue;
+            }
+
+            string normalizedPath = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+            if (string.IsNullOrEmpty(normalizedPath))
+            {
+                normalizedPath = rawPath.Replace('\\', '/');
+            }
+
+            if (!TryDecodeUtf8Text(oldBytes, out string? oldText) ||
+                !TryDecodeUtf8Text(newBytes, out string? newText))
+            {
+                fileChanges.Add(new VcsCheckpointFileLineChange
+                {
+                    RelativePath = normalizedPath,
+                    ChangeKind = changeKind,
+                    IsBinary = true,
+                    AddedLines = 0,
+                    RemovedLines = 0,
+                    ChangedLineRanges = []
+                });
+                continue;
+            }
+
+            string singleDiff = BuildSingleFileUnifiedDiffCore(
+                normalizedPath,
+                oldText,
+                newText,
+                changeKind,
+                effectiveContext,
+                softStopChars,
+                out int addedLines,
+                out int removedLines,
+                out IReadOnlyList<string> hunkRanges);
+
+            if (string.IsNullOrEmpty(singleDiff) && addedLines == 0 && removedLines == 0 &&
+                changeKind == VcsFileChangeKind.Modified)
+            {
+                continue;
+            }
+
+            fileChanges.Add(new VcsCheckpointFileLineChange
+            {
+                RelativePath = normalizedPath,
+                ChangeKind = changeKind,
+                IsBinary = false,
+                AddedLines = addedLines,
+                RemovedLines = removedLines,
+                ChangedLineRanges = hunkRanges
+            });
+            totalAdded += addedLines;
+            totalRemoved += removedLines;
+
+            if (string.IsNullOrEmpty(singleDiff))
+            {
+                continue;
+            }
+
+            anyNonEmptyDiff = true;
+            if (maxBytes <= 0 || stoppedEarly)
+            {
+                stoppedEarly = true;
+                continue;
+            }
+
+            if (sb.Length > 0)
+            {
+                sb.Append('\n');
+                accumulatedBytes += 1;
+            }
+
+            sb.Append(singleDiff);
+            accumulatedBytes += Encoding.UTF8.GetByteCount(singleDiff);
+            if (accumulatedBytes > maxBytes)
+            {
+                stoppedEarly = true;
+            }
+        }
+
+        if (maxBytes <= 0)
+        {
+            return (string.Empty, anyNonEmptyDiff, fileChanges, totalAdded, totalRemoved);
+        }
+
+        if (sb.Length == 0)
+        {
+            return (string.Empty, false, fileChanges, totalAdded, totalRemoved);
+        }
+
+        string raw = sb.ToString();
+        if (!stoppedEarly && Encoding.UTF8.GetByteCount(raw) <= maxBytes)
+        {
+            return (raw, false, fileChanges, totalAdded, totalRemoved);
+        }
+
+        return (TruncateUtf8WithNotice(raw, maxBytes), true, fileChanges, totalAdded, totalRemoved);
+    }
+
     private static string BuildSingleFileUnifiedDiff(
         string normalizedPath,
         string? baselineText,
@@ -252,6 +430,33 @@ public static class VcsTextDiffBuilder
         int contextLines,
         int maxOutputChars)
     {
+        return BuildSingleFileUnifiedDiffCore(
+            normalizedPath,
+            baselineText,
+            candidateText,
+            changeKind,
+            contextLines,
+            maxOutputChars,
+            out _,
+            out _,
+            out _);
+    }
+
+    private static string BuildSingleFileUnifiedDiffCore(
+        string normalizedPath,
+        string? baselineText,
+        string? candidateText,
+        VcsFileChangeKind changeKind,
+        int contextLines,
+        int maxOutputChars,
+        out int addedLines,
+        out int removedLines,
+        out IReadOnlyList<string> hunkRanges)
+    {
+        addedLines = 0;
+        removedLines = 0;
+        hunkRanges = [];
+
         bool isAdded = changeKind == VcsFileChangeKind.Added;
         bool isDeleted = changeKind == VcsFileChangeKind.Deleted;
 
@@ -276,6 +481,7 @@ public static class VcsTextDiffBuilder
 
         if (isAdded)
         {
+            addedLines = candLines.Length;
             sb.Append("--- /dev/null\n");
             sb.Append("+++ b/").Append(normalizedPath).Append('\n');
             if (candLines.Length > 0)
@@ -291,11 +497,14 @@ public static class VcsTextDiffBuilder
                 }
             }
 
-            return sb.ToString().TrimEnd('\n');
+            string addedDiff = sb.ToString().TrimEnd('\n');
+            hunkRanges = ParseHunkChangedLineRanges(addedDiff);
+            return addedDiff;
         }
 
         if (isDeleted)
         {
+            removedLines = baseLines.Length;
             sb.Append("--- a/").Append(normalizedPath).Append('\n');
             sb.Append("+++ /dev/null\n");
             if (baseLines.Length > 0)
@@ -311,7 +520,9 @@ public static class VcsTextDiffBuilder
                 }
             }
 
-            return sb.ToString().TrimEnd('\n');
+            string deletedDiff = sb.ToString().TrimEnd('\n');
+            hunkRanges = ParseHunkChangedLineRanges(deletedDiff);
+            return deletedDiff;
         }
 
         (int prefix, int baseEnd, int candEnd) = TrimCommonAffixes(baseLines, candLines);
@@ -326,7 +537,21 @@ public static class VcsTextDiffBuilder
         sb.Append("+++ b/").Append(normalizedPath).Append('\n');
 
         List<DiffOp> allOps = BuildFullFileOps(baseLines, candLines, prefix, baseEnd, candEnd);
-        AppendUnifiedHunks(sb, allOps, contextLines, maxOutputChars);
+        foreach (DiffOp op in allOps)
+        {
+            if (op.Kind == DiffOpKind.Insert)
+            {
+                addedLines++;
+            }
+            else if (op.Kind == DiffOpKind.Delete)
+            {
+                removedLines++;
+            }
+        }
+
+        List<string> parsedRanges = [];
+        AppendUnifiedHunks(sb, allOps, contextLines, maxOutputChars, parsedRanges);
+        hunkRanges = parsedRanges;
 
         return sb.ToString().TrimEnd('\n');
     }
@@ -380,7 +605,8 @@ public static class VcsTextDiffBuilder
         StringBuilder sb,
         List<DiffOp> ops,
         int contextLines,
-        int maxOutputChars)
+        int maxOutputChars,
+        List<string>? collectedHunkRanges = null)
     {
         List<(int Start, int End)> hunkRanges = [];
         int idx = 0;
@@ -413,6 +639,7 @@ public static class VcsTextDiffBuilder
             }
         }
 
+        bool reachedCharCap = false;
         foreach ((int start, int end) in hunkRanges)
         {
             int oldCount = 0;
@@ -454,9 +681,21 @@ public static class VcsTextDiffBuilder
                 newStart = FindLastLineBefore(ops, start, isOld: false);
             }
 
-            sb.Append("@@ -").Append(oldStart).Append(',').Append(oldCount)
-                .Append(" +").Append(newStart).Append(',').Append(newCount)
-                .Append(" @@\n");
+            string hunkHeader = $"@@ -{oldStart},{oldCount} +{newStart},{newCount} @@";
+            if (collectedHunkRanges is not null)
+            {
+                foreach (string range in ParseHunkChangedLineRanges(hunkHeader))
+                {
+                    collectedHunkRanges.Add(range);
+                }
+            }
+
+            if (reachedCharCap)
+            {
+                continue;
+            }
+
+            sb.Append(hunkHeader).Append('\n');
 
             for (int i = start; i <= end; i++)
             {
@@ -470,7 +709,8 @@ public static class VcsTextDiffBuilder
                 sb.Append(prefixChar).Append(op.Line).Append('\n');
                 if (sb.Length > maxOutputChars)
                 {
-                    return;
+                    reachedCharCap = true;
+                    break;
                 }
             }
         }
@@ -721,4 +961,7 @@ public static class VcsTextDiffBuilder
 
         return text[..charIndex];
     }
+
+    [GeneratedRegex(@"^@@ -(?<oldStart>\d+)(?:,(?<oldCount>\d+))? \+(?<newStart>\d+)(?:,(?<newCount>\d+))? @@", RegexOptions.CultureInvariant)]
+    private static partial Regex HunkHeaderRegex();
 }
