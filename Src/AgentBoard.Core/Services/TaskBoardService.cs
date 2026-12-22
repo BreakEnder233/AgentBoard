@@ -1861,6 +1861,13 @@ public sealed class TaskBoardService
 
             if (canDispatchTask is not null && !canDispatchTask(candidate))
             {
+                if (_workflowStateProbe is not null
+                    && _workflowStateProbe.TryGetResourceLockContentionReason(candidate, out string? lockReason)
+                    && !string.IsNullOrWhiteSpace(lockReason))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 暂时无法派发：{lockReason}，请待资源锁释放后再试。");
+                }
+
                 string hint = candidate.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
                     ? "绑定的等待会话当前未连接"
                     : $"执行环境 {candidate.AdapterName} 当前不可用";
@@ -2095,6 +2102,73 @@ public sealed class TaskBoardService
             Enum_EventKind.SessionStarted,
             $"已拉起会话：{sessionTitle}",
             $"SessionId={sessionId}; Worktree={worktreePath ?? "(未分配)"}; ReadOnly={(sessionLaunchedReadOnly ? "true" : "false")}");
+    }
+
+    public static void RegisterParallelSessionsInTransaction(
+        ITaskRepository repository,
+        TaskItem task,
+        IReadOnlyList<(string SessionId, string SessionTitle, string AdapterName, string Model, string StepId)> branchSessions,
+        string? branchName,
+        string? worktreePath,
+        DateTimeOffset? nowUtc = null)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(branchSessions);
+
+        if (branchSessions.Count == 0)
+        {
+            return;
+        }
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        RecordAssociatedSession(task, task.SessionId);
+        if (!string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            EnsureSessionRecord(task, task.SessionId, task.AdapterName, task.Model, stepId: null, now);
+        }
+
+        foreach (var entry in branchSessions)
+        {
+            if (string.IsNullOrWhiteSpace(entry.SessionId))
+            {
+                continue;
+            }
+
+            string sid = entry.SessionId.Trim();
+            RecordAssociatedSession(task, sid);
+            UpsertSessionRecord(
+                task,
+                sid,
+                string.IsNullOrWhiteSpace(entry.AdapterName) ? task.AdapterName : entry.AdapterName.Trim(),
+                string.IsNullOrWhiteSpace(entry.Model) ? task.Model : entry.Model.Trim(),
+                string.IsNullOrWhiteSpace(entry.StepId) ? null : entry.StepId.Trim(),
+                now);
+        }
+
+        var primary = branchSessions[0];
+        task.SessionId = primary.SessionId.Trim();
+        task.SessionTitle = primary.SessionTitle;
+        task.SessionLaunchedReadOnly = true;
+
+        if (!string.IsNullOrWhiteSpace(branchName))
+        {
+            task.BranchName = branchName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(worktreePath))
+        {
+            task.WorktreePath = worktreePath;
+        }
+
+        task.UpdatedAtUtc = now;
+        repository.UpdateTask(task);
+        string summary = string.Join(", ", branchSessions.Select(b => $"{b.StepId}={b.SessionId}({b.AdapterName})"));
+        repository.AppendEvent(
+            task.Id,
+            Enum_EventKind.SessionStarted,
+            $"已并发拉起 {branchSessions.Count} 个并行只读会话",
+            $"ParallelSessions={summary}; Worktree={worktreePath ?? "(主仓库)"}; ReadOnly=true");
     }
 
     private void HydrateSessionReadOnlyFlag(TaskItem task, IReadOnlyList<TaskEvent>? events, bool allowEventFallback = false)

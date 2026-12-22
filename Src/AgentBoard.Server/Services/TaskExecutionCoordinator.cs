@@ -158,13 +158,32 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         if (task.ExecutionMode == Enum_ExecutionMode.Workflow && _workflowCoordinator is not null)
         {
-            string? nextAdapter = _workflowCoordinator.ResolveNextStepAdapter(task, out bool requiresAdapter);
+            // 全局固定锁序：L_inplace 已在上方校验，此处再校验 L_res（宿主资源锁）与全部目标分支适配器可用性。
+            if (!_workflowCoordinator.IsNextStepResourceLockAvailable(task, out _))
+            {
+                return false;
+            }
+
+            IReadOnlyList<string> requiredAdapters = _workflowCoordinator.ResolveNextStepAdapters(task, out bool requiresAdapter);
             if (!requiresAdapter)
             {
                 return true;
             }
 
-            return IsAdapterAvailable(string.IsNullOrWhiteSpace(nextAdapter) ? task.AdapterName : nextAdapter);
+            if (requiredAdapters.Count == 0)
+            {
+                return IsAdapterAvailable(task.AdapterName);
+            }
+
+            foreach (string adapterName in requiredAdapters)
+            {
+                if (!IsAdapterAvailable(string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         return IsAdapterAvailable(task.AdapterName);
@@ -779,16 +798,30 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         string resolvedAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task);
-        string cacheKey = BuildLiveStatusCacheKey(resolvedAdapterName, task.SessionId);
+        return await TryGetLiveSessionStatusForSessionAsync(resolvedAdapterName, task.SessionId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<AdapterSessionStatus?> TryGetLiveSessionStatusForSessionAsync(
+        string adapterName,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(adapterName) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string cacheKey = BuildLiveStatusCacheKey(adapterName, sessionId);
         try
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(resolvedAdapterName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
             if (!adapter.IsAvailable)
             {
                 return null;
             }
 
-            AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+            AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(sessionId, cancellationToken).ConfigureAwait(false);
             CacheLiveSessionStatus(cacheKey, status, DateTimeOffset.UtcNow);
             return status;
         }
@@ -2522,11 +2555,35 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         if (task.ExecutionMode == Enum_ExecutionMode.Workflow && _workflowCoordinator is not null)
         {
-            string? nextAdapter = _workflowCoordinator.ResolveNextStepAdapter(task, out bool requiresAdapter);
-            if (requiresAdapter && !IsAdapterAvailable(string.IsNullOrWhiteSpace(nextAdapter) ? task.AdapterName : nextAdapter))
+            if (!_workflowCoordinator.IsNextStepResourceLockAvailable(task, out string? lockReason))
             {
-                deferReason = $"工作流适配器 {nextAdapter ?? task.AdapterName} 当前不可用，暂缓自动恢复。";
+                deferReason = lockReason ?? "工作流下一步所需的宿主资源锁正被占用，暂缓自动恢复。";
                 return false;
+            }
+
+            IReadOnlyList<string> requiredAdapters = _workflowCoordinator.ResolveNextStepAdapters(task, out bool requiresAdapter);
+            if (requiresAdapter)
+            {
+                if (requiredAdapters.Count == 0)
+                {
+                    if (!IsAdapterAvailable(task.AdapterName))
+                    {
+                        deferReason = $"工作流适配器 {task.AdapterName} 当前不可用，暂缓自动恢复。";
+                        return false;
+                    }
+                }
+                else
+                {
+                    foreach (string adapterName in requiredAdapters)
+                    {
+                        string effectiveAdapter = string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName;
+                        if (!IsAdapterAvailable(effectiveAdapter))
+                        {
+                            deferReason = $"工作流适配器 {effectiveAdapter} 当前不可用，暂缓自动恢复。";
+                            return false;
+                        }
+                    }
+                }
             }
         }
         else

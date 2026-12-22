@@ -33,11 +33,13 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         IProcessRunner processRunner,
         PerformancePlanService? performancePlanService,
         ILoggerFactory loggerFactory,
-        string? globalWorkflowsRoot = null)
+        string? globalWorkflowsRoot = null,
+        WorkflowResourceLockManager? resourceLockManager = null)
     {
         Registration = registration;
         Config = config;
         RepoId = registration.Id;
+        ResourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager(notifier);
 
         string databasePath = config.ResolveDatabasePath();
         LogStore = new BoardLogStore(
@@ -192,7 +194,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             GovernanceService,
             TestQueueService,
-            StorageService);
+            StorageService,
+            KnowledgeService);
         string resolvedGlobalWorkflowsRoot = !string.IsNullOrWhiteSpace(globalWorkflowsRoot)
             ? globalWorkflowsRoot
             : Path.Combine(UserBoardConfigStore.ResolveUserHomeDirectory(), "workflows");
@@ -213,7 +216,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TagService,
             MergeWaitHub,
             TaskLedgerService,
-            KnowledgeService);
+            KnowledgeService,
+            ResourceLockManager);
         WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
             BoardService,
             WorkflowRunRepository,
@@ -398,6 +402,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public CollaborationWaitHub CollaborationWaitHub { get; }
     public MergeWaitHub MergeWaitHub { get; }
     public WorkflowWaitHub WorkflowWaitHub { get; }
+    public WorkflowResourceLockManager ResourceLockManager { get; }
     public TaskDeliveryGateService DeliveryGateService { get; }
     public WorkflowCoordinator WorkflowCoordinator { get; }
     public WorkflowStartupRecoveryService WorkflowStartupRecoveryService { get; }
@@ -695,6 +700,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
             Coordinator.Dispose();
             WorkflowCoordinator.Dispose();
+            ResourceLockManager.ReleaseAllForRepo(RepoId);
 
             if (VcsProvider is IDisposable disposableVcs)
             {

@@ -28,6 +28,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
 
     private readonly UserBoardConfigStore _userConfigStore;
     private readonly BoardChangeNotifier _notifier;
+    private readonly WorkflowResourceLockManager _resourceLockManager;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly IProcessRunner _processRunner;
     private readonly BoardLogStore _globalLogStore;
@@ -57,6 +58,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
     {
         _userConfigStore = userConfigStore;
         _notifier = notifier;
+        _resourceLockManager = new WorkflowResourceLockManager(notifier);
         _adapterRegistry = adapterRegistry;
         _processRunner = processRunner;
         _globalLogStore = globalLogStore;
@@ -66,6 +68,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
 
     public UserBoardConfigStore UserConfigStore => _userConfigStore;
     public BoardChangeNotifier Notifier => _notifier;
+    public WorkflowResourceLockManager ResourceLockManager => _resourceLockManager;
     public HarnessAdapterRegistry AdapterRegistry => _adapterRegistry;
     public BoardLogStore GlobalLogStore => _globalLogStore;
     public PerformancePlanService? PerformancePlanService => _performancePlanService;
@@ -1701,7 +1704,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 _processRunner,
                 _performancePlanService,
                 _loggerFactory,
-                Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"));
+                Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"),
+                _resourceLockManager);
 
             BoardRepositoryContext? duplicateToDispose = null;
             BoardRepositoryContext? winner = null;

@@ -24,20 +24,27 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
         WorkflowVerifyMode? CurrentVerifyMode,
         WorkflowDeliverMode? CurrentDeliverMode,
         string? CurrentStepAdapter,
-        string? CurrentStepModel = null);
+        string? CurrentStepModel = null,
+        string? CurrentExecutionId = null,
+        string? CurrentStepResourceLock = null,
+        IReadOnlyList<string>? ActiveParallelSessions = null,
+        IReadOnlyList<string>? ActiveParallelAdapters = null);
 
     private readonly IWorkflowRunRepository _workflowRepository;
     private readonly Func<WorkflowLibraryStore> _libraryStoreFactory;
+    private readonly WorkflowResourceLockManager? _resourceLockManager;
     private readonly ConcurrentDictionary<long, TaskWorkflowProbeSnapshot> _snapshots = new();
     private readonly ConcurrentDictionary<long, int> _serverTransitionDepth = new();
     private readonly ConcurrentDictionary<string, (DateTime? MtimeUtc, bool RequiresInPlace)> _entryInPlaceCache = new(StringComparer.Ordinal);
 
     public WorkflowRuntimeStateProbe(
         IWorkflowRunRepository workflowRepository,
-        Func<WorkflowLibraryStore> libraryStoreFactory)
+        Func<WorkflowLibraryStore> libraryStoreFactory,
+        WorkflowResourceLockManager? resourceLockManager = null)
     {
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
         _libraryStoreFactory = libraryStoreFactory ?? throw new ArgumentNullException(nameof(libraryStoreFactory));
+        _resourceLockManager = resourceLockManager;
     }
 
     public void UpdateFromRun(long taskId, WorkflowRunRecord? run, CompiledWorkflowGraph? graph = null)
@@ -48,11 +55,75 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
             return;
         }
 
+        CompiledWorkflowGraph? effectiveGraph = null;
         CompiledWorkflowStep? step = null;
         if (!string.IsNullOrWhiteSpace(run.CurrentStepId))
         {
-            CompiledWorkflowGraph effectiveGraph = graph ?? WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+            effectiveGraph = graph ?? WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
             step = effectiveGraph.FindStep(run.CurrentStepId);
+        }
+
+        string? renderedResourceLock = null;
+        if (step is not null && effectiveGraph is not null && !string.IsNullOrWhiteSpace(step.ResourceLock))
+        {
+            try
+            {
+                renderedResourceLock = WorkflowPromptComposer.RenderResourceLock(run, effectiveGraph, step);
+            }
+            catch
+            {
+                renderedResourceLock = step.ResourceLock.Trim();
+            }
+        }
+
+        List<string>? activeParallelSessions = null;
+        List<string>? activeParallelAdapters = null;
+        if (step?.Kind == WorkflowStepKind.Parallel && run.ActiveParallelBranches.Count > 0)
+        {
+            activeParallelSessions = [];
+            activeParallelAdapters = [];
+            foreach (WorkflowActiveParallelBranch branch in run.ActiveParallelBranches)
+            {
+                if (branch.IsTerminal)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(branch.SessionId))
+                {
+                    activeParallelSessions.Add(branch.SessionId.Trim());
+                }
+
+                string? resolvedAdapter = branch.AdapterName;
+                if (effectiveGraph is not null)
+                {
+                    CompiledWorkflowParallelBranch? branchDef = step.ParallelBranches.FirstOrDefault(
+                        b => string.Equals(b.CompiledBranchId, branch.CompiledBranchId, StringComparison.Ordinal));
+                    if (branchDef is not null)
+                    {
+                        try
+                        {
+                            (string? renderedAdapter, _) = WorkflowPromptComposer.RenderStepRouting(
+                                run,
+                                effectiveGraph,
+                                branchDef.ToSyntheticAgentStep(step.Next));
+                            if (!string.IsNullOrWhiteSpace(renderedAdapter))
+                            {
+                                resolvedAdapter = renderedAdapter;
+                            }
+                        }
+                        catch
+                        {
+                            // 保留原值，避免探针刷新失败。
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(resolvedAdapter))
+                {
+                    activeParallelAdapters.Add(resolvedAdapter.Trim());
+                }
+            }
         }
 
         TaskWorkflowProbeSnapshot snapshot = new(
@@ -64,7 +135,11 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
             CurrentVerifyMode: step?.VerifyMode,
             CurrentDeliverMode: step?.DeliverMode,
             CurrentStepAdapter: step?.Adapter,
-            CurrentStepModel: step?.Model);
+            CurrentStepModel: step?.Model,
+            CurrentExecutionId: run.CurrentExecutionId,
+            CurrentStepResourceLock: renderedResourceLock,
+            ActiveParallelSessions: activeParallelSessions,
+            ActiveParallelAdapters: activeParallelAdapters);
 
         _snapshots[taskId] = snapshot;
     }
@@ -267,6 +342,92 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
     {
         TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(taskId);
         return snapshot is { RunStatus: WorkflowRunStatus.WaitingVerify };
+    }
+
+    public string? GetCurrentStepResourceLock(long taskId)
+    {
+        TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(taskId);
+        return snapshot?.CurrentStepResourceLock;
+    }
+
+    public IReadOnlyList<string> GetActiveParallelSessions(long taskId)
+    {
+        TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(taskId);
+        return snapshot?.ActiveParallelSessions is { Count: > 0 } sessions ? sessions : [];
+    }
+
+    public IReadOnlyList<string> GetActiveParallelAdapters(long taskId)
+    {
+        TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(taskId);
+        return snapshot?.ActiveParallelAdapters is { Count: > 0 } adapters ? adapters : [];
+    }
+
+    public string? ResolvePendingResourceLock(TaskItem task, out string? runId, out string? executionId)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(task.Id);
+        if (snapshot is not null)
+        {
+            runId = snapshot.RunId;
+            executionId = snapshot.CurrentExecutionId;
+            return snapshot.CurrentStepResourceLock;
+        }
+
+        runId = null;
+        executionId = null;
+        if (task.ExecutionMode != Enum_ExecutionMode.Workflow || string.IsNullOrWhiteSpace(task.WorkflowId))
+        {
+            return null;
+        }
+
+        try
+        {
+            WorkflowCompileResult compiled = _libraryStoreFactory().LoadAndCompile(task.WorkflowId.Trim());
+            if (!compiled.Succeeded || compiled.Graph is null)
+            {
+                return null;
+            }
+
+            CompiledWorkflowStep? entry = ResolveEffectiveEntryStep(compiled.Graph, task.WorkflowInputs);
+            if (entry is null || string.IsNullOrWhiteSpace(entry.ResourceLock))
+            {
+                return null;
+            }
+
+            return WorkflowPromptComposer.RenderResourceLockFromInputs(compiled.Graph, entry, task.WorkflowInputs);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public bool TryGetResourceLockContentionReason(TaskItem task, out string? reason)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (_resourceLockManager is null || task.ExecutionMode != Enum_ExecutionMode.Workflow)
+        {
+            reason = null;
+            return false;
+        }
+
+        string? lockKey = ResolvePendingResourceLock(task, out string? runId, out string? executionId);
+        if (string.IsNullOrWhiteSpace(lockKey))
+        {
+            reason = null;
+            return false;
+        }
+
+        if (_resourceLockManager.IsAvailableFor(lockKey, runId, executionId, out WorkflowResourceLockOwner? holder))
+        {
+            reason = null;
+            return false;
+        }
+
+        reason = holder is not null
+            ? $"宿主资源锁 '{lockKey}' 正被仓库 {holder.RepoId} 工单 #{holder.TaskId}（Run={holder.RunId}）占用"
+            : $"宿主资源锁 '{lockKey}' 正被其他工作流占用";
+        return true;
     }
 
     public static bool StepRequiresIsolatedWorkspace(

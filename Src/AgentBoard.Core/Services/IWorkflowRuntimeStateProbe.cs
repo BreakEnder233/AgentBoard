@@ -24,4 +24,28 @@ public interface IWorkflowRuntimeStateProbe
     /// 判断指定工单当前是否处于工作流托管测试等待状态（WaitingVerify），用于禁止外部测试顶替。
     /// </summary>
     bool IsWaitingVerify(long taskId);
+
+    /// <summary>
+    /// 返回指定工单当前活跃步骤声明的宿主资源锁键名（未配置或无活跃运行时返回 null）。
+    /// </summary>
+    string? GetCurrentStepResourceLock(long taskId) => null;
+
+    /// <summary>
+    /// 返回指定工单当前活跃并行步骤（kind: parallel）全部未终结分支的会话 ID 清单。
+    /// </summary>
+    IReadOnlyList<string> GetActiveParallelSessions(long taskId) => [];
+
+    /// <summary>
+    /// 返回指定工单当前活跃并行步骤（kind: parallel）全部未终结分支的目标适配器名称清单。
+    /// </summary>
+    IReadOnlyList<string> GetActiveParallelAdapters(long taskId) => [];
+
+    /// <summary>
+    /// 只读判断指定排队工单是否正被宿主资源锁阻塞；若被占用则返回 true 及可读原因（供手动启动精准提示）。
+    /// </summary>
+    bool TryGetResourceLockContentionReason(TaskItem task, out string? reason)
+    {
+        reason = null;
+        return false;
+    }
 }

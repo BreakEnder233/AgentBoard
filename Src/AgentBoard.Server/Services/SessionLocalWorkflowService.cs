@@ -88,6 +88,7 @@ public sealed class SessionLocalWorkflowService
     private readonly BoardChangeNotifier? _notifier;
     private readonly ILogger<SessionLocalWorkflowService>? _logger;
     private readonly Lock _syncRoot = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _runRepoRoots = new(StringComparer.Ordinal);
 
     public SessionLocalWorkflowService(
         UserBoardConfigStore userConfigStore,
@@ -245,7 +246,8 @@ public sealed class SessionLocalWorkflowService
             SessionId = request.SessionId,
             AdapterName = request.AdapterName,
             Model = request.Model,
-            NowUtc = now
+            NowUtc = now,
+            SkillResolver = CreateSkillStore(request.RepoRoot)
         });
 
         if (!startResult.Succeeded || startResult.Run is null || startResult.InitialExecution is null)
@@ -255,8 +257,13 @@ public sealed class SessionLocalWorkflowService
 
         WorkflowRunRecord run = startResult.Run;
         WorkflowStepExecutionRecord initialExecution = startResult.InitialExecution;
+        CompiledWorkflowGraph effectiveGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
         run.StorageDirPath = ResolveRunArtifactsDirectory(run.RunId);
         Directory.CreateDirectory(run.StorageDirPath);
+        if (!string.IsNullOrWhiteSpace(request.RepoRoot))
+        {
+            _runRepoRoots[run.RunId] = request.RepoRoot.Trim();
+        }
 
         List<WorkflowStepExecutionRecord> autoAdvanced;
         IReadOnlyList<WorkflowStepExecutionRecord> allExecutions;
@@ -268,10 +275,17 @@ public sealed class SessionLocalWorkflowService
             {
                 _repository.InsertRun(run);
                 _repository.InsertStepExecution(initialExecution);
+                if (startResult.BranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord branchExec in startResult.BranchExecutions)
+                    {
+                        _repository.InsertStepExecution(branchExec);
+                    }
+                }
 
                 List<WorkflowStepExecutionRecord> driven = AutoDriveDeterministicStepsInTransaction(
                     run,
-                    graph,
+                    effectiveGraph,
                     initialExecution,
                     now,
                     explicitVerdictHint: null);
@@ -283,13 +297,13 @@ public sealed class SessionLocalWorkflowService
         }
 
         CleanupPrunedRunDirectories(prunedRunIds);
-        ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, graph);
+        ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, effectiveGraph);
         _notifier?.NotifyChanged($"workflow_run_started:{run.RunId}");
 
         return new SessionLocalWorkflowOperationResult(
             Succeeded: true,
             Run: run,
-            Graph: graph,
+            Graph: effectiveGraph,
             Executions: allExecutions,
             AutoAdvancedExecutions: autoAdvanced,
             CurrentPrompt: currentPrompt,
@@ -423,6 +437,19 @@ public sealed class SessionLocalWorkflowService
                         [new WorkflowDiagnostic("MISSING_STEP_TOKEN", "推进步骤必须提供当前 stepToken。", currentStep.Id)]);
                 }
 
+                // kind: parallel 多 Token 降级推进：匹配活跃分支 StepToken，单分支校验退出门禁并在汇合后自动推进后续步骤。
+                if (currentStep.Kind == WorkflowStepKind.Parallel)
+                {
+                    return AdvanceParallelBranchInTransaction(
+                        run,
+                        graph,
+                        currentStep,
+                        existingExecs,
+                        request,
+                        now,
+                        out prunedRunIds);
+                }
+
                 WorkflowStepExecutionRecord currentExec = _repository.GetStepExecution(run.CurrentExecutionId)
                     ?? throw new InvalidOperationException($"找不到当前步骤执行记录 '{run.CurrentExecutionId}'。");
 
@@ -544,6 +571,14 @@ public sealed class SessionLocalWorkflowService
                 if (adv.NextExecution is not null)
                 {
                     _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                if (adv.NextBranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
+                    {
+                        _repository.InsertStepExecution(nextBranch);
+                    }
                 }
 
                 _repository.UpdateRun(run);
@@ -707,6 +742,14 @@ public sealed class SessionLocalWorkflowService
                     _repository.InsertStepExecution(adv.NextExecution);
                 }
 
+                if (adv.NextBranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
+                    {
+                        _repository.InsertStepExecution(nextBranch);
+                    }
+                }
+
                 _repository.UpdateRun(run);
 
                 List<WorkflowStepExecutionRecord> autoDriven = AutoDriveDeterministicStepsInTransaction(
@@ -778,6 +821,20 @@ public sealed class SessionLocalWorkflowService
                     : _repository.GetStepExecution(run.CurrentExecutionId);
 
                 string cancelReason = string.IsNullOrWhiteSpace(reason) ? "会话主动取消工作流运行。" : reason.Trim();
+                foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches)
+                {
+                    if (!ab.IsTerminal)
+                    {
+                        WorkflowStepExecutionRecord? bExec = _repository.GetStepExecution(ab.ExecutionId);
+                        if (bExec is not null && !bExec.EndedAtUtc.HasValue)
+                        {
+                            bExec.Status = WorkflowStepExecutionStatus.Cancelled;
+                            bExec.Error = cancelReason;
+                            bExec.EndedAtUtc = now;
+                            _repository.UpdateStepExecution(bExec);
+                        }
+                    }
+                }
                 _engine.Cancel(run, currentExec, cancelReason, now);
                 if (currentExec is not null)
                 {
@@ -863,6 +920,14 @@ public sealed class SessionLocalWorkflowService
                     _repository.InsertStepExecution(skipAdv.NextExecution);
                 }
 
+                if (skipAdv.NextBranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord nextBranch in skipAdv.NextBranchExecutions)
+                    {
+                        _repository.InsertStepExecution(nextBranch);
+                    }
+                }
+
                 _repository.UpdateRun(run);
                 currentExec = skipAdv.NextExecution;
                 continue;
@@ -911,6 +976,14 @@ public sealed class SessionLocalWorkflowService
                     _repository.InsertStepExecution(adv.NextExecution);
                 }
 
+                if (adv.NextBranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
+                    {
+                        _repository.InsertStepExecution(nextBranch);
+                    }
+                }
+
                 _repository.UpdateRun(run);
                 currentExec = adv.NextExecution;
                 continue;
@@ -951,6 +1024,14 @@ public sealed class SessionLocalWorkflowService
                 if (adv.NextExecution is not null)
                 {
                     _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                if (adv.NextBranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
+                    {
+                        _repository.InsertStepExecution(nextBranch);
+                    }
                 }
 
                 _repository.UpdateRun(run);
@@ -1011,25 +1092,374 @@ public sealed class SessionLocalWorkflowService
         }
 
         CompiledWorkflowStep? step = graph.FindStep(run.CurrentStepId);
-        return step is null
+        if (step is null)
+        {
+            return null;
+        }
+
+        if (step.Kind == WorkflowStepKind.Parallel)
+        {
+            return ComposeParallelDegradedPrompt(run, graph, step);
+        }
+
+        return WorkflowPromptComposer.Compose(run, graph, step, BuildComposeOptions(run, graph, step));
+    }
+
+    private ComposedWorkflowStepPrompt ComposeParallelDegradedPrompt(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep parallelStep)
+    {
+        ComposedWorkflowStepPrompt parentComposed = WorkflowPromptComposer.Compose(
+            run,
+            graph,
+            parallelStep,
+            BuildComposeOptions(run, graph, parallelStep));
+
+        System.Text.StringBuilder sb = new();
+        sb.AppendLine(parentComposed.VolatileStepPrompt);
+        sb.AppendLine();
+        sb.AppendLine("### session_local 并行多分支降级执行清单（每个活跃分支须使用各自独立 StepToken 分别 advance）");
+        sb.AppendLine($"- 汇合策略：`{parallelStep.JoinMode}` | 未终结活跃分支数：`{run.ActiveParallelBranches.Count(b => !b.IsTerminal)}`");
+
+        List<RenderedWorkflowArtifact> allOutputs = [.. parentComposed.RenderedOutputs];
+        foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches.Where(b => !b.IsTerminal))
+        {
+            CompiledWorkflowParallelBranch? branchDef = parallelStep.ParallelBranches.FirstOrDefault(
+                b => string.Equals(b.CompiledBranchId, ab.CompiledBranchId, StringComparison.Ordinal));
+            if (branchDef is null)
+            {
+                continue;
+            }
+
+            CompiledWorkflowStep synthetic = branchDef.ToSyntheticAgentStep(parallelStep.Next);
+            ComposedWorkflowStepPrompt bPrompt = WorkflowPromptComposer.Compose(
+                run,
+                graph,
+                synthetic,
+                BuildComposeOptions(run, graph, synthetic, stepTokenOverride: ab.StepToken));
+            allOutputs.AddRange(bPrompt.RenderedOutputs);
+
+            sb.AppendLine();
+            sb.Append("#### 分支：`").Append(branchDef.BranchId).Append("` (`").Append(branchDef.CompiledBranchId).AppendLine("`)");
+            sb.Append("- Branch StepToken：`").Append(ab.StepToken).AppendLine("`");
+            if (bPrompt.AppliedSessionLocalFallback.HasValue)
+            {
+                sb.Append("- 降级策略：`").Append(bPrompt.AppliedSessionLocalFallback.Value).AppendLine("`");
+            }
+            sb.AppendLine(bPrompt.VolatileStepPrompt);
+        }
+
+        string combinedVolatile = sb.ToString().TrimEnd();
+        string combinedFull = string.IsNullOrEmpty(parentComposed.StablePrefix)
+            ? combinedVolatile
+            : $"{parentComposed.StablePrefix}\n\n{combinedVolatile}";
+
+        return parentComposed with
+        {
+            FullPrompt = combinedFull,
+            VolatileStepPrompt = combinedVolatile,
+            RenderedOutputs = allOutputs
+        };
+    }
+
+    private SessionLocalWorkflowOperationResult AdvanceParallelBranchInTransaction(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep parallelStep,
+        IReadOnlyList<WorkflowStepExecutionRecord> existingExecs,
+        SessionLocalWorkflowAdvanceRequest request,
+        DateTimeOffset now,
+        out List<string> prunedRunIds)
+    {
+        prunedRunIds = [];
+        WorkflowActiveParallelBranch? activeBranch = run.ActiveParallelBranches
+            .FirstOrDefault(b => string.Equals(b.StepToken, request.StepToken, StringComparison.Ordinal));
+        if (activeBranch is null)
+        {
+            return new SessionLocalWorkflowOperationResult(
+                false,
+                run,
+                graph,
+                existingExecs,
+                [],
+                TryComposeCurrentStep(run, graph),
+                [new WorkflowDiagnostic("STALE_STEP_TOKEN", "并行分支 StepToken 不匹配或已过期，已拒绝过时回调。", parallelStep.Id)]);
+        }
+
+        if (activeBranch.IsTerminal)
+        {
+            return new SessionLocalWorkflowOperationResult(
+                false,
+                run,
+                graph,
+                existingExecs,
+                [],
+                TryComposeCurrentStep(run, graph),
+                [new WorkflowDiagnostic("PARALLEL_BRANCH_ALREADY_COMPLETED", $"并行分支 '{activeBranch.CompiledBranchId}' 已终结（{activeBranch.Status}），禁止重复推进。", activeBranch.CompiledBranchId)]);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ExpectedStepId)
+            && !string.Equals(request.ExpectedStepId, activeBranch.CompiledBranchId, StringComparison.Ordinal)
+            && !string.Equals(request.ExpectedStepId, activeBranch.BranchId, StringComparison.Ordinal))
+        {
+            return new SessionLocalWorkflowOperationResult(
+                false,
+                run,
+                graph,
+                existingExecs,
+                [],
+                TryComposeCurrentStep(run, graph),
+                [new WorkflowDiagnostic("STEP_ID_MISMATCH", $"期望推进并行分支 '{request.ExpectedStepId}'，但 Token 对应 '{activeBranch.CompiledBranchId}'。", activeBranch.CompiledBranchId)]);
+        }
+
+        CompiledWorkflowParallelBranch branchDef = parallelStep.ParallelBranches.FirstOrDefault(
+            b => string.Equals(b.CompiledBranchId, activeBranch.CompiledBranchId, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"并行步骤 '{parallelStep.Id}' 中找不到分支定义 '{activeBranch.CompiledBranchId}'。");
+        CompiledWorkflowStep syntheticBranchStep = branchDef.ToSyntheticAgentStep(parallelStep.Next);
+
+        WorkflowStepExecutionRecord branchExec = _repository.GetStepExecution(activeBranch.ExecutionId)
+            ?? throw new InvalidOperationException($"找不到并行分支执行记录 '{activeBranch.ExecutionId}'。");
+        WorkflowStepExecutionRecord? parentExec = string.IsNullOrWhiteSpace(run.CurrentExecutionId)
             ? null
-            : WorkflowPromptComposer.Compose(run, graph, step, BuildComposeOptions(run, graph, step));
+            : _repository.GetStepExecution(run.CurrentExecutionId);
+
+        List<WorkflowStepExecutionRecord> siblingExecs = [];
+        foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches)
+        {
+            if (!string.Equals(ab.ExecutionId, branchExec.ExecutionId, StringComparison.Ordinal))
+            {
+                WorkflowStepExecutionRecord? sib = _repository.GetStepExecution(ab.ExecutionId);
+                if (sib is not null)
+                {
+                    siblingExecs.Add(sib);
+                }
+            }
+        }
+
+        if (syntheticBranchStep.ExitConditions is { Checks.Count: > 0 } exitConds)
+        {
+            ComposedWorkflowStepPrompt composedForExit = WorkflowPromptComposer.Compose(
+                run,
+                graph,
+                syntheticBranchStep,
+                BuildComposeOptions(run, graph, syntheticBranchStep, stepTokenOverride: activeBranch.StepToken));
+            WorkflowCheckEvaluationContext exitCheckCtx = BuildSessionLocalCheckContext(
+                run,
+                graph,
+                syntheticBranchStep,
+                branchExec,
+                existingExecs,
+                composedForExit,
+                request,
+                explicitVerdictHint: request.Verdict);
+            WorkflowCheckResult exitCheckResult = WorkflowGuardEvaluator.EvaluateExitConditions(syntheticBranchStep, exitCheckCtx);
+            if (!exitCheckResult.Passed)
+            {
+                int maxRejections = exitConds.MaxRejections;
+                WorkflowExitRejectionOutcome outcome = WorkflowExitConditionHelper.ApplyRejection(
+                    run,
+                    branchExec,
+                    branchDef.CompiledBranchId,
+                    maxRejections,
+                    exitCheckResult.Summary,
+                    now);
+
+                _repository.UpdateStepExecution(branchExec);
+                if (outcome.Escalated)
+                {
+                    if (parentExec is not null && !parentExec.EndedAtUtc.HasValue)
+                    {
+                        parentExec.Status = WorkflowStepExecutionStatus.Failed;
+                        parentExec.Verdict = "escalated";
+                        parentExec.Error = outcome.EscalationMessage;
+                        parentExec.EndedAtUtc = now;
+                        _repository.UpdateStepExecution(parentExec);
+                    }
+                    foreach (WorkflowStepExecutionRecord sib in siblingExecs)
+                    {
+                        if (!sib.EndedAtUtc.HasValue)
+                        {
+                            sib.Status = WorkflowStepExecutionStatus.Cancelled;
+                            sib.Verdict = "cancelled";
+                            sib.Error = outcome.EscalationMessage;
+                            sib.EndedAtUtc = now;
+                            _repository.UpdateStepExecution(sib);
+                        }
+                    }
+                    run.ActiveParallelBranches.Clear();
+                    _repository.UpdateRun(run);
+                    prunedRunIds = PruneTerminalRecordsInTransaction(now);
+                }
+                else
+                {
+                    _repository.UpdateRun(run);
+                }
+
+                IReadOnlyList<WorkflowDiagnostic> rejectionDiagnostics = WorkflowExitConditionHelper.BuildRejectionDiagnostics(
+                    branchDef.CompiledBranchId,
+                    outcome.RejectionCount,
+                    maxRejections,
+                    outcome.Escalated,
+                    outcome.EscalationMessage,
+                    exitCheckResult.Summary);
+
+                return new SessionLocalWorkflowOperationResult(
+                    false,
+                    run,
+                    graph,
+                    _repository.GetStepExecutions(run.RunId),
+                    [],
+                    CurrentPrompt: outcome.Escalated ? null : TryComposeCurrentStep(run, graph),
+                    Diagnostics: rejectionDiagnostics);
+            }
+        }
+
+        WorkflowAdvanceResult adv = _engine.Advance(
+            run,
+            branchExec,
+            graph,
+            new WorkflowAdvanceRequest
+            {
+                StepToken = request.StepToken,
+                ExpectedStepId = request.ExpectedStepId,
+                Succeeded = request.Succeeded,
+                BranchName = request.BranchName,
+                Verdict = request.Verdict,
+                Summary = request.Summary,
+                Output = request.Output,
+                ArtifactPath = request.ArtifactPath,
+                Artifacts = request.Artifacts,
+                Fields = request.Fields,
+                SessionId = request.SessionId,
+                AdapterName = request.AdapterName,
+                Model = request.Model,
+                Error = request.Error,
+                NowUtc = now
+            },
+            parentExecution: parentExec,
+            siblingExecutions: siblingExecs);
+
+        if (!adv.Succeeded)
+        {
+            return new SessionLocalWorkflowOperationResult(
+                false,
+                run,
+                graph,
+                existingExecs,
+                [],
+                TryComposeCurrentStep(run, graph),
+                adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进并行分支失败。")]);
+        }
+
+        if (adv.CompletedExecution is not null)
+        {
+            _repository.UpdateStepExecution(adv.CompletedExecution);
+        }
+
+        if (adv.CancelledBranchExecutions is { Count: > 0 })
+        {
+            foreach (WorkflowStepExecutionRecord cancelledSib in adv.CancelledBranchExecutions)
+            {
+                _repository.UpdateStepExecution(cancelledSib);
+            }
+        }
+
+        List<WorkflowStepExecutionRecord> autoDriven = [];
+        if (!adv.ParallelJoinPending)
+        {
+            if (parentExec is not null)
+            {
+                _repository.UpdateStepExecution(parentExec);
+            }
+
+            if (adv.NextExecution is not null)
+            {
+                _repository.InsertStepExecution(adv.NextExecution);
+            }
+
+            if (adv.NextBranchExecutions is { Count: > 0 })
+            {
+                foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
+                {
+                    _repository.InsertStepExecution(nextBranch);
+                }
+            }
+
+            _repository.UpdateRun(run);
+            autoDriven = AutoDriveDeterministicStepsInTransaction(
+                run,
+                graph,
+                adv.NextExecution,
+                now,
+                explicitVerdictHint: null);
+        }
+        else
+        {
+            _repository.UpdateRun(run);
+        }
+
+        if (run.IsTerminal)
+        {
+            prunedRunIds = PruneTerminalRecordsInTransaction(now);
+            _runRepoRoots.TryRemove(run.RunId, out _);
+        }
+
+        IReadOnlyList<WorkflowStepExecutionRecord> updatedExecs = _repository.GetStepExecutions(run.RunId);
+        return new SessionLocalWorkflowOperationResult(
+            true,
+            run,
+            graph,
+            updatedExecs,
+            autoDriven,
+            TryComposeCurrentStep(run, graph),
+            []);
     }
 
     private WorkflowPromptComposeOptions BuildComposeOptions(
         WorkflowRunRecord run,
         CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step)
+        CompiledWorkflowStep step,
+        string? stepTokenOverride = null)
     {
         (string? stepAdapter, _) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
         string? effectiveAdapter = !string.IsNullOrWhiteSpace(stepAdapter) ? stepAdapter : run.AdapterName;
         HarnessPromptProfile profile = ResolvePromptProfile(effectiveAdapter);
+
+        string? contextPrefixMarkdown = null;
+        if (graph.ContextPrefix is { Files.Count: > 0 })
+        {
+            try
+            {
+                _runRepoRoots.TryGetValue(run.RunId, out string? repoRoot);
+                WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+                    graph,
+                    step,
+                    WorkflowPromptComposer.ResolveRootInputs(run, graph));
+                WorkflowLoadedContextPrefix loaded = WorkflowContextPrefixLoader.Load(
+                    graph.ContextPrefix,
+                    repoRoot,
+                    run.StorageDirPath,
+                    inputsCtx);
+                if (!string.IsNullOrWhiteSpace(loaded.Markdown))
+                {
+                    contextPrefixMarkdown = loaded.Markdown;
+                }
+            }
+            catch
+            {
+                // 安全降级忽略上下文前缀加载异常。
+            }
+        }
+
         return new WorkflowPromptComposeOptions
         {
             AuditSubagentGuidance = !string.IsNullOrWhiteSpace(profile.AuditSubagentGuidance)
                 ? profile.AuditSubagentGuidance
                 : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
-            SubagentGuidance = profile.SubagentGuidance ?? string.Empty
+            SubagentGuidance = profile.SubagentGuidance ?? string.Empty,
+            ContextPrefixMarkdown = contextPrefixMarkdown,
+            StepTokenOverride = stepTokenOverride
         };
     }
 
@@ -1121,6 +1551,8 @@ public sealed class SessionLocalWorkflowService
             CurrentSessionId = (isExitMode ? advanceRequest!.SessionId : null) ?? currentExec.SessionId ?? run.SessionId,
             ImplementationSessionId = run.SessionId,
             StepSessionIds = historyScan.StepSessionIds,
+            StepCandidateFingerprints = historyScan.StepCandidateFingerprints,
+            StepAuditorIds = historyScan.StepAuditorIds,
             ReviewerAuditorId = submission.AuditorId,
             PreviousAuditorIds = historyScan.PreviousAuditorIds
         };

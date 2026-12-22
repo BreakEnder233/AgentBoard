@@ -231,6 +231,21 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 continue;
             }
 
+            // 并行步骤（kind: parallel）存在多个活跃分支会话：聚合全部活跃分支健康状态，严禁因单一分支空闲或主会话切换而误判孤儿/假死。
+            IReadOnlyList<string> activeParallelSessions = _boardService.WorkflowStateProbe?.GetActiveParallelSessions(task.Id) ?? [];
+            if (activeParallelSessions.Count > 0)
+            {
+                _missingSessionNotifiedTaskIds.Remove(task.Id);
+                SessionActivityStatus parallelActivity = await EvaluateParallelSessionsActivityAsync(
+                    task,
+                    activeParallelSessions,
+                    staleThresholdSeconds,
+                    now,
+                    cancellationToken).ConfigureAwait(false);
+                activities.Add(parallelActivity);
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(task.SessionId))
             {
                 _managedIdleSinceUtc.Remove(task.Id);
@@ -457,6 +472,104 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             LastUpdateTimeUtc = latestUpdateUtc,
             SubagentCount = subagentCount,
             RunningSubagentCount = runningSubagents
+        };
+    }
+
+    private async Task<SessionActivityStatus> EvaluateParallelSessionsActivityAsync(
+        TaskItem task,
+        IReadOnlyList<string> activeParallelSessions,
+        int staleThresholdSeconds,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        int total = activeParallelSessions.Count;
+        int activeCount = 0;
+        int notFoundCount = 0;
+        int idleCount = 0;
+        DateTimeOffset? latestUpdateUtc = null;
+
+        foreach (string sid in activeParallelSessions)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
+            AdapterSessionStatus? liveStatus = await _coordinator
+                .TryGetLiveSessionStatusForSessionAsync(adapterName, sid, cancellationToken)
+                .ConfigureAwait(false);
+            if (liveStatus is null)
+            {
+                activeCount++;
+                continue;
+            }
+
+            latestUpdateUtc = MaxTimestamp(latestUpdateUtc, liveStatus.UpdateTimeUtc);
+
+            if (liveStatus.RunState == Enum_SessionRunState.NotFound)
+            {
+                notFoundCount++;
+                continue;
+            }
+
+            if (liveStatus.RunState == Enum_SessionRunState.Running
+                || (liveStatus.UpdateTimeUtc.HasValue && (now - liveStatus.UpdateTimeUtc.Value).TotalSeconds < staleThresholdSeconds))
+            {
+                activeCount++;
+            }
+            else
+            {
+                idleCount++;
+            }
+        }
+
+        if (activeCount > 0)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.Active,
+                LastUpdateTimeUtc = latestUpdateUtc,
+                Detail = $"并行步骤运行中（{activeCount}/{total} 活跃分支）"
+            };
+        }
+
+        if (notFoundCount == total)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SessionNotFound,
+                Detail = $"并行步骤全部 {total} 个分支会话在远端均不存在"
+            };
+        }
+
+        if (!_managedIdleSinceUtc.TryGetValue(task.Id, out DateTimeOffset idleSince))
+        {
+            idleSince = now;
+            _managedIdleSinceUtc[task.Id] = idleSince;
+        }
+
+        if ((now - idleSince).TotalSeconds >= staleThresholdSeconds)
+        {
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SuspectedStale,
+                LastUpdateTimeUtc = latestUpdateUtc,
+                Detail = $"并行步骤全部 {idleCount}/{total} 活跃分支均已连续空闲超过 {staleThresholdSeconds} 秒"
+            };
+        }
+
+        return new SessionActivityStatus
+        {
+            TaskId = task.Id,
+            Kind = Enum_SessionActivityKind.Active,
+            LastUpdateTimeUtc = latestUpdateUtc,
+            Detail = $"并行步骤等待汇合（{total} 活跃分支）"
         };
     }
 

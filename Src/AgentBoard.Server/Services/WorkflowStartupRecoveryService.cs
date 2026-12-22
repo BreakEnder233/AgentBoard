@@ -190,6 +190,20 @@ public sealed class WorkflowStartupRecoveryService
                             requeuedAgent++;
                         }
                     }
+                    else if (currentStep.Kind == WorkflowStepKind.Parallel)
+                    {
+                        bool anyPendingBranchUnbound = run.ActiveParallelBranches.Count == 0
+                            || run.ActiveParallelBranches.Any(b =>
+                                !b.IsTerminal
+                                && (string.IsNullOrWhiteSpace(b.SessionId)
+                                    || string.IsNullOrWhiteSpace(_workflowRepository.GetStepExecution(b.ExecutionId)?.SessionId)));
+                        if (task.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning && anyPendingBranchUnbound)
+                        {
+                            RequeueInterruptedStep(taskId, run, currentExec, graph, rotateToken: true,
+                                $"启动恢复发现并行步骤 '{currentStep.Id}' 存在未绑定会话的活跃分支（上次派发被重启中断），已轮换分支 StepToken 并退回排队。");
+                            requeuedAgent++;
+                        }
+                    }
 
                     break;
                 }
@@ -240,6 +254,21 @@ public sealed class WorkflowStartupRecoveryService
                 currentExec.EndedAtUtc = now;
                 _workflowRepository.UpdateStepExecution(currentExec);
             }
+
+            foreach (WorkflowActiveParallelBranch ab in latest.ActiveParallelBranches)
+            {
+                if (!ab.IsTerminal)
+                {
+                    WorkflowStepExecutionRecord? bExec = _workflowRepository.GetStepExecution(ab.ExecutionId);
+                    if (bExec is not null && !bExec.EndedAtUtc.HasValue)
+                    {
+                        bExec.Status = WorkflowStepExecutionStatus.Completed;
+                        bExec.EndedAtUtc = now;
+                        _workflowRepository.UpdateStepExecution(bExec);
+                    }
+                }
+            }
+            latest.ActiveParallelBranches.Clear();
 
             latest.Status = WorkflowRunStatus.Completed;
             latest.CurrentStepId = null;
@@ -321,6 +350,36 @@ public sealed class WorkflowStartupRecoveryService
                     _workflowRepository.UpdateStepExecution(currentExec);
                 }
 
+                if (latestRun.ActiveParallelBranches.Count > 0)
+                {
+                    foreach (WorkflowActiveParallelBranch ab in latestRun.ActiveParallelBranches)
+                    {
+                        if (ab.IsTerminal)
+                        {
+                            continue;
+                        }
+
+                        WorkflowStepExecutionRecord? bExec = _workflowRepository.GetStepExecution(ab.ExecutionId);
+                        if (bExec is not null)
+                        {
+                            if (rotateToken)
+                            {
+                                _engine.RotateStepToken(latestRun, bExec, now);
+                            }
+
+                            if (string.IsNullOrWhiteSpace(ab.SessionId) || string.IsNullOrWhiteSpace(bExec.SessionId))
+                            {
+                                bExec.SessionId = null;
+                                ab.SessionId = null;
+                                bExec.Status = WorkflowStepExecutionStatus.Pending;
+                                ab.Status = WorkflowStepExecutionStatus.Pending;
+                            }
+
+                            _workflowRepository.UpdateStepExecution(bExec);
+                        }
+                    }
+                }
+
                 latestRun.UpdatedAtUtc = now;
                 _workflowRepository.UpdateRun(latestRun);
             }
@@ -341,6 +400,7 @@ public sealed class WorkflowStartupRecoveryService
             repo.AppendEvent(task.Id, Enum_EventKind.StatusChanged, reason);
         }, $"workflow_recovery_requeued:{taskId}");
 
+        _workflowCoordinator.ResourceLockManager.ReleaseAllForRun(run.RunId);
         WorkflowRunRecord? refreshed = _workflowRepository.GetRun(run.RunId);
         _workflowCoordinator.StateProbe.UpdateFromRun(taskId, refreshed, graph);
     }

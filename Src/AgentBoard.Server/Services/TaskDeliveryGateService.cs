@@ -378,6 +378,14 @@ public sealed class TaskDeliveryGateService
         bool IsStepActiveForInputs(CompiledWorkflowStep s) =>
             WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, s, effectiveInputs);
 
+        bool IsParallelBranchActiveForInputs(CompiledWorkflowStep parallelStep, CompiledWorkflowParallelBranch branch) =>
+            IsStepActiveForInputs(parallelStep)
+            && (string.IsNullOrWhiteSpace(branch.When)
+                || WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(
+                    graph,
+                    branch.ToSyntheticAgentStep(parallelStep.Next),
+                    effectiveInputs));
+
         // 1) VCS 分支与多分支能力预检
         if (!string.IsNullOrWhiteSpace(task.BaseBranchOverride) && !capabilities.SupportsBranch)
         {
@@ -475,9 +483,13 @@ public sealed class TaskDeliveryGateService
             if (_boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent)
             {
                 bool hasReviewBridge = graph.Steps.Any(s =>
-                    s.Kind == WorkflowStepKind.Agent
-                    && s.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit
-                    && IsStepActiveForInputs(s));
+                    (s.Kind == WorkflowStepKind.Agent
+                     && s.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit
+                     && IsStepActiveForInputs(s))
+                    || (s.Kind == WorkflowStepKind.Parallel
+                        && s.ParallelBranches.Any(b =>
+                            b.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit
+                            && IsParallelBranchActiveForInputs(s, b))));
                 if (!hasReviewBridge)
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
@@ -525,12 +537,14 @@ public sealed class TaskDeliveryGateService
                     graph.Steps.Any(s => s.Kind == WorkflowStepKind.Agent
                         && s.GovernanceBridge is WorkflowGovernanceBridge.SubmitPlan or WorkflowGovernanceBridge.UpdatePlan
                         && IsStepActiveForInputs(s))
-                    && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Approval && IsStepActiveForInputs(s));
+                    && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Approval
+                        && IsStepActiveForInputs(s)
+                        && !IsPreDeliveryHumanApprovalStep(graph, s));
                 if (!canDeclareAndApproveScopes)
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "WORKFLOW_GOVERNANCE_SCOPE_REQUIRED",
-                        $"仓库已开启 RequireScope，工单 #{task.Id} 未声明 AllowedScopes 且工作流 '{graph.WorkflowId}' 缺少激活的方案提交与审批授权节点。"));
+                        $"仓库已开启 RequireScope，工单 #{task.Id} 未声明 AllowedScopes 且工作流 '{graph.WorkflowId}' 缺少激活的实现前方案提交与审批授权节点。"));
                 }
             }
         }
@@ -540,9 +554,13 @@ public sealed class TaskDeliveryGateService
             && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Deliver))
         {
             bool hasParentAuditBridge = graph.Steps.Any(s =>
-                s.Kind == WorkflowStepKind.Agent
-                && s.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit
-                && IsStepActiveForInputs(s));
+                (s.Kind == WorkflowStepKind.Agent
+                 && s.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit
+                 && IsStepActiveForInputs(s))
+                || (s.Kind == WorkflowStepKind.Parallel
+                    && s.ParallelBranches.Any(b =>
+                        b.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit
+                        && IsParallelBranchActiveForInputs(s, b))));
             if (!hasParentAuditBridge)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
@@ -610,6 +628,46 @@ public sealed class TaskDeliveryGateService
                 composedPrompt.RenderedOutputs.FirstOrDefault(o => string.Equals(o.Role, "lesson", StringComparison.OrdinalIgnoreCase))?.Path,
                 composedPrompt.RenderedOutputs.FirstOrDefault()?.Path));
 
+        if (knowledgeService is null)
+        {
+            return new WorkflowGovernanceBridgeOutcome(
+                ResolvedArtifactPath: lessonRelPath,
+                Notice: "未配置仓库经验库（RepoKnowledgeService），已跳过 record_lesson 桥接。");
+        }
+
+        string defaultCategory = FirstNonEmpty(TryGetField(request.Fields, "category"), "workflow")!;
+        string workflowBare = run.WorkflowId.Contains(':') ? run.WorkflowId[(run.WorkflowId.IndexOf(':') + 1)..] : run.WorkflowId;
+        List<string> baseTags = [];
+        List<string>? fieldTags = ParseStringListField(request.Fields, "tags");
+        if (fieldTags is { Count: > 0 })
+        {
+            baseTags.AddRange(fieldTags);
+        }
+        if (!string.IsNullOrWhiteSpace(workflowBare))
+        {
+            baseTags.Add($"workflow:{workflowBare}");
+        }
+        string createdBy = $"workflow:{step.Id}:{execution.ExecutionId}";
+
+        // 1) 优先检测 JSON 数组批量教训（fields.lessons 或 JSON 数组产物或 { "lessons": [...] }）
+        string? rawLessonsBatch = FirstNonEmpty(
+            TryGetField(request.Fields, "lessons"),
+            lessonArtifactContent);
+        List<RecordRepoLessonRequest>? batchRequests = TryExtractLessonBatchRequests(
+            rawLessonsBatch,
+            defaultCategory,
+            baseTags,
+            task.Id,
+            createdBy);
+        if (batchRequests is { Count: > 0 })
+        {
+            RecordRepoLessonsBatchResult batchResult = knowledgeService.RecordLessonsBatch(batchRequests);
+            return new WorkflowGovernanceBridgeOutcome(
+                ResolvedArtifactPath: lessonRelPath,
+                Notice: $"已批量去重沉淀仓库教训共 {batchResult.Lessons.Count} 条（新增 {batchResult.InsertedCount}，更新 {batchResult.UpdatedCount}）。");
+        }
+
+        // 2) 单条教训同样走 RecordLessonsBatch 实现按 (Category, Title, SourceTaskId) 去重 upsert
         (string? parsedTitle, string? parsedCategory, List<string> parsedTags, string? parsedBody) =
             ExtractLessonFromArtifact(lessonArtifactContent);
 
@@ -619,13 +677,6 @@ public sealed class TaskDeliveryGateService
             parsedBody,
             request.Output,
             request.Summary);
-
-        if (knowledgeService is null)
-        {
-            return new WorkflowGovernanceBridgeOutcome(
-                ResolvedArtifactPath: lessonRelPath,
-                Notice: "未配置仓库经验库（RepoKnowledgeService），已跳过 record_lesson 桥接。");
-        }
 
         if (string.IsNullOrWhiteSpace(content))
         {
@@ -645,35 +696,305 @@ public sealed class TaskDeliveryGateService
             parsedCategory,
             "workflow")!;
 
-        List<string> tags = [];
-        List<string>? fieldTags = ParseStringListField(request.Fields, "tags");
-        if (fieldTags is { Count: > 0 })
-        {
-            tags.AddRange(fieldTags);
-        }
-        if (parsedTags.Count > 0)
-        {
-            tags.AddRange(parsedTags);
-        }
-        string workflowBare = run.WorkflowId.Contains(':') ? run.WorkflowId[(run.WorkflowId.IndexOf(':') + 1)..] : run.WorkflowId;
-        if (!string.IsNullOrWhiteSpace(workflowBare))
-        {
-            tags.Add($"workflow:{workflowBare}");
-        }
+        List<string> tags = [.. baseTags, .. parsedTags];
+        RecordRepoLessonsBatchResult singleResult = knowledgeService.RecordLessonsBatch(
+        [
+            new RecordRepoLessonRequest
+            {
+                Title = title,
+                Content = content,
+                Category = category,
+                SourceTaskId = task.Id,
+                Tags = tags.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                CreatedBy = createdBy
+            }
+        ]);
 
-        RepoLesson recorded = knowledgeService.RecordLesson(new RecordRepoLessonRequest
-        {
-            Title = title,
-            Content = content,
-            Category = category,
-            SourceTaskId = task.Id,
-            Tags = tags.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            CreatedBy = $"workflow:{step.Id}:{execution.ExecutionId}"
-        });
-
+        RepoLesson recorded = singleResult.Lessons[0];
+        string actionVerb = singleResult.UpdatedCount > 0 ? "更新" : "沉淀";
         return new WorkflowGovernanceBridgeOutcome(
             ResolvedArtifactPath: lessonRelPath,
-            Notice: $"已桥接沉淀仓库教训 #{recorded.Id}：{recorded.Title}（category={recorded.Category}）。");
+            Notice: $"已桥接{actionVerb}仓库教训 #{recorded.Id}：{recorded.Title}（category={recorded.Category}）。");
+    }
+
+    private static List<RecordRepoLessonRequest>? TryExtractLessonBatchRequests(
+        string? rawContent,
+        string defaultCategory,
+        IReadOnlyList<string> baseTags,
+        long sourceTaskId,
+        string createdBy)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+        {
+            return null;
+        }
+
+        string trimmed = rawContent.TrimStart('\uFEFF').Trim();
+        if (!((trimmed.StartsWith('[') && trimmed.EndsWith(']'))
+              || (trimmed.StartsWith('{') && trimmed.EndsWith('}'))))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement root = doc.RootElement;
+            JsonElement arrayEl;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                arrayEl = root;
+            }
+            else if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("lessons", out JsonElement nested)
+                && nested.ValueKind == JsonValueKind.Array)
+            {
+                arrayEl = nested;
+            }
+            else
+            {
+                return null;
+            }
+
+            List<RecordRepoLessonRequest> requests = [];
+            foreach (JsonElement item in arrayEl.EnumerateArray())
+            {
+                if (requests.Count >= RepoKnowledgeService.MaxBatchLessonCount)
+                {
+                    break;
+                }
+
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string? itemTitle = item.TryGetProperty("title", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String
+                    ? tEl.GetString()?.Trim()
+                    : null;
+                string? itemContent = item.TryGetProperty("content", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String
+                    ? cEl.GetString()?.Trim()
+                    : null;
+                if (string.IsNullOrWhiteSpace(itemTitle) || string.IsNullOrWhiteSpace(itemContent))
+                {
+                    continue;
+                }
+
+                string itemCategory = item.TryGetProperty("category", out JsonElement catEl)
+                    && catEl.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(catEl.GetString())
+                    ? catEl.GetString()!.Trim()
+                    : defaultCategory;
+
+                List<string> itemTags = [.. baseTags];
+                if (item.TryGetProperty("tags", out JsonElement tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement tagEl in tagsEl.EnumerateArray())
+                    {
+                        if (tagEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(tagEl.GetString()))
+                        {
+                            itemTags.Add(tagEl.GetString()!.Trim());
+                        }
+                    }
+                }
+
+                requests.Add(new RecordRepoLessonRequest
+                {
+                    Title = itemTitle,
+                    Content = itemContent,
+                    Category = itemCategory,
+                    SourceTaskId = sourceTaskId,
+                    Tags = itemTags.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                    CreatedBy = createdBy
+                });
+            }
+
+            return requests.Count > 0 ? requests : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 仅解析并行审查分支的指纹/裁决/产物路径而不提前写入治理评审表，待并行 join 完成后做合取回写。
+    /// </summary>
+    public async Task<WorkflowGovernanceBridgeOutcome> ResolveParallelBranchReviewOutcomeAsync(
+        TaskDetailSnapshot detail,
+        WorkflowRunRecord run,
+        CompiledWorkflowStep syntheticBranchStep,
+        ComposedWorkflowStepPrompt composedPrompt,
+        WorkflowAdvanceRequest request,
+        CancellationToken cancellationToken)
+    {
+        TaskItem task = detail.Task;
+        string? candidateFingerprint = await ResolveCandidateFingerprintAsync(task, request.CandidateFingerprint, cancellationToken)
+            .ConfigureAwait(false);
+
+        (string? reportRelPath, string? reportContent) = ResolveArtifactContent(
+            run.StorageDirPath,
+            FirstNonEmpty(
+                request.ArtifactPath,
+                TryFindArtifactByRole(request.Artifacts, "review"),
+                composedPrompt.RenderedOutputs.FirstOrDefault(o => string.Equals(o.Role, "review", StringComparison.OrdinalIgnoreCase))?.Path,
+                composedPrompt.RenderedOutputs.FirstOrDefault()?.Path));
+
+        string? rawVerdict = FirstNonEmpty(
+            request.Verdict,
+            TryGetField(request.Fields, "verdict"),
+            WorkflowGuardEvaluator.ExtractVerdict(reportContent, "verdict"),
+            WorkflowGuardEvaluator.ExtractVerdict(request.Output, "verdict"),
+            WorkflowGuardEvaluator.ExtractVerdict(request.Summary, "verdict"));
+
+        Enum_ReviewVerdict reviewVerdict = ParseReviewVerdict(rawVerdict, request.Succeeded);
+        return new WorkflowGovernanceBridgeOutcome(
+            CandidateFingerprint: candidateFingerprint,
+            ResolvedVerdict: rawVerdict ?? reviewVerdict.ToString(),
+            ResolvedArtifactPath: reportRelPath,
+            Notice: $"并行分支 '{syntheticBranchStep.Id}' 评审结论已暂存（{reviewVerdict}），待全部并行分支汇合后合取写入治理评审记录。");
+    }
+
+    /// <summary>
+    /// 在 <c>kind: parallel</c> 汇合点按合取语义回写治理评审记录（全部参与的 <c>record_review</c> 分支均通过才写入 <c>Passed</c>）。
+    /// </summary>
+    public async Task<WorkflowGovernanceBridgeOutcome> ApplyParallelJoinReviewBridgeAsync(
+        TaskDetailSnapshot detail,
+        WorkflowRunRecord run,
+        CompiledWorkflowStep parallelStep,
+        string parentExecutionId,
+        IReadOnlyList<(CompiledWorkflowParallelBranch Branch, WorkflowStepExecutionRecord Execution)> reviewBranches,
+        CancellationToken cancellationToken)
+    {
+        if (_governanceService is null || reviewBranches.Count == 0)
+        {
+            return new WorkflowGovernanceBridgeOutcome();
+        }
+
+        TaskItem task = detail.Task;
+        bool hasRecordParentAudit = reviewBranches.Any(b => b.Branch.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit);
+        bool hasRecordReview = reviewBranches.Any(b => b.Branch.GovernanceBridge == WorkflowGovernanceBridge.RecordReview);
+
+        bool anyBlocked = false;
+        bool allPassed = true;
+        List<string> aggregatedFindings = [];
+        List<string> reportPaths = [];
+        string? candidateFingerprint = null;
+
+        foreach ((CompiledWorkflowParallelBranch branch, WorkflowStepExecutionRecord exec) in reviewBranches)
+        {
+            if (string.IsNullOrWhiteSpace(candidateFingerprint) && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
+            {
+                candidateFingerprint = exec.CandidateFingerprint.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(exec.Output?.ArtifactPath))
+            {
+                string? normalizedPath = _storageService?.TryNormalizeTaskStoragePath(task.Id, exec.Output.ArtifactPath)
+                    ?? exec.Output.ArtifactPath.Trim();
+                if (!string.IsNullOrWhiteSpace(normalizedPath))
+                {
+                    reportPaths.Add(normalizedPath);
+                }
+            }
+
+            List<string>? branchFindings = ParseStringListField(exec.Output?.Fields, "findings");
+            if (branchFindings is { Count: > 0 })
+            {
+                foreach (string f in branchFindings)
+                {
+                    aggregatedFindings.Add($"[{branch.BranchId}] {f}");
+                }
+            }
+
+            if (exec.Status != WorkflowStepExecutionStatus.Completed)
+            {
+                allPassed = false;
+                continue;
+            }
+
+            Enum_ReviewVerdict branchVerdict = ParseReviewVerdict(exec.Verdict, fallbackSucceeded: true);
+            if (branchVerdict == Enum_ReviewVerdict.Blocked)
+            {
+                anyBlocked = true;
+                allPassed = false;
+            }
+            else if (branchVerdict != Enum_ReviewVerdict.Passed)
+            {
+                allPassed = false;
+            }
+        }
+
+        Enum_ReviewVerdict conjunctiveVerdict = anyBlocked
+            ? Enum_ReviewVerdict.Blocked
+            : (allPassed ? Enum_ReviewVerdict.Passed : Enum_ReviewVerdict.NeedsChanges);
+
+        candidateFingerprint ??= await ResolveCandidateFingerprintAsync(task, null, cancellationToken).ConfigureAwait(false);
+
+        VcsCandidateSnapshot? candidateSnapshot = null;
+        if (await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+        {
+            try
+            {
+                candidateSnapshot = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+                candidateFingerprint ??= string.IsNullOrWhiteSpace(candidateSnapshot.Fingerprint) ? null : candidateSnapshot.Fingerprint.Trim();
+            }
+            catch
+            {
+                // 仅用于附带候选文件清单，不影响评审结论落库。
+            }
+        }
+
+        string? primaryReportPath = reportPaths.FirstOrDefault();
+        string reviewerId = $"workflow:{parallelStep.Id}:{parentExecutionId}";
+
+        if (hasRecordParentAudit && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        {
+            string? baselineCommit = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
+            string? latestSubtaskCommit = detail.Subtasks
+                .Where(s => s.Status == Enum_TaskStatus.Done && !string.IsNullOrWhiteSpace(s.MergedCommitHash))
+                .OrderBy(s => s.CompletedAtUtc ?? s.UpdatedAtUtc)
+                .Select(s => s.MergedCommitHash)
+                .LastOrDefault();
+            string? auditedCommitHash = FirstNonEmpty(
+                candidateSnapshot?.CommitOrRevision,
+                baselineCommit,
+                latestSubtaskCommit);
+
+            _governanceService.RecordParentAuditRound(
+                task,
+                detail.Subtasks,
+                conjunctiveVerdict,
+                auditorId: reviewerId,
+                auditorRole: "independent_subagent",
+                parentCandidateFingerprint: candidateFingerprint,
+                summary: $"并行父单独立审计 '{parallelStep.Id}' 合取结论：{conjunctiveVerdict}（{string.Join(", ", reviewBranches.Select(b => $"{b.Branch.BranchId}={b.Execution.Verdict ?? b.Execution.Status.ToString()}"))}）",
+                findings: aggregatedFindings.Count > 0 ? aggregatedFindings : null,
+                reportPath: primaryReportPath,
+                auditedCommitHash: auditedCommitHash);
+        }
+
+        if ((hasRecordReview || (hasRecordParentAudit && candidateSnapshot is not null && _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.None))
+            && !string.IsNullOrWhiteSpace(candidateFingerprint))
+        {
+            _governanceService.RecordReview(
+                task.Id,
+                conjunctiveVerdict,
+                baseRef: FirstNonEmpty(candidateSnapshot?.BaselineId, task.BaselineCommitHash),
+                candidateFingerprint: candidateFingerprint,
+                candidateFiles: candidateSnapshot?.Files,
+                reportPath: primaryReportPath,
+                reportContent: null,
+                findings: aggregatedFindings.Count > 0 ? aggregatedFindings : null,
+                reviewer: reviewerId,
+                reviewerRole: "agent");
+        }
+
+        return new WorkflowGovernanceBridgeOutcome(
+            CandidateFingerprint: candidateFingerprint,
+            ResolvedVerdict: conjunctiveVerdict.ToString(),
+            ResolvedArtifactPath: primaryReportPath,
+            Notice: $"并行汇合已按合取语义写入评审记录：{conjunctiveVerdict}（分支数={reviewBranches.Count}，fingerprint={candidateFingerprint ?? "-"}）。");
     }
 
     private static (string? Title, string? Category, List<string> Tags, string? Body) ExtractLessonFromArtifact(string? rawContent)

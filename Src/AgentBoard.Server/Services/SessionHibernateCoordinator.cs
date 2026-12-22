@@ -186,46 +186,88 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
                     bool requiresManualStop = false;
                     string? itemNote = null;
 
-                    if (!string.IsNullOrWhiteSpace(task.SessionId))
+                    // 收集需要中断的全部活跃会话：对 kind: parallel 并行步骤涵盖全部未终结分支会话，否则为主会话。
+                    List<(string SessionId, string AdapterName, string? BranchLabel)> sessionsToInterrupt = [];
+                    HashSet<string> seenSessionIds = new(StringComparer.OrdinalIgnoreCase);
+                    if (task.ExecutionMode == Enum_ExecutionMode.Workflow)
                     {
-                        if (adapter is not null && adapter.Capabilities.SupportsInterruptWithoutArchive)
+                        foreach ((string branchId, string branchSid, string branchAdapter) in ctx.WorkflowCoordinator.GetActiveParallelBranchSessions(task.Id))
                         {
-                            try
+                            if (seenSessionIds.Add(branchSid))
                             {
-                                sessionInterrupted = await adapter
-                                    .CancelSessionAsync(task.SessionId, cancellationToken)
-                                    .ConfigureAwait(false);
-                                itemNote = sessionInterrupted
-                                    ? $"已无归档中断 {adapter.Name} 推理会话并保留工作区"
-                                    : $"已请求中断 {adapter.Name} 会话（会话可能已处于空闲态），工作区已保留";
+                                sessionsToInterrupt.Add((branchSid, branchAdapter, branchId));
                             }
-                            catch (Exception ex) when (ex is not OperationCanceledException)
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(task.SessionId) && seenSessionIds.Add(task.SessionId.Trim()))
+                    {
+                        sessionsToInterrupt.Add((task.SessionId.Trim(), adapterName, null));
+                    }
+
+                    if (sessionsToInterrupt.Count > 0)
+                    {
+                        int interruptedCount = 0;
+                        int manualStopCount = 0;
+                        foreach ((string sid, string sAdapterName, string? branchLabel) in sessionsToInterrupt)
+                        {
+                            IHarnessAdapter? targetAdapter = TryResolveAdapter(sAdapterName);
+                            if (targetAdapter is not null && targetAdapter.Capabilities.SupportsInterruptWithoutArchive)
                             {
-                                string err = $"工单 #{task.Id}（{adapter.Name}）中断推理会话失败：{ex.Message}";
-                                errors.Add(err);
-                                itemNote = $"中断调用异常，但工单已切为 UserPaused 并保留工作区：{ex.Message}";
-                                _logger.LogWarning(ex, "{Error}", err);
+                                try
+                                {
+                                    bool cancelled = await targetAdapter
+                                        .CancelSessionAsync(sid, cancellationToken)
+                                        .ConfigureAwait(false);
+                                    if (cancelled)
+                                    {
+                                        interruptedCount++;
+                                    }
+                                    sessionInterrupted = sessionInterrupted || cancelled;
+                                }
+                                catch (Exception ex) when (ex is not OperationCanceledException)
+                                {
+                                    string err = $"工单 #{task.Id}（{targetAdapter.Name}，会话 {sid}）中断推理会话失败：{ex.Message}";
+                                    errors.Add(err);
+                                    _logger.LogWarning(ex, "{Error}", err);
+                                }
                             }
+                            else
+                            {
+                                // Antigravity 等不支持无归档中断的运行环境：严禁调用会归档/打 cancelled 标签的 CancelSessionAsync！
+                                requiresManualStop = true;
+                                manualStopCount++;
+                                string openHint = targetAdapter?.BuildSessionOpenHint(sid) ?? sid;
+                                string branchSuffix = string.IsNullOrWhiteSpace(branchLabel) ? string.Empty : $"（并行分支 {branchLabel}）";
+                                string manualReason = $"{sAdapterName} 不支持远程无归档停止推理{branchSuffix}，为避免误归档已跳过自动取消；工单已切入休眠并锁定队列，请在 {sAdapterName} 中手动停止该会话生成。";
+
+                                manualStopRequired.Add(new HibernateManualStopItem
+                                {
+                                    RepoId = ctx.RepoId,
+                                    RepoName = ctx.Config.RepositoryName,
+                                    TaskId = task.Id,
+                                    Title = task.Title,
+                                    AdapterName = sAdapterName,
+                                    SessionId = sid,
+                                    SessionOpenHint = openHint,
+                                    Reason = manualReason
+                                });
+                            }
+                        }
+
+                        if (sessionsToInterrupt.Count > 1)
+                        {
+                            itemNote = $"并行步骤共 {sessionsToInterrupt.Count} 个活跃会话（已无归档中断 {interruptedCount} 个，需人工停止 {manualStopCount} 个），工作区已保留";
+                        }
+                        else if (manualStopCount > 0)
+                        {
+                            itemNote = manualStopRequired[^1].Reason;
                         }
                         else
                         {
-                            // Antigravity 等不支持无归档中断的运行环境：严禁调用会归档/打 cancelled 标签的 CancelSessionAsync！
-                            requiresManualStop = true;
-                            string openHint = adapter?.BuildSessionOpenHint(task.SessionId) ?? task.SessionId;
-                            string manualReason = $"{adapterName} 不支持远程无归档停止推理，为避免误归档已跳过自动取消；工单已切入休眠并锁定队列，请在 {adapterName} 中手动停止该会话生成。";
-                            itemNote = manualReason;
-
-                            manualStopRequired.Add(new HibernateManualStopItem
-                            {
-                                RepoId = ctx.RepoId,
-                                RepoName = ctx.Config.RepositoryName,
-                                TaskId = task.Id,
-                                Title = task.Title,
-                                AdapterName = adapterName,
-                                SessionId = task.SessionId,
-                                SessionOpenHint = openHint,
-                                Reason = manualReason
-                            });
+                            itemNote = sessionInterrupted
+                                ? $"已无归档中断 {adapterName} 推理会话并保留工作区"
+                                : $"已请求中断 {adapterName} 会话（会话可能已处于空闲态），工作区已保留";
                         }
                     }
                     else

@@ -22,7 +22,9 @@ public sealed record WorkflowExecutionHistoryScan(
     WorkflowStepExecutionRecord? LatestCompletedImpl,
     Dictionary<string, string?> StepSessionIds,
     HashSet<string> PreviousAuditorIds,
-    List<WorkflowStepExecutionRecord> CompletedVerifyTestQueueExecs);
+    List<WorkflowStepExecutionRecord> CompletedVerifyTestQueueExecs,
+    Dictionary<string, string?>? StepCandidateFingerprints = null,
+    Dictionary<string, string?>? StepAuditorIds = null);
 
 /// <summary>
 /// 从当前 advance 请求或历史最近完成步骤中统一提取的提交证据。
@@ -142,6 +144,8 @@ public static class WorkflowExitConditionHelper
         WorkflowStepExecutionRecord? latestCompletedReview = null;
         WorkflowStepExecutionRecord? latestCompletedImpl = null;
         Dictionary<string, string?> stepSessionIds = new(StringComparer.Ordinal);
+        Dictionary<string, string?> stepCandidateFingerprints = new(StringComparer.Ordinal);
+        Dictionary<string, string?> stepAuditorIds = new(StringComparer.Ordinal);
         HashSet<string> previousAuditorIds = new(StringComparer.OrdinalIgnoreCase);
         List<WorkflowStepExecutionRecord> completedVerifyTestQueueExecs = [];
 
@@ -160,15 +164,31 @@ public static class WorkflowExitConditionHelper
                 stepSessionIds[ex.StepId] = ex.SessionId;
             }
 
+            if (!string.IsNullOrWhiteSpace(ex.CandidateFingerprint))
+            {
+                stepCandidateFingerprints[ex.StepId] = ex.CandidateFingerprint;
+            }
+
             string? prevAuditor = ExtractAuditorIdFromFields(ex.Output?.Fields);
             if (!string.IsNullOrWhiteSpace(prevAuditor))
             {
                 previousAuditorIds.Add(prevAuditor);
+                stepAuditorIds[ex.StepId] = prevAuditor;
             }
 
             CompiledWorkflowStep? exStep = graph.FindStep(ex.StepId);
             if (exStep is null)
             {
+                CompiledWorkflowParallelBranch? exBranch = graph.FindBranch(ex.StepId);
+                if (exBranch is not null)
+                {
+                    bool isBranchReview = exBranch.EvidenceKind == WorkflowEvidenceKind.Review
+                        || exBranch.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
+                    if (isBranchReview)
+                    {
+                        latestCompletedReview = ex;
+                    }
+                }
                 continue;
             }
 
@@ -203,7 +223,9 @@ public static class WorkflowExitConditionHelper
             latestCompletedImpl,
             stepSessionIds,
             previousAuditorIds,
-            completedVerifyTestQueueExecs);
+            completedVerifyTestQueueExecs,
+            stepCandidateFingerprints,
+            stepAuditorIds);
     }
 
     /// <summary>
@@ -226,13 +248,18 @@ public static class WorkflowExitConditionHelper
                 .ToList();
         }
 
-        if (latestCompleted is not null && graph.FindStep(latestCompleted.StepId) is { Outputs.Count: > 0 } prevStep)
+        if (latestCompleted is not null)
         {
-            WorkflowTemplateContext prevCtx = buildTemplateContext(prevStep);
-            return prevStep.Outputs
-                .Where(o => o.Required)
-                .Select(o => WorkflowTemplateRenderer.Render(o.Path, prevCtx))
-                .ToList();
+            CompiledWorkflowStep? prevStep = graph.FindStep(latestCompleted.StepId)
+                ?? graph.FindBranch(latestCompleted.StepId)?.ToSyntheticAgentStep();
+            if (prevStep is { Outputs.Count: > 0 })
+            {
+                WorkflowTemplateContext prevCtx = buildTemplateContext(prevStep);
+                return prevStep.Outputs
+                    .Where(o => o.Required)
+                    .Select(o => WorkflowTemplateRenderer.Render(o.Path, prevCtx))
+                    .ToList();
+            }
         }
 
         return [];
