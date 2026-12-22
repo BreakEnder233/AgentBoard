@@ -27,6 +27,7 @@ public sealed class WorkflowEngineTests : IDisposable
 
     [Theory]
     [InlineData("builtin:independent-review-loop", WorkflowKind.Subflow)]
+    [InlineData("builtin:dual-review-loop", WorkflowKind.Subflow)]
     [InlineData("builtin:test-verify-loop", WorkflowKind.Subflow)]
     [InlineData("builtin:code-verify-review-loop", WorkflowKind.Subflow)]
     [InlineData("builtin:plan-review-implement", WorkflowKind.Workflow)]
@@ -35,6 +36,7 @@ public sealed class WorkflowEngineTests : IDisposable
     [InlineData("builtin:parent-wrapup-audit-codefix", WorkflowKind.Workflow)]
     [InlineData("builtin:direct-feature", WorkflowKind.Workflow)]
     [InlineData("builtin:staged-branch-delivery", WorkflowKind.Workflow)]
+    [InlineData("builtin:autonomous-opt-loop", WorkflowKind.Workflow)]
     public void BuiltinTemplates_AllCompileAndPassValidator(string workflowRef, WorkflowKind expectedKind)
     {
         WorkflowLibraryStore store = new(Path.Combine(_tempRoot, "global-wf"));

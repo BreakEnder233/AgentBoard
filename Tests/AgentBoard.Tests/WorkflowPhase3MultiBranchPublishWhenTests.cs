@@ -729,25 +729,27 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
         Assert.Equal(WorkflowStepExecutionStatus.Skipped, approveStart.AutoAdvancedExecutions[0].Status);
     }
 
-    // 行为: 全部 9 套内置模板均应列出、编译、生成 Preview 与 Mermaid；direct-feature 与 staged-branch-delivery 满足治理预检与参数化模型路由
+    // 行为: 全部 11 套内置模板均应列出、编译、生成 Preview 与 Mermaid；direct-feature、staged-branch-delivery 与 autonomous-opt-loop 满足治理预检与参数化模型路由
     [Fact]
     public void AllNineBuiltinTemplates_ListCompilePreviewAndValidateGovernance()
     {
-        WorkflowLibraryStore store = new(Path.Combine(_tempRoot, "lib-all9"));
+        WorkflowLibraryStore store = new(Path.Combine(_tempRoot, "lib-all11"));
         IReadOnlyList<WorkflowLibrarySummary> builtins = store.List(WorkflowSourceLayer.Builtin);
-        Assert.Equal(9, builtins.Count);
+        Assert.Equal(11, builtins.Count);
 
         string[] expectedIds =
         [
             "test-verify-loop",
             "independent-review-loop",
+            "dual-review-loop",
             "code-verify-review-loop",
             "plan-review-implement",
             "quick-bugfix",
             "parent-wrapup-audit",
             "parent-wrapup-audit-codefix",
             "direct-feature",
-            "staged-branch-delivery"
+            "staged-branch-delivery",
+            "autonomous-opt-loop"
         ];
         foreach (string id in expectedIds)
         {

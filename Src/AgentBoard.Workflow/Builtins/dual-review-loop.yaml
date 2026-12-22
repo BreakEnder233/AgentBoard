@@ -1,0 +1,227 @@
+schemaVersion: 1
+id: dual-review-loop
+name: 双独立并发评审循环
+description: 面向方案或代码改动的双独立并发客观评审闭环：每轮并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/槽位/边界，Reviewer B 审并发/状态一致性/副作用重入），始终等待双审全部完成后由 verdict_gate 统一检验双报告裁决、零阻塞发现与双评审独立性，未达成一致时合并修订并沉淀硬边界清单，直至一致通过或达到最大轮次升级人工。
+kind: subflow
+entry: dual_review
+maxTotalSteps: 40
+inputs:
+  artifact:
+    type: string
+    required: true
+    description: 待评审的核心产物路径或主题（例如 plan.md 或本轮代码改动说明）
+  criteria:
+    type: string
+    required: false
+    default: 审查正确性、架构与并发安全、类型/边界条件、范围合规与回归风险
+    description: 本轮双独立评审的重点检查准则
+  fixPrompt:
+    type: string
+    required: false
+    default: 请合并处理 A/B 两份独立评审报告中的全部阻塞项与高危发现，必要时主动撤回高危改动，并输出待沉淀硬边界清单。
+    description: 双审未通过时的合并修订指引
+  reviewerAModel:
+    type: string
+    required: false
+    default: flash
+    description: 评审员 A 模型或档位（默认 flash，侧重规范/类型/槽位/边界检查）
+  reviewerBModel:
+    type: string
+    required: false
+    default: pro
+    description: 评审员 B 模型或档位（默认 pro，侧重并发可见性/状态一致性/副作用重入深度审查）
+  reviseModel:
+    type: string
+    required: false
+    default: pro
+    description: 合并修订步骤模型或档位（默认 pro）
+  domainSkills:
+    type: string
+    required: false
+    default: ""
+    description: 可选逗号分隔领域技能引用列表（如 user:autonomous-opt-loop）
+  includeDiff:
+    type: string
+    required: false
+    default: none
+    description: 增量 Diff 审查模式说明（none / round / cumulative；存在活跃工作区时按 round 注入增量 Diff）
+  updatePlanOnFix:
+    type: boolean
+    required: false
+    default: "false"
+    description: 修订完成后是否桥接更新工单方案元数据（PlanDocPath/PlanSummary，保留原有 ProposedScopes）
+  recordReviewOnPass:
+    type: boolean
+    required: false
+    default: "false"
+    description: 双审汇聚完成时是否合取桥接 record_review（仅代码评审阶段建议设为 true）
+exits:
+  - consensus
+  - escalated
+steps:
+  - id: dual_review
+    title: 双视角并发独立评审
+    kind: parallel
+    joinMode: all
+    parallelBranches:
+      - id: reviewer_a
+        title: 独立评审 A（规范/类型/槽位/范围边界）
+        workspace: read_only
+        session: fresh
+        sessionLocalFallback: subagent
+        model: "{{inputs.reviewerAModel}}"
+        skills:
+          - "{{inputs.domainSkills}}"
+        evidenceKind: review
+        governanceBridge: record_review
+        governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
+        includeDiff: round
+        prompt: |
+          你正在执行双独立评审循环的第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`）。
+          {{harness.auditSubagentGuidance}}
+
+          待评审目标：`{{inputs.artifact}}`
+          评审准则：{{inputs.criteria}}
+          增量 Diff 模式：`{{inputs.includeDiff}}`（当为 `round`/`cumulative` 时请结合系统注入的变更差异上下文核对改动）。
+
+          评审 A 专项维度：
+          1. 规范一致性、类型/接口契约、参数/配置槽位完整性与默认值兼容；
+          2. 修改范围边界（AllowedScopes / ExcludedScopes）、越界修改、遗漏更新或无效配置；
+          3. 产物格式、测试覆盖缺口与可验证性。
+
+          强制执行约束：
+          - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
+          - 必须通过 `agentboard file write reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
+          - 报告必须包含明确裁决字段与阻塞项计数（单行键值对，便于确定性门禁解析）：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
+            `blockingFindings: 0`（或实际阻塞项整数个数）
+          - 逐条列出阻塞项与建议项，明确标注文件路径、符号锚点与修复建议。
+        outputs:
+          - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md
+            required: true
+            role: review
+            description: "评审员 A 结构化评审报告（须含 Verdict 与 blockingFindings）"
+        exitConditions:
+          maxRejections: 3
+          checks:
+            - kind: required_outputs
+              description: 评审员 A 报告必须已落盘且非空
+
+      - id: reviewer_b
+        title: 独立评审 B（并发/状态一致性/副作用重入）
+        workspace: read_only
+        session: fresh
+        sessionLocalFallback: subagent
+        model: "{{inputs.reviewerBModel}}"
+        skills:
+          - "{{inputs.domainSkills}}"
+        evidenceKind: review
+        governanceBridge: record_review
+        governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
+        includeDiff: round
+        prompt: |
+          你正在执行双独立评审循环的第 {{step.globalAttempt}} 轮【评审员 B】深度审查（子流程实例：`{{subflow.instanceId}}`）。
+          {{harness.auditSubagentGuidance}}
+
+          待评审目标：`{{inputs.artifact}}`
+          评审准则：{{inputs.criteria}}
+          增量 Diff 模式：`{{inputs.includeDiff}}`（当为 `round`/`cumulative` 时请结合系统注入的变更差异上下文核对改动）。
+
+          评审 B 专项维度：
+          1. 并发可见性、锁序与死锁风险、跨线程/跨轮状态一致性与持久化原子性；
+          2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
+          3. 性能退化隐患、内存/GC 分配放大与隐藏逻辑回归。
+
+          强制执行约束：
+          - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
+          - 必须通过 `agentboard file write reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
+          - 报告必须包含明确裁决字段与阻塞项计数（单行键值对，便于确定性门禁解析）：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
+            `blockingFindings: 0`（或实际阻塞项整数个数）
+          - 严禁盲信作者结论，独立核对关键假设并明确标注可复现的失效场景。
+        outputs:
+          - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md
+            required: true
+            role: review
+            description: "评审员 B 结构化评审报告（须含 Verdict 与 blockingFindings）"
+        exitConditions:
+          maxRejections: 3
+          checks:
+            - kind: required_outputs
+              description: 评审员 B 报告必须已落盘且非空
+    next: verdict_gate
+
+  - id: verdict_gate
+    title: 双审裁决与独立性门禁
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: verdict
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+        maxBlockingFindings: 0
+        description: 评审员 A 裁决须为 PASS 且 blockingFindings <= 0
+      - kind: verdict
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+        maxBlockingFindings: 0
+        description: 评审员 B 裁决须为 PASS 且 blockingFindings <= 0
+      - kind: reviewer_independent
+        stepIds:
+          - dual_review/reviewer_a
+          - dual_review/reviewer_b
+        requireDistinctReviewers: true
+        requireCandidateMatchMode: auto
+        description: 两位评审员须为彼此独立且独立于实现会话的新会话（有活跃工作区时同时校验候选指纹一致）
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: consensus
+    onFail: revise
+
+  - id: revise
+    title: 合并修订双审发现
+    kind: agent
+    workspace: inherit
+    session: reuse
+    model: "{{inputs.reviseModel}}"
+    skills:
+      - "{{inputs.domainSkills}}"
+    evidenceKind: plan
+    governanceBridge: update_plan
+    governanceBridgeEnabled: "{{inputs.updatePlanOnFix}}"
+    preserveProposedScopes: true
+    prompt: |
+      双独立评审未达成一致通过（裁决摘要：{{steps.verdict_gate.summary}}）。
+      请同时阅读两份独立评审报告并一次性合并修订：
+      - 评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
+      - 评审员 B 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+
+      修订目标：`{{inputs.artifact}}`
+      修订指引：{{inputs.fixPrompt}}
+
+      要求：
+      1. 合并去重处理 A/B 两份报告的全部阻塞项与高危风险；若某项尝试性优化风险过高，允许主动撤回该高危子项并记录原因；
+      2. 若正在修订方案文档，保持 PlanDocPath/PlanSummary 准确并完整保留既有 ProposedScopes；若处于代码隔离工作区，请在工作区内完成修复并保持改动整洁；
+      3. 在本次总结末尾输出【待沉淀硬边界清单】（逐条说明触发条件、约束与避坑做法），供外层 `record_lesson` 写入 `hard_boundary` 教训库。
+    next: dual_review

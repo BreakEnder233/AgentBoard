@@ -48,14 +48,14 @@ public sealed class WorkflowPhase5SerializerAndStudioContractTests : IDisposable
         }
     }
 
-    // 行为: WorkflowYamlSerializer 须对全部 9 套内置模板实现 Parse -> Serialize -> Parse -> Compile 100% 图等价往返，多行文本使用 | 块且无空集合/冗余默认值噪音
+    // 行为: WorkflowYamlSerializer 须对全部 11 套内置模板实现 Parse -> Serialize -> Parse -> Compile 100% 图等价往返，多行文本使用 | 块且无空集合/冗余默认值噪音
     [Fact]
     public void WorkflowYamlSerializer_RoundTripsAllNineBuiltinTemplates_WithCompiledGraphEquivalence()
     {
         string globalRoot = Path.Combine(_tempRoot, "global-wf");
         WorkflowLibraryStore library = new(globalRoot);
         IReadOnlyList<WorkflowLibrarySummary> builtins = library.List(WorkflowSourceLayer.Builtin, includeShadowed: true);
-        Assert.Equal(9, builtins.Count);
+        Assert.Equal(11, builtins.Count);
 
         foreach (WorkflowLibrarySummary summary in builtins)
         {

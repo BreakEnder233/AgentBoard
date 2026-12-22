@@ -48,3 +48,4 @@ pwsh -File Install.ps1 -Uninstall
 - **托管测试队列与串行合并**：统一限制并发测试与 CPU 核数，支持干净提交结果复用到合并队列。
 - **定时任务与性能计划**：支持固定间隔/Cron 定时建单、前置健康检查与分时段并发/CPU 性能计划。
 - **统一前端与 MCP 能力**：Web 浏览器版与 MCP App 侧边栏共用 `McpAppUi` 前端源码，并对外提供标准 `/mcp` Streamable HTTP 与 `--mcp-stdio` 接口。
+- **自主优化循环与双独立评审工作流**：内置 `builtin:dual-review-loop` 与 `builtin:autonomous-opt-loop`，支持并发只读双审、全 VCS 仓外检查点回滚、独占宿主资源锁、Token/成本硬预算熔断与分轮 KPI 账本，详见 [多轮自主优化循环与双独立评审工作流使用指南](Docs/autonomous-optimization-workflow.md)。

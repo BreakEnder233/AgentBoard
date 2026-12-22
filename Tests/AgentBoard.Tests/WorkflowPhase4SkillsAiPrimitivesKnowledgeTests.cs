@@ -378,7 +378,7 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
         string schemaJson = JsonSerializer.Serialize(schema, BoardJsonOptions.McpCompact);
         int schemaBytes = Encoding.UTF8.GetByteCount(schemaJson);
         Assert.True(schemaBytes < 12 * 1024, $"describe_schema 体积 {schemaBytes} 字节过大，应保持紧凑。");
-        Assert.Equal(9, schema.BuiltinTemplates.Count);
+        Assert.Equal(11, schema.BuiltinTemplates.Count);
         Assert.Contains(schema.Enums["governanceBridge"], v => v == "record_lesson");
         Assert.Equal(9, schema.ExitConditionPrimitives.Count);
         Assert.Contains(schema.AvailableSkills, s => s.Ref == "repo:domain-rule");
