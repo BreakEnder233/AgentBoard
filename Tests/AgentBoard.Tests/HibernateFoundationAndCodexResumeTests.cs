@@ -95,6 +95,20 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         Assert.True(legacyCtrl.DispatchPaused);
         Assert.False(legacyCtrl.QueuesPaused);
         Assert.False(legacyCtrl.HibernateActive);
+
+        // 5) UpdateRuntimeSettings(..., persist: false) 仅更新内存不写盘、不污染已有 runtime-state.json
+        string transientPath = Path.Combine(_tempDir, "transient-runtime-state.json");
+        BoardRuntimeController transientOnly = new(config, notifier, transientPath);
+        transientOnly.UpdateRuntimeSettings(dispatchPaused: null, maxConcurrency: null, queuesPaused: true, persist: false);
+        Assert.True(transientOnly.QueuesPaused);
+        Assert.False(File.Exists(transientPath));
+
+        BoardRuntimeController persistedBase = new(config, notifier, statePath);
+        Assert.False(persistedBase.QueuesPaused);
+        persistedBase.UpdateRuntimeSettings(dispatchPaused: null, maxConcurrency: null, queuesPaused: true, persist: false);
+        Assert.True(persistedBase.QueuesPaused);
+        BoardRuntimeController afterRestart = new(config, notifier, statePath);
+        Assert.False(afterRestart.QueuesPaused);
     }
 
     // 行为: AgentBoard/TaskBoardService支持UserPaused挂起与恢复、保留执行上下文并在BoardSnapshot中暴露休眠统计

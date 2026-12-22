@@ -1229,6 +1229,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 MaxConcurrentTestRuns = GetEffectiveMaxConcurrentTestRuns(),
                 ActiveCount = running.Count,
                 QueuedCount = queued.Count,
+                QueuesPaused = _boardService.Runtime.QueuesPaused,
                 Running = running,
                 Queued = queued,
                 RecentCompleted = recentCompleted,
@@ -1240,6 +1241,29 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private List<TestDiagnosticItem> BuildSnapshotDiagnosticsUnderLock()
     {
         List<TestDiagnosticItem> list = [];
+        if (_boardService.Runtime.HibernateActive)
+        {
+            list.Add(new TestDiagnosticItem
+            {
+                Code = "QUEUES_PAUSED_HIBERNATE",
+                Severity = "Warning",
+                Title = "当前处于全局休眠状态，队列已暂停",
+                Message = "托管测试与合并交付队列已随全局休眠挂起，恢复前不会拉取排队项执行。",
+                Suggestion = "请在看板顶部点击「恢复全部」解除休眠并恢复队列。"
+            });
+        }
+        else if (_boardService.Runtime.QueuesPaused)
+        {
+            list.Add(new TestDiagnosticItem
+            {
+                Code = "QUEUES_PAUSED",
+                Severity = "Warning",
+                Title = "当前仓库合并与测试队列已暂停（queuesPaused=true）",
+                Message = "队列处于暂停状态，排队中的托管测试与合并交付任务不会被拉取执行。",
+                Suggestion = "请在队列浮层点击「恢复队列」，或调用 PUT /api/runtime {\"queuesPaused\":false} 恢复。"
+            });
+        }
+
         HotReloadedVerifyConfigResult reload = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, _boardService.Config.RepositoryRoot);
         foreach (TestDiagnosticItem diag in reload.Diagnostics)
         {

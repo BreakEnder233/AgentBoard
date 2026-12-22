@@ -200,6 +200,57 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.Equal(4, queueResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
     }
 
+    // 行为: AgentBoard/QueuesPaused与HibernateActive时TestQueueSnapshot暴露告警诊断且board_update_runtime可恢复队列
+    [Fact]
+    public async Task QueuesPausedAndHibernate_ExposeDiagnostics_AndMcpUpdateRuntimeResumesQueuedRun()
+    {
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, maxConcurrentTestRuns: 1);
+        _boardService.Runtime.SetHibernateState(hibernateActive: true, dispatchPaused: true, queuesPaused: true, persist: false);
+
+        TestQueueSnapshot hibernateSnap = _testQueue.GetSnapshot();
+        Assert.True(hibernateSnap.QueuesPaused);
+        Assert.Contains(hibernateSnap.Diagnostics, d => d.Code == "QUEUES_PAUSED_HIBERNATE" && d.Severity == "Warning");
+
+        _boardService.Runtime.SetHibernateState(hibernateActive: false, dispatchPaused: false, queuesPaused: true, persist: false);
+        TestQueueSnapshot pausedSnap = _testQueue.GetSnapshot();
+        Assert.True(pausedSnap.QueuesPaused);
+        Assert.Contains(pausedSnap.Diagnostics, d => d.Code == "QUEUES_PAUSED" && d.Severity == "Warning");
+
+        TaskItem task = CreateRunningTask("MCP恢复队列测试", priority: 50);
+        HarnessAdapterRegistry registry = new([]);
+        SessionWakeHub wakeHub = new(_notifier);
+        TaskExecutionCoordinator coordinator = new(
+            _boardService,
+            new NoopGitManager(),
+            registry,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance);
+        BoardMcpToolDispatcher mcp = new(
+            _boardService,
+            coordinator,
+            registry,
+            wakeHub,
+            testQueueService: _testQueue);
+
+        using JsonDocument runResp = await CallToolAsync(mcp, "board_run_tests", new { taskId = task.Id, verifyPreset = "default" });
+        string runId = runResp.RootElement.GetProperty("runId").GetString()!;
+        Assert.True(runResp.RootElement.GetProperty("queuesPaused").GetBoolean());
+        Assert.Contains("queuesPaused=true", runResp.RootElement.GetProperty("instruction").GetString());
+        Assert.Equal("Queued", runResp.RootElement.GetProperty("status").GetString());
+
+        using JsonDocument resumeResp = await CallToolAsync(mcp, "board_update_runtime", new { queuesPaused = false });
+        Assert.False(resumeResp.RootElement.GetProperty("queuesPaused").GetBoolean());
+
+        _runner.ReleaseWorkdir(task.WorktreePath!);
+        TestRunRecord? completed = await _testQueue.WaitForCompletionAsync(runId, CancellationToken.None);
+        Assert.NotNull(completed);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, completed!.Status);
+
+        TestQueueSnapshot resumedSnap = _testQueue.GetSnapshot();
+        Assert.False(resumedSnap.QueuesPaused);
+        Assert.DoesNotContain(resumedSnap.Diagnostics, d => d.Code is "QUEUES_PAUSED" or "QUEUES_PAUSED_HIBERNATE");
+    }
+
     // 行为: AgentBoard/托管测试与合并验证实时上报步骤进度并持久化测试并发时段供并行度曲线统计
     [Fact]
     public async Task TestProgressAndTimeline_TracksLiveStepProgressAndTestConcurrencyCurve()

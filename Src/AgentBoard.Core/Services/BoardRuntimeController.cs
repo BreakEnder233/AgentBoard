@@ -391,7 +391,8 @@ public sealed class BoardRuntimeController
         bool? queuesPaused = null,
         int? testMaxCpuCores = null,
         bool? clearMergeLock = null,
-        long? mergeLockTaskId = null)
+        long? mergeLockTaskId = null,
+        bool persist = true)
     {
         ApplyRuntimeSettingsInternal(
             dispatchPaused,
@@ -401,7 +402,7 @@ public sealed class BoardRuntimeController
             testMaxCpuCores,
             clearMergeLock,
             mergeLockTaskId,
-            persistDispatchPaused: true,
+            persistDispatchPaused: persist,
             reconcileWithPerformancePlan: true);
     }
 

@@ -612,6 +612,7 @@ $prevWaiterIds = @()
 $prevMergeWaiterIds = @()
 $prevRuntime = $null
 $queuesPausedByScript = $false
+$pausedRepoIds = New-Object 'System.Collections.Generic.List[string]'
 
 try
 {
@@ -630,10 +631,16 @@ try
                 $prevMergeWaiterIds = @($prevBoard.connectedMergeWaiterTaskIds | ForEach-Object { [long]$_ })
             }
 
+            $prevQueuesPaused = $false
+            if ($prevBoard.snapshot.PSObject.Properties['queuesPaused'] -and $null -ne $prevBoard.snapshot.queuesPaused)
+            {
+                $prevQueuesPaused = [bool]$prevBoard.snapshot.queuesPaused
+            }
+
             $prevRuntime = @{
                 dispatchPaused = [bool]$prevBoard.snapshot.dispatchPaused
                 maxConcurrency = [int]$prevBoard.snapshot.maxConcurrency
-                queuesPaused = $false
+                queuesPaused = $prevQueuesPaused
             }
             if ($prevBoard.snapshot.PSObject.Properties['maxConcurrentTestRuns'] -and $null -ne $prevBoard.snapshot.maxConcurrentTestRuns)
             {
@@ -656,26 +663,60 @@ try
 
                 if ($supportsPartialDrain)
                 {
-                    # 暂停所有已加载仓库接取新合并与测试，避免多仓热更新时遗漏后台仓库的在途验证。
+                    # 暂停所有已加载且原本未暂停的仓库接取新合并与测试，避免多仓热更新时遗漏后台仓库的在途验证，也不误覆盖原本已暂停/休眠的仓库。
                     $reposInfo = Try-GetReposStatus -BaseUrl $normalizedUrl
-                    $loadedRepoIds = @()
+                    $loadedRepos = @()
                     if ($null -ne $reposInfo -and $reposInfo.PSObject.Properties['repositories'] -and $null -ne $reposInfo.repositories)
                     {
-                        $loadedRepoIds = @($reposInfo.repositories | Where-Object { $_.isLoaded } | ForEach-Object { [string]$_.id })
+                        $loadedRepos = @($reposInfo.repositories | Where-Object { $_.isLoaded })
                     }
-                    if ($loadedRepoIds.Count -gt 0)
+                    if ($loadedRepos.Count -gt 0)
                     {
-                        foreach ($rid in $loadedRepoIds)
+                        foreach ($r in $loadedRepos)
                         {
-                            try { Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime?repo=$([Uri]::EscapeDataString($rid))" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null } catch {}
+                            $rid = [string]$r.id
+                            $wasPaused = $false
+                            if ($r.PSObject.Properties['queuesPaused'] -and $null -ne $r.queuesPaused)
+                            {
+                                $wasPaused = [bool]$r.queuesPaused
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    $repoBoard = Invoke-RestMethod -Uri "$normalizedUrl/api/board?repo=$([Uri]::EscapeDataString($rid))" -TimeoutSec 3
+                                    if ($null -ne $repoBoard -and $null -ne $repoBoard.snapshot -and $repoBoard.snapshot.PSObject.Properties['queuesPaused'] -and $null -ne $repoBoard.snapshot.queuesPaused)
+                                    {
+                                        $wasPaused = [bool]$repoBoard.snapshot.queuesPaused
+                                    }
+                                }
+                                catch {}
+                            }
+
+                            if ($wasPaused)
+                            {
+                                Write-Host "  仓库 $rid 更新前队列已暂停，跳过瞬态排空暂停与自动恢复。" -ForegroundColor DarkGray
+                                continue
+                            }
+
+                            try
+                            {
+                                Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime?repo=$([Uri]::EscapeDataString($rid))" -ContentType 'application/json' -Body '{"queuesPaused":true,"persist":false}' -TimeoutSec 5 | Out-Null
+                                [void]$pausedRepoIds.Add($rid)
+                                $queuesPausedByScript = $true
+                            }
+                            catch {}
                         }
                     }
-                    else
+                    elseif (-not $prevQueuesPaused)
                     {
-                        Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null
+                        Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true,"persist":false}' -TimeoutSec 5 | Out-Null
+                        $queuesPausedByScript = $true
                     }
-                    $queuesPausedByScript = $true
-                    Write-Host "  已暂停全部仓库接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
+                    if ($queuesPausedByScript)
+                    {
+                        Write-Host "  已暂停 $(if ($pausedRepoIds.Count -gt 0) { $pausedRepoIds.Count } else { '当前' }) 个仓库接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
+                    }
                 }
 
                 $deadline = if ($MergeDrainTimeoutSeconds -gt 0) { (Get-Date).AddSeconds($MergeDrainTimeoutSeconds) } else { $null }
@@ -1082,11 +1123,35 @@ try
             {
                 $runtimeJson = $prevRuntime | ConvertTo-Json -Compress
                 Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body $runtimeJson -TimeoutSec 5 | Out-Null
-                $queuesPausedByScript = $false
+                if (@($pausedRepoIds).Count -eq 0)
+                {
+                    $queuesPausedByScript = $false
+                }
             }
             catch
             {
                 Write-Warning "还原运行期配置失败：$($_.Exception.Message)"
+            }
+        }
+
+        if (@($pausedRepoIds).Count -gt 0)
+        {
+            $allResumed = $true
+            foreach ($rid in @($pausedRepoIds))
+            {
+                try
+                {
+                    Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime?repo=$([Uri]::EscapeDataString($rid))" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+                }
+                catch
+                {
+                    $allResumed = $false
+                    Write-Warning "恢复仓库 $rid 队列失败：$($_.Exception.Message)"
+                }
+            }
+            if ($allResumed)
+            {
+                $queuesPausedByScript = $false
             }
         }
 
@@ -1132,13 +1197,30 @@ finally
 {
     if ($queuesPausedByScript)
     {
-        try
+        if (@($pausedRepoIds).Count -gt 0)
         {
-            Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+            foreach ($rid in @($pausedRepoIds))
+            {
+                try
+                {
+                    Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime?repo=$([Uri]::EscapeDataString($rid))" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+                }
+                catch
+                {
+                    # 忽略切换瞬间的连接失败。
+                }
+            }
         }
-        catch
+        else
         {
-            # 忽略切换瞬间的连接失败。
+            try
+            {
+                Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+            }
+            catch
+            {
+                # 忽略切换瞬间的连接失败。
+            }
         }
     }
 }

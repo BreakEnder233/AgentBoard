@@ -643,6 +643,7 @@ function parseTestQueue(raw: unknown): TestQueueSnapshot | null {
     maxConcurrentTestRuns: asNumber(obj.maxConcurrentTestRuns, 1),
     activeCount: asNumber(obj.activeCount, running.length),
     queuedCount: asNumber(obj.queuedCount, queued.length),
+    queuesPaused: asBoolean(obj.queuesPaused, false),
     running,
     queued,
     recentCompleted,

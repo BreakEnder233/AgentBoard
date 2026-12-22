@@ -581,6 +581,7 @@ export interface TestQueueSnapshot {
   maxConcurrentTestRuns: number;
   activeCount: number;
   queuedCount: number;
+  queuesPaused?: boolean;
   running: TestRunRecord[];
   queued: TestRunRecord[];
   recentCompleted: TestRunRecord[];
@@ -676,6 +677,7 @@ export interface BoardRepositorySummary {
   activeTaskCount: number;
   runningTaskCount: number;
   mergeQueuedCount: number;
+  queuesPaused?: boolean;
   addedAtUtc: string;
   lastOpenedAtUtc?: string | null;
 }

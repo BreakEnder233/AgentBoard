@@ -657,6 +657,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         dispatchPaused = new { type = "boolean" },
+                        queuesPaused = new { type = "boolean" },
                         maxConcurrency = new { type = "integer" },
                         maxConcurrentTestRuns = new { type = "integer" },
                         testMaxCpuCores = new { type = "integer" },

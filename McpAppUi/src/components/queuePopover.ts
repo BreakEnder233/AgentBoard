@@ -42,7 +42,8 @@ export interface PopoverCallbacks {
     maxConcurrency?: number,
     maxConcurrentTestRuns?: number,
     testMaxCpuCores?: number,
-    clearMergeLock?: boolean
+    clearMergeLock?: boolean,
+    queuesPaused?: boolean
   ) => Promise<void>;
   onProbeAntigravity?: () => Promise<AntigravityProbeResult | null>;
   onConnectAntigravity?: (payload: { lsAddress: string; csrfToken: string; projectId?: string }) => Promise<AntigravityProbeResult | null>;
@@ -104,6 +105,8 @@ export function renderQueuePopoverContent(
   const runningTests = testQueue?.running || [];
   const queuedTests = testQueue?.queued || [];
   const maxTests = testQueue?.maxConcurrentTestRuns ?? boardState.snapshot?.maxConcurrentTestRuns ?? 1;
+  const isQueuesPaused = Boolean(boardState.snapshot?.queuesPaused || mergeQueue?.queuesPaused || testQueue?.queuesPaused);
+  const isHibernated = Boolean(boardState.snapshot?.hibernateActive);
 
   const mergeVerifyRun = activeMerge
     ? runningTests.find(r => r.taskId === activeMerge.taskId && r.kind === 'MergeVerify')
@@ -156,6 +159,13 @@ export function renderQueuePopoverContent(
       `).join('')
     : '';
 
+  const pausedBanner = isQueuesPaused && !isHibernated
+    ? `<div class="banner banner-warn" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+         <span>⏸ 合并与测试队列已暂停，排队中的合并与托管测试暂不拉取执行</span>
+         <button type="button" class="btn btn-sm btn-primary" id="popResumeQueuesBtn">▶ 恢复队列</button>
+       </div>`
+    : '';
+
   const lockBanner = mergeQueue?.mergeLockTaskId
     ? `<div class="banner banner-warn" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
          <span>🔒 工单 <strong>#${mergeQueue.mergeLockTaskId}</strong> 正在修复合并冲突，已暂停拉取其他工单合入</span>
@@ -178,9 +188,11 @@ export function renderQueuePopoverContent(
       <h3 style="margin:0;font-size:13px;color:var(--text);">🔀 合并与测试队列实况</h3>
       <div class="action-bar" style="gap:6px;">
         <span class="text-muted">共享并发上限 ${runningTests.length}/${maxTests}</span>
+        <button type="button" class="btn btn-xs ${isQueuesPaused ? 'btn-primary' : ''}" id="popToggleQueuesPausedBtn" ${isHibernated ? 'disabled' : ''}>${isQueuesPaused ? '▶ 恢复队列' : '⏸ 暂停队列'}</button>
         ${callbacks.onOpenTestProfilerModal ? '<button type="button" class="btn btn-xs" id="popOpenProfilerBtn">🧪 测试画像</button>' : ''}
       </div>
     </div>
+    ${pausedBanner}
     ${lockBanner}
     ${diagBanner}
     <div class="queue-grid">
@@ -209,6 +221,20 @@ export function renderQueuePopoverContent(
       callbacks.onSelectTask(Number(el.dataset.popTask));
     };
   });
+
+  const toggleQueuesBtn = panel.querySelector<HTMLButtonElement>('#popToggleQueuesPausedBtn');
+  if (toggleQueuesBtn && !isHibernated) {
+    toggleQueuesBtn.onclick = () => {
+      void callbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, undefined, !isQueuesPaused);
+    };
+  }
+
+  const resumeQueuesBtn = panel.querySelector<HTMLButtonElement>('#popResumeQueuesBtn');
+  if (resumeQueuesBtn) {
+    resumeQueuesBtn.onclick = () => {
+      void callbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, undefined, false);
+    };
+  }
 
   const unlockBtn = panel.querySelector<HTMLButtonElement>('#popUnlockMergeBtn');
   if (unlockBtn && mergeQueue?.mergeLockTaskId) {

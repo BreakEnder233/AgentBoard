@@ -386,13 +386,19 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const inputStyle = getInputStyle(theme);
   const hasFilters = Boolean(searchText.trim() || selectedTagId !== null || timePreset !== "all");
 
+  const isQueuesPaused = Boolean(data?.queuesPaused && !data?.hibernateActive);
+  const totalQueuedWork = (data?.mergeQueuedCount ?? 0) + (data?.testQueuedCount ?? 0);
   const queuePillText = data?.activeMergeTaskId
     ? `合入 #${data.activeMergeTaskId}`
     : data?.activeTestCount
       ? `测试 ${data.activeTestCount}/${data.maxConcurrentTestRuns}`
-      : (data?.mergeQueuedCount ?? 0) + (data?.testQueuedCount ?? 0) > 0
-        ? `排队 ${(data?.mergeQueuedCount ?? 0) + (data?.testQueuedCount ?? 0)}`
-        : "验证空闲";
+      : isQueuesPaused
+        ? totalQueuedWork > 0
+          ? `⏸ 队列已暂停 (${totalQueuedWork})`
+          : "⏸ 队列已暂停"
+        : totalQueuedWork > 0
+          ? `排队 ${totalQueuedWork}`
+          : "验证空闲";
 
   return (
     <ScrollView
@@ -459,7 +465,13 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 <ChipButton
                   label={queuePillText}
                   active={activeTool === "queue"}
-                  accentColor={data.activeMergeTaskId || data.activeTestCount > 0 ? "#06b6d4" : undefined}
+                  accentColor={
+                    data.activeMergeTaskId || data.activeTestCount > 0
+                      ? "#06b6d4"
+                      : isQueuesPaused
+                        ? "#f59e0b"
+                        : undefined
+                  }
                   theme={theme}
                   onPress={() => toggleTool("queue")}
                 />
@@ -687,6 +699,36 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
               ))}
             </View>
           ) : null}
+        </View>
+      ) : null}
+
+      {data?.online && data.hasActiveRepository && data.queuesPaused && !isHibernated ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: "#f59e0b18",
+            borderWidth: 1,
+            borderColor: "#f59e0b88",
+            flexDirection: "row",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: "#d97706", fontSize: 12, fontWeight: "700", flex: 1, minWidth: 200 }}>
+            ⏸ 合并与测试队列已暂停
+            {totalQueuedWork > 0 ? `（当前排队：合并 ${data.mergeQueuedCount} · 测试 ${data.testQueuedCount}）` : ""}
+          </Text>
+          <BoardButton
+            label="▶ 恢复队列"
+            variant="primary"
+            size="xs"
+            disabled={actionMutation.isPending}
+            theme={theme}
+            onPress={() => runAction({ action: "update-runtime", queuesPaused: false })}
+          />
         </View>
       ) : null}
 

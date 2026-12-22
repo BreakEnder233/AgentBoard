@@ -443,9 +443,15 @@ public static class UpdateApplier
 
         foreach (string repoId in targetRepoIds)
         {
+            if (plan.SavedRuntime.TryGetValue(repoId, out SavedRepoRuntimeSnapshot? saved) && saved.QueuesPaused)
+            {
+                log($"仓库 {repoId} 更新前队列已处于暂停状态，跳过瞬态排空暂停与自动恢复。");
+                continue;
+            }
+
             try
             {
-                using StringContent content = new("{\"queuesPaused\":true}", Encoding.UTF8, "application/json");
+                using StringContent content = new("{\"queuesPaused\":true,\"persist\":false}", Encoding.UTF8, "application/json");
                 using HttpResponseMessage resp = await httpClient
                     .PutAsync($"{baseUrl}/api/runtime?repo={Uri.EscapeDataString(repoId)}", content)
                     .ConfigureAwait(false);
@@ -1303,7 +1309,7 @@ public static class UpdateApplier
                 string body = JsonSerializer.Serialize(new
                 {
                     dispatchPaused = rt.DispatchPaused,
-                    queuesPaused = false,
+                    queuesPaused = rt.QueuesPaused,
                     maxConcurrency = rt.MaxConcurrency,
                     maxConcurrentTestRuns = rt.MaxConcurrentTestRuns,
                     testMaxCpuCores = rt.TestMaxCpuCores
@@ -1335,7 +1341,7 @@ public static class UpdateApplier
         {
             try
             {
-                using StringContent content = new("{\"queuesPaused\":false}", Encoding.UTF8, "application/json");
+                using StringContent content = new("{\"queuesPaused\":false,\"persist\":false}", Encoding.UTF8, "application/json");
                 await httpClient
                     .PutAsync($"{baseUrl}/api/runtime?repo={Uri.EscapeDataString(repoId)}", content)
                     .ConfigureAwait(false);

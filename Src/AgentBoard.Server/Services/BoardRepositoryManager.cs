@@ -624,6 +624,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                     MergeQueuedCount = mergeQueuedCount,
                     ActiveMergeTaskId = activeMergeTaskId,
                     ActiveTestCount = activeTestCount,
+                    QueuesPaused = ctx?.RuntimeController.QueuesPaused ?? false,
                     AddedAtUtc = entry.AddedAtUtc,
                     LastOpenedAtUtc = entry.LastOpenedAtUtc
                 });

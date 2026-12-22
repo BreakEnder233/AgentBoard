@@ -127,6 +127,7 @@ export const testQueueSnapshotSchema = z.object({
   maxConcurrentTestRuns: z.number(),
   activeCount: z.number(),
   queuedCount: z.number(),
+  queuesPaused: z.boolean().optional(),
   running: z.array(testRunRecordSchema),
   queued: z.array(testRunRecordSchema),
   recentCompleted: z.array(testRunRecordSchema),

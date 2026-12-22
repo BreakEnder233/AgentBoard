@@ -93,6 +93,10 @@ internal sealed class BoardMcpTestHandler
             profile,
             "waitTestCommand",
             "测试排队并执行完毕后会自动唤醒并吐出完整结果与日志路径，切勿轮询或自行重复运行全量测试。");
+        if (snapshot.QueuesPaused)
+        {
+            instruction = "【告警】当前仓库合并与测试队列已暂停（queuesPaused=true），本次测试将停留在 Queued 状态不会立即开跑；请提示用户恢复队列（点击「恢复队列」或调用 PUT /api/runtime {\"queuesPaused\":false}）。 " + instruction;
+        }
 
         return new
         {
@@ -103,6 +107,7 @@ internal sealed class BoardMcpTestHandler
             filter = record.Filter,
             status = record.Status,
             queuePosition = record.QueuePosition,
+            queuesPaused = snapshot.QueuesPaused,
             activeTestRuns = snapshot.ActiveCount,
             queuedTestRuns = snapshot.QueuedCount,
             maxConcurrentTestRuns = snapshot.MaxConcurrentTestRuns,

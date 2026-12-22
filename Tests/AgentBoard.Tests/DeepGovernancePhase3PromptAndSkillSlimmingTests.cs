@@ -410,6 +410,9 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.Contains("EnableLegacyMcp", installScript);
         Assert.Contains("claude mcp remove agent-board", installScript);
         Assert.Contains("codex mcp remove agent-board", installScript);
+        Assert.Contains("\"persist\":false", installScript);
+        Assert.Contains("$pausedRepoIds", installScript);
+        Assert.Contains("/api/runtime?repo=", installScript);
         foreach (string harnessKey in new[] { "'antigravity'", "'dsh'", "'paseo'", "'claude-code'", "'codex'" })
         {
             Assert.Contains(harnessKey, installScript);

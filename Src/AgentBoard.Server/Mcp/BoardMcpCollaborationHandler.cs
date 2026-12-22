@@ -299,6 +299,7 @@ internal sealed class BoardMcpCollaborationHandler
     public object HandleUpdateRuntime(JsonElement args)
     {
         bool? dispatchPaused = McpJsonArgReader.GetBool(args, "dispatchPaused");
+        bool? queuesPaused = McpJsonArgReader.GetBool(args, "queuesPaused");
         int? maxConcurrency = McpJsonArgReader.GetInt(args, "maxConcurrency");
         int? maxConcurrentTestRuns = McpJsonArgReader.GetInt(args, "maxConcurrentTestRuns");
         int? testMaxCpuCores = McpJsonArgReader.GetInt(args, "testMaxCpuCores");
@@ -307,9 +308,10 @@ internal sealed class BoardMcpCollaborationHandler
             dispatchPaused,
             maxConcurrency,
             maxConcurrentTestRuns,
+            queuesPaused: queuesPaused,
             testMaxCpuCores: testMaxCpuCores,
             clearMergeLock: clearMergeLock);
-        if (maxConcurrentTestRuns.HasValue)
+        if (maxConcurrentTestRuns.HasValue || queuesPaused == false)
         {
             _testQueueService?.NotifyConcurrencyLimitChanged();
         }
@@ -317,6 +319,7 @@ internal sealed class BoardMcpCollaborationHandler
         return new
         {
             dispatchPaused = _boardService.Runtime.DispatchPaused,
+            queuesPaused = _boardService.Runtime.QueuesPaused,
             mergeLockTaskId = _boardService.Runtime.MergeLockTaskId,
             maxConcurrency = _boardService.Runtime.EffectiveMaxConcurrency,
             maxConcurrentTestRuns = _boardService.Runtime.EffectiveMaxConcurrentTestRuns,

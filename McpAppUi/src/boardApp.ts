@@ -441,11 +441,13 @@ export function mountBoardApp(transport: BoardTransport): void {
       maxConcurrency?: number,
       maxConcurrentTestRuns?: number,
       testMaxCpuCores?: number,
-      clearMergeLock?: boolean
+      clearMergeLock?: boolean,
+      queuesPaused?: boolean
     ) => {
       try {
-        await transport.updateRuntime(dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores, clearMergeLock);
+        await transport.updateRuntime(dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores, clearMergeLock, queuesPaused);
         if (clearMergeLock) showToast('已手动解除合并独占锁');
+        if (queuesPaused !== undefined) showToast(queuesPaused ? '已暂停合并与测试队列' : '已恢复合并与测试队列');
         await refreshAll(false, true);
       } catch (err) {
         showToast(`更新运行配置失败：${(err as Error).message}`);
@@ -775,6 +777,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     const queueTextEl = document.getElementById('queuePillText')!;
 
     queuePillBtn.classList.remove('is-active', 'is-test-running', 'is-warn');
+    const isQueuesPaused = Boolean(snapshot.queuesPaused || mergeQueue?.queuesPaused || testQueue?.queuesPaused);
     if (activeMerge) {
       queuePillBtn.classList.add('is-active');
       queueDot.className = 'live-dot is-merge';
@@ -790,6 +793,11 @@ export function mountBoardApp(transport: BoardTransport): void {
       const remPart = first.estimatedRemainingMs ? ` ~${formatMsDuration(first.estimatedRemainingMs)}` : '';
       const extraCount = Math.max(0, runningTests.length - 1) + queuedTests + queuedMerges;
       queueTextEl.textContent = `测试 #${first.taskId}${stepPart}${remPart}${extraCount > 0 ? ` (+${extraCount})` : ''}`;
+    } else if (isQueuesPaused && !snapshot.hibernateActive) {
+      queuePillBtn.classList.add('is-warn');
+      queueDot.className = 'live-dot is-warn';
+      const pendingCount = queuedMerges + queuedTests;
+      queueTextEl.textContent = pendingCount > 0 ? `队列已暂停 (${pendingCount})` : '队列已暂停';
     } else if (queuedMerges > 0 || queuedTests > 0) {
       queuePillBtn.classList.add('is-warn');
       queueDot.className = 'live-dot is-warn';
@@ -928,6 +936,15 @@ export function mountBoardApp(transport: BoardTransport): void {
     const { snapshot } = boardState;
     const chips: string[] = [];
 
+    const isQueuesPaused = Boolean(snapshot.queuesPaused || boardState.mergeQueue?.queuesPaused || boardState.testQueue?.queuesPaused);
+    if (isQueuesPaused && !snapshot.hibernateActive) {
+      chips.push(`
+        <button type="button" class="alert-chip alert-chip-warn" id="alertResumeQueuesBtn" title="点击立即恢复当前仓库的合并与测试队列">
+          ${svgIcon('pause', 12)}<span>合并与测试队列已暂停（点击恢复）</span>
+        </button>
+      `);
+    }
+
     if (snapshot.mergeLockTaskId) {
       chips.push(`
         <button type="button" class="alert-chip alert-chip-warn" data-alert-unlock-lock="${snapshot.mergeLockTaskId}" title="点击查看或手动解除合并独占锁">
@@ -964,6 +981,13 @@ export function mountBoardApp(transport: BoardTransport): void {
       <div class="alert-strip-items">${chips.join('')}</div>
       ${warningSchedules.length > 0 ? '<button type="button" class="btn btn-xs" id="alertOpenScheduleBtn">管理定时任务</button>' : ''}
     `;
+
+    const resumeQueuesAlertBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertResumeQueuesBtn');
+    if (resumeQueuesAlertBtn) {
+      resumeQueuesAlertBtn.onclick = () => {
+        void popoverCallbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, undefined, false);
+      };
+    }
 
     systemAlertBarEl.querySelectorAll<HTMLButtonElement>('[data-alert-unlock-lock]').forEach(btn => {
       btn.onclick = () => {

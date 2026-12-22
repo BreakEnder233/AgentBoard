@@ -41,7 +41,8 @@ public static class BoardApiEndpoints
                     request.QueuesPaused,
                     request.TestMaxCpuCores,
                     request.ClearMergeLock,
-                    request.MergeLockTaskId);
+                    request.MergeLockTaskId,
+                    persist: request.Persist ?? true);
                 if (request.MaxConcurrentTestRuns.HasValue || request.QueuesPaused == false)
                 {
                     ctx.TestQueueService.NotifyConcurrencyLimitChanged();
