@@ -180,7 +180,7 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
         Assert.Contains("new round", preview.Mermaid);
         Assert.Contains("parallel/FailFast", preview.Mermaid);
 
-        // 3. subflow 禁止 contextPrefix / budgets / startsNewRound；pinned 必须 sourceKind=lesson；minBytes > maxBytes 报错
+        // 3. subflow 禁止 contextPrefix / budgets / startsNewRound；pinned 必须 sourceKind=lesson
         const string badSubflowYaml = """
             schemaVersion: 1
             id: bad-sub
@@ -198,12 +198,6 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
                 knowledge:
                   mode: pinned
                   sourceKind: task
-                exitConditions:
-                  checks:
-                    - kind: artifact_exists
-                      artifactPath: a.md
-                      minBytes: 500
-                      maxBytes: 100
                 next: dec
               - id: dec
                 kind: decision
@@ -223,8 +217,31 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
         Assert.Contains(badSubRes.Diagnostics, d => d.Code == "SUBFLOW_CONTEXT_PREFIX_FORBIDDEN");
         Assert.Contains(badSubRes.Diagnostics, d => d.Code == "SUBFLOW_BUDGETS_FORBIDDEN");
         Assert.Contains(badSubRes.Diagnostics, d => d.Code == "KNOWLEDGE_PINNED_REQUIRES_LESSON");
-        Assert.Contains(badSubRes.Diagnostics, d => d.Code == "INVALID_CHECK_BYTE_RANGE");
         Assert.Contains(badSubRes.Diagnostics, d => d.Code == "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN");
+
+        // 4. artifact_exists minBytes > maxBytes 报 INVALID_CHECK_BYTE_RANGE（Validator 阶段）
+        const string badByteRangeYaml = """
+            schemaVersion: 1
+            id: bad-byte-range
+            entry: s1
+            steps:
+              - id: s1
+                kind: agent
+                prompt: "do"
+                exitConditions:
+                  checks:
+                    - kind: artifact_exists
+                      artifactPath: a.md
+                      minBytes: 500
+                      maxBytes: 100
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        WorkflowCompileResult badRangeRes = compiler.CompileFromYaml(badByteRangeYaml, "global:bad-byte-range");
+        Assert.False(badRangeRes.Succeeded);
+        Assert.Contains(badRangeRes.Diagnostics, d => d.Code == "INVALID_CHECK_BYTE_RANGE");
     }
 
     // 行为: 动态 skills 禁 steps.*（含跨子流 with 透传）和未配对 }}；StartRun/Simulate 深拷贝展开冻结重算 SHA-256 并复跑校验
@@ -372,10 +389,38 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
     {
         WorkflowCompiler compiler = new();
 
-        // 1. 静态校验：禁止兄弟互引、禁止非 read_only、禁止非 fresh、非全 review parallel 禁直连 decision、budgets.onBudgetExceeded 禁绕过代码验证直达代码交付
-        const string badParallelYaml = """
+        // 1a. 编译期校验：禁止兄弟互引、禁止非 read_only、禁止非 fresh
+        const string badParallelCompileYaml = """
             schemaVersion: 1
-            id: bad-parallel
+            id: bad-parallel-compile
+            entry: p1
+            steps:
+              - id: p1
+                kind: parallel
+                parallelBranches:
+                  - id: b1
+                    workspace: isolated
+                    session: reuse
+                    evidenceKind: review
+                    prompt: "ref sibling {{steps.p1/b2.output}}"
+                  - id: b2
+                    evidenceKind: review
+                    prompt: "ok"
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        WorkflowCompileResult badCompileRes = compiler.CompileFromYaml(badParallelCompileYaml, "global:bad-parallel-compile");
+        Assert.False(badCompileRes.Succeeded);
+        Assert.Contains(badCompileRes.Diagnostics, d => d.Code == "PARALLEL_BRANCH_READ_ONLY_REQUIRED");
+        Assert.Contains(badCompileRes.Diagnostics, d => d.Code == "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED");
+        Assert.Contains(badCompileRes.Diagnostics, d => d.Code == "PARALLEL_SIBLING_REF_FORBIDDEN");
+
+        // 1b. 图论校验期：非全 review parallel 禁直连 decision，且 budgets.onBudgetExceeded 禁绕过代码验证直达代码交付
+        const string badParallelValidateYaml = """
+            schemaVersion: 1
+            id: bad-parallel-validate
             entry: p1
             budgets:
               maxTotalTokens: 1000
@@ -385,13 +430,11 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
                 kind: parallel
                 parallelBranches:
                   - id: b1
-                    workspace: isolated
-                    session: reuse
                     evidenceKind: code
-                    prompt: "ref sibling {{steps.p1/b2.output}}"
+                    prompt: "code branch"
                   - id: b2
                     evidenceKind: review
-                    prompt: "ok"
+                    prompt: "review branch"
                 next: dec
               - id: dec
                 kind: decision
@@ -403,13 +446,10 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
                 kind: deliver
                 mode: merge_queue
             """;
-        WorkflowCompileResult badRes = compiler.CompileFromYaml(badParallelYaml, "global:bad-parallel");
-        Assert.False(badRes.Succeeded);
-        Assert.Contains(badRes.Diagnostics, d => d.Code == "PARALLEL_BRANCH_READ_ONLY_REQUIRED");
-        Assert.Contains(badRes.Diagnostics, d => d.Code == "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED");
-        Assert.Contains(badRes.Diagnostics, d => d.Code == "PARALLEL_SIBLING_REF_FORBIDDEN");
-        Assert.Contains(badRes.Diagnostics, d => d.Code == "DECISION_INVALID_INCOMING_EDGE");
-        Assert.Contains(badRes.Diagnostics, d => d.Code == "DELIVER_WITHOUT_REVERIFICATION");
+        WorkflowCompileResult badValRes = compiler.CompileFromYaml(badParallelValidateYaml, "global:bad-parallel-validate");
+        Assert.False(badValRes.Succeeded);
+        Assert.Contains(badValRes.Diagnostics, d => d.Code == "DECISION_INVALID_INCOMING_EDGE");
+        Assert.Contains(badValRes.Diagnostics, d => d.Code == "DELIVER_WITHOUT_REVERIFICATION");
 
         // 2. 运行时测试：All 汇合 + 独立 Token 轮转 + startsNewRound 轮次递增 + 单次预算闩锁重定向到 wrapup -> deliver
         const string loopYaml = """

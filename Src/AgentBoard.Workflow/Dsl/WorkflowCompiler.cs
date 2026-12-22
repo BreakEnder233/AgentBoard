@@ -197,23 +197,6 @@ public sealed class WorkflowCompiler
         compiledBudgets = null;
         string scopeLabel = instancePrefix ?? document.CanonicalRef;
 
-        if (def.Kind == WorkflowKind.Subflow)
-        {
-            if (def.ContextPrefix is not null)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "SUBFLOW_CONTEXT_PREFIX_FORBIDDEN",
-                    $"子流程 '{scopeLabel}' 不允许声明顶层 contextPrefix（仅 kind: workflow 支持）。"));
-            }
-
-            if (def.Budgets is not null)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "SUBFLOW_BUDGETS_FORBIDDEN",
-                    $"子流程 '{scopeLabel}' 不允许声明顶层 budgets（仅 kind: workflow 支持）。"));
-            }
-        }
-
         if (def.Steps.Count == 0)
         {
             diagnostics.Add(new WorkflowDiagnostic("EMPTY_STEPS", $"工作流 '{scopeLabel}' 至少需要包含一个步骤。"));
@@ -387,7 +370,23 @@ public sealed class WorkflowCompiler
             ? ValidateRoutingTemplate(def.Defaults.Model, def, "defaults.model", scopeLabel, diagnostics)
             : null;
 
-        if (instancePrefix is null && def.Kind == WorkflowKind.Workflow)
+        if (def.Kind == WorkflowKind.Subflow)
+        {
+            if (def.ContextPrefix is not null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_CONTEXT_PREFIX_FORBIDDEN",
+                    $"子流程 '{scopeLabel}' 不允许声明顶层 contextPrefix（仅 kind: workflow 支持）。"));
+            }
+
+            if (def.Budgets is not null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_BUDGETS_FORBIDDEN",
+                    $"子流程 '{scopeLabel}' 不允许声明顶层 budgets（仅 kind: workflow 支持）。"));
+            }
+        }
+        else if (instancePrefix is null && def.Kind == WorkflowKind.Workflow)
         {
             compiledContextPrefix = CompileContextPrefix(def, scopeLabel, diagnostics);
             compiledBudgets = CompileBudgets(def, scopeLabel, ResolveTarget, diagnostics);
