@@ -262,6 +262,17 @@ public static partial class WorkflowValidator
                     {
                         ValidateExitConditions(step.Id, step.ExitConditions, validStepAndBranchIds, diagnostics);
                     }
+                    foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+                    {
+                        if (edge.StartsNewRound
+                            && (graph.Kind == WorkflowKind.Subflow || !string.IsNullOrEmpty(step.SubflowDomainId)))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN",
+                                $"子流程中的 agent 步骤 '{step.Id}' 禁止声明 startsNewRound。",
+                                step.Id));
+                        }
+                    }
                     ValidateStepSkillsIntegrity(graph, step, step.Id, step.SkillRefs, step.DynamicSkillRefTemplates, diagnostics);
                     break;
 
@@ -818,6 +829,7 @@ public static partial class WorkflowValidator
             }
 
             if (!string.IsNullOrWhiteSpace(item.RequireCandidateMatchMode)
+                && !WorkflowTemplateRenderer.ContainsTemplateToken(item.RequireCandidateMatchMode)
                 && item.RequireCandidateMatchMode.Trim().ToLowerInvariant() is not ("true" or "false" or "auto"))
             {
                 diagnostics.Add(new WorkflowDiagnostic(

@@ -1379,6 +1379,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
             }
 
+            string? resolvedBranchCandidateFingerprint = request.CandidateFingerprint ?? bridgeOutcome.CandidateFingerprint;
+            if (string.IsNullOrWhiteSpace(resolvedBranchCandidateFingerprint)
+                && (syntheticBranchStep.EvidenceKind == WorkflowEvidenceKind.Review
+                    || syntheticBranchStep.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit))
+            {
+                resolvedBranchCandidateFingerprint = await _deliveryGateService
+                    .ResolveCandidateFingerprintAsync(detail.Task, null, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             AdapterSessionUsage? cumulativeUsage = await TryQueryStepSessionUsageAsync(
                 effectiveAdapterName,
                 effectiveSessionId,
@@ -1436,7 +1446,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         ArtifactPath = request.ArtifactPath ?? bridgeOutcome.ResolvedArtifactPath,
                         Artifacts = request.Artifacts,
                         Fields = request.Fields,
-                        CandidateFingerprint = request.CandidateFingerprint ?? bridgeOutcome.CandidateFingerprint,
+                        CandidateFingerprint = resolvedBranchCandidateFingerprint,
                         SessionId = effectiveSessionId,
                         AdapterName = effectiveAdapterName,
                         Model = effectiveModelName,
@@ -2360,85 +2370,101 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
         {
             string? resourceLockKey = WorkflowPromptComposer.RenderResourceLock(run, graph, step);
-            if (!string.IsNullOrWhiteSpace(resourceLockKey)
-                && !_resourceLockManager.TryAcquire(
+            bool acquiredLock = false;
+            if (!string.IsNullOrWhiteSpace(resourceLockKey))
+            {
+                if (!_resourceLockManager.TryAcquire(
                     resourceLockKey,
                     _boardService.Config.RepositoryId,
                     restoredTask.Id,
                     run.RunId,
                     exec.ExecutionId,
                     out WorkflowResourceLockOwner? holder))
-            {
-                throw new InvalidOperationException(
-                    $"工作流步骤 '{step.Id}' 所需宿主资源锁 '{resourceLockKey}' 正被仓库 {holder?.RepoId ?? "-"} 工单 #{holder?.TaskId ?? 0} 占用。");
-            }
-            (string? renderedStepAdapter, string? renderedStepModel) =
-                WorkflowPromptComposer.RenderStepRouting(run, graph, step);
-            (string targetAdapterName, string effectiveModel, _) =
-                ResolveStepAdapterAndModel(restoredTask, renderedStepAdapter, renderedStepModel);
-
-            string? existingSessionId = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
-                ? restoredTask.SessionId
-                : run.SessionId;
-            string currentSessionAdapter = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
-                ? TaskBoardService.ResolveCurrentSessionAdapter(restoredTask)
-                : (!string.IsNullOrWhiteSpace(run.AdapterName) ? run.AdapterName! : targetAdapterName);
-
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
-            if (!adapter.IsAvailable)
-            {
-                throw new InvalidOperationException($"工作流步骤 '{step.Id}' 目标适配器 {adapter.Name} 当前不可用。");
-            }
-
-            if (!string.IsNullOrWhiteSpace(existingSessionId) &&
-                adapter.Capabilities.SupportsSessionResume &&
-                string.Equals(currentSessionAdapter, targetAdapterName, StringComparison.OrdinalIgnoreCase))
-            {
-                if (adapter is CliHarnessAdapter cliAdapter)
                 {
-                    string preferredDir = !string.IsNullOrWhiteSpace(restoredTask.WorktreePath)
-                        ? restoredTask.WorktreePath
-                        : _boardService.Config.RepositoryRoot;
-                    cliAdapter.RememberSessionWorkingDirectory(existingSessionId, preferredDir);
+                    throw new InvalidOperationException(
+                        $"工作流步骤 '{step.Id}' 所需宿主资源锁 '{resourceLockKey}' 正被仓库 {holder?.RepoId ?? "-"} 工单 #{holder?.TaskId ?? 0} 占用。");
+                }
+                acquiredLock = true;
+            }
+
+            try
+            {
+                (string? renderedStepAdapter, string? renderedStepModel) =
+                    WorkflowPromptComposer.RenderStepRouting(run, graph, step);
+                (string targetAdapterName, string effectiveModel, _) =
+                    ResolveStepAdapterAndModel(restoredTask, renderedStepAdapter, renderedStepModel);
+
+                string? existingSessionId = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
+                    ? restoredTask.SessionId
+                    : run.SessionId;
+                string currentSessionAdapter = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
+                    ? TaskBoardService.ResolveCurrentSessionAdapter(restoredTask)
+                    : (!string.IsNullOrWhiteSpace(run.AdapterName) ? run.AdapterName! : targetAdapterName);
+
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
+                if (!adapter.IsAvailable)
+                {
+                    throw new InvalidOperationException($"工作流步骤 '{step.Id}' 目标适配器 {adapter.Name} 当前不可用。");
                 }
 
-                string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
-                string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
-                    ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}"
-                    : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}";
-
-                try
+                if (!string.IsNullOrWhiteSpace(existingSessionId) &&
+                    adapter.Capabilities.SupportsSessionResume &&
+                    string.Equals(currentSessionAdapter, targetAdapterName, StringComparison.OrdinalIgnoreCase))
                 {
-                    bool sent = await adapter
-                        .SendPromptToSessionAsync(existingSessionId, inPlacePrompt, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (sent)
+                    if (adapter is CliHarnessAdapter cliAdapter)
                     {
-                        _boardService.AppendTaskNotice(
-                            restoredTask.Id,
-                            $"休眠恢复：工作流步骤 '{step.Id}' 已原地续跑原会话 {existingSessionId}（Adapter={targetAdapterName}）。");
-                        StateProbe.UpdateFromRun(restoredTask.Id, run, graph);
-                        return (true, true, existingSessionId, $"工作流步骤 '{step.Id}' 原地续跑成功");
+                        string preferredDir = !string.IsNullOrWhiteSpace(restoredTask.WorktreePath)
+                            ? restoredTask.WorktreePath
+                            : _boardService.Config.RepositoryRoot;
+                        cliAdapter.RememberSessionWorkingDirectory(existingSessionId, preferredDir);
+                    }
+
+                    string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
+                    string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
+                        ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}"
+                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}";
+
+                    try
+                    {
+                        bool sent = await adapter
+                            .SendPromptToSessionAsync(existingSessionId, inPlacePrompt, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (sent)
+                        {
+                            _boardService.AppendTaskNotice(
+                                restoredTask.Id,
+                                $"休眠恢复：工作流步骤 '{step.Id}' 已原地续跑原会话 {existingSessionId}（Adapter={targetAdapterName}）。");
+                            StateProbe.UpdateFromRun(restoredTask.Id, run, graph);
+                            return (true, true, existingSessionId, $"工作流步骤 '{step.Id}' 原地续跑成功");
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "工作流工单 #{TaskId} 步骤 '{StepId}' 原地续跑失败，将降级为同工作区新会话续跑", restoredTask.Id, step.Id);
                     }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "工作流工单 #{TaskId} 步骤 '{StepId}' 原地续跑失败，将降级为同工作区新会话续跑", restoredTask.Id, step.Id);
-                }
-            }
 
-            await DispatchAgentOrDecisionStepAsync(
-                restoredTask.Id,
-                run,
-                exec,
-                graph,
-                step,
-                cancellationToken,
-                forceFreshSession: true,
-                resumeContextFooter: checkpointSummary,
-                markFailedOnError: false).ConfigureAwait(false);
-            TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
-            return (true, false, refreshed?.SessionId, $"工作流步骤 '{step.Id}' 已在保留工作区拉起续跑新会话");
+                await DispatchAgentOrDecisionStepAsync(
+                    restoredTask.Id,
+                    run,
+                    exec,
+                    graph,
+                    step,
+                    cancellationToken,
+                    forceFreshSession: true,
+                    resumeContextFooter: checkpointSummary,
+                    markFailedOnError: false).ConfigureAwait(false);
+                TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
+                return (true, false, refreshed?.SessionId, $"工作流步骤 '{step.Id}' 已在保留工作区拉起续跑新会话");
+            }
+            catch
+            {
+                if (acquiredLock)
+                {
+                    _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
+                }
+                throw;
+            }
         }
 
         await ResumeInterruptedServerStepAsync(restoredTask.Id, run.RunId, cancellationToken).ConfigureAwait(false);
@@ -2784,59 +2810,67 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         return BuildOperationSuccess(run, graph, taskId);
                     }
 
-                    if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
+                    try
                     {
-                        TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
-                        if (preTask is not null)
+                        if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
                         {
-                            await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
+                            TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
+                            if (preTask is not null)
+                            {
+                                await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+
+                        if (step.VerifyMode == WorkflowVerifyMode.TestQueue)
+                        {
+                            return await StartManagedTestVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
                                 .ConfigureAwait(false);
                         }
-                    }
 
-                    if (step.VerifyMode == WorkflowVerifyMode.TestQueue)
-                    {
-                        return await StartManagedTestVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                            .ConfigureAwait(false);
-                    }
-
-                    if (step.VerifyMode == WorkflowVerifyMode.Command)
-                    {
-                        bool shouldContinue = await ExecuteCommandVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!shouldContinue)
+                        if (step.VerifyMode == WorkflowVerifyMode.Command)
                         {
-                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                            return BuildOperationSuccess(latest, graph, taskId);
+                            bool shouldContinue = await ExecuteCommandVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!shouldContinue)
+                            {
+                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                                return BuildOperationSuccess(latest, graph, taskId);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if (step.VerifyMode == WorkflowVerifyMode.Check)
-                    {
-                        bool shouldContinue = await ExecuteCheckVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!shouldContinue)
+                        if (step.VerifyMode == WorkflowVerifyMode.Check)
                         {
-                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                            return BuildOperationSuccess(latest, graph, taskId);
+                            bool shouldContinue = await ExecuteCheckVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!shouldContinue)
+                            {
+                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                                return BuildOperationSuccess(latest, graph, taskId);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
-                    {
-                        bool shouldContinue = await ExecuteCheckPresetVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!shouldContinue)
+                        if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
                         {
-                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                            return BuildOperationSuccess(latest, graph, taskId);
+                            bool shouldContinue = await ExecuteCheckPresetVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!shouldContinue)
+                            {
+                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                                return BuildOperationSuccess(latest, graph, taskId);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    throw new InvalidOperationException($"不支持的 verify 模式：{step.VerifyMode}。");
+                        throw new InvalidOperationException($"不支持的 verify 模式：{step.VerifyMode}。");
+                    }
+                    catch
+                    {
+                        _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
+                        throw;
+                    }
                 }
 
                 case WorkflowStepKind.Deliver:
@@ -2846,14 +2880,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         return BuildOperationSuccess(run, graph, taskId);
                     }
 
-                    bool shouldContinue = await ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!shouldContinue)
+                    try
                     {
-                        WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                        return BuildOperationSuccess(latest, graph, taskId);
+                        bool shouldContinue = await ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!shouldContinue)
+                        {
+                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                            return BuildOperationSuccess(latest, graph, taskId);
+                        }
+                        continue;
                     }
-                    continue;
+                    catch
+                    {
+                        _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
+                        throw;
+                    }
                 }
 
                 case WorkflowStepKind.Publish:
@@ -2863,24 +2905,32 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         return BuildOperationSuccess(run, graph, taskId);
                     }
 
-                    if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
+                    try
                     {
-                        TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
-                        if (preTask is not null)
+                        if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
                         {
-                            await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
-                                .ConfigureAwait(false);
+                            TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
+                            if (preTask is not null)
+                            {
+                                await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
+                                    .ConfigureAwait(false);
+                            }
                         }
-                    }
 
-                    bool shouldContinue = await ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!shouldContinue)
-                    {
-                        WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                        return BuildOperationSuccess(latest, graph, taskId);
+                        bool shouldContinue = await ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!shouldContinue)
+                        {
+                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                            return BuildOperationSuccess(latest, graph, taskId);
+                        }
+                        continue;
                     }
-                    continue;
+                    catch
+                    {
+                        _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
+                        throw;
+                    }
                 }
 
                 default:
@@ -3060,7 +3110,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return BuildOperationSuccess(run, graph, taskId);
             }
 
-            // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致 + ReadOnly/Writable 工作区模式双向匹配 + 工作目录一致）
+            // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致 + ReadOnly/Writable 工作区模式双向匹配 + 非并行分支会话 + 工作目录一致）
             IReadOnlyList<WorkflowStepExecutionRecord> allRunExecs = _workflowRepository.GetStepExecutions(run.RunId);
             WorkflowStepExecutionRecord? lastSessionOwnerExec = allRunExecs
                 .LastOrDefault(e => !string.IsNullOrWhiteSpace(e.SessionId)
@@ -3068,9 +3118,26 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             CompiledWorkflowStep? prevStepDef = lastSessionOwnerExec is not null
                 ? graph.FindStep(lastSessionOwnerExec.StepId)
                 : null;
-            bool workspaceModeCompatibleForReuse = prevStepDef is not null
-                ? (prevStepDef.Workspace == WorkflowWorkspaceMode.ReadOnly) == (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
-                : step.Workspace != WorkflowWorkspaceMode.ReadOnly;
+            bool prevWasParallelBranch = lastSessionOwnerExec is not null
+                && (!string.IsNullOrWhiteSpace(lastSessionOwnerExec.ParallelBranchId)
+                    || graph.FindBranch(lastSessionOwnerExec.StepId) is not null);
+            bool workspaceModeCompatibleForReuse;
+            if (prevWasParallelBranch)
+            {
+                // 并行分支会话（恒为只读审查/分析）绝不可被后续常规步骤（含 workspace: inherit/isolated）复用。
+                workspaceModeCompatibleForReuse = false;
+            }
+            else if (prevStepDef is not null)
+            {
+                workspaceModeCompatibleForReuse = (prevStepDef.Workspace == WorkflowWorkspaceMode.ReadOnly)
+                    == (step.Workspace == WorkflowWorkspaceMode.ReadOnly);
+            }
+            else
+            {
+                workspaceModeCompatibleForReuse = task.SessionLaunchedReadOnly
+                    ? step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                    : step.Workspace != WorkflowWorkspaceMode.ReadOnly;
+            }
 
             bool workingDirCompatibleForReuse = true;
             if (!string.IsNullOrWhiteSpace(task.SessionId)
@@ -3357,6 +3424,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (pendingBranches.Count == 0)
             {
+                if (!run.ActiveParallelBranches.Any(b => !b.IsTerminal))
+                {
+                    _resourceLockManager.ReleaseByExecution(run.RunId, parentExec.ExecutionId);
+                    throw new InvalidOperationException(
+                        $"并行步骤 '{parallelStep.Id}' 缺少任何活跃分支执行状态（ActiveParallelBranches 为空或均已终结），无法派发。");
+                }
+
                 StateProbe.UpdateFromRun(taskId, run, graph);
                 return BuildOperationSuccess(run, graph, taskId);
             }
@@ -3693,119 +3767,135 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CancellationToken cancellationToken)
     {
         string? resourceLockKey = WorkflowPromptComposer.RenderResourceLock(run, graph, parallelStep);
-        if (!string.IsNullOrWhiteSpace(resourceLockKey)
-            && !_resourceLockManager.TryAcquire(
+        bool acquiredLock = false;
+        if (!string.IsNullOrWhiteSpace(resourceLockKey))
+        {
+            if (!_resourceLockManager.TryAcquire(
                 resourceLockKey,
                 _boardService.Config.RepositoryId,
                 restoredTask.Id,
                 run.RunId,
                 parentExec.ExecutionId,
                 out WorkflowResourceLockOwner? holder))
-        {
-            throw new InvalidOperationException(
-                $"并行工作流步骤 '{parallelStep.Id}' 所需宿主资源锁 '{resourceLockKey}' 正被仓库 {holder?.RepoId ?? "-"} 工单 #{holder?.TaskId ?? 0} 占用。");
+            {
+                throw new InvalidOperationException(
+                    $"并行工作流步骤 '{parallelStep.Id}' 所需宿主资源锁 '{resourceLockKey}' 正被仓库 {holder?.RepoId ?? "-"} 工单 #{holder?.TaskId ?? 0} 占用。");
+            }
+            acquiredLock = true;
         }
 
-        bool hasActiveIsolatedWorkspace = !string.IsNullOrWhiteSpace(restoredTask.WorktreePath)
-            && await _vcsProvider.HasActiveWorkspaceAsync(restoredTask, cancellationToken).ConfigureAwait(false);
-        string effectiveWorkingDir = hasActiveIsolatedWorkspace ? restoredTask.WorktreePath! : _boardService.Config.RepositoryRoot;
-
-        // 恢复时重新登记单父只读基线
-        _governanceService?.RecordReadOnlyWorkspaceBaseline(
-            restoredTask.Id,
-            $"wf:{run.RunId}:{parentExec.ExecutionId}",
-            effectiveWorkingDir,
-            _vcsProvider.Capabilities.VcsKind,
-            _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
-
-        int inPlaceCount = 0;
-        HashSet<string> branchesNeedingFresh = new(StringComparer.Ordinal);
-        string? primarySessionId = null;
-
-        foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches.Where(b => !b.IsTerminal))
+        string parentRoScopeKey = $"wf:{run.RunId}:{parentExec.ExecutionId}";
+        try
         {
-            CompiledWorkflowParallelBranch? branchDef = parallelStep.ParallelBranches.FirstOrDefault(
-                b => string.Equals(b.CompiledBranchId, ab.CompiledBranchId, StringComparison.Ordinal));
-            if (branchDef is null)
-            {
-                continue;
-            }
+            bool hasActiveIsolatedWorkspace = !string.IsNullOrWhiteSpace(restoredTask.WorktreePath)
+                && await _vcsProvider.HasActiveWorkspaceAsync(restoredTask, cancellationToken).ConfigureAwait(false);
+            string effectiveWorkingDir = hasActiveIsolatedWorkspace ? restoredTask.WorktreePath! : _boardService.Config.RepositoryRoot;
 
-            CompiledWorkflowStep synthetic = branchDef.ToSyntheticAgentStep(parallelStep.Next);
-            (string? renderedAdapter, string? renderedModel) =
-                WorkflowPromptComposer.RenderStepRouting(run, graph, synthetic);
-            (string targetAdapterName, _, _) =
-                ResolveStepAdapterAndModel(restoredTask, renderedAdapter, renderedModel);
+            // 恢复时重新登记单父只读基线
+            _governanceService?.RecordReadOnlyWorkspaceBaseline(
+                restoredTask.Id,
+                parentRoScopeKey,
+                effectiveWorkingDir,
+                _vcsProvider.Capabilities.VcsKind,
+                _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
 
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
-            if (!adapter.IsAvailable)
-            {
-                _resourceLockManager.ReleaseByExecution(run.RunId, parentExec.ExecutionId);
-                throw new InvalidOperationException($"并行分支 '{branchDef.BranchId}' 目标适配器 {adapter.Name} 当前不可用。");
-            }
+            int inPlaceCount = 0;
+            HashSet<string> branchesNeedingFresh = new(StringComparer.Ordinal);
+            string? primarySessionId = null;
 
-            bool resumedThisBranchInPlace = false;
-            if (!string.IsNullOrWhiteSpace(ab.SessionId)
-                && adapter.Capabilities.SupportsSessionResume
-                && string.Equals(ab.AdapterName ?? targetAdapterName, targetAdapterName, StringComparison.OrdinalIgnoreCase))
+            foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches.Where(b => !b.IsTerminal))
             {
-                if (adapter is CliHarnessAdapter cliAdapter)
+                CompiledWorkflowParallelBranch? branchDef = parallelStep.ParallelBranches.FirstOrDefault(
+                    b => string.Equals(b.CompiledBranchId, ab.CompiledBranchId, StringComparison.Ordinal));
+                if (branchDef is null)
                 {
-                    cliAdapter.RememberSessionWorkingDirectory(ab.SessionId, effectiveWorkingDir);
+                    continue;
                 }
 
-                string advanceFooter = BuildStepAdvanceInstruction(run, synthetic, adapter.Capabilities.PromptProfile, ab.StepToken);
-                string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
-                    ? $"[休眠恢复] {reason}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}"
-                    : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}";
+                CompiledWorkflowStep synthetic = branchDef.ToSyntheticAgentStep(parallelStep.Next);
+                (string? renderedAdapter, string? renderedModel) =
+                    WorkflowPromptComposer.RenderStepRouting(run, graph, synthetic);
+                (string targetAdapterName, _, _) =
+                    ResolveStepAdapterAndModel(restoredTask, renderedAdapter, renderedModel);
 
-                try
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
+                if (!adapter.IsAvailable)
                 {
-                    if (await adapter.SendPromptToSessionAsync(ab.SessionId, inPlacePrompt, cancellationToken).ConfigureAwait(false))
+                    throw new InvalidOperationException($"并行分支 '{branchDef.BranchId}' 目标适配器 {adapter.Name} 当前不可用。");
+                }
+
+                bool resumedThisBranchInPlace = false;
+                if (!string.IsNullOrWhiteSpace(ab.SessionId)
+                    && adapter.Capabilities.SupportsSessionResume
+                    && string.Equals(ab.AdapterName ?? targetAdapterName, targetAdapterName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (adapter is CliHarnessAdapter cliAdapter)
                     {
-                        resumedThisBranchInPlace = true;
-                        inPlaceCount++;
-                        primarySessionId ??= ab.SessionId;
+                        cliAdapter.RememberSessionWorkingDirectory(ab.SessionId, effectiveWorkingDir);
+                    }
+
+                    string advanceFooter = BuildStepAdvanceInstruction(run, synthetic, adapter.Capabilities.PromptProfile, ab.StepToken);
+                    string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
+                        ? $"[休眠恢复] {reason}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}"
+                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}";
+
+                    try
+                    {
+                        if (await adapter.SendPromptToSessionAsync(ab.SessionId, inPlacePrompt, cancellationToken).ConfigureAwait(false))
+                        {
+                            resumedThisBranchInPlace = true;
+                            inPlaceCount++;
+                            primarySessionId ??= ab.SessionId;
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "并行分支 '{BranchId}' 原地续跑失败，将降级新会话恢复", branchDef.CompiledBranchId);
                     }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+
+                if (!resumedThisBranchInPlace)
                 {
-                    _logger.LogWarning(ex, "并行分支 '{BranchId}' 原地续跑失败，将降级新会话恢复", branchDef.CompiledBranchId);
+                    branchesNeedingFresh.Add(ab.ExecutionId);
                 }
             }
 
-            if (!resumedThisBranchInPlace)
+            if (branchesNeedingFresh.Count > 0)
             {
-                branchesNeedingFresh.Add(ab.ExecutionId);
+                await DispatchParallelStepAsync(
+                    restoredTask.Id,
+                    run,
+                    parentExec,
+                    graph,
+                    parallelStep,
+                    cancellationToken,
+                    onlyBranchExecIds: branchesNeedingFresh,
+                    forceFreshSession: true,
+                    resumeContextFooter: checkpointSummary,
+                    markFailedOnError: false).ConfigureAwait(false);
+                TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
+                primarySessionId ??= refreshed?.SessionId;
             }
-        }
+            else
+            {
+                StateProbe.UpdateFromRun(restoredTask.Id, run, graph);
+            }
 
-        if (branchesNeedingFresh.Count > 0)
-        {
-            await DispatchParallelStepAsync(
-                restoredTask.Id,
-                run,
-                parentExec,
-                graph,
-                parallelStep,
-                cancellationToken,
-                onlyBranchExecIds: branchesNeedingFresh,
-                forceFreshSession: true,
-                resumeContextFooter: checkpointSummary,
-                markFailedOnError: false).ConfigureAwait(false);
-            TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
-            primarySessionId ??= refreshed?.SessionId;
+            bool allInPlace = branchesNeedingFresh.Count == 0 && inPlaceCount > 0;
+            string note = allInPlace
+                ? $"并行步骤 '{parallelStep.Id}' 全部 {inPlaceCount} 个活跃分支已原地续跑"
+                : $"并行步骤 '{parallelStep.Id}' 已恢复（原地续跑={inPlaceCount}，新会话续跑={branchesNeedingFresh.Count}）";
+            return (true, allInPlace, primarySessionId, note);
         }
-        else
+        catch
         {
-            StateProbe.UpdateFromRun(restoredTask.Id, run, graph);
+            _governanceService?.ClearReadOnlyWorkspaceBaseline(parentRoScopeKey);
+            if (acquiredLock)
+            {
+                _resourceLockManager.ReleaseByExecution(run.RunId, parentExec.ExecutionId);
+            }
+            throw;
         }
-
-        bool allInPlace = branchesNeedingFresh.Count == 0 && inPlaceCount > 0;
-        string note = allInPlace
-            ? $"并行步骤 '{parallelStep.Id}' 全部 {inPlaceCount} 个活跃分支已原地续跑"
-            : $"并行步骤 '{parallelStep.Id}' 已恢复（原地续跑={inPlaceCount}，新会话续跑={branchesNeedingFresh.Count}）";
-        return (true, allInPlace, primarySessionId, note);
     }
 
     private WorkflowTaskOperationResult EnterApprovalWait(
@@ -6039,6 +6129,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
 
                     _workflowRepository.InsertStepExecution(resumed.InitialExecution);
+                    if (resumed.BranchExecutions is { Count: > 0 })
+                    {
+                        foreach (WorkflowStepExecutionRecord branchExec in resumed.BranchExecutions)
+                        {
+                            _workflowRepository.InsertStepExecution(branchExec);
+                        }
+                    }
                     _workflowRepository.UpdateRun(resumed.Run);
                     run = resumed.Run;
                 }

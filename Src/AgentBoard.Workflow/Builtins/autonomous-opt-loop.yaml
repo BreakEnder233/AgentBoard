@@ -126,7 +126,7 @@ steps:
           要求：
           1. 结合顶部注入的 `HANDOFF_STATE.md` 与 `hard_boundary` 负面记忆，严禁重复已失败或已明确禁止的优化路线；
           2. 快速扫描关键热路径、高频分配、冗余计算或可量化瓶颈，列出候选优化点、涉及文件与粗估收益；
-          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write rounds/r{{run.round}}/hotspot-scan.md` 写入扫描报告。
+          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write --path rounds/r{{run.round}}/hotspot-scan.md --content <text|@file>` 写入扫描报告。
         outputs:
           - path: rounds/r{{run.round}}/hotspot-scan.md
             required: true
@@ -155,7 +155,7 @@ steps:
           要求：
           1. 深入核查关键不变量、并发锁序、内存/生命周期边界、VCS/平台约束与既有测试覆盖；
           2. 区分高确定性高收益方案与高风险方案，明确给出本轮必须遵守的硬边界与回滚判据；
-          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write rounds/r{{run.round}}/deep-diagnosis.md` 写入诊断报告。
+          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write --path rounds/r{{run.round}}/deep-diagnosis.md --content <text|@file>` 写入诊断报告。
         outputs:
           - path: rounds/r{{run.round}}/deep-diagnosis.md
             required: true
@@ -183,7 +183,7 @@ steps:
       - 热点扫描：`rounds/r{{run.round}}/hotspot-scan.md`（摘要：{{steps.analyze/hotspot_scan.summary}}）
       - 深度诊断：`rounds/r{{run.round}}/deep-diagnosis.md`（摘要：{{steps.analyze/deep_diagnosis.summary}}）
 
-      方案必须通过 `agentboard file write {{inputs.planPath}}` 落盘并包含：
+      方案必须通过 `agentboard file write --path {{inputs.planPath}} --content <text|@file>` 落盘并包含：
       1. 本轮唯一主攻目标、预期量化收益与严守的硬边界；
       2. 精确的建议修改范围（ProposedScopes）与关键代码锚点；
       3. 单元测试/托管验证策略与退化回滚触发标准。
@@ -214,6 +214,7 @@ steps:
       includeDiff: none
       updatePlanOnFix: "true"
       recordReviewOnPass: "false"
+      requireCandidateMatchMode: "false"
     exits:
       consensus: approve_plan
       escalated: $escalate
@@ -244,7 +245,7 @@ steps:
     preserveProposedScopes: true
     prompt: |
       方案人工审批未通过（反馈意见：{{steps.approve_plan.summary}}）。
-      请通过 `agentboard file write {{inputs.planPath}}` 修订方案并保留准确完整的 ProposedScopes，完成后重新进入双独立方案评审。
+      请通过 `agentboard file write --path {{inputs.planPath}} --content <text|@file>` 修订方案并保留准确完整的 ProposedScopes，完成后重新进入双独立方案评审。
     next: plan_review
 
   - id: implement
@@ -298,6 +299,7 @@ steps:
       includeDiff: round
       updatePlanOnFix: "false"
       recordReviewOnPass: "true"
+      requireCandidateMatchMode: "auto"
     exits:
       consensus: verify_tests
       escalated: $escalate
@@ -348,7 +350,7 @@ steps:
       要求：
       1. 严禁修改任何仓库源码文件，保持工作区绝对干净；
       2. 按挂载的验证技能采集核心性能/正确性指标，并与基线及上一轮数据做同口径对比；
-      3. 通过 `agentboard file write rounds/r{{run.round}}/benchmark.md` 写入结构化指标报告（含基线值、本轮值、变化百分比及是否达到预期）。
+      3. 通过 `agentboard file write --path rounds/r{{run.round}}/benchmark.md --content <text|@file>` 写入结构化指标报告（含基线值、本轮值、变化百分比及是否达到预期）。
     outputs:
       - path: rounds/r{{run.round}}/benchmark.md
         required: true
@@ -378,7 +380,7 @@ steps:
       - 验证摘要：{{steps.verify_tests.summary}}
       - 基准摘要：{{steps.benchmark_atomic.summary}}
 
-      必须通过 `agentboard file write` 更新两份文档：
+      必须通过 `agentboard file write --path <relPath> --content <text|@file>` 更新两份文档：
       1. `HANDOFF_STATE.md`（**严格 <= 6144 字节**，覆写为最新精炼交接状态：当前基线与最新指标、已验证有效优化、已否决/禁碰路线、下轮首要候选，供下一轮顶部 `contextPrefix` 直接命中 Prompt Prefix Cache）；
       2. `OPTIMIZATION_LOG.md`（追加第 R{{run.round}} 轮完整演进记录：方案摘要、双审结论、检查点 ID、核心指标前后对比与 Token/成本开销）。
 
@@ -457,7 +459,6 @@ steps:
         target: revert_round_continue
         role: fail
         countsTowardLoop: true
-        startsNewRound: true
         description: 本轮退化，回滚至轮首检查点并沉淀教训后继续下一轮
       - name: revert_finish
         target: revert_round_finish
@@ -485,9 +486,10 @@ steps:
       第 R{{run.round}} 轮判定为退化需回滚并继续后续优化（决策摘要：{{steps.pareto_decide.summary}}）。
       请执行以下原子恢复步骤：
       1. 执行 `agentboard checkpoint rollback --id {{run.roundStartCheckpointId}}` 将隔离工作区无损回滚至轮首检查点；
-      2. 通过 `agentboard file write` 更新 `HANDOFF_STATE.md`（<= 6144 字节）与 `OPTIMIZATION_LOG.md`，明确标记该轮已 REVERTED 及退化原因；
+      2. 通过 `agentboard file write --path HANDOFF_STATE.md --content <text|@file>` 与 `agentboard file write --path OPTIMIZATION_LOG.md --content <text|@file>` 更新两份归档文档（`HANDOFF_STATE.md` 须 <= 6144 字节），明确标记该轮已 REVERTED 及退化原因；
       3. 在 `advance` 的 `fields.lessons` 中以 JSON 数组沉淀本轮失败根因与负面禁区（`category: "hard_boundary"`），避免后续轮次重复踩坑。
     next: analyze
+    startsNewRound: true
 
   - id: revert_round_finish
     title: 回滚退化轮次并沉淀负面记忆（准备收官）
@@ -503,7 +505,7 @@ steps:
       最终尝试轮次判定为退化，需回滚并保留前序有效成果后复验交付（决策摘要：{{steps.pareto_decide.summary}}）。
       请执行以下原子恢复步骤：
       1. 执行 `agentboard checkpoint rollback --id {{run.roundStartCheckpointId}}` 将隔离工作区无损回滚至轮首检查点；
-      2. 通过 `agentboard file write` 更新 `HANDOFF_STATE.md`（<= 6144 字节）与 `OPTIMIZATION_LOG.md`，明确记录回滚结果与最终保留的净收益；
+      2. 通过 `agentboard file write --path HANDOFF_STATE.md --content <text|@file>` 与 `agentboard file write --path OPTIMIZATION_LOG.md --content <text|@file>` 更新两份归档文档（`HANDOFF_STATE.md` 须 <= 6144 字节），明确记录回滚结果与最终保留的净收益；
       3. 在 `advance` 的 `fields.lessons` 中沉淀本轮失败根因（`category: "hard_boundary"`）；完成后将强制执行 `verify_final` 全量复验。
     next: verify_final
 
@@ -538,7 +540,7 @@ steps:
     prompt: |
       自主优化循环已收敛（共完成 {{run.round}} 轮），请以只读模式完成终态整理（严禁修改仓库代码文件）：
       1. 核对 `OPTIMIZATION_LOG.md` 与 `HANDOFF_STATE.md` 完整记录了全部轮次指标演进、保留/回滚结论及 Token/成本统计；
-      2. 通过 `agentboard file write walkthrough.md` 输出面向人工审阅的最终交付摘要（保留轮次清单、关键改动模块、核心指标净收益与回归测试结果）。
+      2. 通过 `agentboard file write --path walkthrough.md --content <text|@file>` 输出面向人工审阅的最终交付摘要（保留轮次清单、关键改动模块、核心指标净收益与回归测试结果）。
     outputs:
       - path: walkthrough.md
         required: false

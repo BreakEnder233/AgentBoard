@@ -25,7 +25,7 @@ AgentBoard 内置两套生产级通用工作流模板：
 2. **Prefix Cache 友好与跨轮低漂移记忆**：
    - `HANDOFF_STATE.md` 被约束为 `<= 6144` 字节并挂入顶层 `contextPrefix`，与 `defaults.knowledge`（`mode: pinned`, `category: hard_boundary`, `scope: task_first`, `maxItems: 10`, `maxBytes: 2048`）一起固定在顶部稳定前缀区，最大化跨步与跨轮的 Prompt Cache 命中率。
 3. **只读兼容与 Claude Code 护栏**：
-   - 所有只读调研、双审与归档步骤均指示 Agent 通过 `agentboard file write <relPath>` 将产物写入工单存储目录，避免在只读工作区触发 Claude Code 等 Harness 的本地 `Write` 工具限制。
+   - 所有只读调研、双审与归档步骤均指示 Agent 通过 `agentboard file write --path <relPath> --content <text|@file>` 将产物写入工单存储目录，避免在只读工作区触发 Claude Code 等 Harness 的本地 `Write` 工具限制。
    - 若 `benchmark_atomic` 需要以纯确定性白名单命令执行基准脚本（尤其在严格只读受限环境下），可在仓库配置中定义 `CheckPresets`，并复制微调工作流或结合 `verify(mode: check_preset)` 配合 `resourceLock` 使用。
 4. **4 种治理策略兼容**：
    - `ReviewPolicy = Agent`：默认即可通过（`code_review` 双审汇聚时自动合取桥接 `record_review`）。
@@ -45,19 +45,17 @@ AgentBoard 内置两套生产级通用工作流模板：
 {
   "repositoryName": "L36-Unity-Client",
   "vcsKind": "Svn",
-  "isolationMode": "InPlaceBackup",
+  "workspaceIsolationMode": "InPlaceBackup",
   "reviewPolicy": "Agent",
   "requireTestBeforeSubmit": true,
   "scopeEnforcement": "RequireScope",
   "verifyPresets": {
-    "default": {
-      "command": "pwsh -File Tools/RunUnityEditModeTests.ps1",
-      "timeoutSeconds": 600
-    },
-    "fast": {
-      "command": "pwsh -File Tools/RunCompileCheck.ps1",
-      "timeoutSeconds": 180
-    }
+    "default": [
+      "pwsh -File Tools/RunUnityEditModeTests.ps1"
+    ],
+    "fast": [
+      "pwsh -File Tools/RunCompileCheck.ps1"
+    ]
   },
   "checkPresets": {
     "unity-bench": {
@@ -120,7 +118,7 @@ agentboard task create --title "战斗场景主线程 GC 与 DrawCall 自主优�
 }' --publish
 ```
 
-> 若工单已存在，也可直接通过 `agentboard wf start builtin:autonomous-opt-loop --task <taskId> --inputs '<json>'` 绑定并启动。
+> 若工单已存在（草稿或待启动状态），可通过 `agentboard task update <taskId> --workflow builtin:autonomous-opt-loop --workflow-inputs '<json>'` 绑定模板与参数后再执行 `agentboard task publish <taskId>` 启动（注：`agentboard wf start` 仅用于无工单绑定的 `session_local` 工作流）。
 
 ### 中断恢复与运行态观测
 
@@ -161,15 +159,15 @@ agentboard wf analytics builtin:autonomous-opt-loop --limit 20 --pretty
    agentboard file list <taskId>
 
    # 查看完整多轮优化演进账本（含每轮方案摘要、检查点 ID、核心指标前后对比与保留/回滚结论）
-   agentboard file read <taskId> OPTIMIZATION_LOG.md
+   agentboard file read <taskId> --path OPTIMIZATION_LOG.md
 
    # 查看最新精炼交接摘要（<= 6 KB）
-   agentboard file read <taskId> HANDOFF_STATE.md
+   agentboard file read <taskId> --path HANDOFF_STATE.md
 
    # 查看指定轮次的基准数据与双独立评审报告
-   agentboard file read <taskId> rounds/r2/benchmark.md
-   agentboard file read <taskId> reviews/code_review-r1-a.md
-   agentboard file read <taskId> reviews/code_review-r1-b.md
+   agentboard file read <taskId> --path rounds/r2/benchmark.md
+   agentboard file read <taskId> --path reviews/code_review-r1-a.md
+   agentboard file read <taskId> --path reviews/code_review-r1-b.md
    ```
 
 2. **审阅与回滚任意轮次的代码检查点（全 VCS 通用）**：

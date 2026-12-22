@@ -1517,6 +1517,7 @@ export interface WorkflowStepDefinition {
   outputs?: WorkflowArtifactSpec[];
   exitConditions?: WorkflowExitConditionsSpec | null;
   next?: string | null;
+  startsNewRound?: boolean;
   artifactPaths?: string[];
   onApprove?: string | null;
   onReject?: string | null;

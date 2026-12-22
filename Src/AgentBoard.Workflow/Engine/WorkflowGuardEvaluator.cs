@@ -881,7 +881,10 @@ public static partial class WorkflowGuardEvaluator
     {
         if (!string.IsNullOrWhiteSpace(item.RequireCandidateMatchMode))
         {
-            string mode = item.RequireCandidateMatchMode.Trim().ToLowerInvariant();
+            string rawMode = WorkflowTemplateRenderer.ContainsTemplateToken(item.RequireCandidateMatchMode)
+                ? WorkflowTemplateRenderer.Render(item.RequireCandidateMatchMode, context.TemplateContext)
+                : item.RequireCandidateMatchMode;
+            string mode = rawMode.Trim().ToLowerInvariant();
             return mode switch
             {
                 "true" => true,
@@ -1178,7 +1181,6 @@ public static partial class WorkflowGuardEvaluator
                 {
                     revFp = stepOut.CandidateFingerprint;
                 }
-                revFp ??= context.ReviewerCandidateFingerprint ?? context.ReviewedCandidateFingerprint;
 
                 if (string.IsNullOrWhiteSpace(revFp))
                 {

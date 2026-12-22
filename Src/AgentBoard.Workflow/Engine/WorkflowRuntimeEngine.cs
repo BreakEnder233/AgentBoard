@@ -1527,6 +1527,55 @@ public sealed class WorkflowRuntimeEngine
 
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
         CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+
+        if (step.Kind == WorkflowStepKind.Parallel)
+        {
+            List<CompiledWorkflowParallelBranch> activeBranches = ResolveActiveParallelBranches(
+                run,
+                graph,
+                step,
+                out List<CompiledWorkflowParallelBranch> skippedBranches);
+            foreach (CompiledWorkflowParallelBranch sb in skippedBranches)
+            {
+                run.StepOutputs[sb.CompiledBranchId] = new WorkflowStepOutput
+                {
+                    StepId = sb.CompiledBranchId,
+                    GlobalAttempt = 0,
+                    LoopIteration = 0,
+                    Summary = $"并行分支 '{sb.BranchId}' 因 when 条件跳过。",
+                    Verdict = "skipped"
+                };
+            }
+
+            if (activeBranches.Count == 0)
+            {
+                return new WorkflowStartResult(
+                    false,
+                    null,
+                    null,
+                    null,
+                    [new WorkflowDiagnostic("PARALLEL_NO_ACTIVE_BRANCHES", $"失败的并行步骤 '{step.Id}' 当前无活跃分支可恢复，请改用 RestartWorkflow。")]);
+            }
+
+            if (run.TotalStepsExecuted + activeBranches.Count > graph.MaxTotalSteps)
+            {
+                return new WorkflowStartResult(
+                    false,
+                    null,
+                    null,
+                    null,
+                    [new WorkflowDiagnostic("MAX_TOTAL_STEPS_EXCEEDED", $"恢复并行步骤 '{step.Id}' 需要 {activeBranches.Count} 步，超出上限 maxTotalSteps={graph.MaxTotalSteps}。")]);
+            }
+
+            run.LastError = null;
+            run.CompletedAtUtc = null;
+            int seqRef = Math.Max(1, nextSequence);
+            (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDir) =
+                ActivateParallelStep(run, step, activeBranches, ref seqRef, now);
+
+            return new WorkflowStartResult(true, run, parentExec, parallelDir, [], branchExecs);
+        }
+
         int nextAttempt = run.StepGlobalAttempts.TryGetValue(step.Id, out int prev) ? prev + 1 : 1;
         run.StepGlobalAttempts[step.Id] = nextAttempt;
         run.TotalStepsExecuted++;

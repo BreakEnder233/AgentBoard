@@ -473,7 +473,8 @@ public sealed class WorkflowParallelBranchDefinition
     public string? GovernanceBridgeEnabled { get; set; }
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public WorkflowExitConditionsSpec? ExitConditions { get; set; }
-    public WorkflowDiffMode? IncludeDiff { get; set; }
+    [JsonConverter(typeof(FlexibleScalarToStringJsonConverter))]
+    public string? IncludeDiff { get; set; }
     public int? DiffMaxBytes { get; set; }
 }
 
@@ -492,7 +493,8 @@ public sealed class WorkflowStepDefinition
     // Checkpoints, diff injection & host resource lock
     public WorkflowCheckpointMode? Checkpoint { get; set; }
     public string? CheckpointLabel { get; set; }
-    public WorkflowDiffMode? IncludeDiff { get; set; }
+    [JsonConverter(typeof(FlexibleScalarToStringJsonConverter))]
+    public string? IncludeDiff { get; set; }
     public int? DiffMaxBytes { get; set; }
     public string? ResourceLock { get; set; }
 
@@ -517,6 +519,7 @@ public sealed class WorkflowStepDefinition
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public WorkflowExitConditionsSpec? ExitConditions { get; set; }
     public string? Next { get; set; }
+    public bool StartsNewRound { get; set; }
 
     // Approval fields
     public List<string> ArtifactPaths { get; set; } = [];

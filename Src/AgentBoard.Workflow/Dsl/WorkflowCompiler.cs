@@ -1102,8 +1102,9 @@ public sealed class WorkflowCompiler
             ? ValidateAndRewriteTemplate(step.CheckpointLabel.Trim(), def, instancePrefix, localStepIds, compiledId, diagnostics)
             : null;
 
-        WorkflowDiffMode compiledIncludeDiff = step.IncludeDiff ?? WorkflowDiffMode.None;
-        if (compiledIncludeDiff != WorkflowDiffMode.None
+        (WorkflowDiffMode compiledIncludeDiff, string? compiledIncludeDiffTemplate) =
+            CompileIncludeDiff(step.IncludeDiff, def, compiledId, diagnostics);
+        if ((compiledIncludeDiff != WorkflowDiffMode.None || !string.IsNullOrWhiteSpace(compiledIncludeDiffTemplate))
             && step.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Decision))
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1150,6 +1151,7 @@ public sealed class WorkflowCompiler
             Checkpoint = compiledCheckpoint,
             CheckpointLabel = rewrittenCheckpointLabel,
             IncludeDiff = compiledIncludeDiff,
+            IncludeDiffTemplate = compiledIncludeDiffTemplate,
             DiffMaxBytes = Math.Clamp(compiledDiffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes),
             ResourceLock = validatedResourceLock,
             JoinMode = step.JoinMode ?? WorkflowParallelJoinMode.All,
@@ -1170,6 +1172,7 @@ public sealed class WorkflowCompiler
             PreserveProposedScopes = step.PreserveProposedScopes,
             Outputs = rewrittenOutputs,
             ExitConditions = compiledExitConditions,
+            StartsNewRound = step.StartsNewRound,
             ArtifactPaths = rewrittenArtifactPaths,
             RequireNoteOnReject = step.RequireNoteOnReject,
             VerifyMode = verifyMode,
@@ -1194,6 +1197,14 @@ public sealed class WorkflowCompiler
             SummaryTemplate = rewrittenSummaryTemplate,
             WalkthroughPath = rewrittenWalkthroughPath
         };
+
+        if (step.StartsNewRound && step.Kind != WorkflowStepKind.Agent)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "STARTS_NEW_ROUND_UNSUPPORTED_STEP_KIND",
+                $"步骤 '{compiledId}'（类型 {step.Kind}）不支持在步骤级声明 startsNewRound（仅 agent 步骤或 decision 分支支持）。",
+                compiledId));
+        }
 
         // Wire outgoing edges according to step kind
         switch (step.Kind)
@@ -1221,6 +1232,24 @@ public sealed class WorkflowCompiler
                     (string? nextTarget, bool crossesExit, string? exitName) = resolveTarget(step.Next, compiledId);
                     if (!string.IsNullOrWhiteSpace(nextTarget))
                     {
+                        if (step.StartsNewRound)
+                        {
+                            if (def.Kind == WorkflowKind.Subflow || !string.IsNullOrEmpty(instancePrefix))
+                            {
+                                diagnostics.Add(new WorkflowDiagnostic(
+                                    "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN",
+                                    $"子流程中的 agent 步骤 '{compiledId}' 禁止声明 startsNewRound（仅顶层 workflow 允许）。",
+                                    compiledId));
+                            }
+                            else if (WorkflowTargets.IsBuiltinTerminal(nextTarget) || nextTarget.StartsWith("$exit:", StringComparison.Ordinal))
+                            {
+                                diagnostics.Add(new WorkflowDiagnostic(
+                                    "STARTS_NEW_ROUND_TERMINAL_FORBIDDEN",
+                                    $"agent 步骤 '{compiledId}' 声明 startsNewRound 时 next 不可指向终结目标 '{nextTarget}'。",
+                                    compiledId));
+                            }
+                        }
+
                         compiled.Next = nextTarget;
                         compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
                         {
@@ -1230,7 +1259,8 @@ public sealed class WorkflowCompiler
                             IsLoopEdge = false,
                             IsBoundedLoopEdge = false,
                             CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
+                            SourceSubflowExit = exitName,
+                            StartsNewRound = step.StartsNewRound
                         });
 
                         if (!string.IsNullOrWhiteSpace(validatedWhen))
@@ -1891,6 +1921,11 @@ public sealed class WorkflowCompiler
                 compiledBranchId));
         }
 
+        (WorkflowDiffMode branchIncludeDiff, string? branchIncludeDiffTemplate) =
+            !string.IsNullOrWhiteSpace(branch.IncludeDiff)
+                ? CompileIncludeDiff(branch.IncludeDiff, def, compiledBranchId, diagnostics)
+                : CompileIncludeDiff(parentStep.IncludeDiff, def, compiledBranchId, diagnostics);
+
         return new CompiledWorkflowParallelBranch
         {
             BranchId = branch.Id,
@@ -1919,9 +1954,57 @@ public sealed class WorkflowCompiler
             GovernanceBridgeEnabled = rewrittenGovBridgeEnabled,
             Outputs = rewrittenOutputs,
             ExitConditions = compiledExitConditions,
-            IncludeDiff = branch.IncludeDiff ?? parentStep.IncludeDiff ?? WorkflowDiffMode.None,
+            IncludeDiff = branchIncludeDiff,
+            IncludeDiffTemplate = branchIncludeDiffTemplate,
             DiffMaxBytes = Math.Clamp(diffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes)
         };
+    }
+
+    private static (WorkflowDiffMode Mode, string? Template) CompileIncludeDiff(
+        string? rawIncludeDiff,
+        WorkflowDefinition def,
+        string ownerId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawIncludeDiff))
+        {
+            return (WorkflowDiffMode.None, null);
+        }
+
+        string trimmed = rawIncludeDiff.Trim();
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            string? validated = ValidateInputsOnlyTemplate(
+                trimmed,
+                def,
+                "includeDiff",
+                "INCLUDE_DIFF_STEP_TEMPLATE_FORBIDDEN",
+                "INCLUDE_DIFF_TEMPLATE_UNSUPPORTED_VARIABLE",
+                ownerId,
+                diagnostics);
+            return (WorkflowDiffMode.None, validated);
+        }
+
+        if (string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            return (WorkflowDiffMode.None, null);
+        }
+
+        if (string.Equals(trimmed, "round", StringComparison.OrdinalIgnoreCase))
+        {
+            return (WorkflowDiffMode.Round, null);
+        }
+
+        if (string.Equals(trimmed, "cumulative", StringComparison.OrdinalIgnoreCase))
+        {
+            return (WorkflowDiffMode.Cumulative, null);
+        }
+
+        diagnostics.Add(new WorkflowDiagnostic(
+            "INVALID_INCLUDE_DIFF",
+            $"步骤 '{ownerId}' 的 includeDiff 值 '{rawIncludeDiff}' 无效（允许值：none, round, cumulative 或 {{{{inputs.*}}}} 模板）。",
+            ownerId));
+        return (WorkflowDiffMode.None, null);
     }
 
     private static void CheckNoParallelSiblingTemplateRef(
@@ -2561,17 +2644,32 @@ public sealed class WorkflowCompiler
             string? normalizedMatchMode = null;
             if (!string.IsNullOrWhiteSpace(raw.RequireCandidateMatchMode))
             {
-                string candidateMode = raw.RequireCandidateMatchMode.Trim().ToLowerInvariant();
-                if (candidateMode is "true" or "false" or "auto")
+                string trimmedMatchMode = raw.RequireCandidateMatchMode.Trim();
+                if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmedMatchMode))
                 {
-                    normalizedMatchMode = candidateMode;
+                    normalizedMatchMode = ValidateInputsOnlyTemplate(
+                        trimmedMatchMode,
+                        definingDoc,
+                        $"{fieldLabel}[{i}].requireCandidateMatchMode",
+                        "CHECK_CANDIDATE_MATCH_STEP_TEMPLATE_FORBIDDEN",
+                        "CHECK_CANDIDATE_MATCH_TEMPLATE_UNSUPPORTED_VARIABLE",
+                        ownerStepId,
+                        diagnostics);
                 }
                 else
                 {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "INVALID_CHECK_CANDIDATE_MATCH_MODE",
-                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].requireCandidateMatchMode 值 '{raw.RequireCandidateMatchMode}' 无效，允许值：true, false, auto。",
-                        ownerStepId));
+                    string candidateMode = trimmedMatchMode.ToLowerInvariant();
+                    if (candidateMode is "true" or "false" or "auto")
+                    {
+                        normalizedMatchMode = candidateMode;
+                    }
+                    else
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "INVALID_CHECK_CANDIDATE_MATCH_MODE",
+                            $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].requireCandidateMatchMode 值 '{raw.RequireCandidateMatchMode}' 无效，允许值：true, false, auto。",
+                            ownerStepId));
+                    }
                 }
             }
 

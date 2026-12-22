@@ -44,7 +44,7 @@ inputs:
     type: string
     required: false
     default: none
-    description: 增量 Diff 审查模式说明（none / round / cumulative；存在活跃工作区时按 round 注入增量 Diff）
+    description: 增量 Diff 审查模式（none / round / cumulative；支持参数化按场景开启或关闭）
   updatePlanOnFix:
     type: boolean
     required: false
@@ -55,6 +55,11 @@ inputs:
     required: false
     default: "false"
     description: 双审汇聚完成时是否合取桥接 record_review（仅代码评审阶段建议设为 true）
+  requireCandidateMatchMode:
+    type: string
+    required: false
+    default: auto
+    description: 双评审独立性门禁的候选指纹匹配模式（true / false / auto；方案评审建议设为 false，代码评审设为 auto 或 true）
 exits:
   - consensus
   - escalated
@@ -75,7 +80,7 @@ steps:
         evidenceKind: review
         governanceBridge: record_review
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
-        includeDiff: round
+        includeDiff: "{{inputs.includeDiff}}"
         prompt: |
           你正在执行双独立评审循环的第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`）。
           {{harness.auditSubagentGuidance}}
@@ -91,7 +96,7 @@ steps:
 
           强制执行约束：
           - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
-          - 必须通过 `agentboard file write reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
+          - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
           - 报告必须包含明确裁决字段与阻塞项计数（单行键值对，便于确定性门禁解析）：
             `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
             `blockingFindings: 0`（或实际阻塞项整数个数）
@@ -118,7 +123,7 @@ steps:
         evidenceKind: review
         governanceBridge: record_review
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
-        includeDiff: round
+        includeDiff: "{{inputs.includeDiff}}"
         prompt: |
           你正在执行双独立评审循环的第 {{step.globalAttempt}} 轮【评审员 B】深度审查（子流程实例：`{{subflow.instanceId}}`）。
           {{harness.auditSubagentGuidance}}
@@ -134,7 +139,7 @@ steps:
 
           强制执行约束：
           - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
-          - 必须通过 `agentboard file write reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
+          - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
           - 报告必须包含明确裁决字段与阻塞项计数（单行键值对，便于确定性门禁解析）：
             `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
             `blockingFindings: 0`（或实际阻塞项整数个数）
@@ -192,8 +197,8 @@ steps:
           - dual_review/reviewer_a
           - dual_review/reviewer_b
         requireDistinctReviewers: true
-        requireCandidateMatchMode: auto
-        description: 两位评审员须为彼此独立且独立于实现会话的新会话（有活跃工作区时同时校验候选指纹一致）
+        requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
+        description: 两位评审员须为彼此独立且独立于实现会话的新会话（按 requireCandidateMatchMode 校验候选指纹一致）
     maxIterations: 3
     onMaxIterations: escalated
     onPass: consensus

@@ -1319,7 +1319,7 @@ public sealed class TaskDeliveryGateService
             Notice: $"已桥接父单独立审计记录：{reviewVerdict}。");
     }
 
-    private async Task<string?> ResolveCandidateFingerprintAsync(
+    internal async Task<string?> ResolveCandidateFingerprintAsync(
         TaskItem task,
         string? explicitFingerprint,
         CancellationToken cancellationToken)

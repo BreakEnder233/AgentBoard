@@ -552,6 +552,7 @@ public sealed class CompiledWorkflowStep
     public WorkflowCheckpointMode Checkpoint { get; set; } = WorkflowCheckpointMode.None;
     public string? CheckpointLabel { get; set; }
     public WorkflowDiffMode IncludeDiff { get; set; } = WorkflowDiffMode.None;
+    public string? IncludeDiffTemplate { get; set; }
     public int DiffMaxBytes { get; set; } = WorkflowLimits.DefaultDiffMaxBytes;
     public string? ResourceLock { get; set; }
 
@@ -578,6 +579,7 @@ public sealed class CompiledWorkflowStep
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public CompiledWorkflowExitConditions? ExitConditions { get; set; }
     public string? Next { get; set; }
+    public bool StartsNewRound { get; set; }
 
     // Approval properties
     public List<string> ArtifactPaths { get; set; } = [];
@@ -680,6 +682,7 @@ public sealed class CompiledWorkflowParallelBranch
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public CompiledWorkflowExitConditions? ExitConditions { get; set; }
     public WorkflowDiffMode IncludeDiff { get; set; } = WorkflowDiffMode.None;
+    public string? IncludeDiffTemplate { get; set; }
     public int DiffMaxBytes { get; set; } = WorkflowLimits.DefaultDiffMaxBytes;
 
     public CompiledWorkflowStep ToSyntheticAgentStep(string? parentNextStepId = null)
@@ -713,6 +716,7 @@ public sealed class CompiledWorkflowParallelBranch
             Outputs = [.. Outputs],
             ExitConditions = ExitConditions,
             IncludeDiff = IncludeDiff,
+            IncludeDiffTemplate = IncludeDiffTemplate,
             DiffMaxBytes = DiffMaxBytes,
             Next = parentNextStepId
         };

@@ -1537,4 +1537,368 @@ public sealed class WorkflowParallelAndResourceLockTests : IDisposable
             CancellationToken cancellationToken)
             => Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" });
     }
+
+    // 行为: kind: parallel 结束后后续 workspace: inherit + session: reuse 的可写步骤绝不可复用只读并行评审会话
+    [Fact]
+    public async Task Parallel_SubsequentWritableReuseStep_LaunchesFreshWritableSessionInsteadOfReusingReadOnlyReviewer()
+    {
+        using ParallelTestHarness h = new(_tempRoot, reviewPolicy: Enum_ReviewPolicy.None);
+        string yaml = """
+            schemaVersion: 1
+            id: parallel-reuse-guard
+            name: 并行后可写步骤禁止复用只读会话
+            kind: workflow
+            entry: impl
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: fresh
+                adapter: primary
+                model: flash
+                evidenceKind: code
+                prompt: 编码实现
+                next: dual_review
+              - id: dual_review
+                kind: parallel
+                joinMode: all
+                parallelBranches:
+                  - id: reviewer_a
+                    adapter: primary
+                    model: flash
+                    evidenceKind: review
+                    prompt: 只读评审 A
+                  - id: reviewer_b
+                    adapter: primary
+                    model: pro
+                    evidenceKind: review
+                    prompt: 只读评审 B
+                next: revise
+              - id: revise
+                kind: agent
+                workspace: inherit
+                session: reuse
+                adapter: primary
+                model: flash
+                evidenceKind: code
+                prompt: 在工作区合并修订代码
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("parallel-reuse-guard", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "并行只读会话防复用测试",
+            WorkflowId = "repo:parallel-reuse-guard",
+            AdapterName = "primary",
+            Model = "flash",
+            AllowedScopes = ["Src/**"],
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+        WorkflowRunRecord run = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("impl", run.CurrentStepId);
+
+        // 推进 impl -> dual_review
+        await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            Summary = "编码完成"
+        }, CancellationToken.None);
+
+        WorkflowRunRecord parRun = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("dual_review", parRun.CurrentStepId);
+        Assert.Equal(2, parRun.ActiveParallelBranches.Count);
+        int launchesBeforeRevise = h.PrimaryAdapter.LaunchedRequests.Count;
+
+        // 推进两个只读评审分支 -> 进入 revise (workspace: inherit, session: reuse, model: flash)
+        foreach (WorkflowActiveParallelBranch b in parRun.ActiveParallelBranches.ToList())
+        {
+            WorkflowTaskOperationResult res = await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = b.StepToken,
+                Verdict = "needs_changes",
+                Summary = $"分支 {b.BranchId} 评审意见"
+            }, CancellationToken.None);
+            Assert.True(res.Succeeded);
+        }
+
+        WorkflowRunRecord reviseRun = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("revise", reviseRun.CurrentStepId);
+        // 严禁复用只读评审员会话（SentFollowups 必须为空，且必须以非只读模式新拉起可写会话）
+        Assert.Empty(h.PrimaryAdapter.SentFollowups);
+        Assert.Equal(launchesBeforeRevise + 1, h.PrimaryAdapter.LaunchedRequests.Count);
+        AdapterLaunchRequest reviseLaunch = h.PrimaryAdapter.LaunchedRequests[^1];
+        Assert.Equal(Enum_ReadOnlyModeKind.None, reviseLaunch.ReadOnlyModeKind);
+        Assert.False(h.BoardService.GetTaskDetail(task.Id)!.Task.SessionLaunchedReadOnly);
+    }
+
+    // 行为: kind: parallel 步骤失败后通过 ResumeFailedStep 重试，必须重建 ActiveParallelBranches 与分支执行记录并正常派发（不泄漏资源锁）
+    [Fact]
+    public async Task Parallel_ResumeFailedStep_ReinitializesBranchesAndDispatchesWithoutLeakingResourceLock()
+    {
+        using ParallelTestHarness h = new(_tempRoot, reviewPolicy: Enum_ReviewPolicy.None);
+        string yaml = """
+            schemaVersion: 1
+            id: parallel-resume-failed
+            name: 并行失败恢复测试
+            kind: workflow
+            entry: dual_scan
+            steps:
+              - id: dual_scan
+                kind: parallel
+                joinMode: all
+                resourceLock: gpu-profiler
+                parallelBranches:
+                  - id: a
+                    adapter: primary
+                    prompt: 扫描 A
+                  - id: b
+                    adapter: secondary
+                    prompt: 扫描 B
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("parallel-resume-failed", yaml);
+
+        // 首次拉起让 secondary 抛错导致并行步骤整体失败
+        h.SecondaryAdapter.ThrowOnLaunch = new InvalidOperationException("secondary 临时崩溃");
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "并行失败恢复测试",
+            WorkflowId = "repo:parallel-resume-failed",
+            AdapterName = "primary",
+            Model = "flash",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        TaskItem failedTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Failed, failedTask.Status);
+        string runId = failedTask.WorkflowRunId!;
+        WorkflowRunRecord failedRun = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal(WorkflowRunStatus.Failed, failedRun.Status);
+        Assert.Empty(failedRun.ActiveParallelBranches);
+        Assert.DoesNotContain(h.ResourceLockManager.Snapshot(), o => o.ResourceKey == "gpu-profiler");
+
+        // 修复 secondary 后按 ResumeFailedStep 重试
+        h.SecondaryAdapter.ThrowOnLaunch = null;
+        TaskItem retried = await h.WorkflowCoordinator.RetryWorkflowTaskAsync(
+            task.Id,
+            Enum_WorkflowRetryMode.ResumeFailedStep,
+            CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Queued, retried.Status);
+
+        WorkflowRunRecord resumedRun = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal(WorkflowRunStatus.Running, resumedRun.Status);
+        Assert.Equal(2, resumedRun.ActiveParallelBranches.Count);
+
+        TaskItem reclaimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(reclaimed, CancellationToken.None);
+
+        WorkflowRunRecord runningAgain = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal(2, runningAgain.ActiveParallelBranches.Count);
+        Assert.All(runningAgain.ActiveParallelBranches, b => Assert.False(string.IsNullOrWhiteSpace(b.SessionId)));
+        Assert.Contains(h.ResourceLockManager.Snapshot(), o => o.ResourceKey == "gpu-profiler");
+
+        // 推进两个分支完成 -> 锁释放并交付完成
+        foreach (WorkflowActiveParallelBranch b in runningAgain.ActiveParallelBranches.ToList())
+        {
+            WorkflowTaskOperationResult res = await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = b.StepToken,
+                Summary = $"ok-{b.BranchId}"
+            }, CancellationToken.None);
+            Assert.True(res.Succeeded);
+        }
+
+        Assert.Equal(WorkflowRunStatus.Completed, h.WorkflowRepo.GetRun(runId)!.Status);
+        Assert.DoesNotContain(h.ResourceLockManager.Snapshot(), o => o.ResourceKey == "gpu-profiler");
+    }
+
+    // 行为: governanceBridgeEnabled=false 的并行审查分支在存在活跃工作区时仍须采集自身 CandidateFingerprint，且多评审校验不得回退读取过期的全局 ReviewedCandidateFingerprint
+    [Fact]
+    public async Task ParallelReview_WithBridgeDisabled_CapturesOwnCandidateFingerprint_AndGuardRejectsStaleGlobalFallback()
+    {
+        // 1. 单元测试多评审校验不回退到 ReviewedCandidateFingerprint
+        CompiledWorkflowCheckItem multiCheck = new()
+        {
+            Kind = WorkflowCheckKind.ReviewerIndependent,
+            StepIds = ["dual_review/a", "dual_review/b"],
+            RequireDistinctReviewers = true,
+            RequireCandidateMatchMode = "true"
+        };
+        WorkflowCheckEvaluationContext evalCtx = new()
+        {
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            HasActiveWorkspace = true,
+            CurrentCandidateFingerprint = "fp-round-2",
+            ReviewedCandidateFingerprint = "fp-round-2", // 即使全局有匹配指纹，分支自身缺失时也绝不可静默放行
+            ImplementationSessionId = "impl-sess",
+            StepSessionIds = new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["dual_review/a"] = "rev-a",
+                ["dual_review/b"] = "rev-b"
+            },
+            StepCandidateFingerprints = new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["dual_review/a"] = "fp-round-2"
+                // dual_review/b 故意缺失
+            },
+            TemplateContext = new WorkflowTemplateContext { WorkflowId = "wf", StepId = "gate" }
+        };
+        WorkflowCheckResult guardRes = WorkflowGuardEvaluator.EvaluateCheckItems(
+            [multiCheck],
+            WorkflowCheckMatchMode.All,
+            evalCtx);
+        Assert.False(guardRes.Passed);
+        Assert.Contains(guardRes.ItemResults!, i => i.FailureCode == "REVIEW_FINGERPRINT_MISSING");
+
+        // 2. 运行时测试：governanceBridgeEnabled="false" 时并行审查分支仍记录自身候选指纹
+        using ParallelTestHarness h = new(_tempRoot, reviewPolicy: Enum_ReviewPolicy.None);
+        string yaml = """
+            schemaVersion: 1
+            id: parallel-fp-no-bridge
+            name: 禁桥接并行审查指纹采集测试
+            kind: workflow
+            entry: impl
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: fresh
+                adapter: primary
+                evidenceKind: code
+                prompt: 编码
+                next: dual_review
+              - id: dual_review
+                kind: parallel
+                joinMode: all
+                parallelBranches:
+                  - id: a
+                    adapter: primary
+                    evidenceKind: review
+                    governanceBridge: record_review
+                    governanceBridgeEnabled: "false"
+                    prompt: 审查 A
+                  - id: b
+                    adapter: secondary
+                    evidenceKind: review
+                    governanceBridge: record_review
+                    governanceBridgeEnabled: "false"
+                    prompt: 审查 B
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("parallel-fp-no-bridge", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "并行禁桥接指纹采集",
+            WorkflowId = "repo:parallel-fp-no-bridge",
+            AdapterName = "primary",
+            Model = "flash",
+            AllowedScopes = ["Src/**"],
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+        WorkflowRunRecord run = h.WorkflowRepo.GetRun(runId)!;
+        await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            Summary = "impl ok"
+        }, CancellationToken.None);
+
+        WorkflowRunRecord parRun = h.WorkflowRepo.GetRun(runId)!;
+        foreach (WorkflowActiveParallelBranch b in parRun.ActiveParallelBranches.ToList())
+        {
+            WorkflowTaskOperationResult res = await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = b.StepToken,
+                Verdict = "pass",
+                Summary = "ok"
+            }, CancellationToken.None);
+            Assert.True(res.Succeeded);
+        }
+
+        IReadOnlyList<WorkflowStepExecutionRecord> execs = h.WorkflowRepo.GetStepExecutions(runId);
+        WorkflowStepExecutionRecord branchA = Assert.Single(execs, e => e.StepId == "dual_review/a");
+        WorkflowStepExecutionRecord branchB = Assert.Single(execs, e => e.StepId == "dual_review/b");
+        Assert.False(string.IsNullOrWhiteSpace(branchA.CandidateFingerprint));
+        Assert.False(string.IsNullOrWhiteSpace(branchB.CandidateFingerprint));
+    }
+
+    // 行为: 休眠恢复步骤在获取宿主资源锁后若目标适配器不可用抛错，必须立即释放跨仓资源锁（杜绝死锁泄漏）
+    [Fact]
+    public async Task ResumeUserPausedWorkflowTask_ReleasesResourceLock_WhenAdapterUnavailable()
+    {
+        using ParallelTestHarness h = new(_tempRoot, reviewPolicy: Enum_ReviewPolicy.None);
+        string yaml = """
+            schemaVersion: 1
+            id: resume-lock-cleanup
+            name: 休眠恢复资源锁防泄漏测试
+            kind: workflow
+            entry: bench
+            steps:
+              - id: bench
+                kind: agent
+                workspace: read_only
+                session: fresh
+                adapter: primary
+                resourceLock: unity-editor
+                prompt: 采集基准
+                next: done
+              - id: done
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("resume-lock-cleanup", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "休眠恢复锁防泄漏",
+            WorkflowId = "repo:resume-lock-cleanup",
+            AdapterName = "primary",
+            Model = "flash",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        // 模拟休眠释放当前锁，并将目标适配器置为不可用
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+        h.ResourceLockManager.ReleaseAllForTask(h.Config.RepositoryId, task.Id);
+        Assert.DoesNotContain(h.ResourceLockManager.Snapshot(), o => o.ResourceKey == "unity-editor");
+
+        h.PrimaryAdapter.IsAvailableFlag = false;
+        TaskItem snapshot = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.ResumeUserPausedWorkflowTaskAsync(
+                snapshot,
+                "人工恢复",
+                checkpointSummary: null,
+                CancellationToken.None));
+
+        // 异常后资源锁必须已释放，绝不可泄漏阻塞其他仓库任务
+        Assert.DoesNotContain(h.ResourceLockManager.Snapshot(), o => o.ResourceKey == "unity-editor");
+    }
 }

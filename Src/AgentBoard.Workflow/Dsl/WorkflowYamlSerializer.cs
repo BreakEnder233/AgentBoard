@@ -446,7 +446,7 @@ public static class WorkflowYamlSerializer
             OnMaxIterations = NullIfWhiteSpace(step.OnMaxIterations),
             Checkpoint = step.Checkpoint == WorkflowCheckpointMode.None ? null : step.Checkpoint,
             CheckpointLabel = NullIfWhiteSpace(step.CheckpointLabel),
-            IncludeDiff = step.IncludeDiff == WorkflowDiffMode.None ? null : step.IncludeDiff,
+            IncludeDiff = NormalizeIncludeDiff(step.IncludeDiff),
             DiffMaxBytes = step.DiffMaxBytes,
             ResourceLock = NullIfWhiteSpace(step.ResourceLock),
             JoinMode = step.Kind == WorkflowStepKind.Parallel && step.JoinMode.HasValue && step.JoinMode.Value != WorkflowParallelJoinMode.All
@@ -472,6 +472,7 @@ public static class WorkflowYamlSerializer
             Outputs = outputs,
             ExitConditions = NormalizeExitConditions(step.ExitConditions),
             Next = NullIfWhiteSpace(step.Next),
+            StartsNewRound = step.StartsNewRound,
             ArtifactPaths = step.ArtifactPaths?.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).ToList() ?? [],
             OnApprove = NullIfWhiteSpace(step.OnApprove),
             OnReject = NullIfWhiteSpace(step.OnReject),
@@ -552,9 +553,29 @@ public static class WorkflowYamlSerializer
             GovernanceBridgeEnabled = NullIfWhiteSpace(branch.GovernanceBridgeEnabled),
             Outputs = outputs,
             ExitConditions = NormalizeExitConditions(branch.ExitConditions),
-            IncludeDiff = branch.IncludeDiff == WorkflowDiffMode.None ? null : branch.IncludeDiff,
+            IncludeDiff = NormalizeIncludeDiff(branch.IncludeDiff),
             DiffMaxBytes = branch.DiffMaxBytes
         };
+    }
+
+    private static string? NormalizeIncludeDiff(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return trimmed.Equals("round", StringComparison.OrdinalIgnoreCase)
+            ? "round"
+            : trimmed.Equals("cumulative", StringComparison.OrdinalIgnoreCase)
+                ? "cumulative"
+                : trimmed;
     }
     private static WorkflowExitConditionsSpec? NormalizeExitConditions(WorkflowExitConditionsSpec? spec)
     {
@@ -778,7 +799,7 @@ public static class WorkflowYamlSerializer
                 "artifactPaths", "requireNoteOnReject",
                 "promptFile", "prompt", "outputs", "exitConditions",
                 "branches",
-                "maxIterations", "onMaxIterations", "next", "onApprove", "onReject", "onPass", "onFail", "onMergeFail"
+                "maxIterations", "onMaxIterations", "next", "startsNewRound", "onApprove", "onReject", "onPass", "onFail", "onMergeFail"
             ]
         };
 
@@ -912,7 +933,8 @@ public static class WorkflowYamlSerializer
                 else if (ownerType == typeof(WorkflowStepDefinition)
                     && !boolVal
                     && (string.Equals(key.Name, "preserveProposedScopes", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(key.Name, "requireNoteOnReject", StringComparison.OrdinalIgnoreCase)))
+                        || string.Equals(key.Name, "requireNoteOnReject", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key.Name, "startsNewRound", StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
                 }

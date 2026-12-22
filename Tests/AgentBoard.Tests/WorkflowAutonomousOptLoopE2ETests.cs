@@ -66,7 +66,13 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         CompiledWorkflowCheckItem indepCheck = Assert.Single(dualGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
         Assert.Equal(["dual_review/reviewer_a", "dual_review/reviewer_b"], indepCheck.StepIds);
         Assert.True(indepCheck.RequireDistinctReviewers);
-        Assert.Equal("auto", indepCheck.RequireCandidateMatchMode);
+        Assert.Equal("{{inputs.requireCandidateMatchMode}}", indepCheck.RequireCandidateMatchMode);
+
+        // 参数化 includeDiff 与 requireCandidateMatchMode 在 BindAndFreeze 后按默认/调用方输入正确冻结
+        WorkflowSkillBindResult boundDual = WorkflowDynamicSkillBinder.BindAndFreeze(dualGraph, new Dictionary<string, string>(StringComparer.Ordinal));
+        Assert.True(boundDual.Succeeded, FormatDiagnostics(boundDual.Diagnostics));
+        Assert.Equal("auto", Assert.Single(boundDual.Graph!.GetStepRequired("verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.All(boundDual.Graph.GetStepRequired("dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.None, b.IncludeDiff));
 
         WorkflowCompileResult optResult = library.LoadAndCompile("builtin:autonomous-opt-loop");
         Assert.True(optResult.Succeeded, FormatDiagnostics(optResult.Diagnostics));
@@ -113,14 +119,24 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         CompiledWorkflowCheckItem codeIndep = Assert.Single(codeReviewGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
         Assert.Equal(["code_review/dual_review/reviewer_a", "code_review/dual_review/reviewer_b"], codeIndep.StepIds);
 
+        WorkflowSkillBindResult boundOpt = WorkflowDynamicSkillBinder.BindAndFreeze(optGraph, new Dictionary<string, string>(StringComparer.Ordinal));
+        Assert.True(boundOpt.Succeeded, FormatDiagnostics(boundOpt.Diagnostics));
+        Assert.Equal("false", Assert.Single(boundOpt.Graph!.GetStepRequired("plan_review/verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.All(boundOpt.Graph.GetStepRequired("plan_review/dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.None, b.IncludeDiff));
+        Assert.Equal("auto", Assert.Single(boundOpt.Graph.GetStepRequired("code_review/verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.All(boundOpt.Graph.GetStepRequired("code_review/dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.Round, b.IncludeDiff));
+
         CompiledWorkflowStep pareto = optGraph.GetStepRequired("pareto_decide");
         Assert.Equal(WorkflowStepKind.Decision, pareto.Kind);
         Assert.Equal(15, pareto.MaxIterations);
         Assert.Equal("verify_final", pareto.OnMaxIterations);
         Assert.True(pareto.Branches.Single(b => b.Name == "keep_continue").StartsNewRound);
-        Assert.True(pareto.Branches.Single(b => b.Name == "revert_continue").StartsNewRound);
+        Assert.False(pareto.Branches.Single(b => b.Name == "revert_continue").StartsNewRound);
         Assert.False(pareto.Branches.Single(b => b.Name == "keep_finish").StartsNewRound);
         Assert.False(pareto.Branches.Single(b => b.Name == "revert_finish").StartsNewRound);
+        CompiledWorkflowStep revertContinueStep = optGraph.GetStepRequired("revert_round_continue");
+        Assert.True(revertContinueStep.StartsNewRound);
+        Assert.Contains(revertContinueStep.OutgoingEdges, e => e.Kind == WorkflowEdgeKind.Next && e.ToStepId == "analyze" && e.StartsNewRound);
 
         // Preview 与 Mermaid 生成
         WorkflowGraphPreview preview = optGraph.BuildPreview();
@@ -202,6 +218,112 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Contains(sim.Steps, s => s.StepId == "final_approval" && s.Status == WorkflowStepExecutionStatus.Skipped);
         Assert.Contains(sim.Steps, s => s.StepId == "final_hygiene" && s.Status == WorkflowStepExecutionStatus.Completed);
         Assert.Contains(sim.Steps, s => s.StepId == "deliver" && s.Status == WorkflowStepExecutionStatus.Completed);
+    }
+
+    // 行为: pareto_decide 选择 revert_continue 时，revert_round_continue 必须保留当前轮次与 RoundStartCheckpointId 供回滚命令渲染，且所有内置模板的 agentboard file write 命令均须携带 --path
+    [Fact]
+    public void AutonomousOptLoop_RevertContinue_PreservesRoundStartCheckpointId_AndUsesValidCliFileWriteSyntax()
+    {
+        WorkflowLibraryStore library = new(Path.Combine(_tempRoot, "lib-revert-cp"));
+        CompiledWorkflowGraph optGraph = library.LoadAndCompile("builtin:autonomous-opt-loop").Graph!;
+        CompiledWorkflowGraph dualGraph = library.LoadAndCompile("builtin:dual-review-loop").Graph!;
+
+        // 1. 校验内置模板所有 `agentboard file write` 提示均包含 `--path`，杜绝位置参数语法报错
+        foreach (CompiledWorkflowStep step in optGraph.Steps.Concat(dualGraph.Steps))
+        {
+            AssertFileWriteUsesPathFlag(step.Id, step.Prompt);
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                AssertFileWriteUsesPathFlag(branch.CompiledBranchId, branch.Prompt);
+            }
+        }
+
+        // 2. 运行状态机到 pareto_decide -> revert_continue -> revert_round_continue -> analyze
+        WorkflowRuntimeEngine engine = new();
+        WorkflowStartResult started = engine.StartRun(optGraph, new WorkflowStartOptions
+        {
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            TaskId = 51,
+            RepoId = "repo-e2e"
+        });
+        Assert.True(started.Succeeded, FormatDiagnostics(started.Diagnostics));
+        WorkflowRunRecord run = started.Run!;
+        CompiledWorkflowGraph boundGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+
+        // 构造位于 pareto_decide 的第 1 轮运行状态，带上轮首检查点 cp-r1-start
+        CompiledWorkflowStep paretoStep = boundGraph.GetStepRequired("pareto_decide");
+        run.CurrentRound = 1;
+        run.RoundStartCheckpointId = "cp-r1-start";
+        run.CurrentStepId = paretoStep.Id;
+        run.CurrentExecutionId = "exec-pareto-1";
+        run.CurrentStepToken = "tok-pareto-1";
+        run.Status = WorkflowRunStatus.Running;
+        WorkflowStepExecutionRecord paretoExec = new()
+        {
+            ExecutionId = "exec-pareto-1",
+            RunId = run.RunId,
+            Sequence = 10,
+            StepId = paretoStep.Id,
+            StepKind = WorkflowStepKind.Decision,
+            RoundIndex = 1,
+            GlobalAttempt = 1,
+            StepToken = "tok-pareto-1",
+            Status = WorkflowStepExecutionStatus.Running,
+            StartedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        WorkflowAdvanceResult toRevert = engine.Advance(run, paretoExec, boundGraph, new WorkflowAdvanceRequest
+        {
+            StepToken = "tok-pareto-1",
+            BranchName = "revert_continue",
+            Summary = "R1 指标退化 -2%"
+        });
+        Assert.True(toRevert.Succeeded, toRevert.Error?.Message);
+        Assert.Equal("revert_round_continue", run.CurrentStepId);
+        Assert.Equal(1, run.CurrentRound);
+        Assert.Equal("cp-r1-start", run.RoundStartCheckpointId);
+        Assert.Equal(1, toRevert.NextExecution!.RoundIndex);
+
+        ComposedWorkflowStepPrompt revertPrompt = WorkflowPromptComposer.Compose(
+            run,
+            boundGraph,
+            boundGraph.GetStepRequired("revert_round_continue"),
+            new WorkflowPromptComposeOptions { TaskId = 51, TaskTitle = "Opt", TaskDescription = "Desc" });
+        Assert.Contains("agentboard checkpoint rollback --id cp-r1-start", revertPrompt.FullPrompt, StringComparison.Ordinal);
+        Assert.Contains("第 R1 轮", revertPrompt.FullPrompt, StringComparison.Ordinal);
+
+        // 推进 revert_round_continue 后才递增至 Round 2 并清空 RoundStartCheckpointId
+        WorkflowAdvanceResult toAnalyze = engine.Advance(run, toRevert.NextExecution!, boundGraph, new WorkflowAdvanceRequest
+        {
+            StepToken = toRevert.NextExecution!.StepToken,
+            Summary = "已回滚并沉淀教训"
+        });
+        Assert.True(toAnalyze.Succeeded, toAnalyze.Error?.Message);
+        Assert.Equal("analyze", run.CurrentStepId);
+        Assert.Equal(2, run.CurrentRound);
+        Assert.Null(run.RoundStartCheckpointId);
+        Assert.Equal(2, toAnalyze.NextExecution!.RoundIndex);
+    }
+
+    private static void AssertFileWriteUsesPathFlag(string ownerId, string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return;
+        }
+
+        int idx = 0;
+        const string needle = "agentboard file write";
+        while ((idx = prompt.IndexOf(needle, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            string tail = prompt[(idx + needle.Length)..];
+            int lineEnd = tail.IndexOfAny(['\r', '\n', '`']);
+            string segment = lineEnd >= 0 ? tail[..lineEnd] : tail;
+            Assert.True(
+                segment.Contains("--path", StringComparison.Ordinal),
+                $"步骤 '{ownerId}' 中的 `agentboard file write` 提示缺少 `--path` 参数：{needle}{segment}");
+            idx += needle.Length;
+        }
     }
 
     // 行为: wf simulate 须跑通 revert_finish 退化回滚收官（强制经 verify_final + check_net_changes）与 pareto_decide 达到 maxIterations=15 自动收敛到 verify_final

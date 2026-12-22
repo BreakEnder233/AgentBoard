@@ -753,6 +753,7 @@ export const workflowStepDefinitionSchema = z.object({
   outputs: z.array(workflowArtifactSpecSchema).optional(),
   exitConditions: workflowExitConditionsSchema.nullable().optional(),
   next: z.string().nullable().optional(),
+  startsNewRound: z.boolean().optional(),
   artifactPaths: z.array(z.string()).optional(),
   onApprove: z.string().nullable().optional(),
   onReject: z.string().nullable().optional(),

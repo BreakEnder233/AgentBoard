@@ -42,12 +42,15 @@ public static class WorkflowDynamicSkillBinder
             BindBudgets(clone, clone.Budgets, rootInputs, diagnostics, ref mutated);
         }
 
-        // 2. 绑定全部步骤及 parallel 分支中的动态 skills 模板
+        // 2. 绑定全部步骤及 parallel 分支中的动态 skills / includeDiff / requireCandidateMatchMode 模板
         foreach (CompiledWorkflowStep step in clone.Steps)
         {
+            WorkflowTemplateContext? stepInputsCtx = null;
+            WorkflowTemplateContext GetStepInputsCtx() =>
+                stepInputsCtx ??= WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, step, rootInputs);
+
             if (step.DynamicSkillRefTemplates.Count > 0 || step.DefaultDynamicSkillRefTemplates.Count > 0)
             {
-                WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, step, rootInputs);
                 BindStepSkills(
                     clone,
                     step.Id,
@@ -55,7 +58,7 @@ public static class WorkflowDynamicSkillBinder
                     step.DefaultSkillRefs,
                     step.DynamicSkillRefTemplates,
                     step.DefaultDynamicSkillRefTemplates,
-                    inputsCtx,
+                    GetStepInputsCtx(),
                     resolver,
                     dynamicHashParts,
                     diagnostics);
@@ -64,12 +67,39 @@ public static class WorkflowDynamicSkillBinder
                 mutated = true;
             }
 
+            if (!string.IsNullOrWhiteSpace(step.IncludeDiffTemplate))
+            {
+                step.IncludeDiff = BindIncludeDiff(step.IncludeDiffTemplate, step.Id, GetStepInputsCtx(), diagnostics);
+                step.IncludeDiffTemplate = null;
+                mutated = true;
+            }
+
+            if (BindCheckCandidateMatchModes(step.Checks, step.Id, "checks", GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
+            if (step.ExitConditions is not null
+                && BindCheckCandidateMatchModes(step.ExitConditions.Checks, step.Id, "exitConditions.checks", GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
             foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
             {
+                WorkflowTemplateContext? branchInputsCtx = null;
+                WorkflowTemplateContext GetBranchInputsCtx()
+                {
+                    if (branchInputsCtx is null)
+                    {
+                        CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(step.Next);
+                        branchInputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, synthetic, rootInputs);
+                    }
+                    return branchInputsCtx;
+                }
+
                 if (branch.DynamicSkillRefTemplates.Count > 0 || branch.DefaultDynamicSkillRefTemplates.Count > 0)
                 {
-                    CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(step.Next);
-                    WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, synthetic, rootInputs);
                     BindStepSkills(
                         clone,
                         branch.CompiledBranchId,
@@ -77,12 +107,25 @@ public static class WorkflowDynamicSkillBinder
                         branch.DefaultSkillRefs,
                         branch.DynamicSkillRefTemplates,
                         branch.DefaultDynamicSkillRefTemplates,
-                        inputsCtx,
+                        GetBranchInputsCtx(),
                         resolver,
                         dynamicHashParts,
                         diagnostics);
                     branch.DynamicSkillRefTemplates.Clear();
                     branch.DefaultDynamicSkillRefTemplates.Clear();
+                    mutated = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(branch.IncludeDiffTemplate))
+                {
+                    branch.IncludeDiff = BindIncludeDiff(branch.IncludeDiffTemplate, branch.CompiledBranchId, GetBranchInputsCtx(), diagnostics);
+                    branch.IncludeDiffTemplate = null;
+                    mutated = true;
+                }
+
+                if (branch.ExitConditions is not null
+                    && BindCheckCandidateMatchModes(branch.ExitConditions.Checks, branch.CompiledBranchId, "exitConditions.checks", GetBranchInputsCtx, diagnostics))
+                {
                     mutated = true;
                 }
             }
@@ -117,6 +160,78 @@ public static class WorkflowDynamicSkillBinder
         string json = JsonSerializer.Serialize(source, BoardJsonOptions.McpCompact);
         return JsonSerializer.Deserialize<CompiledWorkflowGraph>(json, BoardJsonOptions.McpCompact)
             ?? throw new InvalidOperationException($"无法深拷贝工作流编译图 '{source.WorkflowId}'。");
+    }
+
+    private static WorkflowDiffMode BindIncludeDiff(
+        string template,
+        string ownerId,
+        WorkflowTemplateContext inputsCtx,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(template)
+            ? WorkflowTemplateRenderer.Render(template, inputsCtx).Trim()
+            : template.Trim();
+
+        if (string.IsNullOrEmpty(rendered) || string.Equals(rendered, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            return WorkflowDiffMode.None;
+        }
+
+        if (string.Equals(rendered, "round", StringComparison.OrdinalIgnoreCase))
+        {
+            return WorkflowDiffMode.Round;
+        }
+
+        if (string.Equals(rendered, "cumulative", StringComparison.OrdinalIgnoreCase))
+        {
+            return WorkflowDiffMode.Cumulative;
+        }
+
+        diagnostics.Add(new WorkflowDiagnostic(
+            "INVALID_INCLUDE_DIFF",
+            $"步骤 '{ownerId}' 的 includeDiff 运行期绑定结果 '{rendered}' 无效（允许值：none, round, cumulative）。",
+            ownerId));
+        return WorkflowDiffMode.None;
+    }
+
+    private static bool BindCheckCandidateMatchModes(
+        List<CompiledWorkflowCheckItem> checks,
+        string ownerId,
+        string fieldLabel,
+        Func<WorkflowTemplateContext> getInputsCtx,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        bool anyMutated = false;
+        for (int i = 0; i < checks.Count; i++)
+        {
+            CompiledWorkflowCheckItem item = checks[i];
+            if (string.IsNullOrWhiteSpace(item.RequireCandidateMatchMode)
+                || !WorkflowTemplateRenderer.ContainsTemplateToken(item.RequireCandidateMatchMode))
+            {
+                continue;
+            }
+
+            string rendered = WorkflowTemplateRenderer.Render(item.RequireCandidateMatchMode, getInputsCtx()).Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(rendered))
+            {
+                item.RequireCandidateMatchMode = "auto";
+            }
+            else if (rendered is "true" or "false" or "auto")
+            {
+                item.RequireCandidateMatchMode = rendered;
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_CANDIDATE_MATCH_MODE",
+                    $"步骤 '{ownerId}' 的 {fieldLabel}[{i}].requireCandidateMatchMode 运行期绑定结果 '{rendered}' 无效，允许值：true, false, auto。",
+                    ownerId));
+            }
+
+            anyMutated = true;
+        }
+
+        return anyMutated;
     }
 
     private static void BindBudgets(
