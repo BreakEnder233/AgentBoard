@@ -1,4 +1,7 @@
+using System.Diagnostics;
+using System.Text;
 using System.Text.RegularExpressions;
+using AgentBoard.Tests.TestHelpers;
 using Xunit;
 
 namespace AgentBoard.Tests;
@@ -21,7 +24,17 @@ public sealed class CiTestHygieneGuardTests
         @"FileName\s*=\s*""powershell(?:\.exe)?""",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    // 行为: 静态守卫拦截测试中缺分支参数的git-init、缺UTF-8编码的RedirectStandardInput以及冷启动powershell.exe
+    // 匹配字符串字面量中 .cmd 风格的追加重定向：>>"..." / >> "..." / >>\"{var}\"
+    private static readonly Regex CmdAppendRedirectRegex = new(
+        @">>\s*(?:\\?""|')?(?:\{[A-Za-z0-9_.]+\}|[^""'\r\n;]+)",
+        RegexOptions.Compiled);
+
+    // 匹配文件存在性轮询内裸调 File.ReadAllText / File.ReadAllTextAsync（默认 FileShare.Read 会阻断外部子进程写句柄）
+    private static readonly Regex BareFileReadAllTextRegex = new(
+        @"\bFile\.ReadAllText(?:Async)?\s*\(",
+        RegexOptions.Compiled);
+
+    // 行为: 静态守卫拦截缺分支git-init、缺UTF-8的RedirectStandardInput、冷启powershell.exe、非原子多行.cmd追加以及轮询循环内裸File.ReadAllText
     [Fact]
     public void TestSuite_CompliesWithCiDeterminismHygieneGuards()
     {
@@ -38,66 +51,360 @@ public sealed class CiTestHygieneGuardTests
 
             string relPath = Path.GetRelativePath(testsDir, filePath).Replace('\\', '/');
             string content = File.ReadAllText(filePath);
-            string[] lines = content.Split('\n');
-
-            // 1) 拦截缺少 -b / --initial-branch 的 git init（兼容旧版 Git 的 fallback 行可用注释 `ci-guard: allow-bare-init` 显式声明）
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string line = lines[i];
-                string trimmed = line.Trim();
-                if (trimmed.StartsWith("//", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (line.Contains("\"init\"", StringComparison.Ordinal) &&
-                    !line.Contains("\"-m\"", StringComparison.Ordinal) &&
-                    !line.Contains("Prompt =", StringComparison.Ordinal) &&
-                    !line.Contains("ci-guard: allow-bare-init", StringComparison.OrdinalIgnoreCase) &&
-                    !line.Contains("\"-b\"", StringComparison.Ordinal) &&
-                    !line.Contains("--initial-branch", StringComparison.Ordinal))
-                {
-                    // 仅当调用形态为 git init 参数列表（含 RunGit/RequireGit/RunAsync 或数组 ["init"]）时报告
-                    if (BareGitInitWithoutBranchRegex.IsMatch(line) ||
-                        (line.Contains("git", StringComparison.OrdinalIgnoreCase) && line.Contains("[\"init\"", StringComparison.Ordinal)))
-                    {
-                        violations.Add(
-                            $"{relPath}:{i + 1} 检测到未显式指定默认分支的 git init（CI 默认 master 会导致 main 缺失）；请使用 TestGitHelper.InitRepoAsync/InitBareRepoAsync 或显式传 \"-b\", \"main\"。");
-                    }
-                }
-
-                // 2) 拦截直接将 ProcessStartInfo.FileName 设为 powershell / powershell.exe 的冷启动写法
-                if (ColdPowerShellFileNameRegex.IsMatch(line) &&
-                    !line.Contains("ci-guard: allow-powershell", StringComparison.OrdinalIgnoreCase))
-                {
-                    violations.Add(
-                        $"{relPath}:{i + 1} 禁止在测试中直接冷启动 powershell.exe（GitHub Actions 2 核 Runner 冷启动易超时）；请改用轻量 .cmd 桩脚本或 pwsh。");
-                }
-            }
-
-            // 3) 拦截启用 RedirectStandardInput 但同上下文未设置 StandardInputEncoding 的 ProcessStartInfo
-            foreach (Match m in ProcessStartInfoBlockRegex.Matches(content))
-            {
-                string body = m.Groups["body"].Value;
-                if (body.Contains("RedirectStandardInput = false", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                int matchEnd = Math.Min(content.Length, m.Index + m.Length + 260);
-                string surrounding = content[m.Index..matchEnd];
-                if (!surrounding.Contains("StandardInputEncoding", StringComparison.Ordinal))
-                {
-                    int lineNum = content[..m.Index].Count(c => c == '\n') + 1;
-                    violations.Add(
-                        $"{relPath}:{lineNum} 启用 RedirectStandardInput 时必须显式设置 StandardInputEncoding（推荐无 BOM UTF-8 或复用 TestGitHelper.CreateUtf8ProcessStartInfo），避免英文 Windows CI 默认 CP437 损坏中文 stdin。");
-                }
-            }
+            violations.AddRange(ScanSourceForViolations(relPath, content));
         }
 
         Assert.True(
             violations.Count == 0,
             "检测到违反 CI 测试确定性守卫的写法：\n - " + string.Join("\n - ", violations));
+    }
+
+    // 行为: 静态守卫能准确识别非原子.cmd多行追加与轮询循环内裸File.ReadAllTextAsync违规样本
+    [Fact]
+    public void HygieneScanner_DetectsUnsafeCmdMultiAppendAndPollingFileReadAllText()
+    {
+        const string unsafeCmdSource = """
+            string cmd = Path.Combine(dir, "stub.cmd");
+            File.WriteAllText(cmd,
+                $"@echo off\r\n>\"{outFile}\" echo A=1\r\n>>\"{outFile}\" echo B=2\r\n>>\"{outFile}\" echo END\r\n");
+            """;
+        List<string> cmdViolations = ScanSourceForViolations("SampleUnsafeCmd.cs", unsafeCmdSource);
+        Assert.Contains(cmdViolations, v => v.Contains("多行 >>", StringComparison.Ordinal));
+
+        const string safeAtomicCmdSource = """
+            string tmpFile = outFile + ".tmp";
+            string cmd = Path.Combine(dir, "stub.cmd");
+            File.WriteAllText(cmd,
+                $"@echo off\r\n>\"{tmpFile}\" echo A=1\r\n>>\"{tmpFile}\" echo B=2\r\nmove /Y \"{tmpFile}\" \"{outFile}\" >nul\r\n");
+            """;
+        Assert.Empty(ScanSourceForViolations("SampleSafeAtomicCmd.cs", safeAtomicCmdSource));
+
+        const string unsafePollingSource = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (File.Exists(filePath))
+                {
+                    string txt = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+                    if (txt.Contains("END")) return txt;
+                }
+                await Task.Delay(30);
+            }
+            """;
+        List<string> pollViolations = ScanSourceForViolations("SampleUnsafePoll.cs", unsafePollingSource);
+        Assert.Contains(pollViolations, v => v.Contains("File.ReadAllText", StringComparison.Ordinal));
+    }
+
+    // 行为: TestCliStubHelper原子临时文件重命名与共享读模式在高并发争抢下零共享锁违例
+    [Fact]
+    public async Task TestCliStubHelper_AtomicCaptureAndSharedRead_SurvivesConcurrentPollingStress()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ab-stub-stress-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string captureFile = Path.Combine(tempDir, "capture.txt");
+            string scriptPath = TestCliStubHelper.CreateAtomicCaptureScript(tempDir, "stress-stub", captureFile);
+            UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+            for (int i = 0; i < 15; i++)
+            {
+                if (File.Exists(captureFile))
+                {
+                    File.Delete(captureFile);
+                }
+
+                ProcessStartInfo psi = new()
+                {
+                    FileName = scriptPath,
+                    WorkingDirectory = tempDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardInputEncoding = utf8NoBom
+                };
+                psi.ArgumentList.Add("--allowedTools");
+                psi.ArgumentList.Add("Bash(agentboard *)");
+                psi.Environment["AGENTBOARD_ROLE"] = "worker";
+                psi.Environment["AGENTBOARD_TASK_ID"] = i.ToString();
+
+                using Process proc = Process.Start(psi)!;
+                using CancellationTokenSource hammerCts = new();
+                // 刻意模拟激进轮询读并发（即使使用 FileShare.Read 也不得击穿 .tmp + move 原子发布）
+                Task hammerTask = Task.Run(() =>
+                {
+                    while (!hammerCts.IsCancellationRequested)
+                    {
+                        if (File.Exists(captureFile))
+                        {
+                            try
+                            {
+                                _ = File.ReadAllText(captureFile, Encoding.UTF8); // ci-guard: allow-polling-read
+                            }
+                            catch
+                            {
+                                // 忽略并发读瞬态异常
+                            }
+                        }
+                    }
+                });
+
+                byte[] promptBytes = utf8NoBom.GetBytes($"[只读模式] iter={i}\n\nplan body");
+                await proc.StandardInput.BaseStream.WriteAsync(promptBytes);
+                await proc.StandardInput.BaseStream.FlushAsync();
+                proc.StandardInput.Close();
+
+                string stderr = await proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                hammerCts.Cancel();
+                await hammerTask;
+
+                Assert.Equal(0, proc.ExitCode);
+                Assert.True(string.IsNullOrWhiteSpace(stderr), $"子进程 stderr 应为空，实际：{stderr}");
+
+                string captured = await TestCliStubHelper.WaitForCaptureFileAsync(captureFile, TimeSpan.FromSeconds(10));
+                Assert.Contains("ROLE=worker", captured, StringComparison.Ordinal);
+                Assert.Contains($"TASK={i}", captured, StringComparison.Ordinal);
+                Assert.Contains("Bash(agentboard *)", captured, StringComparison.Ordinal);
+                Assert.Contains($"iter={i}", captured, StringComparison.Ordinal);
+                Assert.Contains(TestCliStubHelper.DEFAULT_END_MARKER, captured, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch
+            {
+                // 忽略临时目录清理延迟
+            }
+        }
+    }
+
+    internal static List<string> ScanSourceForViolations(string relPath, string content)
+    {
+        List<string> violations = [];
+        string[] lines = content.Split('\n');
+
+        // 1) 拦截缺少 -b / --initial-branch 的 git init（兼容旧版 Git 的 fallback 行可用注释 `ci-guard: allow-bare-init` 显式声明）
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            string trimmed = line.Trim();
+            if (trimmed.StartsWith("//", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (line.Contains("\"init\"", StringComparison.Ordinal) &&
+                !line.Contains("\"-m\"", StringComparison.Ordinal) &&
+                !line.Contains("Prompt =", StringComparison.Ordinal) &&
+                !line.Contains("ci-guard: allow-bare-init", StringComparison.OrdinalIgnoreCase) &&
+                !line.Contains("\"-b\"", StringComparison.Ordinal) &&
+                !line.Contains("--initial-branch", StringComparison.Ordinal))
+            {
+                // 仅当调用形态为 git init 参数列表（含 RunGit/RequireGit/RunAsync 或数组 ["init"]）时报告
+                if (BareGitInitWithoutBranchRegex.IsMatch(line) ||
+                    (line.Contains("git", StringComparison.OrdinalIgnoreCase) && line.Contains("[\"init\"", StringComparison.Ordinal)))
+                {
+                    violations.Add(
+                        $"{relPath}:{i + 1} 检测到未显式指定默认分支的 git init（CI 默认 master 会导致 main 缺失）；请使用 TestGitHelper.InitRepoAsync/InitBareRepoAsync 或显式传 \"-b\", \"main\"。");
+                }
+            }
+
+            // 2) 拦截直接将 ProcessStartInfo.FileName 设为 powershell / powershell.exe 的冷启动写法
+            if (ColdPowerShellFileNameRegex.IsMatch(line) &&
+                !line.Contains("ci-guard: allow-powershell", StringComparison.OrdinalIgnoreCase))
+            {
+                violations.Add(
+                    $"{relPath}:{i + 1} 禁止在测试中直接冷启动 powershell.exe（GitHub Actions 2 核 Runner 冷启动易超时）；请改用轻量 .cmd 桩脚本或 pwsh。");
+            }
+        }
+
+        // 3) 拦截启用 RedirectStandardInput 但同上下文未设置 StandardInputEncoding 的 ProcessStartInfo
+        foreach (Match m in ProcessStartInfoBlockRegex.Matches(content))
+        {
+            string body = m.Groups["body"].Value;
+            if (body.Contains("RedirectStandardInput = false", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int matchEnd = Math.Min(content.Length, m.Index + m.Length + 260);
+            string surrounding = content[m.Index..matchEnd];
+            if (!surrounding.Contains("StandardInputEncoding", StringComparison.Ordinal))
+            {
+                int lineNum = content[..m.Index].Count(c => c == '\n') + 1;
+                violations.Add(
+                    $"{relPath}:{lineNum} 启用 RedirectStandardInput 时必须显式设置 StandardInputEncoding（推荐无 BOM UTF-8 或复用 TestGitHelper.CreateUtf8ProcessStartInfo），避免英文 Windows CI 默认 CP437 损坏中文 stdin。");
+            }
+        }
+
+        // 4) 拦截 .cmd 桩脚本在同一代码块中多次 >> 直接追加写入非 .tmp 文件且无原子 move 发布
+        if (!relPath.EndsWith("TestCliStubHelper.cs", StringComparison.OrdinalIgnoreCase) &&
+            content.Contains(".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (line.TrimStart().StartsWith("//", StringComparison.Ordinal) ||
+                    !line.Contains(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("ci-guard: allow-direct-append", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int windowEnd = Math.Min(lines.Length, i + 25);
+                int appendHits = 0;
+                int firstAppendLine = -1;
+                bool hasAtomicMove = false;
+                bool writesTmp = false;
+
+                for (int j = i; j < windowEnd; j++)
+                {
+                    string wLine = lines[j];
+                    if (wLine.TrimStart().StartsWith("//", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (wLine.Contains("ci-guard: allow-direct-append", StringComparison.OrdinalIgnoreCase))
+                    {
+                        appendHits = 0;
+                        break;
+                    }
+
+                    if (wLine.Contains("move /Y", StringComparison.OrdinalIgnoreCase) ||
+                        wLine.Contains("move /y", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasAtomicMove = true;
+                    }
+
+                    if (wLine.Contains(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                        wLine.Contains("tmpFile", StringComparison.OrdinalIgnoreCase))
+                    {
+                        writesTmp = true;
+                    }
+
+                    if (wLine.Contains(">>", StringComparison.Ordinal) &&
+                        (wLine.Contains("echo", StringComparison.OrdinalIgnoreCase) ||
+                         wLine.Contains("findstr", StringComparison.OrdinalIgnoreCase) ||
+                         wLine.Contains(">>\\\"", StringComparison.Ordinal) ||
+                         wLine.Contains(">> \\\"", StringComparison.Ordinal)))
+                    {
+                        int countInLine = CmdAppendRedirectRegex.Matches(wLine).Count;
+                        if (countInLine > 0)
+                        {
+                            appendHits += countInLine;
+                            if (firstAppendLine < 0)
+                            {
+                                firstAppendLine = j + 1;
+                            }
+                        }
+                    }
+                }
+
+                if (appendHits >= 2 && !(hasAtomicMove && writesTmp))
+                {
+                    violations.Add(
+                        $"{relPath}:{firstAppendLine} 检测到 .cmd 桩脚本多行 >> 直接追加写目标捕获文件（无 .tmp + move /Y 原子发布），在 Windows CI 并发轮询下极易触发 ERROR_SHARING_VIOLATION；请复用 TestCliStubHelper.CreateAtomicCaptureScript。");
+                }
+            }
+        }
+
+        // 5) 拦截轮询循环体内直接对 File.Exists(...) 文件调用 File.ReadAllText / File.ReadAllTextAsync（默认 FileShare.Read 锁写句柄）
+        if (!relPath.EndsWith("TestCliStubHelper.cs", StringComparison.OrdinalIgnoreCase))
+        {
+            HashSet<int> reportedPollingLines = [];
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.StartsWith("//", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                bool isPollingLoopStart =
+                    (trimmed.StartsWith("while", StringComparison.Ordinal) || trimmed.StartsWith("for (", StringComparison.Ordinal)) &&
+                    (trimmed.Contains("deadline", StringComparison.OrdinalIgnoreCase) ||
+                     trimmed.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
+                     trimmed.Contains("i < ", StringComparison.Ordinal));
+                if (!isPollingLoopStart)
+                {
+                    continue;
+                }
+
+                int loopWindowEnd = Math.Min(lines.Length, i + 45);
+                int braceDepth = 0;
+                bool enteredLoopBody = false;
+                bool hasFileExists = false;
+                bool hasDelay = false;
+                int bareReadLine = -1;
+
+                for (int j = i; j < loopWindowEnd; j++)
+                {
+                    string wLine = lines[j];
+                    string wTrimmed = wLine.TrimStart();
+                    if (wTrimmed.StartsWith("//", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    foreach (char ch in wLine)
+                    {
+                        if (ch == '{')
+                        {
+                            braceDepth++;
+                            enteredLoopBody = true;
+                        }
+                        else if (ch == '}')
+                        {
+                            braceDepth--;
+                        }
+                    }
+
+                    if (j > i && enteredLoopBody)
+                    {
+                        if (wLine.Contains("File.Exists(", StringComparison.Ordinal))
+                        {
+                            hasFileExists = true;
+                        }
+
+                        if (wLine.Contains("Task.Delay(", StringComparison.Ordinal) ||
+                            wLine.Contains("Thread.Sleep(", StringComparison.Ordinal))
+                        {
+                            hasDelay = true;
+                        }
+
+                        if (hasFileExists &&
+                            BareFileReadAllTextRegex.IsMatch(wLine) &&
+                            !wLine.Contains("ci-guard: allow-polling-read", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bareReadLine = j + 1;
+                        }
+                    }
+
+                    if (enteredLoopBody && braceDepth <= 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (hasFileExists && hasDelay && bareReadLine > 0 && reportedPollingLines.Add(bareReadLine))
+                {
+                    violations.Add(
+                        $"{relPath}:{bareReadLine} 禁止在文件存在性轮询循环中直接调用 File.ReadAllText/File.ReadAllTextAsync（默认 FileShare.Read 会阻断外部子进程写入）；请改用 TestCliStubHelper.WaitForCaptureFileAsync 或 TestCliStubHelper.ReadAllTextSharedAsync。");
+                }
+            }
+        }
+
+        return violations;
     }
 
     private static string ResolveTestsProjectDirectory()

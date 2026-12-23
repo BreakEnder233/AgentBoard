@@ -7,6 +7,7 @@ using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Tests.TestHelpers;
 
 namespace AgentBoard.Tests;
 
@@ -501,7 +502,8 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
             sb.AppendLine($"  echo ENV_TASK=%{AdapterConsts.ENV_AGENTBOARD_TASK_ID}%");
             sb.AppendLine($"  echo ENV_REPO=%{AdapterConsts.ENV_AGENTBOARD_REPO_ID}%");
             sb.AppendLine($"  echo ENV_PROFILE=%{AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE}%");
-            sb.AppendLine(") > \"!OUT_FILE!\"");
+            sb.AppendLine(") > \"!OUT_FILE!.tmp\"");
+            sb.AppendLine("move /Y \"!OUT_FILE!.tmp\" \"!OUT_FILE!\" >nul");
             sb.AppendLine("exit /b 0");
             File.WriteAllText(cmdPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             return cmdPath;
@@ -524,7 +526,8 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
             sb.AppendLine($"  printf 'ENV_TASK=%s\\n' \"${AdapterConsts.ENV_AGENTBOARD_TASK_ID}\"");
             sb.AppendLine($"  printf 'ENV_REPO=%s\\n' \"${AdapterConsts.ENV_AGENTBOARD_REPO_ID}\"");
             sb.AppendLine($"  printf 'ENV_PROFILE=%s\\n' \"${AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE}\"");
-            sb.AppendLine("} > \"$OUT_FILE\"");
+            sb.AppendLine("} > \"$OUT_FILE.tmp\"");
+            sb.AppendLine("mv -f \"$OUT_FILE.tmp\" \"$OUT_FILE\"");
             sb.AppendLine("exit 0");
             File.WriteAllText(shPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             File.SetUnixFileMode(shPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -587,32 +590,20 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
         Assert.Fail($"等待超时：{description}");
     }
 
-    private static async Task<string> WaitAndReadTextAsync(string path, string description, int timeoutMs = 15_000)
+    private static async Task<string> WaitAndReadTextAsync(string path, string description, int timeoutMs = 25_000)
     {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTimeOffset.UtcNow < deadline)
+        try
         {
-            if (File.Exists(path))
-            {
-                try
-                {
-                    string text = await File.ReadAllTextAsync(path, Encoding.UTF8);
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        return text;
-                    }
-                }
-                catch (IOException)
-                {
-                    // 文件可能正由子进程刷新，稍后重试。
-                }
-            }
-
-            await Task.Delay(25);
+            return await TestCliStubHelper.WaitForCaptureFileAsync(
+                path,
+                timeout: TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 25_000)),
+                requiredMarker: null);
         }
-
-        Assert.Fail($"等待文件写入超时：{description} ({path})");
-        return string.Empty;
+        catch (TimeoutException ex)
+        {
+            Assert.Fail($"等待文件写入超时：{description} ({ex.Message})");
+            return string.Empty;
+        }
     }
 
     private sealed class BlockingPaseoCliRunner(Func<IReadOnlyList<string>, CancellationToken, Task<PaseoCliResult>> handler) : IPaseoCliRunner

@@ -11,13 +11,18 @@
     pwsh -File VerifyCi.ps1 -CheckAot
 .EXAMPLE
     pwsh -File VerifyCi.ps1 -Filter "FullyQualifiedName~VcsParity"
+.EXAMPLE
+    pwsh -File VerifyCi.ps1 -SimulateTwoCore -RepeatCount 3 -Filter "FullyQualifiedName~Cli"
 #>
 [CmdletBinding()]
 param(
     [string]$Filter = '',
     [switch]$SkipDotNetTests,
     [switch]$SkipJsChecks,
-    [switch]$CheckAot
+    [switch]$CheckAot,
+    [switch]$SimulateTwoCore,
+    [ValidateRange(1, 50)]
+    [int]$RepeatCount = 1
 )
 
 Set-StrictMode -Version Latest
@@ -42,6 +47,8 @@ $savedEnv = @{
     AGENTBOARD_CI_SIMULATION = [Environment]::GetEnvironmentVariable('AGENTBOARD_CI_SIMULATION', 'Process')
 }
 
+$savedAffinity = $null
+$currentProcess = [System.Diagnostics.Process]::GetCurrentProcess()
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 try
 {
@@ -49,25 +56,58 @@ try
     [Environment]::SetEnvironmentVariable('GIT_CONFIG_NOSYSTEM', '1', 'Process')
     [Environment]::SetEnvironmentVariable('AGENTBOARD_CI_SIMULATION', '1', 'Process')
 
+    if ($SimulateTwoCore)
+    {
+        if ($env:OS -eq 'Windows_NT' -and [Environment]::ProcessorCount -ge 2)
+        {
+            $savedAffinity = $currentProcess.ProcessorAffinity
+            # 绑定当前进程及全部子进程树（dotnet / testhost / cmd / git）至 2 个逻辑核心（CPU 0 & 1），
+            # 复刻 GitHub Actions 2 核 windows-latest Runner 的高并发调度与 IO 竞争压力。
+            $currentProcess.ProcessorAffinity = [IntPtr]0x3
+        }
+        else
+        {
+            Write-Warning "当前环境不支持或逻辑核心数不足 2，已跳过 -SimulateTwoCore 亲和性绑定。"
+        }
+    }
+
     Write-Host "=== AgentBoard 本机 CI 仿真验证 ===" -ForegroundColor Cyan
     Write-Host "  仿真 Git 配置 : init.defaultBranch=master, core.autocrlf=true, core.quotepath=true, 无全局 user.name/email" -ForegroundColor DarkGray
     Write-Host "  隔离配置文件  : $simGitConfig" -ForegroundColor DarkGray
+    if ($SimulateTwoCore -and $null -ne $savedAffinity)
+    {
+        Write-Host "  CPU 限核仿真  : 已启用 2 核亲和性绑定 (ProcessorAffinity=0x3，原始核数=$([Environment]::ProcessorCount))" -ForegroundColor Yellow
+    }
+    if ($RepeatCount -gt 1)
+    {
+        Write-Host "  重复压力轮次  : $RepeatCount 轮" -ForegroundColor Yellow
+    }
 
     Push-Location $repoRoot
     try
     {
         if (-not $SkipDotNetTests)
         {
-            Write-Host "`n[1/4] 运行 .NET 单元测试 (Debug)..." -ForegroundColor Cyan
             $dotnetArgs = @('test', 'AgentBoard.sln', '-c', 'Debug', '--nologo')
             if (-not [string]::IsNullOrWhiteSpace($Filter))
             {
                 $dotnetArgs += @('--filter', $Filter)
             }
-            & dotnet @dotnetArgs
-            if ($LASTEXITCODE -ne 0)
+
+            for ($round = 1; $round -le $RepeatCount; $round++)
             {
-                throw "dotnet test 失败（exit=$LASTEXITCODE）。"
+                $roundLabel = if ($RepeatCount -gt 1) { " [第 $round/$RepeatCount 轮]" } else { '' }
+                Write-Host "`n[1/4] 运行 .NET 单元测试 (Debug)$roundLabel..." -ForegroundColor Cyan
+                $roundArgs = @($dotnetArgs)
+                if ($round -gt 1)
+                {
+                    $roundArgs += '--no-build'
+                }
+                & dotnet @roundArgs
+                if ($LASTEXITCODE -ne 0)
+                {
+                    throw "dotnet test 失败（round=$round/$RepeatCount, exit=$LASTEXITCODE）。"
+                }
             }
         }
 
@@ -128,6 +168,17 @@ try
 }
 finally
 {
+    if ($null -ne $savedAffinity)
+    {
+        try
+        {
+            $currentProcess.ProcessorAffinity = $savedAffinity
+        }
+        catch
+        {
+            # 忽略退出时亲和性还原异常
+        }
+    }
     foreach ($kv in $savedEnv.GetEnumerator())
     {
         [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'Process')

@@ -23,6 +23,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -88,12 +89,11 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.DoesNotContain("--workspace", pArgs);
         Assert.Contains("read_only=true", pArgs);
 
-        // 2) Claude Code & 3) Codex CLI（通过轻量级 .cmd 捕获参数，避免 Windows 冷启动 powershell.exe）
+        // 2) Claude Code & 3) Codex CLI（通过轻量级原子 .cmd 捕获参数，避免 Windows 冷启动 powershell.exe 与文件共享锁竞争）
         if (OperatingSystem.IsWindows())
         {
             string claudeArgsOut = Path.Combine(_tempDir, "claude-args.txt");
-            string claudeStub = Path.Combine(_tempDir, "stub-claude.cmd");
-            File.WriteAllText(claudeStub, $"@echo off\r\n> \"{claudeArgsOut}\" echo %*\r\n");
+            string claudeStub = TestCliStubHelper.CreateAtomicArgsCaptureScript(_tempDir, "stub-claude", claudeArgsOut);
             CliHarnessAdapter claude = new(new CliHarnessProfile
             {
                 Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
@@ -107,7 +107,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 UseGuidSessionId = true
             }, repoRoot);
 
-            await claude.LaunchSessionAsync(new AdapterLaunchRequest
+            AdapterLaunchResult claudeLaunched = await claude.LaunchSessionAsync(new AdapterLaunchRequest
             {
                 Task = new TaskItem { Id = 12, Title = "ClaudeRO", Model = "sonnet" },
                 SessionTitle = "ClaudeRO",
@@ -116,13 +116,16 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 WorktreePath = wtDir,
                 ReadOnlyMode = true
             }, CancellationToken.None);
-            string capturedClaude = await WaitFileNonEmptyAsync(claudeArgsOut);
+            string capturedClaude = await TestCliStubHelper.WaitForCaptureFileAsync(
+                claudeArgsOut,
+                adapter: claude,
+                sessionId: claudeLaunched.SessionId,
+                requiredMarker: null);
             Assert.Contains("--permission-mode plan", capturedClaude);
             Assert.Contains("--model sonnet", capturedClaude);
 
             string codexArgsOut = Path.Combine(_tempDir, "codex-args.txt");
-            string codexStub = Path.Combine(_tempDir, "stub-codex.cmd");
-            File.WriteAllText(codexStub, $"@echo off\r\n> \"{codexArgsOut}\" echo %*\r\n");
+            string codexStub = TestCliStubHelper.CreateAtomicArgsCaptureScript(_tempDir, "stub-codex", codexArgsOut);
             CliHarnessAdapter codex = new(new CliHarnessProfile
             {
                 Name = AdapterConsts.ADAPTER_CODEX,
@@ -135,7 +138,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 ReadOnlyFlagInsertIndex = 1
             }, repoRoot);
 
-            await codex.LaunchSessionAsync(new AdapterLaunchRequest
+            AdapterLaunchResult codexLaunched = await codex.LaunchSessionAsync(new AdapterLaunchRequest
             {
                 Task = new TaskItem { Id = 13, Title = "CodexRO", Model = "gpt-5" },
                 SessionTitle = "CodexRO",
@@ -144,13 +147,16 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 WorktreePath = wtDir,
                 ReadOnlyMode = true
             }, CancellationToken.None);
-            string capturedCodex = await WaitFileNonEmptyAsync(codexArgsOut);
+            string capturedCodex = await TestCliStubHelper.WaitForCaptureFileAsync(
+                codexArgsOut,
+                adapter: codex,
+                sessionId: codexLaunched.SessionId,
+                requiredMarker: null);
             Assert.StartsWith("exec -s read-only -m gpt-5", capturedCodex.Trim());
 
             // 3b) 超长提示词走 stdin 模板时依然保留 --permission-mode plan
             string claudeStdinArgsOut = Path.Combine(_tempDir, "claude-stdin-args.txt");
-            string claudeStdinStub = Path.Combine(_tempDir, "stub-claude-stdin.cmd");
-            File.WriteAllText(claudeStdinStub, $"@echo off\r\n> \"{claudeStdinArgsOut}\" echo %*\r\nmore > nul\r\n");
+            string claudeStdinStub = TestCliStubHelper.CreateAtomicArgsCaptureScript(_tempDir, "stub-claude-stdin", claudeStdinArgsOut, drainStdin: true);
             CliHarnessAdapter claudeStdin = new(new CliHarnessProfile
             {
                 Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
@@ -163,7 +169,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 ReadOnlyFlagInsertIndex = 0,
                 UseGuidSessionId = true
             }, repoRoot);
-            await claudeStdin.LaunchSessionAsync(new AdapterLaunchRequest
+            AdapterLaunchResult claudeStdinLaunched = await claudeStdin.LaunchSessionAsync(new AdapterLaunchRequest
             {
                 Task = new TaskItem { Id = 16, Title = "ClaudeStdinRO", Model = "sonnet" },
                 SessionTitle = "ClaudeStdinRO",
@@ -172,7 +178,11 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
                 WorktreePath = wtDir,
                 ReadOnlyMode = true
             }, CancellationToken.None);
-            string capturedStdinArgs = await WaitFileNonEmptyAsync(claudeStdinArgsOut);
+            string capturedStdinArgs = await TestCliStubHelper.WaitForCaptureFileAsync(
+                claudeStdinArgsOut,
+                adapter: claudeStdin,
+                sessionId: claudeStdinLaunched.SessionId,
+                requiredMarker: null);
             Assert.Contains("--permission-mode plan", capturedStdinArgs);
             Assert.Contains("--model sonnet", capturedStdinArgs);
         }
@@ -1270,30 +1280,6 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
     {
         CommandExecutionResult res = await _realProcessRunner.RunAsync("git", args, workdir, TimeSpan.FromSeconds(30), CancellationToken.None);
         Assert.True(res.Succeeded, $"git {string.Join(' ', args)} failed: {res.CombinedOutput}");
-    }
-
-    private static async Task<string> WaitFileNonEmptyAsync(string path)
-    {
-        for (int i = 0; i < 400; i++)
-        {
-            if (File.Exists(path))
-            {
-                try
-                {
-                    string txt = File.ReadAllText(path);
-                    if (!string.IsNullOrWhiteSpace(txt))
-                    {
-                        return txt;
-                    }
-                }
-                catch
-                {
-                    // 等待子进程句柄关闭
-                }
-            }
-            await Task.Delay(50);
-        }
-        throw new TimeoutException($"Timed out waiting for non-empty file: {path}");
     }
 
     private static async Task<JsonDocument> CallMcpAsync(BoardMcpToolDispatcher mcp, string name, object arguments)

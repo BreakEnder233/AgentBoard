@@ -4,6 +4,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Tests.TestHelpers;
 
 namespace AgentBoard.Tests;
 
@@ -125,8 +126,12 @@ public sealed class CliHarnessAdapterTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        await WaitForProcessAndFileAsync(adapter, shortLaunched.SessionId, shortOut);
-        Assert.Equal("short-ok", await File.ReadAllTextAsync(shortOut, Encoding.UTF8));
+        string shortActual = await TestCliStubHelper.WaitForCaptureFileAsync(
+            shortOut,
+            adapter: adapter,
+            sessionId: shortLaunched.SessionId,
+            requiredMarker: null);
+        Assert.Equal("short-ok", shortActual);
 
         // 2) 超长（>= 35,000 字符）含中文/换行/引号/反斜杠的提示词自动切换 stdin
         string longPrompt = BuildLongMultilinePrompt(35_000);
@@ -139,8 +144,11 @@ public sealed class CliHarnessAdapterTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        await WaitForProcessAndFileAsync(adapter, longLaunched.SessionId, longLaunchOut);
-        string actualLaunch = await File.ReadAllTextAsync(longLaunchOut, Encoding.UTF8);
+        string actualLaunch = await TestCliStubHelper.WaitForCaptureFileAsync(
+            longLaunchOut,
+            adapter: adapter,
+            sessionId: longLaunched.SessionId,
+            requiredMarker: null);
         Assert.Equal(longPrompt, actualLaunch);
 
         // 3) SendPromptToSessionAsync 超长文本自动切换 StdinResumeArgumentTemplates
@@ -148,8 +156,11 @@ public sealed class CliHarnessAdapterTests : IDisposable
         bool resumed = await adapter.SendPromptToSessionAsync(longLaunched.SessionId, longFollowUp, CancellationToken.None);
         Assert.True(resumed);
 
-        await WaitForProcessAndFileAsync(adapter, longLaunched.SessionId, longResumeOut);
-        string actualResume = await File.ReadAllTextAsync(longResumeOut, Encoding.UTF8);
+        string actualResume = await TestCliStubHelper.WaitForCaptureFileAsync(
+            longResumeOut,
+            adapter: adapter,
+            sessionId: longLaunched.SessionId,
+            requiredMarker: null);
         Assert.Equal(longFollowUp, actualResume);
     }
 
@@ -169,22 +180,6 @@ public sealed class CliHarnessAdapterTests : IDisposable
         }
 
         return "powershell";
-    }
-
-    private static async Task WaitForProcessAndFileAsync(CliHarnessAdapter adapter, string sessionId, string filePath)
-    {
-        for (int i = 0; i < 400; i++)
-        {
-            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(sessionId, CancellationToken.None);
-            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(filePath))
-            {
-                return;
-            }
-
-            await Task.Delay(50);
-        }
-
-        Assert.True(File.Exists(filePath), $"等待子进程写入输出文件超时：{filePath}");
     }
 
     private static string BuildPsReadStdinToFileCommand(string outputPath)

@@ -19,6 +19,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -556,95 +557,15 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Contains("--repo-id repo-1", legacyTestWait);
     }
 
-    private string CreateLightweightCaptureScript(string name, string captureFile)
-    {
-        // 先写入未暴露的 .tmp 文件，再原子重命名为目标 captureFile，
-        // 彻底避免轮询读句柄在多行 >> 追加期间与 cmd.exe 发生 FileShare.Read 共享锁冲突（Windows CI 典型竞态）。
-        string tmpFile = $"{captureFile}.tmp";
-        if (OperatingSystem.IsWindows())
-        {
-            string path = Path.Combine(_tempRoot, $"{name}.cmd");
-            string content =
-                "@echo off\r\n" +
-                $"echo ROLE=%AGENTBOARD_ROLE%>\"{tmpFile}\"\r\n" +
-                $"echo PROFILE=%AGENTBOARD_TOOL_PROFILE%>>\"{tmpFile}\"\r\n" +
-                $"echo SID=%AGENTBOARD_SESSION_ID%>>\"{tmpFile}\"\r\n" +
-                $"echo URL=%AGENTBOARD_SERVER_URL%>>\"{tmpFile}\"\r\n" +
-                $"echo ARGS=%*>>\"{tmpFile}\"\r\n" +
-                $"findstr \"^\" >>\"{tmpFile}\"\r\n" +
-                $"echo END_CAPTURE>>\"{tmpFile}\"\r\n" +
-                $"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n" +
-                "exit /b 0\r\n";
-            File.WriteAllText(path, content, Encoding.ASCII);
-            return path;
-        }
-        else
-        {
-            string path = Path.Combine(_tempRoot, $"{name}.sh");
-            string content =
-                "#!/bin/sh\n" +
-                $"printf 'ROLE=%s\\nPROFILE=%s\\nSID=%s\\nURL=%s\\nARGS=%s\\n' \"$AGENTBOARD_ROLE\" \"$AGENTBOARD_TOOL_PROFILE\" \"$AGENTBOARD_SESSION_ID\" \"$AGENTBOARD_SERVER_URL\" \"$*\" > \"{tmpFile}\"\n" +
-                $"cat >> \"{tmpFile}\"\n" +
-                $"printf '\\nEND_CAPTURE\\n' >> \"{tmpFile}\"\n" +
-                $"mv -f \"{tmpFile}\" \"{captureFile}\"\n" +
-                "exit 0\n";
-            File.WriteAllText(path, content, new UTF8Encoding(false));
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            return path;
-        }
-    }
+    private string CreateLightweightCaptureScript(string name, string captureFile) =>
+        TestCliStubHelper.CreateAtomicCaptureScript(_tempRoot, name, captureFile);
 
-    private static async Task<string> WaitForFileTextAsync(
+    private static Task<string> WaitForFileTextAsync(
         string filePath,
         TimeSpan timeout,
         CliHarnessAdapter? adapter = null,
-        string? sessionId = null)
-    {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
-        string? lastText = null;
-        AdapterSessionStatus? lastStatus = null;
-
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            bool processExited = true;
-            if (adapter is not null && !string.IsNullOrWhiteSpace(sessionId))
-            {
-                lastStatus = await adapter.GetSessionStatusAsync(sessionId, CancellationToken.None);
-                processExited = lastStatus.RunState == Enum_SessionRunState.Exited;
-            }
-
-            if (processExited && File.Exists(filePath))
-            {
-                try
-                {
-                    await using FileStream fs = new(
-                        filePath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete);
-                    using StreamReader reader = new(fs, Encoding.UTF8);
-                    string text = await reader.ReadToEndAsync();
-                    lastText = text;
-                    if (!string.IsNullOrWhiteSpace(text) && text.Contains("END_CAPTURE", StringComparison.Ordinal))
-                    {
-                        return text;
-                    }
-                }
-                catch
-                {
-                    // 等待子进程释放写入句柄
-                }
-            }
-
-            await Task.Delay(30);
-        }
-
-        string tmpPath = $"{filePath}.tmp";
-        throw new TimeoutException(
-            $"等待捕获文件超时：{filePath} (exists={File.Exists(filePath)}, tmpExists={File.Exists(tmpPath)}, " +
-            $"sessionState={lastStatus?.RunState}, sessionSummary={lastStatus?.Summary ?? "<null>"}, " +
-            $"lastTextLen={lastText?.Length ?? 0})");
-    }
+        string? sessionId = null) =>
+        TestCliStubHelper.WaitForCaptureFileAsync(filePath, timeout, adapter, sessionId);
 
     private sealed class CapturingPaseoRunner : IPaseoCliRunner
     {

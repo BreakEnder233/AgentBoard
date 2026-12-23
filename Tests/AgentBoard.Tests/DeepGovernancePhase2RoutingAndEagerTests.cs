@@ -22,6 +22,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -239,26 +240,9 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.Contains($"{AdapterConsts.PASEO_REPO_LABEL_KEY}=repo-alpha-123", runArgs);
         Assert.Contains($"{AdapterConsts.PASEO_PROFILE_LABEL_KEY}={AdapterConsts.TOOL_PROFILE_WORKER}", runArgs);
 
-        // 3) CliHarnessAdapter 向子进程注入 AGENTBOARD_REPO_ID / AGENTBOARD_TASK_ID / AGENTBOARD_TOOL_PROFILE（Windows 使用轻量 .cmd，零冷启 powershell）
+        // 3) CliHarnessAdapter 向子进程注入 AGENTBOARD_REPO_ID / AGENTBOARD_TASK_ID / AGENTBOARD_TOOL_PROFILE（统一复用原子捕获桩脚本，零冷启 powershell 与零共享锁冲突）
         string envOutPath = Path.Combine(_tempRoot, "cli-env-capture.txt");
-        string scriptPath;
-        if (OperatingSystem.IsWindows())
-        {
-            scriptPath = Path.Combine(_tempRoot, "capture-env.cmd");
-            File.WriteAllText(
-                scriptPath,
-                $"@echo off\r\n>\"{envOutPath}\" echo REPO=%AGENTBOARD_REPO_ID%\r\n>>\"{envOutPath}\" echo TASK=%AGENTBOARD_TASK_ID%\r\n>>\"{envOutPath}\" echo PROFILE=%AGENTBOARD_TOOL_PROFILE%\r\n",
-                Encoding.ASCII);
-        }
-        else
-        {
-            scriptPath = Path.Combine(_tempRoot, "capture-env.sh");
-            File.WriteAllText(
-                scriptPath,
-                $"#!/bin/sh\nprintf 'REPO=%s\\nTASK=%s\\nPROFILE=%s\\n' \"$AGENTBOARD_REPO_ID\" \"$AGENTBOARD_TASK_ID\" \"$AGENTBOARD_TOOL_PROFILE\" > \"{envOutPath}\"\n",
-                Encoding.UTF8);
-            File.SetUnixFileMode(scriptPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
+        string scriptPath = TestCliStubHelper.CreateAtomicCaptureScript(_tempRoot, "capture-env", envOutPath, captureStdin: false);
 
         CliHarnessAdapter cliAdapter = new(new CliHarnessProfile
         {
@@ -281,20 +265,10 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER
         }, CancellationToken.None);
 
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            AdapterSessionStatus st = await cliAdapter.GetSessionStatusAsync(cliLaunch.SessionId, CancellationToken.None);
-            if (st.RunState != Enum_SessionRunState.Running && File.Exists(envOutPath))
-            {
-                break;
-            }
-
-            await Task.Delay(30);
-        }
-
-        Assert.True(File.Exists(envOutPath), "CLI 测试脚本未写出环境变量捕获文件");
-        string captured = File.ReadAllText(envOutPath);
+        string captured = await TestCliStubHelper.WaitForCaptureFileAsync(
+            envOutPath,
+            adapter: cliAdapter,
+            sessionId: cliLaunch.SessionId);
         Assert.Contains("REPO=repo-cli-456", captured, StringComparison.Ordinal);
         Assert.Contains("TASK=99", captured, StringComparison.Ordinal);
         Assert.Contains("PROFILE=worker", captured, StringComparison.Ordinal);
