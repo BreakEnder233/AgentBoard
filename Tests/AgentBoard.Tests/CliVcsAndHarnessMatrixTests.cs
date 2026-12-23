@@ -155,7 +155,11 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
             ServerUrl = "http://127.0.0.1:49999"
         }, CancellationToken.None);
 
-        string captured = await WaitForFileTextAsync(captureFile, TimeSpan.FromSeconds(15));
+        string captured = await WaitForFileTextAsync(
+            captureFile,
+            TimeSpan.FromSeconds(25),
+            realStubAdapter,
+            launched.SessionId);
         Assert.Contains("ROLE=worker", captured, StringComparison.Ordinal);
         Assert.Contains("PROFILE=worker", captured, StringComparison.Ordinal);
         Assert.Contains($"SID={launched.SessionId}", captured, StringComparison.Ordinal);
@@ -554,18 +558,22 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
 
     private string CreateLightweightCaptureScript(string name, string captureFile)
     {
+        // 先写入未暴露的 .tmp 文件，再原子重命名为目标 captureFile，
+        // 彻底避免轮询读句柄在多行 >> 追加期间与 cmd.exe 发生 FileShare.Read 共享锁冲突（Windows CI 典型竞态）。
+        string tmpFile = $"{captureFile}.tmp";
         if (OperatingSystem.IsWindows())
         {
             string path = Path.Combine(_tempRoot, $"{name}.cmd");
             string content =
                 "@echo off\r\n" +
-                $"echo ROLE=%AGENTBOARD_ROLE%>\"{captureFile}\"\r\n" +
-                $"echo PROFILE=%AGENTBOARD_TOOL_PROFILE%>>\"{captureFile}\"\r\n" +
-                $"echo SID=%AGENTBOARD_SESSION_ID%>>\"{captureFile}\"\r\n" +
-                $"echo URL=%AGENTBOARD_SERVER_URL%>>\"{captureFile}\"\r\n" +
-                $"echo ARGS=%*>>\"{captureFile}\"\r\n" +
-                $"findstr \"^\" >>\"{captureFile}\"\r\n" +
-                $"echo END_CAPTURE>>\"{captureFile}\"\r\n" +
+                $"echo ROLE=%AGENTBOARD_ROLE%>\"{tmpFile}\"\r\n" +
+                $"echo PROFILE=%AGENTBOARD_TOOL_PROFILE%>>\"{tmpFile}\"\r\n" +
+                $"echo SID=%AGENTBOARD_SESSION_ID%>>\"{tmpFile}\"\r\n" +
+                $"echo URL=%AGENTBOARD_SERVER_URL%>>\"{tmpFile}\"\r\n" +
+                $"echo ARGS=%*>>\"{tmpFile}\"\r\n" +
+                $"findstr \"^\" >>\"{tmpFile}\"\r\n" +
+                $"echo END_CAPTURE>>\"{tmpFile}\"\r\n" +
+                $"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n" +
                 "exit /b 0\r\n";
             File.WriteAllText(path, content, Encoding.ASCII);
             return path;
@@ -575,9 +583,10 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
             string path = Path.Combine(_tempRoot, $"{name}.sh");
             string content =
                 "#!/bin/sh\n" +
-                $"printf 'ROLE=%s\\nPROFILE=%s\\nSID=%s\\nURL=%s\\nARGS=%s\\n' \"$AGENTBOARD_ROLE\" \"$AGENTBOARD_TOOL_PROFILE\" \"$AGENTBOARD_SESSION_ID\" \"$AGENTBOARD_SERVER_URL\" \"$*\" > \"{captureFile}\"\n" +
-                $"cat >> \"{captureFile}\"\n" +
-                $"printf '\\nEND_CAPTURE\\n' >> \"{captureFile}\"\n" +
+                $"printf 'ROLE=%s\\nPROFILE=%s\\nSID=%s\\nURL=%s\\nARGS=%s\\n' \"$AGENTBOARD_ROLE\" \"$AGENTBOARD_TOOL_PROFILE\" \"$AGENTBOARD_SESSION_ID\" \"$AGENTBOARD_SERVER_URL\" \"$*\" > \"{tmpFile}\"\n" +
+                $"cat >> \"{tmpFile}\"\n" +
+                $"printf '\\nEND_CAPTURE\\n' >> \"{tmpFile}\"\n" +
+                $"mv -f \"{tmpFile}\" \"{captureFile}\"\n" +
                 "exit 0\n";
             File.WriteAllText(path, content, new UTF8Encoding(false));
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -585,16 +594,37 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         }
     }
 
-    private static async Task<string> WaitForFileTextAsync(string filePath, TimeSpan timeout)
+    private static async Task<string> WaitForFileTextAsync(
+        string filePath,
+        TimeSpan timeout,
+        CliHarnessAdapter? adapter = null,
+        string? sessionId = null)
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+        string? lastText = null;
+        AdapterSessionStatus? lastStatus = null;
+
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (File.Exists(filePath))
+            bool processExited = true;
+            if (adapter is not null && !string.IsNullOrWhiteSpace(sessionId))
+            {
+                lastStatus = await adapter.GetSessionStatusAsync(sessionId, CancellationToken.None);
+                processExited = lastStatus.RunState == Enum_SessionRunState.Exited;
+            }
+
+            if (processExited && File.Exists(filePath))
             {
                 try
                 {
-                    string text = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+                    await using FileStream fs = new(
+                        filePath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete);
+                    using StreamReader reader = new(fs, Encoding.UTF8);
+                    string text = await reader.ReadToEndAsync();
+                    lastText = text;
                     if (!string.IsNullOrWhiteSpace(text) && text.Contains("END_CAPTURE", StringComparison.Ordinal))
                     {
                         return text;
@@ -609,7 +639,11 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
             await Task.Delay(30);
         }
 
-        throw new TimeoutException($"等待捕获文件超时：{filePath}");
+        string tmpPath = $"{filePath}.tmp";
+        throw new TimeoutException(
+            $"等待捕获文件超时：{filePath} (exists={File.Exists(filePath)}, tmpExists={File.Exists(tmpPath)}, " +
+            $"sessionState={lastStatus?.RunState}, sessionSummary={lastStatus?.Summary ?? "<null>"}, " +
+            $"lastTextLen={lastText?.Length ?? 0})");
     }
 
     private sealed class CapturingPaseoRunner : IPaseoCliRunner
@@ -934,7 +968,11 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         // 3d) Claude Code CLI
         TaskItem claudeTask = await DispatchPlanTaskAsync("Claude-Plan", AdapterConsts.ADAPTER_CLAUDE_CODE, "sonnet");
         Assert.False(claudeTask.SessionLaunchedReadOnly);
-        string claudeCaptured = await WaitForFileTextAsync(claudeCapture, TimeSpan.FromSeconds(15));
+        string claudeCaptured = await WaitForFileTextAsync(
+            claudeCapture,
+            TimeSpan.FromSeconds(25),
+            claudeAdapter,
+            claudeTask.SessionId);
         Assert.Contains("--allowedTools", claudeCaptured, StringComparison.Ordinal);
         Assert.Contains("Bash(agentboard *)", claudeCaptured, StringComparison.Ordinal);
         Assert.DoesNotContain("dontAsk", claudeCaptured, StringComparison.Ordinal);
@@ -943,7 +981,11 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         // 3e) Codex CLI
         TaskItem codexTask = await DispatchPlanTaskAsync("Codex-Plan", AdapterConsts.ADAPTER_CODEX, "gpt-5.4");
         Assert.False(codexTask.SessionLaunchedReadOnly);
-        string codexCaptured = await WaitForFileTextAsync(codexCapture, TimeSpan.FromSeconds(15));
+        string codexCaptured = await WaitForFileTextAsync(
+            codexCapture,
+            TimeSpan.FromSeconds(25),
+            codexAdapter,
+            codexTask.SessionId);
         Assert.Contains("workspace-write", codexCaptured, StringComparison.Ordinal);
         Assert.Contains("sandbox_workspace_write.network_access=true", codexCaptured, StringComparison.Ordinal);
         Assert.DoesNotContain("[只读模式（InteractiveCli）]", codexCaptured, StringComparison.Ordinal);
