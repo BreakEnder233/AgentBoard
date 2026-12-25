@@ -240,6 +240,8 @@ export function getStepStatusStyle(status: string): {
       return { icon: "↷", label: "已跳过", color: "#64748b", bg: "#64748b1a" };
     case "Failed":
       return { icon: "✕", label: "失败", color: "#ef4444", bg: "#ef44441a" };
+    case "Escalated":
+      return { icon: "✕", label: "升级中断", color: "#ef4444", bg: "#ef44441a" };
     case "Cancelled":
       return { icon: "⊘", label: "已中止", color: "#64748b", bg: "#64748b1a" };
     default:

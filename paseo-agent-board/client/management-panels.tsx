@@ -450,6 +450,7 @@ export function ScheduleManagerPanel({
             <ChipButton label="自动开发" active={executionMode === "AutoImplement"} theme={theme} onPress={() => setExecutionMode("AutoImplement")} />
             <ChipButton label="仅出方案" active={executionMode === "PlanOnly"} theme={theme} onPress={() => setExecutionMode("PlanOnly")} />
             <ChipButton label="工作流 (Workflow)" active={executionMode === "Workflow"} theme={theme} onPress={() => setExecutionMode("Workflow")} />
+            <ChipButton label="人工参与 (Manual)" active={executionMode === "Manual"} theme={theme} onPress={() => setExecutionMode("Manual")} />
           </View>
           {executionMode === "Workflow" ? (
             <View style={{ gap: 6 }}>
@@ -540,6 +541,7 @@ export function ScheduleManagerPanel({
             </View>
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
               模板：{sch.taskTitleTemplate} · 已触发 {sch.triggerCount} 次
+              {sch.executionMode === "Manual" ? " · 人工参与" : ""}
               {sch.executionMode === "Workflow" || sch.workflowId ? ` · WF:${formatShortWorkflowRef(sch.workflowId) || "Workflow"}` : ""}
               {sch.nextRunAtUtc ? ` · 下次 ${formatShortTime(sch.nextRunAtUtc)}` : ""}
             </Text>

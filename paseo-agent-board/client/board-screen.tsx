@@ -338,7 +338,9 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
 
   const isAttentionTask = (t: BoardTask) =>
     !t.isArchived &&
-    (t.status === "Failed" || t.status === "PlanReady" || (t.status === "Waiting" && t.waitKind === "WorkflowApproval"));
+    (t.status === "Failed" ||
+      t.status === "PlanReady" ||
+      (t.status === "Waiting" && (t.waitKind === "WorkflowApproval" || t.waitKind === "HumanAction")));
 
   const testingTaskIds = useMemo(() => {
     const set = new Set<number>();
@@ -1438,6 +1440,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                   const t = row.task;
                   const canStartNow =
                     t.status === "Queued" &&
+                    t.executionMode !== "Manual" &&
                     data.activeSlotCount < data.maxConcurrency &&
                     t.dependencyIds.every((depId) => {
                       const dep = taskById.get(depId);
@@ -1587,13 +1590,15 @@ function TaskCard({
   busy: boolean;
   onPress: () => void;
   onToggleExpand: () => void;
-  onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "force-wake" | "archive") => void;
+  onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "force-wake" | "complete" | "archive") => void;
 }) {
   const colors = theme.colors;
+  const isManualTask = task.executionMode === "Manual";
+  const isHumanAction = task.status === "Waiting" && task.waitKind === "HumanAction";
   const isWorkflowTask = task.executionMode === "Workflow" || Boolean(task.workflowId || task.workflowRunId);
   const isWorkflowApproval = task.status === "Waiting" && task.waitKind === "WorkflowApproval";
   const isUserPaused = task.status === "Waiting" && task.waitKind === "UserPaused";
-  const accent = isWorkflowApproval
+  const accent = isWorkflowApproval || isHumanAction
     ? (STATUS_ACCENT.PlanReady ?? "#f59e0b")
     : isUserPaused
       ? "#8b5cf6"
@@ -1604,8 +1609,8 @@ function TaskCard({
     (isWorkflowApproval ||
       isWorkflowVerifyPhase ||
       workflowRunStatus === "WaitingApproval" ||
-      (task.status === "Running" && !task.managedSessionId && !task.sessionId));
-  const effectiveStale = isWorkflowServerPhase || isUserPaused ? false : isStale;
+      (task.status === "Running" && !task.sessionId));
+  const effectiveStale = isWorkflowServerPhase || isUserPaused || isManualTask ? false : isStale;
 
   return (
     <Pressable
@@ -1664,11 +1669,23 @@ function TaskCard({
       </View>
 
       {/* 标签 & 告警徽标 */}
-      {tags.length > 0 || unreadCount > 0 || effectiveStale || isWorkflowTask || isUserPaused ? (
+      {tags.length > 0 || unreadCount > 0 || effectiveStale || isWorkflowTask || isUserPaused || isManualTask || isHumanAction ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
           {tags.map((tag) => (
             <TagChip key={tag.id} tag={tag} />
           ))}
+          {isManualTask ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#f59e0b22" }}>
+              <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "600" }}>👤 人工参与</Text>
+            </View>
+          ) : null}
+          {isHumanAction ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#f59e0b22" }}>
+              <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "600" }}>
+                ✋ 待人工处理{task.waitReason ? ` · ${task.waitReason.slice(0, 18)}` : ""}
+              </Text>
+            </View>
+          ) : null}
           {isUserPaused ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#8b5cf622" }}>
               <Text style={{ color: "#8b5cf6", fontSize: 10, fontWeight: "600" }}>
@@ -1687,7 +1704,7 @@ function TaskCard({
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
               <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>Verify步骤</Text>
             </View>
-          ) : !isWorkflowApproval && isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId && !task.sessionId ? (
+          ) : !isWorkflowApproval && isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.sessionId ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#64748b22" }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>流程调度中</Text>
             </View>
@@ -1756,7 +1773,13 @@ function TaskCard({
         {task.status === "PlanReady" ? (
           <BoardButton label="✓ 批准开工" variant="success" size="xs" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
         ) : null}
-        {task.status === "Waiting" && task.waitKind !== "WorkflowApproval" && task.waitKind !== "UserPaused" ? (
+        {isHumanAction ? (
+          <BoardButton label="✓ 确认完成" variant="success" size="xs" disabled={busy} theme={theme} onPress={() => onAction("complete")} />
+        ) : null}
+        {task.status === "Waiting" &&
+        task.waitKind !== "WorkflowApproval" &&
+        task.waitKind !== "UserPaused" &&
+        task.waitKind !== "HumanAction" ? (
           <BoardButton label="⚡ 强制唤醒" variant="warn" size="xs" disabled={busy} theme={theme} onPress={() => onAction("force-wake")} />
         ) : null}
         {task.status === "Failed" || task.status === "Cancelled" ? (

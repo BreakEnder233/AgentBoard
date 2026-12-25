@@ -200,6 +200,26 @@ export interface SteerTaskResult {
   deliveryNote?: string;
 }
 
+export const EXECUTION_MODES = [
+  'AutoImplement',
+  'PlanOnly',
+  'Workflow',
+  'Manual',
+  'ExternalSession'
+] as const;
+
+export type ExecutionMode = (typeof EXECUTION_MODES)[number];
+
+export const WAIT_KINDS = [
+  'None',
+  'Collaboration',
+  'WorkflowApproval',
+  'UserPaused',
+  'HumanAction'
+] as const;
+
+export type WaitKind = (typeof WAIT_KINDS)[number];
+
 export type PrecheckOutcome = 'None' | 'Healthy' | 'Triggered' | 'Failed';
 
 export interface ScheduledTaskItem {
@@ -212,7 +232,7 @@ export interface ScheduledTaskItem {
   taskTitleTemplate: string;
   taskDescription: string;
   priority: number;
-  executionMode: string;
+  executionMode: ExecutionMode | string;
   workflowId?: string | null;
   workflowInputs?: Record<string, string> | null;
   autoMerge: boolean;
@@ -264,11 +284,12 @@ export interface TaskItem {
   title: string;
   description: string;
   priority: number;
-  executionMode: string;
+  executionMode: ExecutionMode | string;
   workflowId?: string | null;
   workflowInputs?: Record<string, string> | null;
   workflowRunId?: string | null;
   dispatchMode?: string;
+  baseBranchOverride?: string | null;
   status: string;
   autoMerge: boolean;
   adapterName: string;
@@ -278,6 +299,7 @@ export interface TaskItem {
   sessionId?: string | null;
   sessionTitle?: string | null;
   sessionIds?: string[];
+  sessionLaunchedReadOnly?: boolean;
   branchName?: string | null;
   worktreePath?: string | null;
   planSummary?: string | null;
@@ -299,13 +321,16 @@ export interface TaskItem {
   dependencyIds: number[];
   tagIds: number[];
   contextRefs?: string[];
+  allowedScopes?: string[];
   excludedScopes?: string[];
   changedFiles?: string[];
+  latestReviewVerdict?: string;
+  latestReviewCandidateHash?: string | null;
   waitingSinceUtc?: string | null;
   waitTimeoutAtUtc?: string | null;
   waitingForTaskIds?: number[];
   waitMode?: string;
-  waitKind?: 'None' | 'Collaboration' | 'WorkflowApproval' | 'UserPaused' | string;
+  waitKind?: WaitKind | string;
   waitReason?: string | null;
   createdAtUtc: string;
   updatedAtUtc: string;
@@ -327,10 +352,57 @@ export interface TaskArchiveResult {
   message: string;
 }
 
+export interface CreateTaskPayload {
+  title: string;
+  description?: string;
+  parentTaskId?: number | null;
+  priority?: number;
+  executionMode?: ExecutionMode | string;
+  workflowId?: string | null;
+  workflowInputs?: Record<string, string> | null;
+  autoMerge?: boolean;
+  requireWalkthrough?: boolean;
+  adapterName?: string;
+  model?: string;
+  verifyPreset?: string;
+  baseBranchOverride?: string | null;
+  dependencyIds?: number[];
+  tagIds?: number[];
+  allowedScopes?: string[];
+  excludedScopes?: string[];
+  publishImmediately?: boolean;
+}
+
+export interface UpdateTaskPayload {
+  title?: string;
+  description?: string;
+  parentTaskId?: number | null;
+  clearParentTaskId?: boolean;
+  priority?: number;
+  executionMode?: ExecutionMode | string;
+  workflowId?: string | null;
+  clearWorkflowId?: boolean;
+  workflowInputs?: Record<string, string> | null;
+  clearWorkflowInputs?: boolean;
+  autoMerge?: boolean;
+  requireWalkthrough?: boolean;
+  adapterName?: string;
+  model?: string;
+  useDefaultModel?: boolean;
+  verifyPreset?: string;
+  baseBranchOverride?: string | null;
+  clearBaseBranchOverride?: boolean;
+  dependencyIds?: number[];
+  tagIds?: number[];
+  allowedScopes?: string[];
+  excludedScopes?: string[];
+  expectedRevision?: number;
+}
+
 export interface BatchUpdateTasksPayload {
   taskIds: number[];
   priority?: number;
-  executionMode?: string;
+  executionMode?: ExecutionMode | string;
   workflowId?: string;
   clearWorkflowId?: boolean;
   workflowInputs?: Record<string, string>;
@@ -341,6 +413,8 @@ export interface BatchUpdateTasksPayload {
   model?: string;
   useDefaultModel?: boolean;
   verifyPreset?: string;
+  baseBranchOverride?: string;
+  clearBaseBranchOverride?: boolean;
   parentTaskId?: number;
   clearParentTaskId?: boolean;
   tagIds?: number[];
@@ -904,6 +978,7 @@ export interface TaskGovernanceSummary {
   excludedScopeCount: number;
   pendingExpandCount: number;
   latestReviewVerdict: string;
+  latestReviewCandidateHash?: string | null;
   latestReviewStale: boolean;
   deliveredByteVerified: boolean;
   requireParentAuditRound: boolean;
@@ -1205,7 +1280,7 @@ export interface HibernateSuspendedTaskItem {
   adapterName: string;
   sessionId?: string | null;
   previousStatus: string;
-  executionMode: string;
+  executionMode: ExecutionMode | string;
   vcsKind: string;
   worktreePath?: string | null;
   branchName?: string | null;

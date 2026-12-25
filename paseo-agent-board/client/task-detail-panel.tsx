@@ -124,6 +124,10 @@ export function TaskDetailPanel({
   const task = detail?.task ?? null;
   const inputStyle = getInputStyle(theme);
   const isTerminalTask = task?.status === "Done" || task?.status === "Cancelled";
+  const isManualTask = Boolean(task && task.executionMode === "Manual");
+  const isHumanActionWait = Boolean(
+    task && task.status === "Waiting" && task.waitKind === "HumanAction",
+  );
   const isWorkflowTask = Boolean(
     task && (task.executionMode === "Workflow" || task.workflowId || task.workflowRunId),
   );
@@ -359,7 +363,7 @@ export function TaskDetailPanel({
       latestExec?.stepKind === "Publish" ||
       latestExec?.stepKind === "Parallel" ||
       latestExec?.stepKind === "Approval" ||
-      (task.status === "Running" && !task.managedSessionId && !task.sessionId));
+      (task.status === "Running" && !task.sessionId));
   const currentWfPreviewNode = wfRun?.run.currentStepId
     ? wfPreview?.nodes.find((n) => n.id === wfRun.run.currentStepId)
     : undefined;
@@ -370,9 +374,10 @@ export function TaskDetailPanel({
       (currentWfPreviewNode?.kind === "Parallel" || currentWfPreviewNode?.workspace === "ReadOnly"),
   );
   const rollbackForbidden = task.executionMode === "PlanOnly" || rollbackBlockedByWorkflow;
-  const showStaleWarning = !isServerSideWorkflowStep && !isUserPausedWait && detail.isStaleSession;
+  const showStaleWarning = !isServerSideWorkflowStep && !isUserPausedWait && !isManualTask && detail.isStaleSession;
   const canRequeue =
     !isServerSideWorkflowStep &&
+    !isManualTask &&
     task.executionMode !== "ExternalSession" &&
     ["Running", "Planning", "Waiting"].includes(task.status) &&
     (detail.isStaleSession || !task.sessionId || detail.liveSessionState === "NotFound");
@@ -395,6 +400,13 @@ export function TaskDetailPanel({
         <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
           <Text style={{ color: "#d97706", fontSize: 12 }}>
             📦 该工单已于 {formatShortTime(task.archivedAtUtc)} 归档，可点击下方「取消归档」恢复。
+          </Text>
+        </View>
+      ) : null}
+      {isHumanActionWait ? (
+        <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
+          <Text style={{ color: "#d97706", fontSize: 12 }}>
+            👤 该工单为人工参与模式，已就绪等待人工处理{task.waitReason ? `：${task.waitReason}` : ""}。处理完成后请点击下方「确认完成」。
           </Text>
         </View>
       ) : null}
@@ -722,7 +734,7 @@ export function TaskDetailPanel({
             }
           />
         ) : null}
-        {task.status === "Waiting" && !isWorkflowApprovalWait && !isUserPausedWait ? (
+        {task.status === "Waiting" && !isWorkflowApprovalWait && !isUserPausedWait && !isHumanActionWait ? (
           <BoardButton
             label="⚡ 强制唤醒"
             variant="warn"
@@ -731,7 +743,7 @@ export function TaskDetailPanel({
             onPress={() => onAction({ action: "force-wake", taskId: task.id }, invalidateDetail)}
           />
         ) : null}
-        {!isWorkflowTask && task.dispatchMode === "WakeBoundSession" && ["Draft", "Blocked", "Queued", "Failed"].includes(task.status) ? (
+        {!isWorkflowTask && !isManualTask && task.dispatchMode === "WakeBoundSession" && ["Draft", "Blocked", "Queued", "Failed"].includes(task.status) ? (
           <BoardButton
             label="改由新会话启动"
             disabled={busy}
@@ -739,7 +751,7 @@ export function TaskDetailPanel({
             onPress={() => onAction({ action: "switch-new-session", taskId: task.id }, invalidateDetail)}
           />
         ) : null}
-        {!isWorkflowTask && task.executionMode !== "ExternalSession" && ["Running", "Waiting", "Failed"].includes(task.status) ? (
+        {!isWorkflowTask && !isManualTask && task.executionMode !== "ExternalSession" && ["Running", "Waiting", "Failed"].includes(task.status) ? (
           <BoardButton
             label={task.autoMerge ? "送入合并队列" : "标记分支交付"}
             disabled={busy}
@@ -749,7 +761,7 @@ export function TaskDetailPanel({
         ) : null}
         {!isWorkflowTask && ["Running", "Planning", "PlanReady", "Waiting", "MergeQueued", "Failed"].includes(task.status) ? (
           <BoardButton
-            label="标记已完成"
+            label={isManualTask ? "✓ 确认完成" : "标记已完成"}
             variant="success"
             disabled={busy}
             theme={theme}

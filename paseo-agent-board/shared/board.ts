@@ -1,6 +1,35 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const EXECUTION_MODES = [
+  "AutoImplement",
+  "PlanOnly",
+  "Workflow",
+  "Manual",
+  "ExternalSession",
+] as const;
+
+export type ExecutionMode = (typeof EXECUTION_MODES)[number];
+
+export const CREATABLE_EXECUTION_MODES = [
+  "AutoImplement",
+  "PlanOnly",
+  "Workflow",
+  "Manual",
+] as const;
+
+export type CreatableExecutionMode = (typeof CREATABLE_EXECUTION_MODES)[number];
+
+export const WAIT_KINDS = [
+  "None",
+  "Collaboration",
+  "WorkflowApproval",
+  "UserPaused",
+  "HumanAction",
+] as const;
+
+export type WaitKind = (typeof WAIT_KINDS)[number];
+
 export const boardTagSchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -52,7 +81,6 @@ export const boardTaskSchema = z.object({
   model: z.string(),
   verifyPreset: z.string(),
   sessionId: z.string().nullable(),
-  managedSessionId: z.string().nullable().optional(),
   sessionTitle: z.string().nullable(),
   branchName: z.string().nullable(),
   worktreePath: z.string().nullable(),
@@ -256,7 +284,7 @@ export type BoardModelOption = z.infer<typeof boardModelOptionSchema>;
 export const createTaskInputSchema = z.object({
   title: z.string(),
   description: z.string(),
-  executionMode: z.enum(["AutoImplement", "PlanOnly", "Workflow"]),
+  executionMode: z.enum(CREATABLE_EXECUTION_MODES),
   workflowId: z.string().nullable().optional(),
   clearWorkflowId: z.boolean().optional(),
   workflowInputs: z.record(z.string(), z.string()).nullable().optional(),

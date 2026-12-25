@@ -343,6 +343,13 @@ export function ChipButton({
   );
 }
 
+export function getTaskStatusLabel(status: string, waitKind?: string | null): string {
+  if (status === "Waiting" && waitKind === "WorkflowApproval") return "待审批";
+  if (status === "Waiting" && waitKind === "HumanAction") return "待人工处理";
+  if (status === "Waiting" && waitKind === "UserPaused") return "💤 已休眠";
+  return STATUS_LABELS[status] ?? status;
+}
+
 export function StatusBadge({
   status,
   waitKind,
@@ -353,13 +360,14 @@ export function StatusBadge({
   theme: BoardTheme;
 }) {
   const isWorkflowApproval = status === "Waiting" && waitKind === "WorkflowApproval";
+  const isHumanAction = status === "Waiting" && waitKind === "HumanAction";
   const isUserPaused = status === "Waiting" && waitKind === "UserPaused";
-  const accent = isWorkflowApproval
+  const accent = isWorkflowApproval || isHumanAction
     ? (STATUS_ACCENT.PlanReady ?? "#f59e0b")
     : isUserPaused
       ? "#8b5cf6"
       : (STATUS_ACCENT[status] ?? theme.colors.foregroundMuted);
-  const label = isWorkflowApproval ? "待审批" : isUserPaused ? "💤 已休眠" : (STATUS_LABELS[status] ?? status);
+  const label = getTaskStatusLabel(status, waitKind);
   return (
     <View
       style={{

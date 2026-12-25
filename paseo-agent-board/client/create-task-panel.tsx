@@ -2,7 +2,13 @@ import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import { type BoardSnapshotOutput, type BoardTask, type CreateTaskInput, queryBoardDataRpc } from "../shared/board";
+import {
+  type BoardSnapshotOutput,
+  type BoardTask,
+  type CreatableExecutionMode,
+  type CreateTaskInput,
+  queryBoardDataRpc,
+} from "../shared/board";
 import { resolveWorkflowInputs } from "./workflow-helpers";
 import {
   BoardButton,
@@ -64,12 +70,14 @@ export function CreateTaskPanel({
 
   const [title, setTitle] = useState(editingTask?.title ?? "");
   const [description, setDescription] = useState(editingTask?.description ?? "");
-  const [executionMode, setExecutionMode] = useState<"AutoImplement" | "PlanOnly" | "Workflow">(
+  const [executionMode, setExecutionMode] = useState<CreatableExecutionMode>(
     editingTask?.executionMode === "PlanOnly"
       ? "PlanOnly"
       : editingTask?.executionMode === "Workflow"
         ? "Workflow"
-        : "AutoImplement",
+        : editingTask?.executionMode === "Manual"
+          ? "Manual"
+          : "AutoImplement",
   );
   const [workflowId, setWorkflowId] = useState(editingTask?.workflowId ?? "");
   const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>(
@@ -363,6 +371,13 @@ export function CreateTaskPanel({
               theme={theme}
               onPress={() => setExecutionMode("Workflow")}
             />
+            <ChipButton
+              label="人工参与 (Manual)"
+              active={executionMode === "Manual"}
+              disabled={busy || isWorkflowLocked}
+              theme={theme}
+              onPress={() => setExecutionMode("Manual")}
+            />
           </View>
         </View>
 
@@ -379,6 +394,14 @@ export function CreateTaskPanel({
           />
         </View>
       </View>
+
+      {executionMode === "Manual" ? (
+        <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
+          <Text style={{ color: "#d97706", fontSize: 11 }}>
+            👤 人工参与模式：不自动派发 AI 会话、不创建 Worktree、不占并发槽；前置依赖全部完成后自动进入「待人工处理」等待确认完成。
+          </Text>
+        </View>
+      ) : null}
 
       {isWorkflowLocked ? (
         <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>

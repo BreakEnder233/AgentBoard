@@ -1032,14 +1032,18 @@ export class McpBoardTransport implements BoardTransport {
   }
 
   probeAntigravity(): Promise<AntigravityProbeResult> {
-    return this.callTool<AntigravityProbeResult>('board_manage_antigravity', { action: 'probe' });
+    return this.callTool<AntigravityProbeResult>('board_manage_adapter', {
+      action: 'probe',
+      adapterName: 'antigravity'
+    });
   }
 
   connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult> {
-    return this.callTool<AntigravityProbeResult>('board_manage_antigravity', {
+    return this.callTool<AntigravityProbeResult>('board_manage_adapter', {
       action: 'connect',
-      lsAddress: payload.lsAddress,
-      csrfToken: payload.csrfToken,
+      adapterName: 'antigravity',
+      address: payload.lsAddress,
+      token: payload.csrfToken,
       projectId: payload.projectId
     });
   }

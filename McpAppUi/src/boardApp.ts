@@ -1595,23 +1595,45 @@ export function mountBoardApp(transport: BoardTransport): void {
       };
     }
 
+    const runBatchTaskLoop = async (
+      tasks: TaskItem[],
+      actionLabel: string,
+      op: (task: TaskItem) => Promise<unknown>
+    ): Promise<{ okCount: number; failures: string[] }> => {
+      let okCount = 0;
+      const failures: string[] = [];
+      for (const t of tasks) {
+        try {
+          await op(t);
+          okCount++;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn(`[AgentBoard] 批量${actionLabel}工单 #${t.id} 失败:`, err);
+          failures.push(`#${t.id}: ${reason}`);
+        }
+      }
+      return { okCount, failures };
+    };
+
+    const formatBatchFailureToast = (actionLabel: string, okCount: number, failures: string[]): string => {
+      if (failures.length === 0) {
+        return `已批量${actionLabel} ${okCount} 条工单`;
+      }
+      const preview = failures.slice(0, 3).join('；');
+      const extra = failures.length > 3 ? ` 等 ${failures.length} 项` : '';
+      return `已${actionLabel} ${okCount} 条工单，${failures.length} 条失败（${preview}${extra}）`;
+    };
+
     const retryBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchRetryBtn');
     if (retryBtn) {
       retryBtn.onclick = () => {
         void (async () => {
-          let okCount = 0;
-          let failCount = 0;
-          for (const t of retryableTasks) {
-            try {
-              await transport.retryTask(t.id);
-              okCount++;
-            } catch {
-              failCount++;
-            }
-          }
-          showToast(failCount === 0
-            ? `已批量重新激活 ${okCount} 条工单`
-            : `已重新激活 ${okCount} 条工单，${failCount} 条失败`);
+          const { okCount, failures } = await runBatchTaskLoop(
+            retryableTasks,
+            '重新激活',
+            (t) => transport.retryTask(t.id)
+          );
+          showToast(formatBatchFailureToast('重新激活', okCount, failures));
           selectedTaskIds.clear();
           await refreshAll(false, true);
         })();
@@ -1670,19 +1692,12 @@ export function mountBoardApp(transport: BoardTransport): void {
             true
           );
           if (!ok) return;
-          let okCount = 0;
-          let failCount = 0;
-          for (const t of cancellableTasks) {
-            try {
-              await transport.cancelTask(t.id, 'KeepDependentsBlocked', false);
-              okCount++;
-            } catch {
-              failCount++;
-            }
-          }
-          showToast(failCount === 0
-            ? `已批量撤销 ${okCount} 条工单`
-            : `已撤销 ${okCount} 条工单，${failCount} 条失败`);
+          const { okCount, failures } = await runBatchTaskLoop(
+            cancellableTasks,
+            '撤销',
+            (t) => transport.cancelTask(t.id, 'KeepDependentsBlocked', false)
+          );
+          showToast(formatBatchFailureToast('撤销', okCount, failures));
           selectedTaskIds.clear();
           await refreshAll(false, true);
         })();

@@ -19,6 +19,13 @@ import {
 type BatchModelMode = 'keep' | 'default' | 'tier' | 'custom';
 type BatchTagMode = '' | 'add' | 'remove' | 'replace';
 
+const BATCH_MODE_LABELS: Record<string, string> = {
+  AutoImplement: '自动开发',
+  PlanOnly: '仅制定方案',
+  Workflow: '工作流编排',
+  Manual: '人工参与'
+};
+
 export interface BatchEditModalController {
   open(boardState: BoardPayload, tasks: TaskItem[]): void;
   refresh(boardState: BoardPayload): void;
@@ -293,11 +300,7 @@ export function createBatchEditModal(
 
     if (inMode.value) {
       payload.executionMode = inMode.value;
-      const modeText = inMode.value === 'PlanOnly'
-        ? '仅制定方案'
-        : inMode.value === 'Workflow'
-          ? '工作流编排'
-          : '自动开发';
+      const modeText = BATCH_MODE_LABELS[inMode.value] || inMode.value;
       labels.push(`执行模式 → ${modeText}`);
     }
     markFieldModified(inMode, Boolean(inMode.value));

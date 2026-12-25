@@ -83,14 +83,6 @@ export function setThemePreference(pref: ThemePreference): ResolvedTheme {
   return applyCurrentTheme();
 }
 
-export function cycleThemePreference(): { pref: ThemePreference; resolved: ResolvedTheme } {
-  const order: ThemePreference[] = ['system', 'light', 'dark'];
-  const idx = order.indexOf(currentPref);
-  const next = order[(idx + 1) % order.length];
-  const resolved = setThemePreference(next);
-  return { pref: next, resolved };
-}
-
 export function setHostThemeHint(theme: string | undefined | null): void {
   if (theme === 'light' || theme === 'dark') {
     hostThemeHint = theme;

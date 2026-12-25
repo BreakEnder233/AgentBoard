@@ -901,3 +901,105 @@ test("paseo-agent-board aligns Superseded, IsExcludedOverride and TransientNetwo
   });
   assert.equal(actionInput.allowExcludedOverride, true);
 });
+
+test("paseo-agent-board aligns Manual, HumanAction, Escalated, EXECUTION_MODES, WAIT_KINDS and CreateNewSession fallback", async () => {
+  assert.deepEqual(shared.EXECUTION_MODES, [
+    "AutoImplement",
+    "PlanOnly",
+    "Workflow",
+    "Manual",
+    "ExternalSession",
+  ]);
+  assert.deepEqual(shared.WAIT_KINDS, [
+    "None",
+    "Collaboration",
+    "WorkflowApproval",
+    "UserPaused",
+    "HumanAction",
+  ]);
+
+  const manualCreate = shared.createTaskInputSchema.parse({
+    title: "人工审核上线清单",
+    description: "核对配置并确认",
+    executionMode: "Manual",
+    priority: 60,
+    autoMerge: false,
+    adapterName: "paseo",
+    model: "pro",
+    publishImmediately: true,
+  });
+  assert.equal(manualCreate.executionMode, "Manual");
+
+  const escalatedStyle = helpers.getStepStatusStyle("Escalated");
+  assert.equal(escalatedStyle.icon, "✕");
+  assert.equal(escalatedStyle.label, "升级中断");
+  assert.equal(escalatedStyle.color, "#ef4444");
+
+  const parsedBoardTask = shared.boardTaskSchema.parse({
+    id: 99,
+    parentTaskId: null,
+    scheduledTaskId: null,
+    title: "人工介入工单",
+    description: "等待人工确认",
+    status: "Waiting",
+    executionMode: "Manual",
+    waitKind: "HumanAction",
+    dispatchMode: "CreateNewSession",
+    priority: 50,
+    autoMerge: false,
+    requireWalkthrough: false,
+    adapterName: "paseo",
+    model: "pro",
+    verifyPreset: "",
+    sessionId: null,
+    managedSessionId: "stale-managed-id",
+    sessionTitle: null,
+    branchName: null,
+    worktreePath: null,
+    planSummary: null,
+    planDocPath: null,
+    walkthroughDocPath: null,
+    completionSummary: null,
+    mergedCommitHash: null,
+    deliveredBranchHash: null,
+    lastError: null,
+    retryCount: 0,
+    dependencyIds: [],
+    tagIds: [],
+    isArchived: false,
+    archivedAtUtc: null,
+    createdAtUtc: "2026-12-26T00:00:00Z",
+    updatedAtUtc: "2026-12-26T00:00:00Z",
+    completedAtUtc: null,
+  });
+  assert.equal("managedSessionId" in parsedBoardTask, false);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        detail: {
+          task: {
+            id: 100,
+            title: "缺少 dispatchMode 的旧任务",
+            status: "Waiting",
+            executionMode: "Manual",
+            waitKind: "HumanAction",
+            managedSessionId: "legacy-session-id",
+          },
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+
+  try {
+    const detail = await server.getTaskDetail({ taskId: 100 });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.task?.executionMode, "Manual");
+    assert.equal(detail.task?.waitKind, "HumanAction");
+    assert.equal(detail.task?.dispatchMode, "CreateNewSession");
+    assert.equal("managedSessionId" in (detail.task ?? {}), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
