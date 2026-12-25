@@ -32,7 +32,6 @@ public sealed record ManualAssistSessionLaunchResult(
 public sealed class TaskExecutionCoordinator : IDisposable
 {
     private readonly TaskBoardService _boardService;
-    private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly IProcessRunner _processRunner;
     private readonly TaskGovernanceService? _governanceService;
@@ -102,7 +101,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskSteeringService? steeringService = null)
     {
         _boardService = boardService;
-        _gitManager = gitManager;
         _processRunner = processRunner ?? new ProcessRunner();
         _vcsProvider = vcsProvider ?? (gitManager is not null
             ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, _processRunner)
@@ -122,7 +120,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _messageService = messageService;
         _mergeProgressObserver = mergeProgressObserver;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
-        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider, testQueueService);
+        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, vcsProvider: _vcsProvider, testQueueService: testQueueService);
         _mergeRetryCoordinator = new MergeRetryCoordinator(
             boardService,
             adapterRegistry,
@@ -2047,10 +2045,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _governanceService.EnsureScopeAllowedForDelivery(detail.Task, preChangedPaths, notifyParentOnBlock: true);
             }
 
-            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null && !effectiveAutoMerge)
+            if (_vcsProvider.Capabilities.SupportsLocalCommit && !effectiveAutoMerge)
             {
-                // 分支交付模式先跑 Git 分支/干净度校验，保留原有标准报错信息。
-                await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                // 分支交付模式先跑分支/干净度校验，保留原有标准报错信息。
+                await _vcsProvider.VerifyReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
             }
 
             candidate = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
@@ -2167,17 +2165,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         if (!effectiveAutoMerge)
         {
-            string deliveredRef;
-            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null)
-            {
-                deliveredRef = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                deliveredRef = !string.IsNullOrWhiteSpace(candidate?.CommitOrRevision)
+            string? verifiedRef = _vcsProvider.Capabilities.SupportsLocalCommit
+                ? await _vcsProvider.VerifyReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false)
+                : null;
+            string deliveredRef = !string.IsNullOrWhiteSpace(verifiedRef)
+                ? verifiedRef
+                : (!string.IsNullOrWhiteSpace(candidate?.CommitOrRevision)
                     ? candidate.CommitOrRevision
-                    : (candidate?.Fingerprint ?? $"snap-{taskId}");
-            }
+                    : (candidate?.Fingerprint ?? $"snap-{taskId}"));
 
             VcsBranchPublishResult? pushedBranchResult = null;
             if (pushBranchOnBranchOnly)
@@ -2197,11 +2192,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             IReadOnlySet<string>? branchChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
                 ? candidate.ChangedPaths
                 : preChangedPaths;
-            if (branchChangedPaths is null && _gitManager is not null)
+            if (branchChangedPaths is null)
             {
                 try
                 {
-                    branchChangedPaths = await _gitManager.GetTaskChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                    branchChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -2280,9 +2275,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskCommitInspection inspection;
         IReadOnlyList<string> changedPaths = [];
         string? fingerprint = null;
-        if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null)
+        VcsCommitInspection? vcsInspection = _vcsProvider.Capabilities.SupportsLocalCommit
+            ? await _vcsProvider.InspectCommitsAsync(detail.Task, maxCommits, includeDiffStat, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (vcsInspection is not null)
         {
-            inspection = await _gitManager.InspectTaskCommitsAsync(detail.Task, maxCommits, includeDiffStat, cancellationToken).ConfigureAwait(false);
+            inspection = MapToTaskCommitInspection(vcsInspection);
             IReadOnlySet<string>? listed = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
             if (listed is not null && listed.Count > 0)
             {
@@ -2340,17 +2338,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
         return inspection;
     }
 
-    public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(CancellationToken cancellationToken)
     {
-        if (_gitManager is null)
-        {
-            return Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-        }
-
         Dictionary<long, TaskItem> taskById = _boardService
             .ListTasks(new TaskFilterQuery { IncludeArchived = true })
             .ToDictionary(t => t.Id);
-        return _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
+        IReadOnlyList<VcsOrphanWorkspaceInfo> orphans = await _vcsProvider
+            .ListOrphanWorkspacesAsync(taskById, cancellationToken)
+            .ConfigureAwait(false);
+        return orphans.Select(MapToOrphanWorktreeInfo).ToList();
     }
 
     public async Task<int> CleanupOrphanWorktreesAsync(
@@ -2358,30 +2354,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
         bool deleteBranches,
         CancellationToken cancellationToken)
     {
-        if (_gitManager is null)
-        {
-            return 0;
-        }
-
         Dictionary<long, TaskItem> taskById = _boardService
             .ListTasks(new TaskFilterQuery { IncludeArchived = true })
             .ToDictionary(t => t.Id);
-        IReadOnlyList<OrphanWorktreeInfo> orphans = await _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken).ConfigureAwait(false);
-        IReadOnlyList<OrphanWorktreeInfo> selected = targetPaths is not null && targetPaths.Count > 0
-            ? orphans.Where(o => targetPaths.Any(p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(o.WorktreePath), StringComparison.OrdinalIgnoreCase))).ToList()
+        IReadOnlyList<VcsOrphanWorkspaceInfo> orphans = await _vcsProvider
+            .ListOrphanWorkspacesAsync(taskById, cancellationToken)
+            .ConfigureAwait(false);
+        IReadOnlyList<VcsOrphanWorkspaceInfo> selected = targetPaths is not null && targetPaths.Count > 0
+            ? orphans.Where(o => targetPaths.Any(p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(o.WorkspacePath), StringComparison.OrdinalIgnoreCase))).ToList()
             : orphans;
 
         int cleaned = 0;
         if (selected.Count > 0)
         {
-            cleaned = _gitManager is GitWorkspaceManager concreteGitManager
-                ? await concreteGitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, taskById, cancellationToken).ConfigureAwait(false)
-                : await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
+            cleaned = await _vcsProvider
+                .CleanupOrphanWorkspacesAsync(selected, deleteBranches, taskById, cancellationToken)
+                .ConfigureAwait(false);
         }
 
-        if (deleteBranches && (targetPaths is null || targetPaths.Count == 0))
+        if (deleteBranches && _vcsProvider.Capabilities.SupportsBranch && (targetPaths is null || targetPaths.Count == 0))
         {
-            cleaned += await _gitManager.CleanupOrphanTaskBranchesAsync(taskById, cancellationToken).ConfigureAwait(false);
+            cleaned += await _vcsProvider.CleanupOrphanBranchesAsync(taskById, cancellationToken).ConfigureAwait(false);
         }
 
         return cleaned;
@@ -2391,7 +2384,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         bool cleanUntracked,
         CancellationToken cancellationToken)
     {
-        if (_gitManager is null)
+        if (!_vcsProvider.Capabilities.SupportsLocalCommit)
         {
             return new FastForwardMainResult
             {
@@ -2401,7 +2394,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             };
         }
 
-        FastForwardMainResult result = await _gitManager
+        FastForwardMainResult result = await _vcsProvider
             .ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken)
             .ConfigureAwait(false);
         if (result.Succeeded)
@@ -2411,6 +2404,44 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         return result;
     }
+
+    private static TaskCommitInspection MapToTaskCommitInspection(VcsCommitInspection src) => new()
+    {
+        TaskId = src.TaskId,
+        BranchName = src.BranchName,
+        WorktreePath = src.WorktreePath,
+        WorktreeExists = src.WorktreeExists,
+        BranchExists = src.BranchExists,
+        BaseRef = src.BaseRef,
+        AheadCount = src.AheadCount,
+        BehindCount = src.BehindCount,
+        MergedCommitHash = src.MergedCommitHash,
+        DeliveredBranchHash = src.DeliveredBranchHash,
+        DirtyFiles = src.DirtyFiles,
+        Commits = src.Commits.Select(c => new TaskCommitInfo
+        {
+            Hash = c.Hash,
+            ShortHash = c.ShortHash,
+            Subject = c.Subject,
+            Author = c.Author,
+            CommittedAtUtc = c.CommittedAtUtc
+        }).ToList(),
+        DiffStat = src.DiffStat,
+        Note = src.Note,
+        OutOfScopeFiles = src.OutOfScopeFiles,
+        ExcludedViolations = src.ExcludedViolations,
+        CandidateFingerprint = src.CandidateFingerprint
+    };
+
+    private static OrphanWorktreeInfo MapToOrphanWorktreeInfo(VcsOrphanWorkspaceInfo src) => new()
+    {
+        WorktreePath = src.WorkspacePath,
+        BranchName = src.BranchName,
+        ParsedTaskId = src.ParsedTaskId,
+        Reason = src.Reason,
+        ResetPoolSlotToDetached = src.ResetPoolSlotToDetached,
+        ProtectUnmergedBranch = src.ProtectUnmergedBranch
+    };
 
     /// <summary>
     /// 手动认领指定排队工单并在后台立即拉起执行（忽略暂停派发开关）。

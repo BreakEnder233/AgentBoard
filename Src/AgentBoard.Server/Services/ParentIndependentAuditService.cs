@@ -11,7 +11,6 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
-using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using Microsoft.Extensions.Logging;
@@ -816,59 +815,10 @@ public sealed class ParentIndependentAuditService
             maxFiles: 120);
     }
 
-    private async Task<string> CaptureMainWorkspaceTamperGuardAsync(
+    private Task<string> CaptureMainWorkspaceTamperGuardAsync(
         IReadOnlyList<TaskItem> effectiveSubtasks,
         CancellationToken cancellationToken)
-    {
-        if (_vcsProvider.Capabilities.SupportsLocalCommit)
-        {
-            TimeSpan timeout = ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds);
-            CommandExecutionResult headRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["rev-parse", "HEAD"],
-                _boardService.Config.RepositoryRoot,
-                timeout,
-                cancellationToken).ConfigureAwait(false);
-            CommandExecutionResult statusRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["status", "--porcelain"],
-                _boardService.Config.RepositoryRoot,
-                timeout,
-                cancellationToken).ConfigureAwait(false);
-            string combined = $"{headRes.StandardOutput.Trim()}\n{statusRes.StandardOutput}";
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(combined)));
-        }
-
-        string repoRoot = Path.GetFullPath(_boardService.Config.RepositoryRoot);
-        string repoPrefix = repoRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        StringBuilder sb = new();
-        foreach (string relPath in effectiveSubtasks
-            .SelectMany(s => s.ChangedFiles)
-            .Select(f => ScopePathMatcher.NormalizePath(f, allowTrailingSlash: false))
-            .Where(f => !string.IsNullOrEmpty(f))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-            .Take(200))
-        {
-            string fullPath = Path.GetFullPath(Path.Combine(repoRoot, relPath.Replace('/', Path.DirectorySeparatorChar)));
-            if (!fullPath.StartsWith(repoPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (File.Exists(fullPath))
-            {
-                string sha = TaskGovernanceService.ComputeFileSha256(fullPath);
-                sb.Append(relPath).Append(':').Append(sha).Append('\n');
-            }
-            else
-            {
-                sb.Append(relPath).Append(":<missing>\n");
-            }
-        }
-
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
-    }
+        => _vcsProvider.CaptureMainWorkspaceTamperGuardAsync(effectiveSubtasks, cancellationToken);
 
     private async Task<string?> VerifyWorkspaceUntamperedAsync(
         TaskItem parent,

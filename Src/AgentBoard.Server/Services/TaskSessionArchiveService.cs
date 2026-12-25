@@ -5,6 +5,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Server.Services;
 
@@ -19,7 +20,6 @@ public sealed partial class TaskSessionArchiveService
     private readonly TaskBoardService _boardService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly ILogger _logger;
-    private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
     private readonly TestExecutionQueueService? _testQueueService;
 
@@ -34,8 +34,9 @@ public sealed partial class TaskSessionArchiveService
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
         _logger = logger;
-        _gitManager = gitManager;
-        _vcsProvider = vcsProvider;
+        _vcsProvider = vcsProvider ?? (gitManager is not null
+            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, new ProcessRunner())
+            : null);
         _testQueueService = testQueueService;
     }
 
@@ -434,7 +435,7 @@ public sealed partial class TaskSessionArchiveService
         IReadOnlyList<TaskDetailSnapshot> targetDetails,
         CancellationToken cancellationToken)
     {
-        if (_gitManager is null && _vcsProvider is null)
+        if (_vcsProvider is null)
         {
             return;
         }
@@ -470,35 +471,13 @@ public sealed partial class TaskSessionArchiveService
 
                 if (hasWorktreePath)
                 {
-                    if (_vcsProvider is not null)
-                    {
-                        await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: canDeleteBranch, cancellationToken).ConfigureAwait(false);
-                    }
-                    else if (_gitManager is GitWorkspaceManager concreteGitManager)
-                    {
-                        await concreteGitManager.RemoveTaskWorktreeAsync(
-                            task.Id,
-                            task.BranchName,
-                            task.WorktreePath,
-                            deleteBranch: canDeleteBranch,
-                            treatAsDelivered: task.Status == Enum_TaskStatus.Done,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                    else if (_gitManager is not null)
-                    {
-                        await _gitManager.RemoveTaskWorktreeAsync(
-                            task.Id,
-                            task.BranchName,
-                            task.WorktreePath,
-                            deleteBranch: canDeleteBranch,
-                            cancellationToken).ConfigureAwait(false);
-                    }
+                    await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: canDeleteBranch, cancellationToken).ConfigureAwait(false);
                     _boardService.ClearWorktreeLocation(task.Id);
                 }
-                else if (hasResidualTaskBranch && _gitManager is not null)
+                else if (hasResidualTaskBranch && _vcsProvider.Capabilities.SupportsBranch)
                 {
                     // 工作树已释放但残留已合入/已撤销的 task/t-* 分支，仅安全删除当前工单的专属分支。
-                    await _gitManager.DeleteTaskBranchIfNotCheckedOutAsync(task.BranchName!, cancellationToken).ConfigureAwait(false);
+                    await _vcsProvider.DeleteResidualTaskBranchAsync(task.BranchName!, cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)

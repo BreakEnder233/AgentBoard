@@ -16,16 +16,13 @@ namespace AgentBoard.Git.Vcs;
 /// </summary>
 public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, IDisposable
 {
-    private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
-
     private readonly BoardProjectConfig _config;
     private readonly VcsCapabilities _capabilities;
-    private readonly VcsCheckpointStore _checkpointStore;
-    private readonly Lock _probeLock = new();
+    private readonly VcsCheckpointRollbackCoordinator _checkpointCoordinator;
+    private readonly VcsSnapshotOrphanService _snapshotOrphanService;
+    private readonly InPlaceWorkspaceEngine.IsolationModeProbeCache _probeCache = new();
     private readonly InPlaceLeaseLockStore _leaseLockStore;
     private readonly InPlaceFileWatcherRegistry _watcherRegistry = new();
-    private WorkspaceSizeProbeResult? _cachedProbe;
-    private DateTimeOffset _cachedProbeAtUtc;
 
     public DirectorySnapshotWorkspaceProvider(
         BoardProjectConfig config,
@@ -33,8 +30,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     {
         _config = config;
         _capabilities = capabilitiesOverride ?? VcsCapabilities.DirectoryDefault;
-        _checkpointStore = new VcsCheckpointStore(config, _capabilities.VcsKind);
-        _leaseLockStore = new InPlaceLeaseLockStore(config, "active-inplace.json");
+        _checkpointCoordinator = new VcsCheckpointRollbackCoordinator(new VcsCheckpointStore(config, _capabilities.VcsKind));
+        _snapshotOrphanService = new VcsSnapshotOrphanService(config, _capabilities.VcsKind);
+        _leaseLockStore = new InPlaceLeaseLockStore(config, InPlaceLeaseLockStore.DIRECTORY_MARKER_FILE);
     }
 
     public void Dispose()
@@ -51,13 +49,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         }
     }
 
-    public void InvalidateIsolationModeCache()
-    {
-        lock (_probeLock)
-        {
-            _cachedProbe = null;
-        }
-    }
+    public void InvalidateIsolationModeCache() => _probeCache.Invalidate();
 
     public string GetManifestPath(long taskId)
     {
@@ -140,7 +132,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 SampledFiles: _config.SnapshotMaxFiles + 1,
                 SampledBytes: _config.SnapshotMaxTotalBytes + 1,
                 ex.Message);
-            UpdateCachedProbe(fallbackProbe);
+            _probeCache.Update(fallbackProbe);
             return Task.FromResult<string?>(BuildInPlaceBaselineId(fallbackProbe));
         }
     }
@@ -170,21 +162,14 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             return VcsPrepareCandidateResult.NoOp;
         }
 
-        IReadOnlySet<string>? changedPaths = await ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
-        if (changedPaths is null || changedPaths.Count == 0)
-        {
-            return VcsPrepareCandidateResult.NoOp;
-        }
-
-        VcsPrepareCandidateScopeValidator.ThrowIfBlocked(
+        return await InPlaceWorkspaceEngine.RunPrepareCandidateScopeCheckAsync(
+            _config,
             task,
-            changedPaths,
+            ct => ListChangedPathsAsync(task, ct),
             allowedScopes,
             excludedScopes,
             approvedExcludedExemptions,
-            _config,
-            "候选预处理");
-        return VcsPrepareCandidateResult.NoOp;
+            cancellationToken).ConfigureAwait(false);
     }
 
     public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
@@ -202,7 +187,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         }
 
         string isolatedPath = GetIsolatedWorkspacePath(task.Id);
-        CleanDirectoryIfExists(isolatedPath);
+        VcsFileSystemHelper.CleanDirectorySafe(isolatedPath);
         Directory.CreateDirectory(isolatedPath);
 
         ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
@@ -224,14 +209,14 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         {
             if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.Auto)
             {
-                CleanDirectoryIfExists(isolatedPath);
+                VcsFileSystemHelper.CleanDirectorySafe(isolatedPath);
                 WorkspaceSizeProbeResult escalatedProbe = new(
                     Enum_WorkspaceIsolationMode.InPlaceBackup,
                     ExceededLimit: true,
                     SampledFiles: _config.SnapshotMaxFiles + 1,
                     SampledBytes: _config.SnapshotMaxTotalBytes + 1,
                     ex.Message);
-                UpdateCachedProbe(escalatedProbe);
+                _probeCache.Update(escalatedProbe);
                 return Task.FromResult(IsolateInPlaceBackup(task, escalatedProbe, cancellationToken));
             }
 
@@ -361,7 +346,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath) &&
                 !RepositorySizeProber.IsSameOrAncestorPath(manifest.BackupRootPath, _config.RepositoryRoot))
             {
-                CleanDirectoryIfExists(manifest.BackupRootPath);
+                VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
             }
 
             _watcherRegistry.ClearDirtyPaths(task.Id);
@@ -373,7 +358,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
             !RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
         {
-            CleanDirectoryIfExists(task.WorktreePath);
+            VcsFileSystemHelper.CleanDirectorySafe(task.WorktreePath);
         }
 
         VcsCheckpointStore.CleanupTaskCheckpoints(_config, _capabilities.VcsKind, task.Id);
@@ -388,11 +373,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             return Task.CompletedTask;
         }
 
-        List<string> normalizedAddedPaths = addedPaths
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p => ScopePathMatcher.NormalizeAndValidateScopePattern(p, _config.RepositoryRoot, task.WorktreePath))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        List<string> normalizedAddedPaths = InPlaceWorkspaceEngine.NormalizeExpandedScopePaths(
+            addedPaths, _config.RepositoryRoot, task.WorktreePath);
         if (normalizedAddedPaths.Count == 0)
         {
             return Task.CompletedTask;
@@ -589,17 +571,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             }
         }
 
-        StringBuilder fpBuilder = new();
-        foreach (VcsFileEntry entry in diffFiles.Values.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
-        {
-            fpBuilder.Append(entry.RelativePath)
-                .Append('|')
-                .Append(entry.ChangeKind)
-                .Append('|')
-                .Append(entry.Sha256 ?? "DELETED")
-                .Append('\n');
-        }
-        string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(fpBuilder.ToString()));
+        string fingerprint = VcsFileSystemHelper.ComputeSnapshotFingerprint(diffFiles.Values);
 
         return Task.FromResult(new VcsCandidateSnapshot
         {
@@ -672,7 +644,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                     : normalized;
                 try
                 {
-                    string backupFull = ResolveSafeTargetPath(backupRoot, backupRel);
+                    string backupFull = VcsFileSystemHelper.ResolveSafeTargetPath(backupRoot, backupRel);
                     if (File.Exists(backupFull))
                     {
                         return await File.ReadAllBytesAsync(backupFull, cancellationToken).ConfigureAwait(false);
@@ -689,7 +661,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 string repoFull;
                 try
                 {
-                    repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+                    repoFull = VcsFileSystemHelper.ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
                 }
                 catch
                 {
@@ -718,7 +690,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 bool existsOnDisk = false;
                 try
                 {
-                    string repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+                    string repoFull = VcsFileSystemHelper.ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
                     existsOnDisk = File.Exists(repoFull);
                 }
                 catch
@@ -744,7 +716,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
         try
         {
-            string repoFile = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+            string repoFile = VcsFileSystemHelper.ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
             if (File.Exists(repoFile))
             {
                 return await File.ReadAllBytesAsync(repoFile, cancellationToken).ConfigureAwait(false);
@@ -766,36 +738,21 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     {
         if (string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
         {
-            return FailResult(Enum_MergeFailureKind.WorkspaceInvalid, "工单尚未绑定有效隔离工作目录。");
+            return InPlaceWorkspaceEngine.FailResult(Enum_MergeFailureKind.WorkspaceInvalid, "工单尚未绑定有效隔离工作目录。");
         }
 
         VcsCandidateSnapshot candidate = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        if (candidate.Files.Count == 0)
+        VcsApplyResult? validationError = await InPlaceWorkspaceEngine.ValidateCandidateForApplyAsync(
+            task,
+            candidate,
+            expectedSubmittedCandidate,
+            preCommitGuard,
+            "隔离工作目录相对基线没有任何有效文件改动。",
+            "提交交付后隔离工作区发生了未校验的新改动，请重新交卷验证。",
+            cancellationToken).ConfigureAwait(false);
+        if (validationError is not null)
         {
-            return FailResult(Enum_MergeFailureKind.WorkspaceInvalid, "隔离工作目录相对基线没有任何有效文件改动。");
-        }
-
-        if (expectedSubmittedCandidate is not null &&
-            !string.Equals(candidate.Fingerprint, expectedSubmittedCandidate.Fingerprint, StringComparison.OrdinalIgnoreCase))
-        {
-            return FailResult(
-                Enum_MergeFailureKind.DeliveryVerificationFailed,
-                "提交交付后隔离工作区发生了未校验的新改动，请重新交卷验证。");
-        }
-
-        if (preCommitGuard is not null)
-        {
-            VcsPreCommitGuardContext guardCtx = new()
-            {
-                TaskId = task.Id,
-                CandidateFiles = candidate.Files,
-                IsGitRebase = false
-            };
-            string? guardError = await preCommitGuard(guardCtx).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(guardError))
-            {
-                return FailResult(Enum_MergeFailureKind.DeliveryVerificationFailed, guardError);
-            }
+            return validationError;
         }
 
         BaselineManifest manifest = LoadManifestOrNull(task.Id)
@@ -811,7 +768,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         foreach (VcsFileEntry entry in candidate.Files.Values.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
         {
-            string targetPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
+            string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, entry.RelativePath);
             if (entry.ChangeKind == VcsFileChangeKind.Added)
             {
                 if (File.Exists(targetPath))
@@ -882,7 +839,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         {
             foreach (VcsFileEntry entry in candidate.Files.Values.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
             {
-                string targetPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
+                string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, entry.RelativePath);
                 bool existed = File.Exists(targetPath);
                 string? backupPath = null;
                 if (existed)
@@ -902,7 +859,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 {
                     if (existed)
                     {
-                        ClearReadOnlyAttribute(targetPath);
+                        VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
                         File.Delete(targetPath);
                     }
                     continue;
@@ -920,50 +877,15 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 File.Copy(srcPath, tempPath, overwrite: true);
                 if (existed)
                 {
-                    ClearReadOnlyAttribute(targetPath);
+                    VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
                 }
                 File.Move(tempPath, targetPath, overwrite: true);
             }
 
             // Phase 3: 写后对主目录文件逐字节复算 SHA-256。
-            Dictionary<string, VcsFileEntry> verifiedEntries = new(StringComparer.OrdinalIgnoreCase);
-            foreach (VcsFileEntry entry in candidate.Files.Values)
-            {
-                string targetPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
-                if (entry.ChangeKind == VcsFileChangeKind.Deleted)
-                {
-                    if (File.Exists(targetPath))
-                    {
-                        throw new InvalidOperationException($"写回校验失败：待删除文件 {entry.RelativePath} 在目标目录中仍存在。");
-                    }
-                    verifiedEntries[entry.RelativePath] = entry;
-                }
-                else
-                {
-                    if (!File.Exists(targetPath))
-                    {
-                        throw new InvalidOperationException($"写回校验失败：目标文件 {entry.RelativePath} 未成功写入。");
-                    }
+            Dictionary<string, VcsFileEntry> verifiedEntries = InPlaceWorkspaceEngine.VerifyWrittenEntriesByteByByteOrThrow(repoRoot, candidate);
 
-                    string actualSha = TaskGovernanceService.ComputeFileSha256(targetPath);
-                    if (!string.Equals(actualSha, entry.Sha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new InvalidOperationException($"写回逐字节校验失败：{entry.RelativePath} 期望 {entry.Sha256}，实测 {actualSha}。");
-                    }
-
-                    FileInfo fi = new(targetPath);
-                    verifiedEntries[entry.RelativePath] = new VcsFileEntry
-                    {
-                        RelativePath = entry.RelativePath,
-                        ChangeKind = entry.ChangeKind,
-                        Sha256 = actualSha,
-                        BaselineSha256 = entry.BaselineSha256,
-                        SizeBytes = fi.Length
-                    };
-                }
-            }
-
-            CleanDirectoryIfExists(rollbackDir);
+            VcsFileSystemHelper.CleanDirectorySafe(rollbackDir);
             string deliveredRef = $"snap-{candidate.Fingerprint[..Math.Min(12, candidate.Fingerprint.Length)]}";
             return new VcsApplyResult
             {
@@ -977,8 +899,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         catch (Exception ex)
         {
             RollbackPhase2(touchedTargets, createdDirs, stagedTempFiles);
-            CleanDirectoryIfExists(rollbackDir);
-            return FailResult(
+            VcsFileSystemHelper.CleanDirectorySafe(rollbackDir);
+            return InPlaceWorkspaceEngine.FailResult(
                 Enum_MergeFailureKind.DeliveryVerificationFailed,
                 $"原子写回目标目录失败并已自动回滚：{ex.Message}");
         }
@@ -989,6 +911,42 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         return Task.FromResult(true);
     }
 
+    public Task<IReadOnlyList<VcsOrphanWorkspaceInfo>> ListOrphanWorkspacesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_snapshotOrphanService.ListOrphans(taskById));
+    }
+
+    public Task<int> CleanupOrphanWorkspacesAsync(
+        IReadOnlyList<VcsOrphanWorkspaceInfo> targets,
+        bool deleteBranches,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_snapshotOrphanService.CleanupOrphans(targets, taskById));
+    }
+
+    public Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+        bool cleanUntracked,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new FastForwardMainResult
+        {
+            Succeeded = true,
+            BaseBranch = _config.BaseBranch,
+            Message = "当前仓库为非 Git 模式，无需快进本地主分支。"
+        });
+
+    public Task<string> CaptureMainWorkspaceTamperGuardAsync(
+        IReadOnlyList<TaskItem> effectiveSubtasks,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(VcsFileSystemHelper.ComputeMainWorkspaceFilesTamperGuard(_config.RepositoryRoot, effectiveSubtasks));
+    }
+
     public async Task<VcsCheckpointInfo> SaveCheckpointAsync(
         TaskItem task,
         string? label,
@@ -996,9 +954,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     {
         (BaselineManifest manifest, string workDir) = RequireActiveDirectoryWorkspace(task);
         VcsCandidateSnapshot current = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildCheckpointDeltaMap(current, workDir);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, workDir);
 
-        return await _checkpointStore.SaveAsync(
+        return await _checkpointCoordinator.SaveAsync(
             task.Id,
             label,
             manifest.IsInPlaceBackup ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated,
@@ -1011,9 +969,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     public Task<IReadOnlyList<VcsCheckpointInfo>> ListCheckpointsAsync(
         TaskItem task,
         CancellationToken cancellationToken)
-    {
-        return _checkpointStore.ListAsync(task.Id, cancellationToken);
-    }
+        => _checkpointCoordinator.ListAsync(task.Id, cancellationToken);
 
     public async Task<VcsCheckpointDiffResult> DiffCheckpointAsync(
         TaskItem task,
@@ -1023,9 +979,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     {
         (BaselineManifest manifest, string workDir) = RequireActiveDirectoryWorkspace(task);
         VcsCandidateSnapshot current = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildCheckpointDeltaMap(current, workDir);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, workDir);
 
-        return await _checkpointStore.BuildDiffAsync(
+        return await _checkpointCoordinator.DiffAsync(
             task.Id,
             fromCheckpointId,
             maxBytes,
@@ -1043,11 +999,10 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
     {
         (_, string workDir) = RequireActiveDirectoryWorkspace(task);
         VcsCandidateSnapshot current = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildCheckpointDeltaMap(current, workDir);
-        VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
-            .ComputeWorkspaceStateAsync(gitHeadCommit: null, delta, cancellationToken)
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, workDir);
+        return await VcsCheckpointRollbackCoordinator
+            .ComputeFingerprintAsync(gitHeadCommit: null, delta, cancellationToken)
             .ConfigureAwait(false);
-        return state.Fingerprint;
     }
 
     public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
@@ -1056,308 +1011,157 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         CancellationToken cancellationToken)
         => RollbackToCheckpointAsync(task, checkpointId, options: null, cancellationToken);
 
-    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+    private sealed class DirectoryRollbackContext
+    {
+        public required BaselineManifest Manifest { get; init; }
+        public required string WorkDir { get; init; }
+        public required string RepoRoot { get; init; }
+        public required VcsCandidateSnapshot Current { get; init; }
+        public Dictionary<string, (string SourcePath, long LastWriteTicksUtc)> BaselineRestorePlan { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> DeleteAfterCpPaths { get; } = [];
+    }
+
+    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
         VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(checkpointId))
+        var strategy = new VcsCheckpointRollbackCoordinator.RollbackStrategy<DirectoryRollbackContext>
         {
-            return new VcsCheckpointRollbackResult
+            PreserveLastWriteTicksOnDeltaWrite = true,
+            TrackDeletedDeltaPathsAsDirtyRemoved = true,
+            CollectStateAsync = async (_, _, ct) =>
             {
-                Succeeded = false,
-                CheckpointId = checkpointId ?? string.Empty,
-                ErrorCode = "CHECKPOINT_NOT_FOUND",
-                ErrorMessage = "检查点 ID 不能为空。"
-            };
-        }
-
-        string trimmedId = checkpointId.Trim();
-        VcsCheckpointStore.VcsCheckpointManifest? cp = await _checkpointStore
-            .LoadManifestAsync(task.Id, trimmedId, cancellationToken)
-            .ConfigureAwait(false);
-        if (cp is null)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_NOT_FOUND",
-                ErrorMessage = $"[CHECKPOINT_NOT_FOUND] 未找到工单 #{task.Id} 的检查点 '{trimmedId}'。"
-            };
-        }
-
-        (BaselineManifest manifest, string workDir) = RequireActiveDirectoryWorkspace(task);
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-        VcsCandidateSnapshot current = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-
-        // Phase 1: Dry-Run 预检（零写入）：校验 CAS blob 与全部需回退至基线的非新增文件是否有可信基线副本。
-        List<string> missingBlobs = [];
-        foreach (VcsCheckpointStore.VcsCheckpointDeltaEntry entry in cp.DeltaFromBaseline.Values)
-        {
-            if (entry.ChangeKind != VcsFileChangeKind.Deleted && !_checkpointStore.HasBlob(task.Id, entry.BlobSha256))
-            {
-                missingBlobs.Add(entry.RelativePath);
-            }
-        }
-
-        if (missingBlobs.Count > 0)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_BLOB_MISSING",
-                ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 检查点 '{trimmedId}' 缺少以下文件的 CAS 内容对象：{string.Join("、", missingBlobs.Take(8))}",
-                MissingBaselineFiles = missingBlobs
-            };
-        }
-
-        // 回滚前人工分叉核验（零写入）：在任何文件改动前拦截未纳入受控检查点的手工编辑。
-        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> currentDelta = BuildCheckpointDeltaMap(current, workDir);
-        VcsCheckpointStore.WorkspaceStateSnapshot currentState = await VcsCheckpointStore
-            .ComputeWorkspaceStateAsync(gitHeadCommit: null, currentDelta, cancellationToken)
-            .ConfigureAwait(false);
-        VcsCheckpointStore.RollbackDivergenceEvaluation divergence = await _checkpointStore
-            .EvaluateRollbackDivergenceAsync(task.Id, cp, currentState, options, cancellationToken)
-            .ConfigureAwait(false);
-        if (divergence.Blocked)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "WORKSPACE_DIVERGED",
-                ErrorMessage = divergence.ErrorMessage,
-                ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
-                CurrentWorkspaceFingerprint = divergence.CurrentFingerprint,
-                DivergedFiles = divergence.DivergedFiles,
-                DivergenceBlocked = true
-            };
-        }
-
-        List<string> missingBaselineFiles = [];
-        Dictionary<string, (string SourcePath, long LastWriteTicksUtc)> baselineRestorePlan = new(StringComparer.OrdinalIgnoreCase);
-        List<string> deleteAfterCpPaths = [];
-
-        foreach (string rel in current.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-        {
-            if (cp.DeltaFromBaseline.ContainsKey(rel))
-            {
-                continue;
-            }
-
-            VcsFileEntry curEntry = current.Files[rel];
-            bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
-                                !manifest.Entries.ContainsKey(rel) &&
-                                !manifest.StatIndex.ContainsKey(rel);
-            if (isNewlyAdded)
-            {
-                deleteAfterCpPaths.Add(rel);
-                continue;
-            }
-
-            if (manifest.IsInPlaceBackup)
-            {
-                if (!manifest.Entries.TryGetValue(rel, out BaselineEntry? baseEntry))
+                (BaselineManifest manifest, string workDir) = RequireActiveDirectoryWorkspace(task);
+                string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+                VcsCandidateSnapshot current = await CaptureCandidateAsync(task, ct).ConfigureAwait(false);
+                DirectoryRollbackContext ctx = new()
                 {
-                    missingBaselineFiles.Add(rel);
-                    continue;
-                }
-
-                string backupRoot = !string.IsNullOrWhiteSpace(manifest.BackupRootPath)
-                    ? manifest.BackupRootPath
-                    : GetInPlaceBackupPath(task.Id);
-                string backupRel = !string.IsNullOrWhiteSpace(baseEntry.BackupRelativePath)
-                    ? baseEntry.BackupRelativePath
-                    : rel;
-                string backupFull = ResolveSafeTargetPath(backupRoot, backupRel);
-                if (!File.Exists(backupFull))
+                    Manifest = manifest,
+                    WorkDir = workDir,
+                    RepoRoot = repoRoot,
+                    Current = current
+                };
+                VcsCheckpointRollbackCoordinator.RollbackExecutionState state = new()
                 {
-                    missingBaselineFiles.Add(rel);
-                    continue;
-                }
-
-                baselineRestorePlan[rel] = (backupFull, baseEntry.LastWriteTicksUtc);
-            }
-            else
+                    WorkDir = workDir,
+                    CurrentGitHeadCommit = null,
+                    CurrentDelta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, workDir)
+                };
+                return (ctx, state);
+            },
+            PreflightBaselineAsync = (ctx, cp, _, _) =>
             {
-                if (!manifest.Entries.TryGetValue(rel, out BaselineEntry? baseEntry))
+                List<string> missingBaselineFiles = [];
+                foreach (string rel in ctx.Current.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
                 {
-                    missingBaselineFiles.Add(rel);
-                    continue;
-                }
+                    if (cp.DeltaFromBaseline.ContainsKey(rel))
+                    {
+                        continue;
+                    }
 
-                string repoFull = ResolveSafeTargetPath(repoRoot, rel);
-                if (!File.Exists(repoFull))
-                {
-                    missingBaselineFiles.Add(rel);
-                    continue;
-                }
+                    VcsFileEntry curEntry = ctx.Current.Files[rel];
+                    bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
+                                        !ctx.Manifest.Entries.ContainsKey(rel) &&
+                                        !ctx.Manifest.StatIndex.ContainsKey(rel);
+                    if (isNewlyAdded)
+                    {
+                        ctx.DeleteAfterCpPaths.Add(rel);
+                        continue;
+                    }
 
-                if (!string.IsNullOrWhiteSpace(baseEntry.Sha256))
-                {
-                    string actualRepoSha = TaskGovernanceService.ComputeFileSha256(repoFull);
-                    if (!string.Equals(actualRepoSha, baseEntry.Sha256, StringComparison.OrdinalIgnoreCase))
+                    if (!ctx.Manifest.Entries.TryGetValue(rel, out BaselineEntry? baseEntry))
                     {
                         missingBaselineFiles.Add(rel);
                         continue;
                     }
-                }
 
-                baselineRestorePlan[rel] = (repoFull, baseEntry.LastWriteTicksUtc);
-            }
-        }
-
-        if (missingBaselineFiles.Count > 0)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] 回滚前 Dry-Run 预检失败：以下 {missingBaselineFiles.Count} 个非新增文件缺少可信基线备份，已中止且零写入：{string.Join("、", missingBaselineFiles.Take(8))}",
-                MissingBaselineFiles = missingBaselineFiles
-            };
-        }
-
-        // Phase 2: 执行回滚（InPlaceBackup 模式先暂停 FileSystemWatcher，恢复原始 ticks 并移除已恢复/已删路径脏标后再重启监听）。
-        List<string> restoredFiles = [];
-        List<string> deletedFiles = [];
-        List<string> unchangedFiles = [];
-        List<string> pathsToRemoveDirty = [];
-
-        if (manifest.IsInPlaceBackup)
-        {
-            _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
-        }
-
-        try
-        {
-            foreach (string rel in deleteAfterCpPaths)
-            {
-                string targetPath = ResolveSafeTargetPath(workDir, rel);
-                if (File.Exists(targetPath))
-                {
-                    ClearReadOnlyAttribute(targetPath);
-                    File.Delete(targetPath);
-                    PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), workDir);
-                    deletedFiles.Add(rel);
-                }
-                pathsToRemoveDirty.Add(rel);
-            }
-
-            foreach (string rel in baselineRestorePlan.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-            {
-                (string sourcePath, long origTicksUtc) = baselineRestorePlan[rel];
-                string targetPath = ResolveSafeTargetPath(workDir, rel);
-                string? parentDir = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parentDir))
-                {
-                    Directory.CreateDirectory(parentDir);
-                }
-                if (File.Exists(targetPath))
-                {
-                    ClearReadOnlyAttribute(targetPath);
-                }
-                File.Copy(sourcePath, targetPath, overwrite: true);
-                ClearReadOnlyAttribute(targetPath);
-                if (origTicksUtc > 0)
-                {
-                    File.SetLastWriteTimeUtc(targetPath, new DateTime(origTicksUtc, DateTimeKind.Utc));
-                }
-                restoredFiles.Add(rel);
-                pathsToRemoveDirty.Add(rel);
-            }
-
-            foreach (string rel in cp.DeltaFromBaseline.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-            {
-                VcsCheckpointStore.VcsCheckpointDeltaEntry entry = cp.DeltaFromBaseline[rel];
-                string targetPath = ResolveSafeTargetPath(workDir, rel);
-                if (entry.ChangeKind == VcsFileChangeKind.Deleted)
-                {
-                    if (File.Exists(targetPath))
+                    if (ctx.Manifest.IsInPlaceBackup)
                     {
-                        ClearReadOnlyAttribute(targetPath);
-                        File.Delete(targetPath);
-                        PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), workDir);
-                        deletedFiles.Add(rel);
+                        string backupRoot = !string.IsNullOrWhiteSpace(ctx.Manifest.BackupRootPath)
+                            ? ctx.Manifest.BackupRootPath
+                            : GetInPlaceBackupPath(task.Id);
+                        string backupRel = !string.IsNullOrWhiteSpace(baseEntry.BackupRelativePath) ? baseEntry.BackupRelativePath : rel;
+                        string backupFull = VcsFileSystemHelper.ResolveSafeTargetPath(backupRoot, backupRel);
+                        if (!File.Exists(backupFull))
+                        {
+                            missingBaselineFiles.Add(rel);
+                            continue;
+                        }
+
+                        ctx.BaselineRestorePlan[rel] = (backupFull, baseEntry.LastWriteTicksUtc);
                     }
                     else
                     {
-                        unchangedFiles.Add(rel);
+                        string repoFull = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.RepoRoot, rel);
+                        if (!File.Exists(repoFull) ||
+                            (!string.IsNullOrWhiteSpace(baseEntry.Sha256) &&
+                             !string.Equals(TaskGovernanceService.ComputeFileSha256(repoFull), baseEntry.Sha256, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            missingBaselineFiles.Add(rel);
+                            continue;
+                        }
+
+                        ctx.BaselineRestorePlan[rel] = (repoFull, baseEntry.LastWriteTicksUtc);
                     }
-                    pathsToRemoveDirty.Add(rel);
-                    continue;
                 }
 
-                if (File.Exists(targetPath) &&
-                    !string.IsNullOrEmpty(entry.BlobSha256) &&
-                    string.Equals(TaskGovernanceService.ComputeFileSha256(targetPath), entry.BlobSha256, StringComparison.OrdinalIgnoreCase))
+                if (missingBaselineFiles.Count > 0)
                 {
-                    unchangedFiles.Add(rel);
-                    continue;
-                }
-
-                byte[]? blobBytes = await _checkpointStore.ReadBlobBytesAsync(task.Id, entry.BlobSha256, cancellationToken).ConfigureAwait(false);
-                if (blobBytes is null)
-                {
-                    return new VcsCheckpointRollbackResult
+                    return Task.FromResult<VcsCheckpointRollbackResult?>(new VcsCheckpointRollbackResult
                     {
                         Succeeded = false,
-                        CheckpointId = trimmedId,
-                        ErrorCode = "CHECKPOINT_BLOB_MISSING",
-                        ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 无法读取检查点文件 '{rel}' 的 CAS 内容对象。"
-                    };
+                        CheckpointId = cp.CheckpointId,
+                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] 回滚前 Dry-Run 预检失败：以下 {missingBaselineFiles.Count} 个非新增文件缺少可信基线备份，已中止且零写入：{string.Join("、", missingBaselineFiles.Take(8))}",
+                        MissingBaselineFiles = missingBaselineFiles
+                    });
                 }
 
-                string? parentDir = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parentDir))
-                {
-                    Directory.CreateDirectory(parentDir);
-                }
-                if (File.Exists(targetPath))
-                {
-                    ClearReadOnlyAttribute(targetPath);
-                }
-                await File.WriteAllBytesAsync(targetPath, blobBytes, cancellationToken).ConfigureAwait(false);
-                if (entry.LastWriteTicksUtc > 0)
-                {
-                    File.SetLastWriteTimeUtc(targetPath, new DateTime(entry.LastWriteTicksUtc, DateTimeKind.Utc));
-                }
-                restoredFiles.Add(rel);
-            }
-        }
-        finally
-        {
-            if (manifest.IsInPlaceBackup)
+                return Task.FromResult<VcsCheckpointRollbackResult?>(null);
+            },
+            BeginMutationScope = ctx =>
             {
-                _watcherRegistry.RemoveDirtyPaths(task.Id, pathsToRemoveDirty);
-                _watcherRegistry.Start(task.Id, repoRoot, BuildEffectiveIgnoreRules(), clearExistingDirty: false);
+                if (ctx.Manifest.IsInPlaceBackup)
+                {
+                    _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
+                }
+            },
+            RestoreNonCheckpointFilesAsync = (ctx, _, state, _) =>
+            {
+                foreach (string rel in ctx.DeleteAfterCpPaths)
+                {
+                    string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.WorkDir, rel);
+                    if (VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, ctx.WorkDir))
+                    {
+                        state.DeletedFiles.Add(rel);
+                    }
+                    state.PathsToRemoveDirty.Add(rel);
+                }
+
+                foreach (string rel in ctx.BaselineRestorePlan.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                {
+                    (string sourcePath, long origTicksUtc) = ctx.BaselineRestorePlan[rel];
+                    string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.WorkDir, rel);
+                    VcsFileSystemHelper.CopyFilePreservingTimestamp(sourcePath, targetPath, origTicksUtc);
+                    state.RestoredFiles.Add(rel);
+                    state.PathsToRemoveDirty.Add(rel);
+                }
+
+                return Task.FromResult<VcsCheckpointRollbackResult?>(null);
+            },
+            EndMutationScope = (ctx, state) =>
+            {
+                if (ctx.Manifest.IsInPlaceBackup)
+                {
+                    _watcherRegistry.RemoveDirtyPaths(task.Id, state.PathsToRemoveDirty);
+                    _watcherRegistry.Start(task.Id, ctx.RepoRoot, BuildEffectiveIgnoreRules(), clearExistingDirty: false);
+                }
             }
-        }
-
-        await _checkpointStore.RecordTrackedStateAfterRollbackAsync(
-            task.Id,
-            cp.CheckpointId,
-            cp.Fingerprint,
-            gitHeadCommit: null,
-            VcsCheckpointStore.BuildTrackedFilesFromManifest(cp),
-            cancellationToken).ConfigureAwait(false);
-
-        return new VcsCheckpointRollbackResult
-        {
-            Succeeded = true,
-            CheckpointId = trimmedId,
-            ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
-            CurrentWorkspaceFingerprint = cp.Fingerprint,
-            DivergedFiles = divergence.DivergedFiles,
-            DivergenceBlocked = false,
-            RestoredFiles = restoredFiles,
-            DeletedFiles = deletedFiles,
-            UnchangedFiles = unchangedFiles
         };
+
+        return _checkpointCoordinator.ExecuteRollbackAsync(task, checkpointId, options, strategy, cancellationToken);
     }
 
     private (BaselineManifest Manifest, string WorkDir) RequireActiveDirectoryWorkspace(TaskItem task)
@@ -1373,52 +1177,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             ? Path.GetFullPath(_config.RepositoryRoot)
             : Path.GetFullPath(task.WorktreePath);
         return (manifest, workDir);
-    }
-
-    private static Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> BuildCheckpointDeltaMap(
-        VcsCandidateSnapshot current,
-        string workDir)
-    {
-        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string rel, VcsFileEntry entry) in current.Files)
-        {
-            if (entry.ChangeKind == VcsFileChangeKind.Deleted)
-            {
-                delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
-                    rel,
-                    VcsFileChangeKind.Deleted,
-                    null,
-                    0,
-                    0,
-                    entry.BaselineSha256);
-                continue;
-            }
-
-            string fullPath = ResolveSafeTargetPath(workDir, rel);
-            if (!File.Exists(fullPath))
-            {
-                delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
-                    rel,
-                    VcsFileChangeKind.Deleted,
-                    null,
-                    0,
-                    0,
-                    entry.BaselineSha256);
-                continue;
-            }
-
-            FileInfo fi = new(fullPath);
-            delta[rel] = new VcsCheckpointStore.CheckpointCaptureFile(
-                rel,
-                entry.ChangeKind,
-                fullPath,
-                fi.Length,
-                fi.LastWriteTimeUtc.Ticks,
-                entry.BaselineSha256,
-                entry.Sha256);
-        }
-
-        return delta;
     }
 
     private BaselineManifest BuildAndSaveManifest(
@@ -1508,57 +1266,16 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
     private WorkspaceSizeProbeResult GetEffectiveProbe(bool forceRefresh, CancellationToken cancellationToken)
     {
-        if (_config.WorkspaceIsolationMode != Enum_WorkspaceIsolationMode.Auto)
-        {
-            return RepositorySizeProber.ProbeDirectory(
+        return _probeCache.GetOrProbeSync(
+            _config,
+            forceRefresh,
+            () => _leaseLockStore.TryGetActiveHolder(ResolveInPlaceManifestState, out long holderId) ? holderId : null,
+            static holderId => $"工单 #{holderId} 正在进行原地受影响文件备份隔离。",
+            () => RepositorySizeProber.ProbeDirectory(
                 _config,
                 _config.SnapshotMaxFiles,
                 _config.SnapshotMaxTotalBytes,
-                cancellationToken);
-        }
-
-        lock (_probeLock)
-        {
-            if (_leaseLockStore.HasInMemoryActiveTask && _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
-            {
-                return _cachedProbe;
-            }
-
-            if (_leaseLockStore.TryGetActiveHolder(ResolveInPlaceManifestState, out long diskHolderId))
-            {
-                _cachedProbe ??= new WorkspaceSizeProbeResult(
-                    Enum_WorkspaceIsolationMode.InPlaceBackup,
-                    ExceededLimit: true,
-                    SampledFiles: 0,
-                    SampledBytes: 0,
-                    $"工单 #{diskHolderId} 正在进行原地受影响文件备份隔离。");
-                return _cachedProbe;
-            }
-
-            if (!forceRefresh &&
-                _cachedProbe is not null &&
-                DateTimeOffset.UtcNow - _cachedProbeAtUtc < ProbeCacheTtl)
-            {
-                return _cachedProbe;
-            }
-        }
-
-        WorkspaceSizeProbeResult fresh = RepositorySizeProber.ProbeDirectory(
-            _config,
-            _config.SnapshotMaxFiles,
-            _config.SnapshotMaxTotalBytes,
-            cancellationToken);
-        UpdateCachedProbe(fresh);
-        return fresh;
-    }
-
-    private void UpdateCachedProbe(WorkspaceSizeProbeResult probe)
-    {
-        lock (_probeLock)
-        {
-            _cachedProbe = probe;
-            _cachedProbeAtUtc = DateTimeOffset.UtcNow;
-        }
+                cancellationToken));
     }
 
     private string BuildInPlaceBaselineId(WorkspaceSizeProbeResult probe)
@@ -1608,11 +1325,11 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             DateTimeOffset isolationStartedAtUtc = DateTimeOffset.UtcNow;
             string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
             string backupRoot = GetInPlaceBackupPath(task.Id);
-            CleanDirectoryIfExists(backupRoot);
+            VcsFileSystemHelper.CleanDirectorySafe(backupRoot);
             Directory.CreateDirectory(backupRoot);
 
             ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
-            List<string> preBackupPatterns = BuildPreBackupPatterns(task);
+            List<string> preBackupPatterns = InPlaceWorkspaceEngine.BuildPreBackupPatterns(task);
             Dictionary<string, BaselineEntry> backedUpEntries = new(StringComparer.OrdinalIgnoreCase);
 
             if (preBackupPatterns.Count > 0)
@@ -1627,7 +1344,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                     throwOnLimit: false,
                     cancellationToken);
 
-                CopyFilesToBackupMap(scopeFiles, backupRoot, backedUpEntries, cancellationToken);
+                InPlaceWorkspaceEngine.CopyFilesToBackupMap(scopeFiles, backupRoot, backedUpEntries, cancellationToken);
             }
 
             (List<ProbedFileInfo> allFiles, bool statTruncated) = RepositorySizeProber.ScanFiles(
@@ -1746,7 +1463,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         if (toBackup.Count > 0)
         {
             Dictionary<string, BaselineEntry> newEntries = new(StringComparer.OrdinalIgnoreCase);
-            CopyFilesToBackupMap(toBackup, manifest.BackupRootPath, newEntries, cancellationToken);
+            InPlaceWorkspaceEngine.CopyFilesToBackupMap(toBackup, manifest.BackupRootPath, newEntries, cancellationToken);
             foreach ((string rel, BaselineEntry entry) in newEntries)
             {
                 manifest.Entries[rel] = entry;
@@ -1862,7 +1579,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             foreach (BaselineEntry baseEntry in manifest.Entries.Values)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string fullPath = ResolveSafeTargetPath(repoRoot, baseEntry.RelativePath);
+                string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, baseEntry.RelativePath);
                 if (!File.Exists(fullPath))
                 {
                     diffFiles[baseEntry.RelativePath] = new VcsFileEntry
@@ -1887,7 +1604,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             foreach ((string statRel, StatIndexEntry statEntry) in manifest.StatIndex)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string fullPath = ResolveSafeTargetPath(repoRoot, statRel);
+                string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, statRel);
                 if (!File.Exists(fullPath))
                 {
                     diffFiles[statRel] = new VcsFileEntry
@@ -1921,7 +1638,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                         continue;
                     }
 
-                    string fullPath = ResolveSafeTargetPath(repoRoot, watchedRel);
+                    string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, watchedRel);
                     if (File.Exists(fullPath))
                     {
                         FileInfo fi = new(fullPath);
@@ -1933,17 +1650,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             EvaluateNeedHashEntries(needHash, diffFiles, changedPaths, cancellationToken);
         }
 
-        StringBuilder fpBuilder = new();
-        foreach (VcsFileEntry entry in diffFiles.Values.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
-        {
-            fpBuilder.Append(entry.RelativePath)
-                .Append('|')
-                .Append(entry.ChangeKind)
-                .Append('|')
-                .Append(entry.Sha256 ?? "DELETED")
-                .Append('\n');
-        }
-        string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(fpBuilder.ToString()));
+        string fingerprint = VcsFileSystemHelper.ComputeSnapshotFingerprint(diffFiles.Values);
 
         return new VcsCandidateSnapshot
         {
@@ -1962,58 +1669,17 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         BaselineManifest manifest)
     {
         string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-        Dictionary<string, VcsFileEntry> verifiedEntries = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (VcsFileEntry entry in candidate.Files.Values)
+        VcsApplyResult? verifyError = InPlaceWorkspaceEngine.VerifyInPlaceEntriesByteByByte(
+            repoRoot, candidate, "主目录", out Dictionary<string, VcsFileEntry> verifiedEntries);
+        if (verifyError is not null)
         {
-            string targetPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
-            if (entry.ChangeKind == VcsFileChangeKind.Deleted)
-            {
-                if (File.Exists(targetPath))
-                {
-                    return FailResult(
-                        Enum_MergeFailureKind.DeliveryVerificationFailed,
-                        $"原地交付校验失败：待删除文件 {entry.RelativePath} 在主目录中仍存在。");
-                }
-                verifiedEntries[entry.RelativePath] = entry;
-            }
-            else
-            {
-                if (!File.Exists(targetPath))
-                {
-                    return FailResult(
-                        Enum_MergeFailureKind.DeliveryVerificationFailed,
-                        $"原地交付校验失败：目标文件 {entry.RelativePath} 不存在。");
-                }
-
-                string actualSha = TaskGovernanceService.ComputeFileSha256(targetPath);
-                if (!string.Equals(actualSha, entry.Sha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    return FailResult(
-                        Enum_MergeFailureKind.DeliveryVerificationFailed,
-                        $"原地交付逐字节校验失败：{entry.RelativePath} 期望 {entry.Sha256}，实测 {actualSha}。");
-                }
-
-                FileInfo fi = new(targetPath);
-                verifiedEntries[entry.RelativePath] = new VcsFileEntry
-                {
-                    RelativePath = entry.RelativePath,
-                    ChangeKind = entry.ChangeKind,
-                    Sha256 = actualSha,
-                    BaselineSha256 = entry.BaselineSha256,
-                    SizeBytes = fi.Length
-                };
-            }
+            return verifyError;
         }
 
         _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
         manifest.IsDelivered = true;
         SaveManifest(task.Id, manifest);
-        if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath) &&
-            !RepositorySizeProber.IsSameOrAncestorPath(manifest.BackupRootPath, _config.RepositoryRoot))
-        {
-            CleanDirectoryIfExists(manifest.BackupRootPath);
-        }
+        VcsFileSystemHelper.CleanDirectorySafeIfNotRepoRoot(manifest.BackupRootPath, _config.RepositoryRoot);
         ReleaseInPlaceLock(task.Id);
 
         string deliveredRef = $"inplace-{candidate.Fingerprint[..Math.Min(12, candidate.Fingerprint.Length)]}";
@@ -2036,113 +1702,20 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         {
             try
             {
-                string targetPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
+                string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, entry.RelativePath);
                 if (entry.ChangeKind == VcsFileChangeKind.Added)
                 {
-                    if (File.Exists(targetPath))
-                    {
-                        ClearReadOnlyAttribute(targetPath);
-                        File.Delete(targetPath);
-                    }
-                    PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), repoRoot);
+                    VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, repoRoot);
                 }
-                else if (manifest.Entries.TryGetValue(entry.RelativePath, out BaselineEntry? baseEntry) &&
-                         !string.IsNullOrWhiteSpace(baseEntry.BackupRelativePath) &&
-                         !string.IsNullOrWhiteSpace(manifest.BackupRootPath))
+                else if (manifest.Entries.TryGetValue(entry.RelativePath, out BaselineEntry? baseEntry))
                 {
-                    string backupPath = Path.Combine(
-                        manifest.BackupRootPath,
-                        baseEntry.BackupRelativePath.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(backupPath))
-                    {
-                        string? parent = Path.GetDirectoryName(targetPath);
-                        if (!string.IsNullOrEmpty(parent))
-                        {
-                            Directory.CreateDirectory(parent);
-                        }
-                        if (File.Exists(targetPath))
-                        {
-                            ClearReadOnlyAttribute(targetPath);
-                        }
-                        File.Copy(backupPath, targetPath, overwrite: true);
-                        File.SetLastWriteTimeUtc(targetPath, new DateTime(baseEntry.LastWriteTicksUtc, DateTimeKind.Utc));
-                    }
+                    InPlaceWorkspaceEngine.RestoreScopeBackupIfNeeded(targetPath, manifest.BackupRootPath, baseEntry, checkShaFirst: false);
                 }
             }
             catch
             {
                 // 尽力恢复其余受影响文件，不阻断清理流程。
             }
-        }
-    }
-
-    private static List<string> BuildPreBackupPatterns(TaskItem task)
-    {
-        List<string> patterns = [];
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string scope in task.AllowedScopes)
-        {
-            if (!string.IsNullOrWhiteSpace(scope) && seen.Add(scope.Trim()))
-            {
-                patterns.Add(scope.Trim());
-            }
-        }
-
-        foreach (string refPath in RepositorySizeProber.ExtractContextRefPaths(task.ContextRefs))
-        {
-            if (seen.Add(refPath))
-            {
-                patterns.Add(refPath);
-            }
-        }
-
-        return patterns;
-    }
-
-    private static void CopyFilesToBackupMap(
-        IReadOnlyList<ProbedFileInfo> files,
-        string backupRoot,
-        Dictionary<string, BaselineEntry> targetMap,
-        CancellationToken cancellationToken)
-    {
-        if (files.Count == 0)
-        {
-            return;
-        }
-
-        BaselineEntry[] entries = new BaselineEntry[files.Count];
-        Parallel.For(
-            0,
-            files.Count,
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
-            i =>
-            {
-                ProbedFileInfo src = files[i];
-                string dstPath = Path.Combine(backupRoot, src.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                string? parent = Path.GetDirectoryName(dstPath);
-                if (!string.IsNullOrEmpty(parent))
-                {
-                    Directory.CreateDirectory(parent);
-                }
-
-                File.Copy(src.FullPath, dstPath, overwrite: true);
-                ClearReadOnlyAttribute(dstPath);
-                File.SetLastWriteTimeUtc(dstPath, new DateTime(src.LastWriteTicksUtc, DateTimeKind.Utc));
-
-                entries[i] = new BaselineEntry
-                {
-                    RelativePath = src.RelativePath,
-                    SizeBytes = src.SizeBytes,
-                    LastWriteTicksUtc = src.LastWriteTicksUtc,
-                    Sha256 = TaskGovernanceService.ComputeFileSha256(dstPath),
-                    BackupRelativePath = src.RelativePath
-                };
-            });
-
-        foreach (BaselineEntry entry in entries)
-        {
-            targetMap[entry.RelativePath] = entry;
         }
     }
 
@@ -2190,51 +1763,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 changedPaths.Add(entry.RelativePath);
             }
         }
-    }
-
-    private static void PruneEmptyParentDirectories(string? startDir, string stopRoot)
-    {
-        string fullStop = Path.GetFullPath(stopRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        string? cur = startDir;
-        while (!string.IsNullOrWhiteSpace(cur))
-        {
-            string fullCur = Path.GetFullPath(cur).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.Equals(fullCur, fullStop, cmp) || RepositorySizeProber.IsSameOrAncestorPath(fullCur, fullStop))
-            {
-                break;
-            }
-
-            try
-            {
-                if (Directory.Exists(fullCur) && !Directory.EnumerateFileSystemEntries(fullCur).Any())
-                {
-                    Directory.Delete(fullCur);
-                    cur = Path.GetDirectoryName(fullCur);
-                }
-                else
-                {
-                    break;
-                }
-            }
-            catch
-            {
-                break;
-            }
-        }
-    }
-
-    private static string ResolveSafeTargetPath(string repoRoot, string relativePath)
-    {
-        string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(relativePath).TrimEnd('/');
-        string full = Path.GetFullPath(Path.Combine(repoRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
-        string prefix = repoRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!full.StartsWith(prefix, cmp))
-        {
-            throw new InvalidOperationException($"越界路径被拦截：{relativePath}");
-        }
-        return full;
     }
 
     private static void TrackCreateDirectory(string dirPath, string stopRoot, List<string> createdDirs)
@@ -2286,12 +1814,12 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 {
                     string? parent = Path.GetDirectoryName(targetPath);
                     if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                    if (File.Exists(targetPath)) ClearReadOnlyAttribute(targetPath);
+                    if (File.Exists(targetPath)) VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
                     File.Copy(backupPath, targetPath, overwrite: true);
                 }
                 else if (!existed && File.Exists(targetPath))
                 {
-                    ClearReadOnlyAttribute(targetPath);
+                    VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
                     File.Delete(targetPath);
                 }
             }
@@ -2309,37 +1837,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             }
             catch { }
         }
-    }
-
-    private static void ClearReadOnlyAttribute(string filePath)
-    {
-        try
-        {
-            FileAttributes attrs = File.GetAttributes(filePath);
-            if ((attrs & FileAttributes.ReadOnly) != 0)
-            {
-                File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
-            }
-        }
-        catch { }
-    }
-
-    private static void CleanDirectoryIfExists(string path)
-    {
-        if (!Directory.Exists(path))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-            {
-                ClearReadOnlyAttribute(file);
-            }
-            Directory.Delete(path, recursive: true);
-        }
-        catch { }
     }
 
     private static string BuildNonGitConflictDiagnosticsLog(
@@ -2373,8 +1870,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
             try
             {
-                string targetPath = ResolveSafeTargetPath(repoRoot, relPath);
-                string candidatePath = ResolveSafeTargetPath(worktreePath, relPath);
+                string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, relPath);
+                string candidatePath = VcsFileSystemHelper.ResolveSafeTargetPath(worktreePath, relPath);
 
                 byte[]? targetBytes = File.Exists(targetPath) && new FileInfo(targetPath).Length <= maxSingleFileBytes
                     ? File.ReadAllBytes(targetPath)
@@ -2416,14 +1913,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
         return sb.ToString().TrimEnd();
     }
-
-    private static VcsApplyResult FailResult(Enum_MergeFailureKind kind, string reason) => new()
-    {
-        Succeeded = false,
-        FailureKind = kind,
-        FailureReason = reason,
-        OutputLog = reason
-    };
 
     private sealed record ScannedFile(string RelativePath, string FullPath, long SizeBytes, long LastWriteTicksUtc);
 

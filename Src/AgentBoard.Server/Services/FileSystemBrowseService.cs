@@ -1,3 +1,5 @@
+using AgentBoard.Git.Vcs;
+
 namespace AgentBoard.Server.Services;
 
 public sealed record FileSystemBreadcrumb(string Label, string FullPath);
@@ -82,7 +84,7 @@ public static class FileSystemBrowseService
         DirectoryInfo dirInfo = new(normalized);
         string? parentPath = dirInfo.Parent?.FullName;
         List<FileSystemBreadcrumb> breadcrumbs = BuildBreadcrumbs(dirInfo);
-        string currentVcs = SafeDetectVcsKind(dirInfo.FullName);
+        string currentVcs = VcsDetectionHelper.SafeDetectVcsKindName(dirInfo.FullName);
         bool currentIsGit = string.Equals(currentVcs, "Git", StringComparison.Ordinal);
 
         List<FileSystemEntry> entries = [];
@@ -102,7 +104,7 @@ public static class FileSystemBrowseService
                     break;
                 }
 
-                string subVcs = SafeDetectVcsKind(sub.FullName);
+                string subVcs = VcsDetectionHelper.SafeDetectVcsKindName(sub.FullName);
                 entries.Add(new FileSystemEntry(
                     Name: sub.Name,
                     FullPath: sub.FullName,
@@ -357,51 +359,6 @@ public static class FileSystemBrowseService
         try
         {
             return (info.Attributes & FileAttributes.Hidden) != 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string DetectVcsKind(string dirPath)
-    {
-        if (IsGitDir(dirPath))
-        {
-            return "Git";
-        }
-
-        if (Directory.Exists(Path.Combine(dirPath, ".svn")))
-        {
-            return "Svn";
-        }
-
-        return "Directory";
-    }
-
-    private static string SafeDetectVcsKind(string dirPath)
-    {
-        try
-        {
-            return DetectVcsKind(dirPath);
-        }
-        catch
-        {
-            return "Directory";
-        }
-    }
-
-    private static bool IsGitDir(string dirPath)
-    {
-        string dotGit = Path.Combine(dirPath, ".git");
-        return Directory.Exists(dotGit) || File.Exists(dotGit);
-    }
-
-    private static bool SafeIsGitDir(string dirPath)
-    {
-        try
-        {
-            return IsGitDir(dirPath);
         }
         catch
         {

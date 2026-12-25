@@ -4,6 +4,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Services;
@@ -14,7 +15,6 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
     private readonly TaskBoardService _boardService;
     private readonly TaskExecutionCoordinator _coordinator;
-    private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
     private readonly CollaborationWaitHub _collaborationWaitHub;
     private readonly MergeWaitHub _mergeWaitHub;
@@ -40,8 +40,9 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     {
         _boardService = boardService;
         _coordinator = coordinator;
-        _gitManager = gitManager;
-        _vcsProvider = vcsProvider;
+        _vcsProvider = vcsProvider ?? (gitManager is not null
+            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, new ProcessRunner())
+            : null);
         _collaborationWaitHub = collaborationWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
@@ -125,9 +126,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 {
                     cachedBaseHash = _vcsProvider is not null
                         ? await _vcsProvider.GetBaselineIdAsync(refreshRemote: true, cancellationToken).ConfigureAwait(false)
-                        : (_gitManager is not null
-                            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false)
-                            : null);
+                        : null;
                     baseHashChecked = true;
                 }
 

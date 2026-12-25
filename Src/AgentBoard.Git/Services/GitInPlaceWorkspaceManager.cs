@@ -25,7 +25,7 @@ internal sealed class GitInPlaceWorkspaceManager
     {
         _config = config;
         _processRunner = processRunner;
-        _leaseLockStore = new InPlaceLeaseLockStore(config, "active-git-inplace.json");
+        _leaseLockStore = new InPlaceLeaseLockStore(config, InPlaceLeaseLockStore.GIT_MARKER_FILE);
     }
 
     public string GetTaskDir(long taskId)
@@ -116,7 +116,7 @@ internal sealed class GitInPlaceWorkspaceManager
         EnsureAndAcquireLock(taskId);
         string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         string backupDir = GetBackupRootPath(taskId);
-        CleanDirectorySafe(backupDir);
+        VcsFileSystemHelper.CleanDirectorySafe(backupDir);
         Directory.CreateDirectory(backupDir);
 
         string? originalBranch = await TryGetCurrentBranchAsync(repoRoot, cancellationToken).ConfigureAwait(false);
@@ -212,7 +212,7 @@ internal sealed class GitInPlaceWorkspaceManager
                     CancellationToken.None).ConfigureAwait(false);
             }
             RestoreTrackedDirtyFiles(repoRoot, backupDir, preTrackedDirty, skipPaths: null, preserveDir: null);
-            CleanDirectorySafe(backupDir);
+            VcsFileSystemHelper.CleanDirectorySafe(backupDir);
             DeleteManifestSafe(taskId);
             ReleaseLock(taskId);
             throw;
@@ -339,7 +339,7 @@ internal sealed class GitInPlaceWorkspaceManager
             if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath))
             {
                 RestoreTrackedDirtyFiles(repoRoot, manifest.BackupRootPath, manifest.PreExistingTrackedDirty, skipPaths: null, preserveDir: null);
-                CleanDirectorySafe(manifest.BackupRootPath);
+                VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
             }
 
             if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
@@ -401,7 +401,7 @@ internal sealed class GitInPlaceWorkspaceManager
                 manifest.PreExistingTrackedDirty,
                 manifest.DeliveredPaths,
                 preserveDir);
-            CleanDirectorySafe(manifest.BackupRootPath);
+            VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
         }
 
         if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
@@ -502,9 +502,7 @@ internal sealed class GitInPlaceWorkspaceManager
             {
                 if (File.Exists(fullPath))
                 {
-                    ClearReadOnlyAttribute(fullPath);
-                    File.Delete(fullPath);
-                    PruneEmptyParentDirectories(Path.GetDirectoryName(fullPath), repoRoot);
+                    VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(fullPath, repoRoot);
                 }
                 else if (Directory.Exists(fullPath))
                 {
@@ -513,11 +511,11 @@ internal sealed class GitInPlaceWorkspaceManager
                         string subRel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(repoRoot, subFile), allowTrailingSlash: false);
                         if (!manifest.PreExistingUntracked.ContainsKey(subRel))
                         {
-                            ClearReadOnlyAttribute(subFile);
+                            VcsFileSystemHelper.ClearReadOnlyAttribute(subFile);
                             File.Delete(subFile);
                         }
                     }
-                    PruneEmptyParentDirectories(fullPath, repoRoot);
+                    VcsFileSystemHelper.PruneEmptyParentDirectories(fullPath, repoRoot);
                 }
             }
             catch { }
@@ -594,14 +592,7 @@ internal sealed class GitInPlaceWorkspaceManager
         {
             FileInfo fi = new(fullPath);
             string dstPath = Path.Combine(backupDir, norm.Replace('/', Path.DirectorySeparatorChar));
-            string? parent = Path.GetDirectoryName(dstPath);
-            if (!string.IsNullOrEmpty(parent))
-            {
-                Directory.CreateDirectory(parent);
-            }
-            File.Copy(fullPath, dstPath, overwrite: true);
-            ClearReadOnlyAttribute(dstPath);
-            File.SetLastWriteTimeUtc(dstPath, fi.LastWriteTimeUtc);
+            VcsFileSystemHelper.CopyFilePreservingTimestamp(fullPath, dstPath, fi.LastWriteTimeUtc.Ticks);
 
             list.Add(new GitPreDirtyEntry
             {
@@ -651,15 +642,11 @@ internal sealed class GitInPlaceWorkspaceManager
                 string targetPath = Path.Combine(repoRoot, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
                 if (entry.ExistedOnDisk && !string.IsNullOrEmpty(backupFile) && File.Exists(backupFile))
                 {
-                    string? parent = Path.GetDirectoryName(targetPath);
-                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                    ClearReadOnlyAttribute(targetPath);
-                    File.Copy(backupFile, targetPath, overwrite: true);
-                    File.SetLastWriteTimeUtc(targetPath, new DateTime(entry.LastWriteTicksUtc, DateTimeKind.Utc));
+                    VcsFileSystemHelper.CopyFilePreservingTimestamp(backupFile, targetPath, entry.LastWriteTicksUtc);
                 }
                 else if (!entry.ExistedOnDisk && File.Exists(targetPath))
                 {
-                    ClearReadOnlyAttribute(targetPath);
+                    VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
                     File.Delete(targetPath);
                 }
             }
@@ -776,72 +763,6 @@ internal sealed class GitInPlaceWorkspaceManager
             ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
             GitWorkspaceHookGuard.InternalGitExecutionOptions,
             cancellationToken);
-    }
-
-    private static void ClearReadOnlyAttribute(string filePath)
-    {
-        try
-        {
-            if (File.Exists(filePath))
-            {
-                FileAttributes attrs = File.GetAttributes(filePath);
-                if ((attrs & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
-                }
-            }
-        }
-        catch { }
-    }
-
-    private static void CleanDirectorySafe(string path)
-    {
-        if (!Directory.Exists(path))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-            {
-                ClearReadOnlyAttribute(file);
-            }
-            Directory.Delete(path, recursive: true);
-        }
-        catch { }
-    }
-
-    private static void PruneEmptyParentDirectories(string? startDir, string stopRoot)
-    {
-        string fullStop = Path.GetFullPath(stopRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        string? cur = startDir;
-        while (!string.IsNullOrWhiteSpace(cur))
-        {
-            string fullCur = Path.GetFullPath(cur).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.Equals(fullCur, fullStop, cmp) || RepositorySizeProber.IsSameOrAncestorPath(fullCur, fullStop))
-            {
-                break;
-            }
-
-            try
-            {
-                if (Directory.Exists(fullCur) && !Directory.EnumerateFileSystemEntries(fullCur).Any())
-                {
-                    Directory.Delete(fullCur);
-                    cur = Path.GetDirectoryName(fullCur);
-                }
-                else
-                {
-                    break;
-                }
-            }
-            catch
-            {
-                break;
-            }
-        }
     }
 
     private sealed record ParsedPorcelainEntry(string StatusCode, bool IsUntracked, string Path, string? OldPath);

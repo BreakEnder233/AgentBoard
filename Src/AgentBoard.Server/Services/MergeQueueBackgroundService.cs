@@ -4,6 +4,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Services;
@@ -15,7 +16,6 @@ public sealed class MergeQueueBackgroundService : BackgroundService
     private readonly BoardChangeNotifier _notifier;
     private readonly ILogger<MergeQueueBackgroundService> _logger;
     private readonly TestExecutionQueueService? _testQueueService;
-    private readonly IGitWorkspaceManager? _gitWorkspaceManager;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
 
     public MergeQueueBackgroundService(
@@ -32,8 +32,9 @@ public sealed class MergeQueueBackgroundService : BackgroundService
         _notifier = notifier;
         _logger = logger;
         _testQueueService = testQueueService;
-        _gitWorkspaceManager = gitWorkspaceManager;
-        _vcsProvider = vcsProvider;
+        _vcsProvider = vcsProvider ?? (gitWorkspaceManager is not null
+            ? new GitVcsWorkspaceProvider(gitWorkspaceManager, boardService.Config, new ProcessRunner())
+            : null);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -117,7 +118,7 @@ public sealed class MergeQueueBackgroundService : BackgroundService
         }
 
         long? lockTaskId = _boardService.Runtime.MergeLockTaskId;
-        if (!lockTaskId.HasValue || (_gitWorkspaceManager is null && _vcsProvider is null))
+        if (!lockTaskId.HasValue || _vcsProvider is null)
         {
             return _boardService.PeekNextMergeTask(IsFastMerge, canBypassMergeLock: null);
         }
@@ -134,9 +135,9 @@ public sealed class MergeQueueBackgroundService : BackgroundService
             return null;
         }
 
-        IReadOnlySet<string>? lockOwnerPaths = _vcsProvider is not null
-            ? await _vcsProvider.ListChangedPathsAsync(lockOwner, cancellationToken).ConfigureAwait(false)
-            : await _gitWorkspaceManager!.GetTaskChangedPathsAsync(lockOwner, cancellationToken).ConfigureAwait(false);
+        IReadOnlySet<string>? lockOwnerPaths = await _vcsProvider
+            .ListChangedPathsAsync(lockOwner, cancellationToken)
+            .ConfigureAwait(false);
         if (lockOwnerPaths is null || lockOwnerPaths.Count == 0)
         {
             return _boardService.PeekNextMergeTask(IsFastMerge, canBypassMergeLock: null);
@@ -150,9 +151,9 @@ public sealed class MergeQueueBackgroundService : BackgroundService
                 continue;
             }
 
-            candidatePathsById[candidate.Id] = _vcsProvider is not null
-                ? await _vcsProvider.ListChangedPathsAsync(candidate, cancellationToken).ConfigureAwait(false)
-                : await _gitWorkspaceManager!.GetTaskChangedPathsAsync(candidate, cancellationToken).ConfigureAwait(false);
+            candidatePathsById[candidate.Id] = await _vcsProvider
+                .ListChangedPathsAsync(candidate, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         TaskItem? selected = _boardService.PeekNextMergeTask(

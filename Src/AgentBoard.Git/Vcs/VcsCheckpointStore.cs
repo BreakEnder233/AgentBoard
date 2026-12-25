@@ -69,7 +69,7 @@ internal sealed class VcsCheckpointStore
         gate.Wait();
         try
         {
-            CleanDirectorySafe(checkpointsRoot);
+            VcsFileSystemHelper.CleanDirectorySafe(checkpointsRoot);
             try
             {
                 if (Directory.Exists(taskRoot) &&
@@ -989,35 +989,9 @@ internal sealed class VcsCheckpointStore
         {
             if (File.Exists(filePath))
             {
-                FileAttributes attrs = File.GetAttributes(filePath);
-                if ((attrs & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
-                }
+                VcsFileSystemHelper.ClearReadOnlyAttribute(filePath);
                 File.Delete(filePath);
             }
-        }
-        catch { }
-    }
-
-    private static void CleanDirectorySafe(string path)
-    {
-        if (!Directory.Exists(path))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-            {
-                FileAttributes attrs = File.GetAttributes(file);
-                if ((attrs & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
-                }
-            }
-            Directory.Delete(path, recursive: true);
         }
         catch { }
     }

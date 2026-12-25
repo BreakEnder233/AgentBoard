@@ -151,4 +151,52 @@ public interface IVcsWorkspaceProvider
         VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
         => RollbackToCheckpointAsync(task, checkpointId, cancellationToken);
+
+    Task<string?> VerifyReadyForDeliveryAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+        => Task.FromResult<string?>(null);
+
+    Task<VcsCommitInspection?> InspectCommitsAsync(
+        TaskItem task,
+        int maxCommits,
+        bool includeDiffStat,
+        CancellationToken cancellationToken)
+        => Task.FromResult<VcsCommitInspection?>(null);
+
+    Task<IReadOnlyList<VcsOrphanWorkspaceInfo>> ListOrphanWorkspacesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<VcsOrphanWorkspaceInfo>>([]);
+
+    Task<int> CleanupOrphanWorkspacesAsync(
+        IReadOnlyList<VcsOrphanWorkspaceInfo> targets,
+        bool deleteBranches,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
+        CancellationToken cancellationToken)
+        => Task.FromResult(0);
+
+    Task<int> CleanupOrphanBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+        => Task.FromResult(0);
+
+    Task<bool> DeleteResidualTaskBranchAsync(
+        string branchName,
+        CancellationToken cancellationToken)
+        => Task.FromResult(false);
+
+    Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+        bool cleanUntracked,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new FastForwardMainResult
+        {
+            Succeeded = true,
+            Message = $"当前仓库为非 Git 模式（{Capabilities.VcsKind}），无需快进本地主分支。"
+        });
+
+    Task<string> CaptureMainWorkspaceTamperGuardAsync(
+        IReadOnlyList<TaskItem> effectiveSubtasks,
+        CancellationToken cancellationToken)
+        => Task.FromResult(string.Empty);
 }

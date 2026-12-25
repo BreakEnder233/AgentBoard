@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
@@ -16,15 +17,15 @@ namespace AgentBoard.Git.Vcs;
 /// </summary>
 public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 {
-    private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
+    private const string ISOLATED_PINNED_REASON = "配置强制使用完整 Git Worktree 隔离模式（WorkspaceIsolationMode=Isolated）。";
+    private const string INPLACE_PINNED_REASON = "配置强制使用 Git 原地局部备份模式（WorkspaceIsolationMode=InPlaceBackup）。";
 
     private readonly IGitWorkspaceManager _gitManager;
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
-    private readonly VcsCheckpointStore _checkpointStore;
-    private readonly Lock _probeLock = new();
-    private WorkspaceSizeProbeResult? _cachedProbe;
-    private DateTimeOffset _cachedProbeAtUtc;
+    private readonly VcsCheckpointRollbackCoordinator _checkpointCoordinator;
+    private readonly VcsSnapshotOrphanService _snapshotOrphanService;
+    private readonly InPlaceWorkspaceEngine.IsolationModeProbeCache _probeCache = new();
 
     public GitVcsWorkspaceProvider(
         IGitWorkspaceManager gitManager,
@@ -34,7 +35,8 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         _gitManager = gitManager;
         _config = config;
         _processRunner = processRunner;
-        _checkpointStore = new VcsCheckpointStore(config, Enum_VcsKind.Git);
+        _checkpointCoordinator = new VcsCheckpointRollbackCoordinator(new VcsCheckpointStore(config, Enum_VcsKind.Git));
+        _snapshotOrphanService = new VcsSnapshotOrphanService(config, Enum_VcsKind.Git);
     }
 
     public VcsCapabilities Capabilities
@@ -48,13 +50,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 
     public IGitWorkspaceManager GitManager => _gitManager;
 
-    public void InvalidateIsolationModeCache()
-    {
-        lock (_probeLock)
-        {
-            _cachedProbe = null;
-        }
-    }
+    public void InvalidateIsolationModeCache() => _probeCache.Invalidate();
 
     public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken)
     {
@@ -197,8 +193,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return VcsPrepareCandidateResult.NoOp;
         }
 
-        string gitMarker = Path.Combine(task.WorktreePath, ".git");
-        if (!File.Exists(gitMarker) && !Directory.Exists(gitMarker))
+        if (!VcsDetectionHelper.IsGitDirectory(task.WorktreePath))
         {
             return VcsPrepareCandidateResult.NoOp;
         }
@@ -766,8 +761,138 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return Task.FromResult(false);
         }
 
-        string gitMarker = Path.Combine(task.WorktreePath, ".git");
-        return Task.FromResult(File.Exists(gitMarker) || Directory.Exists(gitMarker));
+        return Task.FromResult(VcsDetectionHelper.IsGitDirectory(task.WorktreePath));
+    }
+
+    public async Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        return await _gitManager.VerifyBranchReadyForDeliveryAsync(task, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<VcsCommitInspection?> InspectCommitsAsync(
+        TaskItem task,
+        int maxCommits,
+        bool includeDiffStat,
+        CancellationToken cancellationToken)
+    {
+        TaskCommitInspection src = await _gitManager
+            .InspectTaskCommitsAsync(task, maxCommits, includeDiffStat, cancellationToken)
+            .ConfigureAwait(false);
+        return new VcsCommitInspection
+        {
+            TaskId = src.TaskId,
+            BranchName = src.BranchName,
+            WorktreePath = src.WorktreePath,
+            WorktreeExists = src.WorktreeExists,
+            BranchExists = src.BranchExists,
+            BaseRef = src.BaseRef,
+            AheadCount = src.AheadCount,
+            BehindCount = src.BehindCount,
+            MergedCommitHash = src.MergedCommitHash,
+            DeliveredBranchHash = src.DeliveredBranchHash,
+            DirtyFiles = src.DirtyFiles,
+            Commits = src.Commits.Select(c => new VcsCommitInfo
+            {
+                Hash = c.Hash,
+                ShortHash = c.ShortHash,
+                Subject = c.Subject,
+                Author = c.Author,
+                CommittedAtUtc = c.CommittedAtUtc
+            }).ToList(),
+            DiffStat = src.DiffStat,
+            Note = src.Note,
+            OutOfScopeFiles = src.OutOfScopeFiles,
+            ExcludedViolations = src.ExcludedViolations,
+            CandidateFingerprint = src.CandidateFingerprint
+        };
+    }
+
+    public async Task<IReadOnlyList<VcsOrphanWorkspaceInfo>> ListOrphanWorkspacesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<OrphanWorktreeInfo> gitOrphans = await _gitManager
+            .ListOrphanWorktreesAsync(taskById, cancellationToken)
+            .ConfigureAwait(false);
+        List<VcsOrphanWorkspaceInfo> combined = gitOrphans.Select(o => new VcsOrphanWorkspaceInfo
+        {
+            WorkspacePath = o.WorktreePath,
+            BranchName = o.BranchName,
+            ParsedTaskId = o.ParsedTaskId,
+            Reason = o.Reason,
+            ResetPoolSlotToDetached = o.ResetPoolSlotToDetached,
+            ProtectUnmergedBranch = o.ProtectUnmergedBranch,
+            IsSnapshotOrphan = false
+        }).ToList();
+
+        combined.AddRange(_snapshotOrphanService.ListOrphans(taskById));
+        return combined;
+    }
+
+    public async Task<int> CleanupOrphanWorkspacesAsync(
+        IReadOnlyList<VcsOrphanWorkspaceInfo> targets,
+        bool deleteBranches,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
+        CancellationToken cancellationToken)
+    {
+        if (targets.Count == 0)
+        {
+            return 0;
+        }
+
+        List<VcsOrphanWorkspaceInfo> snapshotTargets = targets.Where(t => t.IsSnapshotOrphan).ToList();
+        List<OrphanWorktreeInfo> gitTargets = targets
+            .Where(t => !t.IsSnapshotOrphan)
+            .Select(t => new OrphanWorktreeInfo
+            {
+                WorktreePath = t.WorkspacePath,
+                BranchName = t.BranchName,
+                ParsedTaskId = t.ParsedTaskId,
+                Reason = t.Reason,
+                ResetPoolSlotToDetached = t.ResetPoolSlotToDetached,
+                ProtectUnmergedBranch = t.ProtectUnmergedBranch
+            })
+            .ToList();
+
+        int cleaned = 0;
+        if (gitTargets.Count > 0)
+        {
+            cleaned += _gitManager is GitWorkspaceManager concreteGitManager
+                ? await concreteGitManager.CleanupOrphanWorktreesAsync(gitTargets, deleteBranches, taskById, cancellationToken).ConfigureAwait(false)
+                : await _gitManager.CleanupOrphanWorktreesAsync(gitTargets, deleteBranches, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (snapshotTargets.Count > 0)
+        {
+            cleaned += _snapshotOrphanService.CleanupOrphans(snapshotTargets, taskById);
+        }
+
+        return cleaned;
+    }
+
+    public Task<int> CleanupOrphanBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+        => _gitManager.CleanupOrphanTaskBranchesAsync(taskById, cancellationToken);
+
+    public Task<bool> DeleteResidualTaskBranchAsync(
+        string branchName,
+        CancellationToken cancellationToken)
+        => _gitManager.DeleteTaskBranchIfNotCheckedOutAsync(branchName, cancellationToken);
+
+    public Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+        bool cleanUntracked,
+        CancellationToken cancellationToken)
+        => _gitManager.ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken);
+
+    public async Task<string> CaptureMainWorkspaceTamperGuardAsync(
+        IReadOnlyList<TaskItem> effectiveSubtasks,
+        CancellationToken cancellationToken)
+    {
+        CommandExecutionResult headRes = await RunGitAsync(["rev-parse", "HEAD"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        CommandExecutionResult statusRes = await RunGitAsync(["status", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        string combined = $"{headRes.StandardOutput.Trim()}\n{statusRes.StandardOutput}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(combined)));
     }
 
     public async Task<VcsCheckpointInfo> SaveCheckpointAsync(
@@ -779,22 +904,14 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         var (baselineCommit, headCommit, isolationMode, deltaFiles, _) =
             await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
 
-        return await _checkpointStore.SaveAsync(
-            task.Id,
-            label,
-            isolationMode,
-            baselineCommit,
-            headCommit,
-            deltaFiles,
-            cancellationToken).ConfigureAwait(false);
+        return await _checkpointCoordinator.SaveAsync(
+            task.Id, label, isolationMode, baselineCommit, headCommit, deltaFiles, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<IReadOnlyList<VcsCheckpointInfo>> ListCheckpointsAsync(
         TaskItem task,
         CancellationToken cancellationToken)
-    {
-        return _checkpointStore.ListAsync(task.Id, cancellationToken);
-    }
+        => _checkpointCoordinator.ListAsync(task.Id, cancellationToken);
 
     public async Task<VcsCheckpointDiffResult> DiffCheckpointAsync(
         TaskItem task,
@@ -806,7 +923,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         var (baselineCommit, headCommit, _, deltaFiles, _) =
             await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
 
-        return await _checkpointStore.BuildDiffAsync(
+        return await _checkpointCoordinator.DiffAsync(
             task.Id,
             fromCheckpointId,
             maxBytes,
@@ -825,10 +942,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         string workDir = RequireActiveGitWorkDir(task);
         var (_, headCommit, _, deltaFiles, _) =
             await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
-        VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
-            .ComputeWorkspaceStateAsync(headCommit, deltaFiles, cancellationToken)
+        return await VcsCheckpointRollbackCoordinator
+            .ComputeFingerprintAsync(headCommit, deltaFiles, cancellationToken)
             .ConfigureAwait(false);
-        return state.Fingerprint;
     }
 
     public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
@@ -837,386 +953,245 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         CancellationToken cancellationToken)
         => RollbackToCheckpointAsync(task, checkpointId, options: null, cancellationToken);
 
-    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+    private sealed class GitRollbackContext
+    {
+        public required string WorkDir { get; init; }
+        public required string BaselineCommit { get; init; }
+        public required HashSet<string> ProtectedUntracked { get; init; }
+        public bool ResetHeadSucceeded { get; set; }
+    }
+
+    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
         VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(checkpointId))
+        var strategy = new VcsCheckpointRollbackCoordinator.RollbackStrategy<GitRollbackContext>
         {
-            return new VcsCheckpointRollbackResult
+            PreserveLastWriteTicksOnDeltaWrite = false,
+            CollectStateAsync = async (_, _, ct) =>
             {
-                Succeeded = false,
-                CheckpointId = checkpointId ?? string.Empty,
-                ErrorCode = "CHECKPOINT_NOT_FOUND",
-                ErrorMessage = "检查点 ID 不能为空。"
-            };
-        }
-
-        string trimmedId = checkpointId.Trim();
-        VcsCheckpointStore.VcsCheckpointManifest? cp = await _checkpointStore
-            .LoadManifestAsync(task.Id, trimmedId, cancellationToken)
-            .ConfigureAwait(false);
-        if (cp is null)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_NOT_FOUND",
-                ErrorMessage = $"[CHECKPOINT_NOT_FOUND] 未找到工单 #{task.Id} 的检查点 '{trimmedId}'。"
-            };
-        }
-
-        // Dry-Run 检查 CAS blob 完整性（零写入）。
-        List<string> missingBlobs = [];
-        foreach (VcsCheckpointStore.VcsCheckpointDeltaEntry entry in cp.DeltaFromBaseline.Values)
-        {
-            if (entry.ChangeKind != VcsFileChangeKind.Deleted && !_checkpointStore.HasBlob(task.Id, entry.BlobSha256))
-            {
-                missingBlobs.Add(entry.RelativePath);
-            }
-        }
-
-        if (missingBlobs.Count > 0)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_BLOB_MISSING",
-                ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 检查点 '{trimmedId}' 缺少以下文件的 CAS 内容对象：{string.Join("、", missingBlobs.Take(8))}",
-                MissingBaselineFiles = missingBlobs
-            };
-        }
-
-        string workDir = RequireActiveGitWorkDir(task);
-        var (baselineCommit, headCommit, _, currentDelta, inPlaceManifest) =
-            await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
-
-        // 回滚前人工分叉核验（零写入）：若检测到未受控修改且 Force==false，立即中止并保留全部手工改动。
-        VcsCheckpointStore.WorkspaceStateSnapshot currentState = await VcsCheckpointStore
-            .ComputeWorkspaceStateAsync(headCommit, currentDelta, cancellationToken)
-            .ConfigureAwait(false);
-        VcsCheckpointStore.RollbackDivergenceEvaluation divergence = await _checkpointStore
-            .EvaluateRollbackDivergenceAsync(task.Id, cp, currentState, options, cancellationToken)
-            .ConfigureAwait(false);
-        if (divergence.Blocked)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "WORKSPACE_DIVERGED",
-                ErrorMessage = divergence.ErrorMessage,
-                ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
-                CurrentWorkspaceFingerprint = divergence.CurrentFingerprint,
-                DivergedFiles = divergence.DivergedFiles,
-                DivergenceBlocked = true
-            };
-        }
-
-        HashSet<string> protectedUntracked = inPlaceManifest is not null
-            ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        // Dry-Run 提交可达性预检（零写入）：在执行 git reset --mixed 或任何工作区写盘前，
-        // 核验 baselineCommit、检查点记录的基线提交与 cp.GitHeadCommit 均真实可达，避免 cat-file -e 失败静默跳过 reset 留下半回滚状态。
-        if (string.IsNullOrWhiteSpace(baselineCommit))
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：无法解析工单 #{task.Id} 的基线提交（已中止且零写入）。"
-            };
-        }
-
-        CommandExecutionResult baseCatRes = await RunGitAsync(
-            ["cat-file", "-e", $"{baselineCommit}^{{commit}}"],
-            workDir,
-            cancellationToken).ConfigureAwait(false);
-        if (!baseCatRes.Succeeded)
-        {
-            return new VcsCheckpointRollbackResult
-            {
-                Succeeded = false,
-                CheckpointId = trimmedId,
-                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：基线提交 '{baselineCommit}' 在当前仓库不可达（已中止且零写入）。"
-            };
-        }
-
-        if (!string.IsNullOrWhiteSpace(cp.BaselineId) &&
-            !string.Equals(cp.BaselineId, baselineCommit, StringComparison.OrdinalIgnoreCase))
-        {
-            CommandExecutionResult cpBaseCatRes = await RunGitAsync(
-                ["cat-file", "-e", $"{cp.BaselineId}^{{commit}}"],
-                workDir,
-                cancellationToken).ConfigureAwait(false);
-            if (!cpBaseCatRes.Succeeded)
-            {
-                return new VcsCheckpointRollbackResult
+                string workDir = RequireActiveGitWorkDir(task);
+                var (baselineCommit, headCommit, _, currentDelta, inPlaceManifest) =
+                    await CollectGitCheckpointDeltaAsync(task, workDir, ct).ConfigureAwait(false);
+                GitRollbackContext ctx = new()
                 {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                    ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点基线提交 '{cp.BaselineId}' 在当前仓库不可达（已中止且零写入）。"
+                    WorkDir = workDir,
+                    BaselineCommit = baselineCommit,
+                    ProtectedUntracked = inPlaceManifest is not null
+                        ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
+                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 };
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit))
-        {
-            CommandExecutionResult headCatRes = await RunGitAsync(
-                ["cat-file", "-e", $"{cp.GitHeadCommit}^{{commit}}"],
-                workDir,
-                cancellationToken).ConfigureAwait(false);
-            if (!headCatRes.Succeeded)
-            {
-                return new VcsCheckpointRollbackResult
+                VcsCheckpointRollbackCoordinator.RollbackExecutionState state = new()
                 {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                    ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点目标提交 '{cp.GitHeadCommit}' 在当前仓库不可达（已中止且零写入）。"
+                    WorkDir = workDir,
+                    CurrentGitHeadCommit = headCommit,
+                    CurrentDelta = currentDelta
                 };
-            }
-        }
-
-        bool resetHeadSucceeded = false;
-        string? restoredGitHead = null;
-        if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit))
-        {
-            CommandExecutionResult resetRes = await RunGitAsync(
-                ["reset", "--mixed", cp.GitHeadCommit],
-                workDir,
-                cancellationToken).ConfigureAwait(false);
-            if (!resetRes.Succeeded)
+                return (ctx, state);
+            },
+            PreflightBaselineAsync = async (ctx, cp, _, ct) =>
             {
-                return new VcsCheckpointRollbackResult
+                // Dry-Run 提交可达性预检（零写入）：核验 baselineCommit、cp.BaselineId 与 cp.GitHeadCommit 均真实可达。
+                if (string.IsNullOrWhiteSpace(ctx.BaselineCommit))
                 {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
-                    ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git reset --mixed {cp.GitHeadCommit} 失败：{resetRes.CombinedOutput}"
-                };
-            }
-
-            resetHeadSucceeded = true;
-            restoredGitHead = cp.GitHeadCommit;
-        }
-
-        HashSet<string> baselinePaths = await ListCommitPathsAsync(workDir, baselineCommit, cancellationToken).ConfigureAwait(false);
-        HashSet<string> pathsDifferingBetweenBaseAndCpHead = new(StringComparer.OrdinalIgnoreCase);
-        if (resetHeadSucceeded &&
-            !string.IsNullOrWhiteSpace(cp.GitHeadCommit) &&
-            !string.Equals(baselineCommit, cp.GitHeadCommit, StringComparison.OrdinalIgnoreCase))
-        {
-            CommandExecutionResult headDiffRes = await RunGitAsync(
-                ["-c", "core.quotepath=false", "diff", "--name-only", "-z", baselineCommit, cp.GitHeadCommit],
-                workDir,
-                cancellationToken).ConfigureAwait(false);
-            if (headDiffRes.Succeeded && !string.IsNullOrEmpty(headDiffRes.StandardOutput))
-            {
-                foreach (string rawPath in headDiffRes.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
-                    if (!string.IsNullOrEmpty(norm))
+                    return new VcsCheckpointRollbackResult
                     {
-                        pathsDifferingBetweenBaseAndCpHead.Add(norm);
+                        Succeeded = false,
+                        CheckpointId = cp.CheckpointId,
+                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：无法解析工单 #{task.Id} 的基线提交（已中止且零写入）。"
+                    };
+                }
+
+                if (!(await IsGitCommitReachableAsync(ctx.WorkDir, ctx.BaselineCommit, ct).ConfigureAwait(false)))
+                {
+                    return new VcsCheckpointRollbackResult
+                    {
+                        Succeeded = false,
+                        CheckpointId = cp.CheckpointId,
+                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：基线提交 '{ctx.BaselineCommit}' 在当前仓库不可达（已中止且零写入）。"
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(cp.BaselineId) &&
+                    !string.Equals(cp.BaselineId, ctx.BaselineCommit, StringComparison.OrdinalIgnoreCase) &&
+                    !(await IsGitCommitReachableAsync(ctx.WorkDir, cp.BaselineId, ct).ConfigureAwait(false)))
+                {
+                    return new VcsCheckpointRollbackResult
+                    {
+                        Succeeded = false,
+                        CheckpointId = cp.CheckpointId,
+                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点基线提交 '{cp.BaselineId}' 在当前仓库不可达（已中止且零写入）。"
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit) &&
+                    !(await IsGitCommitReachableAsync(ctx.WorkDir, cp.GitHeadCommit, ct).ConfigureAwait(false)))
+                {
+                    return new VcsCheckpointRollbackResult
+                    {
+                        Succeeded = false,
+                        CheckpointId = cp.CheckpointId,
+                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点目标提交 '{cp.GitHeadCommit}' 在当前仓库不可达（已中止且零写入）。"
+                    };
+                }
+
+                return null;
+            },
+            RestoreNonCheckpointFilesAsync = async (ctx, cp, state, ct) =>
+            {
+                if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit))
+                {
+                    CommandExecutionResult resetRes = await RunGitAsync(["reset", "--mixed", cp.GitHeadCommit], ctx.WorkDir, ct).ConfigureAwait(false);
+                    if (!resetRes.Succeeded)
+                    {
+                        return new VcsCheckpointRollbackResult
+                        {
+                            Succeeded = false,
+                            CheckpointId = cp.CheckpointId,
+                            ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
+                            ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git reset --mixed {cp.GitHeadCommit} 失败：{resetRes.CombinedOutput}"
+                        };
+                    }
+
+                    ctx.ResetHeadSucceeded = true;
+                    state.RestoredGitHeadCommit = cp.GitHeadCommit;
+                }
+
+                HashSet<string> baselinePaths = await ListCommitPathsAsync(ctx.WorkDir, ctx.BaselineCommit, ct).ConfigureAwait(false);
+                HashSet<string> pathsDifferingBetweenBaseAndCpHead = new(StringComparer.OrdinalIgnoreCase);
+                if (ctx.ResetHeadSucceeded &&
+                    !string.IsNullOrWhiteSpace(cp.GitHeadCommit) &&
+                    !string.Equals(ctx.BaselineCommit, cp.GitHeadCommit, StringComparison.OrdinalIgnoreCase))
+                {
+                    CommandExecutionResult headDiffRes = await RunGitAsync(
+                        ["-c", "core.quotepath=false", "diff", "--name-only", "-z", ctx.BaselineCommit, cp.GitHeadCommit],
+                        ctx.WorkDir,
+                        ct).ConfigureAwait(false);
+                    if (headDiffRes.Succeeded && !string.IsNullOrEmpty(headDiffRes.StandardOutput))
+                    {
+                        foreach (string rawPath in headDiffRes.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+                            if (!string.IsNullOrEmpty(norm))
+                            {
+                                pathsDifferingBetweenBaseAndCpHead.Add(norm);
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        List<string> checkoutFromIndexPaths = [];
-        List<string> checkoutFromBaseCommitPaths = [];
-        List<string> deleteAfterCpPaths = [];
+                List<string> checkoutFromIndexPaths = [];
+                List<string> checkoutFromBaseCommitPaths = [];
+                List<string> deleteAfterCpPaths = [];
 
-        foreach (string rel in currentDelta.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-        {
-            if (cp.DeltaFromBaseline.ContainsKey(rel))
-            {
-                continue;
-            }
-
-            if (baselinePaths.Contains(rel))
-            {
-                if (resetHeadSucceeded && !pathsDifferingBetweenBaseAndCpHead.Contains(rel))
+                foreach (string rel in state.CurrentDelta.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
                 {
-                    checkoutFromIndexPaths.Add(rel);
+                    if (cp.DeltaFromBaseline.ContainsKey(rel))
+                    {
+                        continue;
+                    }
+
+                    if (baselinePaths.Contains(rel))
+                    {
+                        if (ctx.ResetHeadSucceeded && !pathsDifferingBetweenBaseAndCpHead.Contains(rel))
+                        {
+                            checkoutFromIndexPaths.Add(rel);
+                        }
+                        else
+                        {
+                            checkoutFromBaseCommitPaths.Add(rel);
+                        }
+                    }
+                    else if (!ctx.ProtectedUntracked.Contains(rel))
+                    {
+                        deleteAfterCpPaths.Add(rel);
+                    }
                 }
-                else
+
+                const int chunkSize = 100;
+                for (int i = 0; i < checkoutFromIndexPaths.Count; i += chunkSize)
                 {
-                    checkoutFromBaseCommitPaths.Add(rel);
+                    List<string> chunk = checkoutFromIndexPaths.Skip(i).Take(chunkSize).ToList();
+                    CommandExecutionResult coRes = await RunGitAsync(["-c", "core.quotepath=false", "checkout", "--", .. chunk], ctx.WorkDir, ct).ConfigureAwait(false);
+                    if (!coRes.Succeeded)
+                    {
+                        return new VcsCheckpointRollbackResult
+                        {
+                            Succeeded = false,
+                            CheckpointId = cp.CheckpointId,
+                            RestoredGitHeadCommit = state.RestoredGitHeadCommit,
+                            ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
+                            ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git checkout -- 还原基线文件失败：{coRes.CombinedOutput}"
+                        };
+                    }
+                    state.RestoredFiles.AddRange(chunk);
                 }
-            }
-            else if (!protectedUntracked.Contains(rel))
-            {
-                deleteAfterCpPaths.Add(rel);
-            }
-        }
 
-        List<string> restoredFiles = [];
-        List<string> deletedFiles = [];
-        List<string> unchangedFiles = [];
-
-        const int chunkSize = 100;
-        for (int i = 0; i < checkoutFromIndexPaths.Count; i += chunkSize)
-        {
-            List<string> chunk = checkoutFromIndexPaths.Skip(i).Take(chunkSize).ToList();
-            List<string> args = ["-c", "core.quotepath=false", "checkout", "--"];
-            args.AddRange(chunk);
-            CommandExecutionResult coRes = await RunGitAsync(args, workDir, cancellationToken).ConfigureAwait(false);
-            if (!coRes.Succeeded)
-            {
-                return new VcsCheckpointRollbackResult
+                for (int i = 0; i < checkoutFromBaseCommitPaths.Count; i += chunkSize)
                 {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    RestoredGitHeadCommit = restoredGitHead,
-                    ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
-                    ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git checkout -- 还原基线文件失败：{coRes.CombinedOutput}"
-                };
-            }
-            restoredFiles.AddRange(chunk);
-        }
+                    List<string> chunk = checkoutFromBaseCommitPaths.Skip(i).Take(chunkSize).ToList();
+                    CommandExecutionResult coRes = await RunGitAsync(["-c", "core.quotepath=false", "checkout", ctx.BaselineCommit, "--", .. chunk], ctx.WorkDir, ct).ConfigureAwait(false);
+                    if (!coRes.Succeeded)
+                    {
+                        return new VcsCheckpointRollbackResult
+                        {
+                            Succeeded = false,
+                            CheckpointId = cp.CheckpointId,
+                            RestoredGitHeadCommit = state.RestoredGitHeadCommit,
+                            ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
+                            ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 从基线 {ctx.BaselineCommit} 还原文件失败：{coRes.CombinedOutput}"
+                        };
+                    }
 
-        for (int i = 0; i < checkoutFromBaseCommitPaths.Count; i += chunkSize)
-        {
-            List<string> chunk = checkoutFromBaseCommitPaths.Skip(i).Take(chunkSize).ToList();
-            List<string> coArgs = ["-c", "core.quotepath=false", "checkout", baselineCommit, "--"];
-            coArgs.AddRange(chunk);
-            CommandExecutionResult coRes = await RunGitAsync(coArgs, workDir, cancellationToken).ConfigureAwait(false);
-            if (!coRes.Succeeded)
-            {
-                return new VcsCheckpointRollbackResult
-                {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    RestoredGitHeadCommit = restoredGitHead,
-                    ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
-                    ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 从基线 {baselineCommit} 还原文件失败：{coRes.CombinedOutput}"
-                };
-            }
-
-            List<string> resetPathArgs = ["reset", "HEAD", "--"];
-            resetPathArgs.AddRange(chunk);
-            await RunGitAsync(resetPathArgs, workDir, cancellationToken).ConfigureAwait(false);
-            restoredFiles.AddRange(chunk);
-        }
-
-        foreach (string rel in deleteAfterCpPaths)
-        {
-            string targetPath = ResolveSafeTargetPath(workDir, rel);
-            if (File.Exists(targetPath))
-            {
-                ClearReadOnlyAttribute(targetPath);
-                File.Delete(targetPath);
-                PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), workDir);
-                deletedFiles.Add(rel);
-            }
-        }
-
-        foreach (string rel in cp.DeltaFromBaseline.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-        {
-            if (protectedUntracked.Contains(rel))
-            {
-                continue;
-            }
-
-            VcsCheckpointStore.VcsCheckpointDeltaEntry entry = cp.DeltaFromBaseline[rel];
-            string targetPath = ResolveSafeTargetPath(workDir, rel);
-            if (entry.ChangeKind == VcsFileChangeKind.Deleted)
-            {
-                if (File.Exists(targetPath))
-                {
-                    ClearReadOnlyAttribute(targetPath);
-                    File.Delete(targetPath);
-                    PruneEmptyParentDirectories(Path.GetDirectoryName(targetPath), workDir);
-                    deletedFiles.Add(rel);
+                    await RunGitAsync(["reset", "HEAD", "--", .. chunk], ctx.WorkDir, ct).ConfigureAwait(false);
+                    state.RestoredFiles.AddRange(chunk);
                 }
-                else
+
+                foreach (string rel in deleteAfterCpPaths)
                 {
-                    unchangedFiles.Add(rel);
+                    string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.WorkDir, rel);
+                    if (VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, ctx.WorkDir))
+                    {
+                        state.DeletedFiles.Add(rel);
+                    }
                 }
-                continue;
-            }
 
-            if (File.Exists(targetPath) &&
-                !string.IsNullOrEmpty(entry.BlobSha256) &&
-                string.Equals(TaskGovernanceService.ComputeFileSha256(targetPath), entry.BlobSha256, StringComparison.OrdinalIgnoreCase))
+                return null;
+            },
+            ShouldSkipDeltaPath = static (ctx, rel) => ctx.ProtectedUntracked.Contains(rel),
+            ResolvePostRollbackTrackedStateAsync = async (ctx, cp, state, ct) =>
             {
-                unchangedFiles.Add(rel);
-                continue;
-            }
-
-            byte[]? blobBytes = await _checkpointStore.ReadBlobBytesAsync(task.Id, entry.BlobSha256, cancellationToken).ConfigureAwait(false);
-            if (blobBytes is null)
-            {
-                return new VcsCheckpointRollbackResult
+                bool hasModifiedProtectedUntracked = ctx.ProtectedUntracked.Count > 0 &&
+                    state.CurrentDelta.Keys.Any(ctx.ProtectedUntracked.Contains);
+                if ((!string.IsNullOrWhiteSpace(cp.GitHeadCommit) && !ctx.ResetHeadSucceeded) || hasModifiedProtectedUntracked)
                 {
-                    Succeeded = false,
-                    CheckpointId = trimmedId,
-                    RestoredGitHeadCommit = restoredGitHead,
-                    ErrorCode = "CHECKPOINT_BLOB_MISSING",
-                    ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 无法读取检查点文件 '{rel}' 的 CAS 内容对象。"
-                };
+                    var (_, afterHead, _, afterDelta, _) =
+                        await CollectGitCheckpointDeltaAsync(task, ctx.WorkDir, ct).ConfigureAwait(false);
+                    VcsCheckpointStore.WorkspaceStateSnapshot afterState = await VcsCheckpointStore
+                        .ComputeWorkspaceStateAsync(afterHead, afterDelta, ct)
+                        .ConfigureAwait(false);
+                    return new VcsCheckpointRollbackCoordinator.PostRollbackTrackedState(
+                        afterState.Fingerprint, afterState.GitHeadCommit, afterState.Files);
+                }
+
+                return new VcsCheckpointRollbackCoordinator.PostRollbackTrackedState(
+                    cp.Fingerprint, cp.GitHeadCommit, VcsCheckpointStore.BuildTrackedFilesFromManifest(cp));
             }
-
-            string? parentDir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(parentDir))
-            {
-                Directory.CreateDirectory(parentDir);
-            }
-            if (File.Exists(targetPath))
-            {
-                ClearReadOnlyAttribute(targetPath);
-            }
-            await File.WriteAllBytesAsync(targetPath, blobBytes, cancellationToken).ConfigureAwait(false);
-            restoredFiles.Add(rel);
-        }
-
-        string postFingerprint = cp.Fingerprint;
-        string? postGitHead = cp.GitHeadCommit;
-        IReadOnlyDictionary<string, string> postTrackedFiles = VcsCheckpointStore.BuildTrackedFilesFromManifest(cp);
-        bool hasModifiedProtectedUntracked = protectedUntracked.Count > 0 && currentDelta.Keys.Any(protectedUntracked.Contains);
-        if ((!string.IsNullOrWhiteSpace(cp.GitHeadCommit) && !resetHeadSucceeded) || hasModifiedProtectedUntracked)
-        {
-            var (_, afterHead, _, afterDelta, _) =
-                await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
-            VcsCheckpointStore.WorkspaceStateSnapshot afterState = await VcsCheckpointStore
-                .ComputeWorkspaceStateAsync(afterHead, afterDelta, cancellationToken)
-                .ConfigureAwait(false);
-            postFingerprint = afterState.Fingerprint;
-            postGitHead = afterState.GitHeadCommit;
-            postTrackedFiles = afterState.Files;
-        }
-
-        await _checkpointStore.RecordTrackedStateAfterRollbackAsync(
-            task.Id,
-            cp.CheckpointId,
-            postFingerprint,
-            postGitHead,
-            postTrackedFiles,
-            cancellationToken).ConfigureAwait(false);
-
-        return new VcsCheckpointRollbackResult
-        {
-            Succeeded = true,
-            CheckpointId = trimmedId,
-            RestoredGitHeadCommit = restoredGitHead,
-            ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
-            CurrentWorkspaceFingerprint = postFingerprint,
-            DivergedFiles = divergence.DivergedFiles,
-            DivergenceBlocked = false,
-            RestoredFiles = restoredFiles,
-            DeletedFiles = deletedFiles,
-            UnchangedFiles = unchangedFiles
         };
+
+        return _checkpointCoordinator.ExecuteRollbackAsync(task, checkpointId, options, strategy, cancellationToken);
+    }
+
+    private async Task<bool> IsGitCommitReachableAsync(string workDir, string commitRef, CancellationToken cancellationToken)
+    {
+        CommandExecutionResult res = await RunGitAsync(["cat-file", "-e", $"{commitRef}^{{commit}}"], workDir, cancellationToken).ConfigureAwait(false);
+        return res.Succeeded;
     }
 
     private string RequireActiveGitWorkDir(TaskItem task)
@@ -1226,8 +1201,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task?.Id} 尚未绑定有效 Git 工作区。");
         }
 
-        string gitMarker = Path.Combine(task.WorktreePath, ".git");
-        if (!File.Exists(gitMarker) && !Directory.Exists(gitMarker))
+        if (!VcsDetectionHelper.IsGitDirectory(task.WorktreePath))
         {
             throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 工作区 '{task.WorktreePath}' 不是有效的 Git 工作树。");
         }
@@ -1285,7 +1259,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                         continue;
                     }
 
-                    string fullPath = ResolveSafeTargetPath(workDir, norm);
+                    string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(workDir, norm);
                     bool existsOnDisk = File.Exists(fullPath);
                     char code = status[0];
 
@@ -1371,7 +1345,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                     continue;
                 }
 
-                string fullPath = ResolveSafeTargetPath(workDir, norm);
+                string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(workDir, norm);
                 if (!File.Exists(fullPath))
                 {
                     continue;
@@ -1506,67 +1480,6 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return false;
     }
 
-    private static string ResolveSafeTargetPath(string rootDir, string relativePath)
-    {
-        string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(relativePath).TrimEnd('/');
-        string full = Path.GetFullPath(Path.Combine(rootDir, normalized.Replace('/', Path.DirectorySeparatorChar)));
-        string prefix = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!full.StartsWith(prefix, cmp))
-        {
-            throw new InvalidOperationException($"越界路径被拦截：{relativePath}");
-        }
-        return full;
-    }
-
-    private static void ClearReadOnlyAttribute(string filePath)
-    {
-        try
-        {
-            if (File.Exists(filePath))
-            {
-                FileAttributes attrs = File.GetAttributes(filePath);
-                if ((attrs & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
-                }
-            }
-        }
-        catch { }
-    }
-
-    private static void PruneEmptyParentDirectories(string? startDir, string stopRoot)
-    {
-        string fullStop = Path.GetFullPath(stopRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        string? cur = startDir;
-        while (!string.IsNullOrWhiteSpace(cur))
-        {
-            string fullCur = Path.GetFullPath(cur).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.Equals(fullCur, fullStop, cmp) || RepositorySizeProber.IsSameOrAncestorPath(fullCur, fullStop))
-            {
-                break;
-            }
-
-            try
-            {
-                if (Directory.Exists(fullCur) && !Directory.EnumerateFileSystemEntries(fullCur).Any())
-                {
-                    Directory.Delete(fullCur);
-                    cur = Path.GetDirectoryName(fullCur);
-                }
-                else
-                {
-                    break;
-                }
-            }
-            catch
-            {
-                break;
-            }
-        }
-    }
-
     public string FilterInPlacePorcelainStatus(long taskId, string porcelainOutput)
         => FilterInPlaceStatusIfNeeded(taskId, porcelainOutput);
 
@@ -1585,93 +1498,36 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return porcelainOutput;
     }
 
+    private long? TryGetActiveInPlaceHolderTaskId()
+        => _gitManager is GitWorkspaceManager concrete && concrete.HasActiveInPlaceHolder(out long holderTaskId)
+            ? holderTaskId
+            : null;
+
     private WorkspaceSizeProbeResult GetEffectiveProbeSync()
     {
-        if (TryGetPinnedOrCachedProbe(forceRefresh: false, out WorkspaceSizeProbeResult? cached))
-        {
-            return cached!;
-        }
-
-        WorkspaceSizeProbeResult fresh = SynchronizationContext.Current is not null
-            ? Task.Run(() => RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None)).GetAwaiter().GetResult()
-            : RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None).GetAwaiter().GetResult();
-        UpdateCachedProbe(fresh);
-        return fresh;
+        return _probeCache.GetOrProbeSync(
+            _config,
+            forceRefresh: false,
+            TryGetActiveInPlaceHolderTaskId,
+            static holderId => $"工单 #{holderId} 正在使用 Git 原地局部备份模式。",
+            () => SynchronizationContext.Current is not null
+                ? Task.Run(() => RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None)).GetAwaiter().GetResult()
+                : RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None).GetAwaiter().GetResult(),
+            ISOLATED_PINNED_REASON,
+            INPLACE_PINNED_REASON);
     }
 
-    private async Task<WorkspaceSizeProbeResult> ProbeAsync(bool forceRefresh, CancellationToken cancellationToken)
+    private Task<WorkspaceSizeProbeResult> ProbeAsync(bool forceRefresh, CancellationToken cancellationToken)
     {
-        if (TryGetPinnedOrCachedProbe(forceRefresh, out WorkspaceSizeProbeResult? cached))
-        {
-            return cached!;
-        }
-
-        WorkspaceSizeProbeResult fresh = await RepositorySizeProber
-            .ProbeGitRepositoryAsync(_config, _processRunner, cancellationToken)
-            .ConfigureAwait(false);
-        UpdateCachedProbe(fresh);
-        return fresh;
-    }
-
-    private bool TryGetPinnedOrCachedProbe(bool forceRefresh, out WorkspaceSizeProbeResult? result)
-    {
-        if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.Isolated)
-        {
-            result = new WorkspaceSizeProbeResult(
-                Enum_WorkspaceIsolationMode.Isolated,
-                ExceededLimit: false,
-                SampledFiles: 0,
-                SampledBytes: 0,
-                "配置强制使用完整 Git Worktree 隔离模式（WorkspaceIsolationMode=Isolated）。");
-            return true;
-        }
-
-        if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
-        {
-            result = new WorkspaceSizeProbeResult(
-                Enum_WorkspaceIsolationMode.InPlaceBackup,
-                ExceededLimit: false,
-                SampledFiles: 0,
-                SampledBytes: 0,
-                "配置强制使用 Git 原地局部备份模式（WorkspaceIsolationMode=InPlaceBackup）。");
-            return true;
-        }
-
-        lock (_probeLock)
-        {
-            if (_gitManager is GitWorkspaceManager concrete && concrete.HasActiveInPlaceHolder(out long holderTaskId))
-            {
-                result = _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup
-                    ? _cachedProbe
-                    : new WorkspaceSizeProbeResult(
-                        Enum_WorkspaceIsolationMode.InPlaceBackup,
-                        ExceededLimit: true,
-                        SampledFiles: 0,
-                        SampledBytes: 0,
-                        $"工单 #{holderTaskId} 正在使用 Git 原地局部备份模式。");
-                return true;
-            }
-
-            if (!forceRefresh &&
-                _cachedProbe is not null &&
-                DateTimeOffset.UtcNow - _cachedProbeAtUtc < ProbeCacheTtl)
-            {
-                result = _cachedProbe;
-                return true;
-            }
-        }
-
-        result = null;
-        return false;
-    }
-
-    private void UpdateCachedProbe(WorkspaceSizeProbeResult probe)
-    {
-        lock (_probeLock)
-        {
-            _cachedProbe = probe;
-            _cachedProbeAtUtc = DateTimeOffset.UtcNow;
-        }
+        return _probeCache.GetOrProbeAsync(
+            _config,
+            forceRefresh,
+            TryGetActiveInPlaceHolderTaskId,
+            static holderId => $"工单 #{holderId} 正在使用 Git 原地局部备份模式。",
+            ct => RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, ct),
+            cancellationToken,
+            ISOLATED_PINNED_REASON,
+            INPLACE_PINNED_REASON);
     }
 
     private Task<CommandExecutionResult> RunGitAsync(IReadOnlyList<string> args, string workingDir, CancellationToken cancellationToken)

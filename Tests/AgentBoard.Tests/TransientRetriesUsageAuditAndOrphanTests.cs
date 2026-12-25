@@ -1113,6 +1113,296 @@ public sealed class TransientRetriesUsageAuditAndOrphanTests : IDisposable
         Assert.False(await BranchExistsAsync(mainDir, l5.BranchName));
     }
 
+    // 行为: 非 Git（Directory / SVN）与 Git InPlaceBackup 孤儿快照巡检/清理严格落实 5 条保护红线（① 租约锁文件与活跃持锁者、② 非终态/活跃/休眠工单、③ AutoMerge=false 未合入交付快照、④ 活跃工单 checkpoints/、⑤ IsSameOrAncestorPath 越界拦截），同时准确清理已撤销/已合入/已删库孤儿并打通 TaskExecutionCoordinator
+    [Theory]
+    [InlineData(Enum_VcsKind.Directory)]
+    [InlineData(Enum_VcsKind.Svn)]
+    [InlineData(Enum_VcsKind.Git)]
+    public async Task NonGitAndGitInPlaceOrphanCleanup_EnforcesAllFiveProtectionRedLines_AndCleansSafeOrphans(Enum_VcsKind vcsKind)
+    {
+        string caseDir = Path.Combine(_tempRoot, $"snapshot-orphan-{vcsKind.ToString().ToLowerInvariant()}");
+        string repoDir = Path.Combine(caseDir, "repo");
+        string dataDir = Path.Combine(caseDir, "data");
+        string worktreeRoot = Path.Combine(caseDir, "worktrees");
+        string outsideDir = Path.Combine(caseDir, "outside-secret");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(worktreeRoot);
+        Directory.CreateDirectory(outsideDir);
+        await File.WriteAllTextAsync(Path.Combine(repoDir, "README.md"), "repo-root\n", TestGitHelper.Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(outsideDir, "keep.txt"), "outside\n", TestGitHelper.Utf8NoBom);
+
+        if (vcsKind == Enum_VcsKind.Git)
+        {
+            await TestGitHelper.InitRepoAsync(_realRunner, repoDir, defaultBranch: "main");
+            await TestGitHelper.CommitAllAsync(_realRunner, repoDir, "init");
+        }
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = $"SnapshotOrphan-{vcsKind}",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = worktreeRoot,
+            BaseBranch = "main",
+            VcsKind = vcsKind,
+            WorkspaceIsolationMode = vcsKind == Enum_VcsKind.Git
+                ? Enum_WorkspaceIsolationMode.InPlaceBackup
+                : Enum_WorkspaceIsolationMode.Isolated
+        };
+
+        string snapshotsRoot = Path.Combine(dataDir, "vcs-snapshots");
+        Directory.CreateDirectory(snapshotsRoot);
+
+        string markerFileName = vcsKind switch
+        {
+            Enum_VcsKind.Git => "active-git-inplace.json",
+            Enum_VcsKind.Svn => "active-svn-inplace.json",
+            _ => "active-inplace.json"
+        };
+        string vcsDirPrefix = vcsKind switch
+        {
+            Enum_VcsKind.Git => "git-task-",
+            Enum_VcsKind.Svn => "svn-task-",
+            _ => "directory-task-"
+        };
+
+        string CreateSnapshotDir(string name, bool withCheckpoints = false)
+        {
+            string dir = Path.Combine(snapshotsRoot, name);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "meta.txt"), name, TestGitHelper.Utf8NoBom);
+            if (withCheckpoints)
+            {
+                string cpDir = Path.Combine(dir, "checkpoints");
+                Directory.CreateDirectory(cpDir);
+                File.WriteAllText(Path.Combine(cpDir, "index.json"), "{}", TestGitHelper.Utf8NoBom);
+            }
+            return dir;
+        }
+
+        string? CreateIsolatedWorktreeDir(long taskId)
+        {
+            if (vcsKind == Enum_VcsKind.Git)
+            {
+                return null;
+            }
+            string dir = Path.Combine(worktreeRoot, $"snapshot-task-{taskId}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "work.txt"), $"task-{taskId}", TestGitHelper.Utf8NoBom);
+            return dir;
+        }
+
+        // ① 红线 1：InPlaceLeaseLockStore 租约锁文件 + 活跃持锁工单 #101（即使不在 taskById 或强传目标也严禁碰）
+        string leaseLockFile = Path.Combine(snapshotsRoot, markerFileName);
+        await File.WriteAllTextAsync(leaseLockFile, "{\"taskId\":101,\"createdAtUtc\":\"2026-01-01T00:00:00Z\"}", TestGitHelper.Utf8NoBom);
+        string leasedDir = CreateSnapshotDir($"{vcsDirPrefix}101", withCheckpoints: true);
+        string? leasedWt = CreateIsolatedWorktreeDir(101);
+
+        // ② 红线 2 + ④ 红线 4：活跃 Running 工单 #102 & 休眠 Waiting(WaitResumeStatus=Running) 工单 #103，均含 checkpoints/
+        string runningDir = CreateSnapshotDir($"{vcsDirPrefix}102", withCheckpoints: true);
+        string? runningWt = CreateIsolatedWorktreeDir(102);
+        string hibernatedDir = CreateSnapshotDir($"{vcsDirPrefix}103", withCheckpoints: true);
+        string? hibernatedWt = CreateIsolatedWorktreeDir(103);
+
+        // ③ 红线 3：AutoMerge=false 未合入交付快照工单 #104（Status=Done, MergedCommitHash=null, AutoMerge=false）
+        string unmergedDir = CreateSnapshotDir($"{vcsDirPrefix}104", withCheckpoints: false);
+        string? unmergedWt = CreateIsolatedWorktreeDir(104);
+
+        // 可清理孤儿：已撤销工单 #201、已合入主干终态工单 #202、已从看板删库的孤儿工单 #203
+        string cancelledDir = CreateSnapshotDir($"{vcsDirPrefix}201", withCheckpoints: true);
+        string? cancelledWt = CreateIsolatedWorktreeDir(201);
+        string mergedDoneDir = CreateSnapshotDir($"{vcsDirPrefix}202", withCheckpoints: false);
+        string? mergedDoneWt = CreateIsolatedWorktreeDir(202);
+        string deletedFromDbDir = CreateSnapshotDir($"{vcsDirPrefix}203", withCheckpoints: false);
+        string? deletedFromDbWt = CreateIsolatedWorktreeDir(203);
+
+        Dictionary<long, TaskItem> taskById = new()
+        {
+            [102] = new TaskItem { Id = 102, Title = "Running", Status = Enum_TaskStatus.Running },
+            [103] = new TaskItem { Id = 103, Title = "Hibernated", Status = Enum_TaskStatus.Waiting, WaitResumeStatus = Enum_TaskStatus.Running },
+            [104] = new TaskItem { Id = 104, Title = "UnmergedDelivery", Status = Enum_TaskStatus.Done, AutoMerge = false, DeliveredBranchHash = "snap-104", MergedCommitHash = null },
+            [201] = new TaskItem { Id = 201, Title = "Cancelled", Status = Enum_TaskStatus.Cancelled },
+            [202] = new TaskItem { Id = 202, Title = "MergedDone", Status = Enum_TaskStatus.Done, AutoMerge = true, MergedCommitHash = "abc123456789" }
+        };
+
+        IVcsWorkspaceProvider provider = vcsKind switch
+        {
+            Enum_VcsKind.Git => new GitVcsWorkspaceProvider(new GitWorkspaceManager(config, _realRunner), config, _realRunner),
+            Enum_VcsKind.Svn => new SvnWorkspaceProvider(config, new FakeSvnProcessRunner(_ => new CommandExecutionResult { ExitCode = 0 })),
+            _ => new DirectorySnapshotWorkspaceProvider(config)
+        };
+
+        try
+        {
+            IReadOnlyList<VcsOrphanWorkspaceInfo> orphans = await provider.ListOrphanWorkspacesAsync(taskById, CancellationToken.None);
+            HashSet<string> listedPaths = orphans.Select(o => Path.GetFullPath(o.WorkspacePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            // 保护红线 1-4：绝不得出现在孤儿列表中
+            Assert.DoesNotContain(Path.GetFullPath(leaseLockFile), listedPaths);
+            Assert.DoesNotContain(Path.GetFullPath(leasedDir), listedPaths);
+            Assert.DoesNotContain(Path.GetFullPath(runningDir), listedPaths);
+            Assert.DoesNotContain(Path.GetFullPath(hibernatedDir), listedPaths);
+            Assert.DoesNotContain(Path.GetFullPath(unmergedDir), listedPaths);
+            if (leasedWt is not null) Assert.DoesNotContain(Path.GetFullPath(leasedWt), listedPaths);
+            if (runningWt is not null) Assert.DoesNotContain(Path.GetFullPath(runningWt), listedPaths);
+            if (hibernatedWt is not null) Assert.DoesNotContain(Path.GetFullPath(hibernatedWt), listedPaths);
+            if (unmergedWt is not null) Assert.DoesNotContain(Path.GetFullPath(unmergedWt), listedPaths);
+
+            // 可清理孤儿必须被准确检出
+            Assert.Contains(Path.GetFullPath(cancelledDir), listedPaths);
+            Assert.Contains(Path.GetFullPath(mergedDoneDir), listedPaths);
+            Assert.Contains(Path.GetFullPath(deletedFromDbDir), listedPaths);
+            if (cancelledWt is not null) Assert.Contains(Path.GetFullPath(cancelledWt), listedPaths);
+            if (mergedDoneWt is not null) Assert.Contains(Path.GetFullPath(mergedDoneWt), listedPaths);
+            if (deletedFromDbWt is not null) Assert.Contains(Path.GetFullPath(deletedFromDbWt), listedPaths);
+
+            // 红线 1-5 强传攻击测试：即使调用方构造越界/受保护目标列表传给 CleanupOrphanWorkspacesAsync，也必须 100% 拒绝删除
+            List<VcsOrphanWorkspaceInfo> forgedProtectedTargets =
+            [
+                new VcsOrphanWorkspaceInfo { WorkspacePath = leaseLockFile, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = leasedDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = runningDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = Path.Combine(runningDir, "checkpoints"), IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = hibernatedDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = unmergedDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = repoDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = caseDir, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = snapshotsRoot, IsSnapshotOrphan = true },
+                new VcsOrphanWorkspaceInfo { WorkspacePath = outsideDir, IsSnapshotOrphan = true }
+            ];
+            if (unmergedWt is not null)
+            {
+                forgedProtectedTargets.Add(new VcsOrphanWorkspaceInfo { WorkspacePath = unmergedWt, IsSnapshotOrphan = true });
+            }
+
+            int rejectedCount = await provider.CleanupOrphanWorkspacesAsync(forgedProtectedTargets, deleteBranches: false, taskById, CancellationToken.None);
+            Assert.Equal(0, rejectedCount);
+            Assert.True(File.Exists(leaseLockFile));
+            Assert.True(Directory.Exists(Path.Combine(leasedDir, "checkpoints")));
+            Assert.True(Directory.Exists(Path.Combine(runningDir, "checkpoints")));
+            Assert.True(Directory.Exists(Path.Combine(hibernatedDir, "checkpoints")));
+            Assert.True(Directory.Exists(unmergedDir));
+            Assert.True(File.Exists(Path.Combine(repoDir, "README.md")));
+            Assert.True(File.Exists(Path.Combine(outsideDir, "keep.txt")));
+            if (unmergedWt is not null) Assert.True(Directory.Exists(unmergedWt));
+
+            // 正常清理全部合法孤儿
+            int cleaned = await provider.CleanupOrphanWorkspacesAsync(orphans, deleteBranches: false, taskById, CancellationToken.None);
+            Assert.Equal(orphans.Count, cleaned);
+            Assert.False(Directory.Exists(cancelledDir));
+            Assert.False(Directory.Exists(mergedDoneDir));
+            Assert.False(Directory.Exists(deletedFromDbDir));
+            if (cancelledWt is not null) Assert.False(Directory.Exists(cancelledWt));
+            if (mergedDoneWt is not null) Assert.False(Directory.Exists(mergedDoneWt));
+            if (deletedFromDbWt is not null) Assert.False(Directory.Exists(deletedFromDbWt));
+
+            // 再次确认 5 条红线保护对象全部完好
+            Assert.True(File.Exists(leaseLockFile));
+            Assert.True(Directory.Exists(Path.Combine(runningDir, "checkpoints")));
+            Assert.True(Directory.Exists(Path.Combine(hibernatedDir, "checkpoints")));
+            Assert.True(Directory.Exists(unmergedDir));
+            if (unmergedWt is not null) Assert.True(Directory.Exists(unmergedWt));
+
+            // 端到端验证 TaskExecutionCoordinator 在无 gitManager 注入时也可通过 IVcsWorkspaceProvider 巡检并清理孤儿快照
+            if (vcsKind != Enum_VcsKind.Git)
+            {
+                string coordDb = Path.Combine(caseDir, "coord.db");
+                SqliteTaskRepository coordRepo = new(coordDb);
+                coordRepo.Initialize();
+                BoardChangeNotifier coordNotifier = new();
+                TaskBoardService coordBoard = new(coordRepo, config, coordNotifier);
+                TaskItem coordCancelled = coordBoard.CreateTask(new CreateTaskRequest { Title = "CoordCancelled", PublishImmediately = true });
+                coordBoard.CancelTask(coordCancelled.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "test");
+                string coordOrphanWt = CreateIsolatedWorktreeDir(coordCancelled.Id)!;
+
+                using TaskExecutionCoordinator coordinator = new(
+                    coordBoard,
+                    gitManager: null,
+                    new HarnessAdapterRegistry([]),
+                    new SessionWakeHub(coordNotifier),
+                    NullLogger<TaskExecutionCoordinator>.Instance,
+                    vcsProvider: provider);
+                IReadOnlyList<OrphanWorktreeInfo> coordListed = await coordinator.ListOrphanWorktreesAsync(CancellationToken.None);
+                Assert.Contains(coordListed, o => string.Equals(Path.GetFullPath(o.WorktreePath), Path.GetFullPath(coordOrphanWt), StringComparison.OrdinalIgnoreCase));
+
+                int coordCleaned = await coordinator.CleanupOrphanWorktreesAsync([coordOrphanWt], deleteBranches: false, CancellationToken.None);
+                Assert.Equal(1, coordCleaned);
+                Assert.False(Directory.Exists(coordOrphanWt));
+            }
+        }
+        finally
+        {
+            if (provider is IDisposable d)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    // 行为: VcsDetectionHelper 统一探测 Git 目录/Git Worktree .git 文件/SVN/.Directory，FileSystemBrowseService 与三套 VCS 主仓防篡改快照均收口无裸探测
+    [Fact]
+    public async Task VcsDetectionHelper_And_MainWorkspaceTamperGuard_WorkAcrossAllVcsKinds()
+    {
+        string caseDir = Path.Combine(_tempRoot, "vcs-detect-and-tamper");
+        string gitRepoDir = Path.Combine(caseDir, "git-repo");
+        string gitWtDir = Path.Combine(caseDir, "git-wt");
+        string svnRepoDir = Path.Combine(caseDir, "svn-repo");
+        string plainDir = Path.Combine(caseDir, "plain-dir");
+        Directory.CreateDirectory(gitRepoDir);
+        Directory.CreateDirectory(gitWtDir);
+        Directory.CreateDirectory(Path.Combine(svnRepoDir, ".svn"));
+        Directory.CreateDirectory(plainDir);
+
+        await TestGitHelper.InitRepoAsync(_realRunner, gitRepoDir, defaultBranch: "main");
+        await File.WriteAllTextAsync(Path.Combine(gitRepoDir, "app.txt"), "v1\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.CommitAllAsync(_realRunner, gitRepoDir, "init");
+        await File.WriteAllTextAsync(Path.Combine(gitWtDir, ".git"), "gitdir: ../git-repo/.git/worktrees/wt1\n", TestGitHelper.Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(plainDir, "app.txt"), "v1\n", TestGitHelper.Utf8NoBom);
+
+        Assert.Equal(Enum_VcsKind.Git, VcsDetectionHelper.DetectVcsKind(gitRepoDir));
+        Assert.Equal(Enum_VcsKind.Git, VcsDetectionHelper.DetectVcsKind(gitWtDir));
+        Assert.Equal(Enum_VcsKind.Svn, VcsDetectionHelper.DetectVcsKind(svnRepoDir));
+        Assert.Equal(Enum_VcsKind.Directory, VcsDetectionHelper.DetectVcsKind(plainDir));
+
+        FileSystemBrowseResult browse = FileSystemBrowseService.Browse(caseDir);
+        Assert.Contains(browse.Entries, e => e.Name == "git-repo" && e.IsGitRepository && e.VcsKind == "Git");
+        Assert.Contains(browse.Entries, e => e.Name == "git-wt" && e.IsGitRepository && e.VcsKind == "Git");
+        Assert.Contains(browse.Entries, e => e.Name == "svn-repo" && !e.IsGitRepository && e.VcsKind == "Svn");
+        Assert.Contains(browse.Entries, e => e.Name == "plain-dir" && !e.IsGitRepository && e.VcsKind == "Directory");
+
+        // 主仓防篡改快照：Git 与 Directory 均可经 IVcsWorkspaceProvider 感知主仓变更
+        BoardProjectConfig gitCfg = new()
+        {
+            RepositoryName = "TamperGit",
+            RepositoryRoot = gitRepoDir,
+            DataDirectory = Path.Combine(caseDir, "git-data"),
+            WorktreeRoot = Path.Combine(caseDir, "git-wt-root"),
+            BaseBranch = "main",
+            VcsKind = Enum_VcsKind.Git
+        };
+        GitVcsWorkspaceProvider gitProvider = new(new GitWorkspaceManager(gitCfg, _realRunner), gitCfg, _realRunner);
+        string gitHash1 = await gitProvider.CaptureMainWorkspaceTamperGuardAsync([], CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(gitRepoDir, "app.txt"), "v2\n", TestGitHelper.Utf8NoBom);
+        string gitHash2 = await gitProvider.CaptureMainWorkspaceTamperGuardAsync([], CancellationToken.None);
+        Assert.NotEqual(gitHash1, gitHash2);
+
+        BoardProjectConfig dirCfg = new()
+        {
+            RepositoryName = "TamperDir",
+            RepositoryRoot = plainDir,
+            DataDirectory = Path.Combine(caseDir, "dir-data"),
+            WorktreeRoot = Path.Combine(caseDir, "dir-wt-root"),
+            VcsKind = Enum_VcsKind.Directory
+        };
+        using DirectorySnapshotWorkspaceProvider dirProvider = new(dirCfg);
+        TaskItem sub = new() { Id = 1, Title = "Sub", ChangedFiles = ["app.txt"] };
+        string dirHash1 = await dirProvider.CaptureMainWorkspaceTamperGuardAsync([sub], CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(plainDir, "app.txt"), "v2\n", TestGitHelper.Utf8NoBom);
+        string dirHash2 = await dirProvider.CaptureMainWorkspaceTamperGuardAsync([sub], CancellationToken.None);
+        Assert.NotEqual(dirHash1, dirHash2);
+    }
+
     private async Task<bool> BranchExistsAsync(string repoDir, string branchName)
     {
         CommandExecutionResult res = await _realRunner.RunAsync(

@@ -18,6 +18,17 @@ internal enum InPlaceManifestState
 /// </summary>
 internal sealed class InPlaceLeaseLockStore
 {
+    public const string DIRECTORY_MARKER_FILE = "active-inplace.json";
+    public const string SVN_MARKER_FILE = "active-svn-inplace.json";
+    public const string GIT_MARKER_FILE = "active-git-inplace.json";
+
+    public static readonly string[] AllKnownMarkerFileNames =
+    [
+        DIRECTORY_MARKER_FILE,
+        SVN_MARKER_FILE,
+        GIT_MARKER_FILE
+    ];
+
     private readonly BoardProjectConfig _config;
     private readonly string _markerFileName;
     private readonly Lock _lock = new();
@@ -163,10 +174,9 @@ internal sealed class InPlaceLeaseLockStore
         File.Move(tmp, targetPath, overwrite: true);
     }
 
-    private bool TryReadActiveMarkerUnsafe(out long taskId)
+    public static bool TryReadActiveMarkerTaskId(string markerPath, out long taskId)
     {
         taskId = 0;
-        string markerPath = GetMarkerPath();
         if (!File.Exists(markerPath))
         {
             return false;
@@ -189,6 +199,11 @@ internal sealed class InPlaceLeaseLockStore
         }
 
         return false;
+    }
+
+    private bool TryReadActiveMarkerUnsafe(out long taskId)
+    {
+        return TryReadActiveMarkerTaskId(GetMarkerPath(), out taskId);
     }
 
     private void TryDeleteMarkerUnsafe()
