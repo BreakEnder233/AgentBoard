@@ -326,9 +326,10 @@ function Set-DirectoryJunction {
     param(
         [string]$LinkPath,
         [string]$TargetPath,
-        [switch]$ReplaceExistingDirectory
+        [switch]$ReplaceExistingDirectory,
+        [switch]$FallbackToCopyOnLock
     )
-    $fullTarget = [System.IO.Path]::GetFullPath($TargetPath)
+    $fullTarget = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\', '/')
     $parentDir = Split-Path -Parent $LinkPath
     if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir))
     {
@@ -340,11 +341,54 @@ function Set-DirectoryJunction {
     {
         if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         {
+            $rawTarget = @($existingItem.Target | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) | Select-Object -First 1
+            if ($null -ne $rawTarget)
+            {
+                $cleanedTarget = ([string]$rawTarget) -replace '^\\\\\?\\', ''
+                try
+                {
+                    $normalizedExisting = [System.IO.Path]::GetFullPath($cleanedTarget).TrimEnd('\', '/')
+                    $cmp = if ($env:OS -eq 'Windows_NT') { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                    if ([string]::Equals($normalizedExisting, $fullTarget, $cmp))
+                    {
+                        return
+                    }
+                }
+                catch
+                {
+                    # 忽略旧联接目标解析异常，继续走重建逻辑。
+                }
+            }
             Remove-JunctionSafely -JunctionPath $LinkPath
         }
         elseif ($ReplaceExistingDirectory)
         {
-            Remove-PathSafely -TargetPath $LinkPath
+            $tempDisplaced = "$LinkPath.replacing-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+            try
+            {
+                [System.IO.Directory]::Move($LinkPath, $tempDisplaced)
+            }
+            catch
+            {
+                if ($FallbackToCopyOnLock)
+                {
+                    Write-Warning "目录 $LinkPath 正被其他进程占用，跳过 Junction 替换并改为就地同步文件：$($_.Exception.Message)"
+                    if (Test-Path -LiteralPath $fullTarget -PathType Container)
+                    {
+                        Copy-Item -Path (Join-Path $fullTarget '*') -Destination $LinkPath -Recurse -Force
+                    }
+                    return
+                }
+                throw
+            }
+            try
+            {
+                Remove-PathSafely -TargetPath $tempDisplaced
+            }
+            catch
+            {
+                Write-Warning "清理旧目录 $tempDisplaced 失败（忽略）：$($_.Exception.Message)"
+            }
         }
         else
         {
@@ -827,7 +871,7 @@ foreach ($h in $targetHarnesses)
                 $destItemPath = Join-Path $AntigravityPluginDir $item.Name
                 if ($item.PSIsContainer)
                 {
-                    Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory
+                    Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory -FallbackToCopyOnLock
                 }
                 else
                 {

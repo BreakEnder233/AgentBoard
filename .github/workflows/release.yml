@@ -66,6 +66,17 @@ jobs:
       - name: Run unit tests (Debug)
         run: dotnet test AgentBoard.sln -c Debug
 
+      - name: Run dsh-agent-board tests
+        working-directory: dsh-agent-board
+        run: node --test
+
+      - name: Typecheck and test paseo-agent-board
+        working-directory: paseo-agent-board
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          node --test tests/*.test.mjs
+
       - name: Build self-contained release package
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}

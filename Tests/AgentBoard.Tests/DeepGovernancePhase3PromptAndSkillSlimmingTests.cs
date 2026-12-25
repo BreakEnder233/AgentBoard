@@ -1011,6 +1011,123 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.True(File.Exists(Path.Combine(srcRules, "AGENTS.md")));
     }
 
+    // 行为: Install.ps1与InstallRelease.ps1的关键联接/清理函数签名与策略一致、HotUpdate.ps1透传完整且CI/发版三处门禁对齐
+    [Fact]
+    public void InstallAndCiScripts_KeepJunctionCleanupHotUpdateAndWorkflowGatesInParity()
+    {
+        string repoRoot = LocateRepoRoot();
+        string installScript = File.ReadAllText(Path.Combine(repoRoot, "Install.ps1"), Encoding.UTF8);
+        string installReleaseScript = File.ReadAllText(Path.Combine(repoRoot, "InstallRelease.ps1"), Encoding.UTF8);
+        string hotUpdateScript = File.ReadAllText(Path.Combine(repoRoot, "HotUpdate.ps1"), Encoding.UTF8);
+        string verifyCiScript = File.ReadAllText(Path.Combine(repoRoot, "VerifyCi.ps1"), Encoding.UTF8);
+        string ciWorkflow = File.ReadAllText(Path.Combine(repoRoot, ".github", "workflows", "ci.yml"), Encoding.UTF8);
+        string releaseWorkflow = File.ReadAllText(Path.Combine(repoRoot, ".github", "workflows", "release.yml"), Encoding.UTF8);
+
+        // 1. Install.ps1 与 InstallRelease.ps1 的 Set-DirectoryJunction / Remove-PathSafely / Remove-JunctionSafely 签名与策略一致
+        string installSetJunction = ExtractPowerShellFunctionBody(installScript, "Set-DirectoryJunction");
+        string releaseSetJunction = ExtractPowerShellFunctionBody(installReleaseScript, "Set-DirectoryJunction");
+        foreach (string requiredToken in new[]
+        {
+            "[string]$LinkPath",
+            "[string]$TargetPath",
+            "[switch]$ReplaceExistingDirectory",
+            "[switch]$FallbackToCopyOnLock",
+            "$existingItem.Target",
+            "OrdinalIgnoreCase",
+            "$tempDisplaced",
+            "[System.IO.Directory]::Move($LinkPath, $tempDisplaced)",
+            "if ($FallbackToCopyOnLock)",
+            "Remove-PathSafely -TargetPath $tempDisplaced"
+        })
+        {
+            Assert.Contains(requiredToken, installSetJunction, StringComparison.Ordinal);
+            Assert.Contains(requiredToken, releaseSetJunction, StringComparison.Ordinal);
+        }
+
+        string installRemovePath = ExtractPowerShellFunctionBody(installScript, "Remove-PathSafely");
+        string releaseRemovePath = ExtractPowerShellFunctionBody(installReleaseScript, "Remove-PathSafely");
+        Assert.Equal(NormalizePsWhitespace(installRemovePath), NormalizePsWhitespace(releaseRemovePath));
+
+        string installRemoveJunction = ExtractPowerShellFunctionBody(installScript, "Remove-JunctionSafely");
+        string releaseRemoveJunction = ExtractPowerShellFunctionBody(installReleaseScript, "Remove-JunctionSafely");
+        foreach (string requiredToken in new[]
+        {
+            "[string]$JunctionPath",
+            "[System.IO.FileAttributes]::ReparsePoint",
+            "[System.IO.Directory]::Delete($JunctionPath, $false)",
+            "[System.IO.File]::Delete($JunctionPath)"
+        })
+        {
+            Assert.Contains(requiredToken, installRemoveJunction, StringComparison.Ordinal);
+            Assert.Contains(requiredToken, releaseRemoveJunction, StringComparison.Ordinal);
+        }
+
+        // Antigravity 插件目录替换两处均开启 -FallbackToCopyOnLock
+        Assert.Contains(
+            "Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory -FallbackToCopyOnLock",
+            installScript,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory -FallbackToCopyOnLock",
+            installReleaseScript,
+            StringComparison.Ordinal);
+
+        // 2. HotUpdate.ps1 完整声明并透传关键参数至 Install.ps1
+        foreach (string paramName in new[] { "DshProfileDir", "DefaultAdapter", "Uninstall" })
+        {
+            Assert.Contains($"${paramName}", hotUpdateScript, StringComparison.Ordinal);
+            Assert.Contains($"$forward.{paramName}", hotUpdateScript, StringComparison.Ordinal);
+        }
+
+        // 3. ci.yml / VerifyCi.ps1 / release.yml 三处门禁统一覆盖 dsh 单测、paseo tsc 与 paseo 单测
+        foreach ((string name, string content) in new[]
+        {
+            (".github/workflows/ci.yml", ciWorkflow),
+            ("VerifyCi.ps1", verifyCiScript),
+            (".github/workflows/release.yml", releaseWorkflow)
+        })
+        {
+            Assert.True(content.Contains("dsh-agent-board", StringComparison.Ordinal), $"{name} 缺少 dsh-agent-board 检查");
+            Assert.True(content.Contains("node --test", StringComparison.Ordinal), $"{name} 缺少 node --test");
+            Assert.True(content.Contains("paseo-agent-board", StringComparison.Ordinal), $"{name} 缺少 paseo-agent-board 检查");
+            Assert.True(content.Contains("npx tsc --noEmit", StringComparison.Ordinal), $"{name} 缺少 paseo-agent-board npx tsc --noEmit");
+            Assert.True(content.Contains("node --test tests/*.test.mjs", StringComparison.Ordinal), $"{name} 缺少 paseo-agent-board node --test tests/*.test.mjs");
+        }
+    }
+
+    private static string ExtractPowerShellFunctionBody(string scriptContent, string functionName)
+    {
+        string header = $"function {functionName}";
+        int start = scriptContent.IndexOf(header, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"未找到 PowerShell 函数：{functionName}");
+
+        int openBrace = scriptContent.IndexOf('{', start);
+        Assert.True(openBrace > start, $"未找到函数体起始花括号：{functionName}");
+
+        int depth = 0;
+        for (int i = openBrace; i < scriptContent.Length; i++)
+        {
+            char ch = scriptContent[i];
+            if (ch == '{')
+            {
+                depth++;
+            }
+            else if (ch == '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return scriptContent[start..(i + 1)];
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"未能闭合解析 PowerShell 函数：{functionName}");
+    }
+
+    private static string NormalizePsWhitespace(string text) =>
+        Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal), @"[ \t]+", " ").Trim();
+
     private static bool IsDirectoryLinkOrReparsePoint(string path)
     {
         DirectoryInfo info = new(path);

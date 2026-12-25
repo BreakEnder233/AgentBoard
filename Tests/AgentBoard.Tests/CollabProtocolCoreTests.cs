@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -974,12 +973,10 @@ public sealed class CollabProtocolCoreTests : IDisposable
     private static async Task<CollabTestHost> StartTestHostAsync(string userHome)
     {
         Directory.CreateDirectory(userHome);
-        int port = ReserveFreePort();
-        string baseUrl = $"http://127.0.0.1:{port}";
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.UseUrls(baseUrl);
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.ConfigureHttpJsonOptions(o =>
         {
             o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
@@ -1020,15 +1017,9 @@ public sealed class CollabProtocolCoreTests : IDisposable
         app.MapCliApi();
 
         await app.StartAsync();
+        string baseUrl = app.Urls.First();
         HttpClient client = new() { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(30) };
         return new CollabTestHost(app, manager, client, baseUrl);
-    }
-
-    private static int ReserveFreePort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private sealed record CliRunResult(int ExitCode, string StdOut, string StdErr);

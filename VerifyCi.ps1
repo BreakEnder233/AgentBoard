@@ -97,7 +97,7 @@ try
             for ($round = 1; $round -le $RepeatCount; $round++)
             {
                 $roundLabel = if ($RepeatCount -gt 1) { " [第 $round/$RepeatCount 轮]" } else { '' }
-                Write-Host "`n[1/4] 运行 .NET 单元测试 (Debug)$roundLabel..." -ForegroundColor Cyan
+                Write-Host "`n[1/5] 运行 .NET 单元测试 (Debug)$roundLabel..." -ForegroundColor Cyan
                 $roundArgs = @($dotnetArgs)
                 if ($round -gt 1)
                 {
@@ -113,7 +113,7 @@ try
 
         if (-not $SkipJsChecks)
         {
-            Write-Host "`n[2/4] 运行 dsh-agent-board 测试 (node --test)..." -ForegroundColor Cyan
+            Write-Host "`n[2/5] 运行 dsh-agent-board 测试 (node --test)..." -ForegroundColor Cyan
             Push-Location (Join-Path $repoRoot 'dsh-agent-board')
             try
             {
@@ -122,7 +122,7 @@ try
             }
             finally { Pop-Location }
 
-            Write-Host "`n[3/4] 校验 paseo-agent-board TypeScript (tsc --noEmit)..." -ForegroundColor Cyan
+            Write-Host "`n[3/5] 校验 paseo-agent-board TypeScript (tsc --noEmit)..." -ForegroundColor Cyan
             Push-Location (Join-Path $repoRoot 'paseo-agent-board')
             try
             {
@@ -131,7 +131,16 @@ try
             }
             finally { Pop-Location }
 
-            Write-Host "`n[4/4] 校验 McpAppUi 前端构建 (npm run build)..." -ForegroundColor Cyan
+            Write-Host "`n[4/5] 运行 paseo-agent-board 测试 (node --test tests/*.test.mjs)..." -ForegroundColor Cyan
+            Push-Location (Join-Path $repoRoot 'paseo-agent-board')
+            try
+            {
+                & node --test tests/*.test.mjs
+                if ($LASTEXITCODE -ne 0) { throw "paseo-agent-board node --test tests/*.test.mjs 失败（exit=$LASTEXITCODE）。" }
+            }
+            finally { Pop-Location }
+
+            Write-Host "`n[5/5] 校验 McpAppUi 前端构建 (npm run build)..." -ForegroundColor Cyan
             Push-Location (Join-Path $repoRoot 'McpAppUi')
             try
             {

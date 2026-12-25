@@ -7,7 +7,9 @@ param(
     [string]$RepoRoot = '',
     [string]$UserHome = '',
     [string]$PluginTargetDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
+    [string]$DshProfileDir = '',
     [string]$ServerUrl = '',
+    [string]$DefaultAdapter = '',
     [string]$Harness = 'auto',
     [switch]$SkipUiBuild,
     [switch]$SkipRestart,
@@ -16,7 +18,8 @@ param(
     [switch]$ForceRestartAll,
     [int]$ReconnectWaitSeconds = 15,
     [switch]$EnableLegacyMcp,
-    [switch]$SkipPathUpdate
+    [switch]$SkipPathUpdate,
+    [switch]$Uninstall
 )
 
 Set-StrictMode -Version Latest
@@ -30,13 +33,16 @@ $forward = @{
 }
 if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) { $forward.RepoRoot = $RepoRoot }
 if (-not [string]::IsNullOrWhiteSpace($UserHome)) { $forward.UserHome = $UserHome }
+if (-not [string]::IsNullOrWhiteSpace($DshProfileDir)) { $forward.DshProfileDir = $DshProfileDir }
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) { $forward.ServerUrl = $ServerUrl }
+if (-not [string]::IsNullOrWhiteSpace($DefaultAdapter)) { $forward.DefaultAdapter = $DefaultAdapter }
 if ($SkipUiBuild) { $forward.SkipUiBuild = $true }
 if ($SkipRestart) { $forward.SkipRestart = $true }
 if ($ForceDuringMerge) { $forward.ForceDuringMerge = $true }
 if ($ForceRestartAll) { $forward.ForceRestartAll = $true }
 if ($EnableLegacyMcp) { $forward.EnableLegacyMcp = $true }
 if ($SkipPathUpdate) { $forward.SkipPathUpdate = $true }
+if ($Uninstall) { $forward.Uninstall = $true }
 
 & (Join-Path $PSScriptRoot 'Install.ps1') @forward
 exit $LASTEXITCODE

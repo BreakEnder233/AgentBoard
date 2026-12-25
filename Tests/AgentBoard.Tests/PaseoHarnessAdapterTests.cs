@@ -483,20 +483,21 @@ public sealed class PaseoHarnessAdapterTests
         string tempCli = Path.Combine(Path.GetTempPath(), $"paseo-test-{Guid.NewGuid():N}.cmd");
         File.WriteAllText(tempCli, "@echo off\r\n");
 
-        string? origAgentId = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID);
-        string? origWorkspaceId = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID);
-        string? origAgentCwd = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD);
-        string? origHome = Environment.GetEnvironmentVariable("PASEO_HOME");
-
         try
         {
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID, "caller-agent-123");
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID, "wks_caller_123");
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD, Path.GetTempPath());
-            Environment.SetEnvironmentVariable("PASEO_HOME", @"C:\CustomPaseoHome");
+            Dictionary<string, string?> sourceEnv = new(StringComparer.OrdinalIgnoreCase)
+            {
+                [AdapterConsts.ENV_PASEO_AGENT_ID] = "caller-agent-123",
+                [AdapterConsts.ENV_PASEO_WORKSPACE_ID] = "wks_caller_123",
+                [AdapterConsts.ENV_PASEO_AGENT_CWD] = Path.GetTempPath(),
+                ["PASEO_HOME"] = @"C:\CustomPaseoHome"
+            };
 
             PaseoCliRunner runner = new(tempCli);
-            System.Diagnostics.ProcessStartInfo startInfo = runner.BuildStartInfo(["run", "--json"], workingDirectory: null);
+            System.Diagnostics.ProcessStartInfo startInfo = runner.BuildStartInfo(
+                ["run", "--json"],
+                workingDirectory: null,
+                sourceEnv: sourceEnv);
 
             Assert.False(startInfo.Environment.ContainsKey(AdapterConsts.ENV_PASEO_AGENT_ID));
             Assert.False(startInfo.Environment.ContainsKey(AdapterConsts.ENV_PASEO_WORKSPACE_ID));
@@ -505,10 +506,6 @@ public sealed class PaseoHarnessAdapterTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID, origAgentId);
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID, origWorkspaceId);
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD, origAgentCwd);
-            Environment.SetEnvironmentVariable("PASEO_HOME", origHome);
             if (File.Exists(tempCli))
             {
                 File.Delete(tempCli);

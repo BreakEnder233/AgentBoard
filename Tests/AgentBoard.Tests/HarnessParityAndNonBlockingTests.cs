@@ -207,35 +207,55 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
             resumeTriggerToken: "resume",
             emitStdoutOnLaunch: null);
 
-        string? origTaskEnv = Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_TASK_ID);
-        Environment.SetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_TASK_ID, "99999");
-        try
+        // 1) 通过 sourceEnv 注入宿主残留环境变量，验证 ApplyAgentBoardEnvironment 覆写/剥离宿主上下文且不污染测试进程
+        ProcessStartInfo isolatedStartInfo = new();
+        Dictionary<string, string?> hostEnvWithStaleTask = new(StringComparer.OrdinalIgnoreCase)
         {
-            CliHarnessAdapter adapter = new(new CliHarnessProfile
-            {
-                Name = AdapterConsts.ADAPTER_CODEX,
-                Executable = fakeCodexExe,
-                ArgumentTemplates = ["exec", "--json", "{prompt}"],
-                ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
-                CaptureNativeSessionIdFromOutput = true,
-                SessionIdStorePath = legacyFlatStore
-            }, _tempDir);
+            [AdapterConsts.ENV_AGENTBOARD_TASK_ID] = "99999",
+            [AdapterConsts.ENV_AGENTBOARD_REPO_ID] = "stale-repo",
+            [AdapterConsts.ENV_AGENTBOARD_ROLE] = "worker",
+            [AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE] = AdapterConsts.TOOL_PROFILE_WORKER,
+            ["CUSTOM_KEEP"] = "keep-me"
+        };
+        CliHarnessAdapter.ApplyAgentBoardEnvironment(
+            isolatedStartInfo,
+            taskId: 0,
+            repositoryId: null,
+            toolProfile: null,
+            sessionId: "pseudo-legacy-1",
+            serverUrl: null,
+            sourceEnv: hostEnvWithStaleTask);
+        Assert.Equal("0", isolatedStartInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TASK_ID]);
+        Assert.False(isolatedStartInfo.Environment.ContainsKey(AdapterConsts.ENV_AGENTBOARD_REPO_ID));
+        Assert.False(isolatedStartInfo.Environment.ContainsKey(AdapterConsts.ENV_AGENTBOARD_ROLE));
+        Assert.False(isolatedStartInfo.Environment.ContainsKey(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE));
+        Assert.Equal("pseudo-legacy-1", isolatedStartInfo.Environment[AdapterConsts.ENV_AGENTBOARD_SESSION_ID]);
+        Assert.Equal("keep-me", isolatedStartInfo.Environment["CUSTOM_KEEP"]);
 
-            Assert.True(adapter.TryGetNativeSessionId("pseudo-legacy-1", out string? nativeId));
-            Assert.Equal("0195-legacy-native-1", nativeId);
-
-            bool resumed = await adapter.SendPromptToSessionAsync("pseudo-legacy-1", "legacy-resume-prompt", CancellationToken.None);
-            Assert.True(resumed);
-
-            string captured = await WaitAndReadTextAsync(legacyCapture, "等待旧格式续跑捕获");
-            Assert.Contains("0195-legacy-native-1", captured);
-            Assert.Contains("ENV_TASK=", captured);
-            Assert.DoesNotContain("ENV_TASK=99999", captured);
-        }
-        finally
+        // 2) 验证旧版纯字符串格式 session-map 正常加载并可续跑且缺失 taskId 时剥离宿主 TASK_ID
+        using CliHarnessAdapter adapter = new(new CliHarnessProfile
         {
-            Environment.SetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_TASK_ID, origTaskEnv);
-        }
+            Name = AdapterConsts.ADAPTER_CODEX,
+            Executable = fakeCodexExe,
+            ArgumentTemplates = ["exec", "--json", "{prompt}"],
+            ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
+            CaptureNativeSessionIdFromOutput = true,
+            SessionIdStorePath = legacyFlatStore
+        }, _tempDir);
+
+        Assert.True(adapter.TryGetNativeSessionId("pseudo-legacy-1", out string? nativeId));
+        Assert.Equal("0195-legacy-native-1", nativeId);
+
+        bool resumed = await adapter.SendPromptToSessionAsync("pseudo-legacy-1", "legacy-resume-prompt", CancellationToken.None);
+        Assert.True(resumed);
+
+        string captured = await WaitAndReadTextAsync(legacyCapture, "等待旧格式续跑捕获");
+        Assert.Contains("0195-legacy-native-1", captured);
+        string? envTaskLine = captured
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .FirstOrDefault(line => line.StartsWith("ENV_TASK=", StringComparison.Ordinal));
+        Assert.Equal("ENV_TASK=", envTaskLine);
     }
 
     // 行为: AgentBoard/CliHarnessAdapter跨重启基于持久化PID与ProcessStartTimeUtc探活并防PID复用误判与清理失效记录

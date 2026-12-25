@@ -48,11 +48,12 @@ jobs:
         working-directory: dsh-agent-board
         run: node --test
 
-      - name: Typecheck paseo-agent-board
+      - name: Typecheck and test paseo-agent-board
         working-directory: paseo-agent-board
         run: |
           npm ci --no-audit --no-fund
           npx tsc --noEmit
+          node --test tests/*.test.mjs
 
       - name: Build McpAppUi frontend
         working-directory: McpAppUi

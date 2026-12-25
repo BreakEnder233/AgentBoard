@@ -17,8 +17,16 @@ public sealed class CiTestHygieneGuardTests
         RegexOptions.Compiled);
 
     private static readonly Regex ProcessStartInfoBlockRegex = new(
-        @"new\s+(?:ProcessStartInfo)?\s*\(\s*\)\s*\{(?<body>[^{}]*RedirectStandardInput\s*=\s*(?:true|[^\r\n,;]+)[^{}]*)\}",
+        @"new(?:\s+(?:System\.Diagnostics\.)?ProcessStartInfo(?:\s*\((?>[^();]*)(?:\((?>[^();]*)\)(?>[^();]*))*\))?|\s*\((?>[^();]*)(?:\((?>[^();]*)\)(?>[^();]*))*\))\s*\{(?<body>[^{}]*RedirectStandardInput\s*=\s*(?:true|[^\r\n,;]+)[^{}]*)\}",
         RegexOptions.Compiled | RegexOptions.Singleline);
+
+    private static readonly Regex RedirectStandardInputAssignmentRegex = new(
+        @"\.RedirectStandardInput\s*=\s*(?!false\b)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex BareSetEnvironmentVariableRegex = new(
+        @"\bEnvironment\.SetEnvironmentVariable\s*\(",
+        RegexOptions.Compiled);
 
     private static readonly Regex ColdPowerShellFileNameRegex = new(
         @"FileName\s*=\s*""powershell(?:\.exe)?""",
@@ -29,12 +37,17 @@ public sealed class CiTestHygieneGuardTests
         @">>\s*(?:\\?""|')?(?:\{[A-Za-z0-9_.]+\}|[^""'\r\n;]+)",
         RegexOptions.Compiled);
 
-    // 匹配文件存在性轮询内裸调 File.ReadAllText / File.ReadAllTextAsync（默认 FileShare.Read 会阻断外部子进程写句柄）
-    private static readonly Regex BareFileReadAllTextRegex = new(
-        @"\bFile\.ReadAllText(?:Async)?\s*\(",
+    // 匹配文件存在性轮询内裸调 File.ReadAllText / File.ReadAllBytes / File.ReadAllLines / File.OpenText（默认 FileShare.Read 会阻断外部子进程写句柄）
+    private static readonly Regex BareFileReadInPollingRegex = new(
+        @"\bFile\.(?:ReadAllText|ReadAllBytes|ReadAllLines|OpenText)(?:Async)?\s*\(",
         RegexOptions.Compiled);
 
-    // 行为: 静态守卫拦截缺分支git-init、缺UTF-8的RedirectStandardInput、冷启powershell.exe、非原子多行.cmd追加以及轮询循环内裸File.ReadAllText
+    // 匹配文件存在性轮询内未配对 FileShare.ReadWrite 的 StreamReader 构造
+    private static readonly Regex StreamReaderCtorRegex = new(
+        @"(?:\bnew\s+(?:System\.IO\.)?StreamReader\s*\(|\bStreamReader\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*new\s*\()",
+        RegexOptions.Compiled);
+
+    // 行为: 静态守卫拦截缺分支git-init、缺UTF-8的RedirectStandardInput（含带参ProcessStartInfo）、冷启powershell.exe、非隔离SetEnvironmentVariable、非原子多行.cmd追加以及轮询循环内裸文件读取
     [Fact]
     public void TestSuite_CompliesWithCiDeterminismHygieneGuards()
     {
@@ -92,6 +105,96 @@ public sealed class CiTestHygieneGuardTests
             """;
         List<string> pollViolations = ScanSourceForViolations("SampleUnsafePoll.cs", unsafePollingSource);
         Assert.Contains(pollViolations, v => v.Contains("File.ReadAllText", StringComparison.Ordinal));
+
+        const string unsafeReadAllBytesPollingSource = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (File.Exists(filePath))
+                {
+                    byte[] raw = await File.ReadAllBytesAsync(filePath);
+                    if (raw.Length > 0) return raw;
+                }
+                await Task.Delay(30);
+            }
+            """;
+        List<string> bytesPollViolations = ScanSourceForViolations("SampleUnsafeBytesPoll.cs", unsafeReadAllBytesPollingSource);
+        Assert.Contains(bytesPollViolations, v => v.Contains("File.ReadAllBytes", StringComparison.Ordinal));
+
+        const string unsafeStreamReaderPollingSource = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (File.Exists(filePath))
+                {
+                    using StreamReader sr = new(filePath, Encoding.UTF8);
+                    string txt = await sr.ReadToEndAsync();
+                    if (txt.Contains("END")) return txt;
+                }
+                await Task.Delay(30);
+            }
+            """;
+        List<string> readerPollViolations = ScanSourceForViolations("SampleUnsafeReaderPoll.cs", unsafeStreamReaderPollingSource);
+        Assert.Contains(readerPollViolations, v => v.Contains("StreamReader", StringComparison.Ordinal));
+
+        const string safeSharedStreamReaderPollingSource = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (File.Exists(filePath))
+                {
+                    using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using StreamReader sr = new(fs, Encoding.UTF8);
+                    string txt = await sr.ReadToEndAsync();
+                    if (txt.Contains("END")) return txt;
+                }
+                await Task.Delay(30);
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("SampleSafeSharedReaderPoll.cs", safeSharedStreamReaderPollingSource));
+
+        const string unsafeParamPsiSource = """
+            ProcessStartInfo psi = new ProcessStartInfo("git", "status")
+            {
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true
+            };
+            """;
+        List<string> paramPsiViolations = ScanSourceForViolations("SampleUnsafeParamPsi.cs", unsafeParamPsiSource);
+        Assert.Contains(paramPsiViolations, v => v.Contains("StandardInputEncoding", StringComparison.Ordinal));
+
+        const string unsafeTargetTypedPsiSource = """
+            ProcessStartInfo psi = new("git")
+            {
+                RedirectStandardInput = true
+            };
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("SampleUnsafeTargetTypedPsi.cs", unsafeTargetTypedPsiSource),
+            v => v.Contains("StandardInputEncoding", StringComparison.Ordinal));
+
+        const string unsafeAssignPsiSource = """
+            ProcessStartInfo psi = new("git");
+            psi.RedirectStandardInput = true;
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("SampleUnsafeAssignPsi.cs", unsafeAssignPsiSource),
+            v => v.Contains("StandardInputEncoding", StringComparison.Ordinal));
+
+        const string safeParamPsiSource = """
+            ProcessStartInfo psi = new ProcessStartInfo("git", "status")
+            {
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                StandardInputEncoding = new UTF8Encoding(false)
+            };
+            """;
+        Assert.Empty(ScanSourceForViolations("SampleSafeParamPsi.cs", safeParamPsiSource));
+
+        const string unsafeSetEnvSource = """
+            Environment.SetEnvironmentVariable("AGENTBOARD_TASK_ID", "999");
+            """;
+        List<string> setEnvViolations = ScanSourceForViolations("SampleUnsafeSetEnv.cs", unsafeSetEnvSource);
+        Assert.Contains(setEnvViolations, v => v.Contains("Environment.SetEnvironmentVariable", StringComparison.Ordinal));
+        Assert.Empty(ScanSourceForViolations("TestHelpers/CiTestEnvironmentIsolation.cs", unsafeSetEnvSource));
     }
 
     // 行为: TestCliStubHelper原子临时文件重命名与共享读模式在高并发争抢下零共享锁违例
@@ -225,13 +328,45 @@ public sealed class CiTestHygieneGuardTests
                 violations.Add(
                     $"{relPath}:{i + 1} 禁止在测试中直接冷启动 powershell.exe（GitHub Actions 2 核 Runner 冷启动易超时）；请改用轻量 .cmd 桩脚本或 pwsh。");
             }
+
+            // 2b) 拦截非隔离测试中的裸 Environment.SetEnvironmentVariable（会污染并发 xUnit 测试进程全局状态）
+            if (!relPath.EndsWith("CiTestEnvironmentIsolation.cs", StringComparison.OrdinalIgnoreCase) &&
+                BareSetEnvironmentVariableRegex.IsMatch(line) &&
+                !line.Contains("ci-guard: allow-process-env-mutation", StringComparison.OrdinalIgnoreCase))
+            {
+                violations.Add(
+                    $"{relPath}:{i + 1} 禁止在测试中直接调用 Environment.SetEnvironmentVariable（会污染并发测试进程）；请改用 sourceEnv 参数注入或 ProcessStartInfo.Environment。");
+            }
+
+            // 3b) 拦截语句赋值形态的 psi.RedirectStandardInput = true 却未在同上下文设置 StandardInputEncoding
+            if (RedirectStandardInputAssignmentRegex.IsMatch(line) &&
+                !line.Contains("ci-guard: allow-stdin-encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                int ctxStart = Math.Max(0, i - 10);
+                int ctxEnd = Math.Min(lines.Length, i + 16);
+                bool hasEncoding = false;
+                for (int k = ctxStart; k < ctxEnd; k++)
+                {
+                    if (lines[k].Contains("StandardInputEncoding", StringComparison.Ordinal))
+                    {
+                        hasEncoding = true;
+                        break;
+                    }
+                }
+
+                if (!hasEncoding)
+                {
+                    violations.Add(
+                        $"{relPath}:{i + 1} 启用 RedirectStandardInput 时必须显式设置 StandardInputEncoding（推荐无 BOM UTF-8 或复用 TestGitHelper.CreateUtf8ProcessStartInfo），避免英文 Windows CI 默认 CP437 损坏中文 stdin。");
+                }
+            }
         }
 
-        // 3) 拦截启用 RedirectStandardInput 但同上下文未设置 StandardInputEncoding 的 ProcessStartInfo
+        // 3) 拦截启用 RedirectStandardInput 但同上下文未设置 StandardInputEncoding 的 ProcessStartInfo（含无参、带参及目标类型 new(...) 构造）
         foreach (Match m in ProcessStartInfoBlockRegex.Matches(content))
         {
             string body = m.Groups["body"].Value;
-            if (body.Contains("RedirectStandardInput = false", StringComparison.Ordinal))
+            if (Regex.IsMatch(body, @"RedirectStandardInput\s*=\s*false\b", RegexOptions.CultureInvariant))
             {
                 continue;
             }
@@ -318,7 +453,7 @@ public sealed class CiTestHygieneGuardTests
             }
         }
 
-        // 5) 拦截轮询循环体内直接对 File.Exists(...) 文件调用 File.ReadAllText / File.ReadAllTextAsync（默认 FileShare.Read 锁写句柄）
+        // 5) 拦截轮询循环体内直接对 File.Exists(...) 文件调用 File.ReadAllText/File.ReadAllBytes/File.ReadAllLines/File.OpenText 或未配对 FileShare.ReadWrite 的 StreamReader
         if (!relPath.EndsWith("TestCliStubHelper.cs", StringComparison.OrdinalIgnoreCase))
         {
             HashSet<int> reportedPollingLines = [];
@@ -345,6 +480,7 @@ public sealed class CiTestHygieneGuardTests
                 bool enteredLoopBody = false;
                 bool hasFileExists = false;
                 bool hasDelay = false;
+                bool hasFileShareReadWrite = false;
                 int bareReadLine = -1;
 
                 for (int j = i; j < loopWindowEnd; j++)
@@ -382,9 +518,15 @@ public sealed class CiTestHygieneGuardTests
                             hasDelay = true;
                         }
 
+                        if (wLine.Contains("FileShare.ReadWrite", StringComparison.Ordinal))
+                        {
+                            hasFileShareReadWrite = true;
+                        }
+
                         if (hasFileExists &&
-                            BareFileReadAllTextRegex.IsMatch(wLine) &&
-                            !wLine.Contains("ci-guard: allow-polling-read", StringComparison.OrdinalIgnoreCase))
+                            !wLine.Contains("ci-guard: allow-polling-read", StringComparison.OrdinalIgnoreCase) &&
+                            (BareFileReadInPollingRegex.IsMatch(wLine) ||
+                             (!hasFileShareReadWrite && StreamReaderCtorRegex.IsMatch(wLine))))
                         {
                             bareReadLine = j + 1;
                         }
@@ -399,7 +541,7 @@ public sealed class CiTestHygieneGuardTests
                 if (hasFileExists && hasDelay && bareReadLine > 0 && reportedPollingLines.Add(bareReadLine))
                 {
                     violations.Add(
-                        $"{relPath}:{bareReadLine} 禁止在文件存在性轮询循环中直接调用 File.ReadAllText/File.ReadAllTextAsync（默认 FileShare.Read 会阻断外部子进程写入）；请改用 TestCliStubHelper.WaitForCaptureFileAsync 或 TestCliStubHelper.ReadAllTextSharedAsync。");
+                        $"{relPath}:{bareReadLine} 禁止在文件存在性轮询循环中直接调用 File.ReadAllText/File.ReadAllBytes/StreamReader（默认 FileShare.Read 会阻断外部子进程写入）；请改用 TestCliStubHelper.WaitForCaptureFileAsync、TestCliStubHelper.ReadAllTextSharedAsync 或显式 FileShare.ReadWrite。");
                 }
             }
         }
