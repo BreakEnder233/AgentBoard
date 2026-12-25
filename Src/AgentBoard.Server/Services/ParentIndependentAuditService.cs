@@ -57,6 +57,9 @@ public sealed class ParentIndependentAuditService
     private readonly TaskLedgerService? _ledgerService;
     private readonly ILogger<ParentIndependentAuditService> _logger;
 
+    public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
     public ParentIndependentAuditService(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
@@ -230,33 +233,56 @@ public sealed class ParentIndependentAuditService
             verdictFilePath,
             _vcsProvider.Capabilities);
 
-        // 5) 拉起 ReadOnlyMode=true 独立只读审计会话
+        // 5) 拉起 ReadOnlyMode=true 独立只读审计会话（接入统一瞬时重试）
         AdapterLaunchResult? launched = null;
         AdapterSessionStatus? lastStatus = null;
         bool timedOut = false;
+        int auditTimeoutSec = ResolveAuditTimeoutSeconds(reviewCfg);
         Stopwatch auditStopwatch = Stopwatch.StartNew();
 
         try
         {
-            launched = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
-            {
-                Task = parent,
-                SessionTitle = $"[#{parent.Id}][ParentAudit-R{nextRound}]",
-                Prompt = prompt,
-                ExecutionMode = Enum_ExecutionMode.PlanOnly,
-                RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = hasParentWorktree ? parent.WorktreePath! : _boardService.Config.RepositoryRoot,
-                ModelOverride = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel,
-                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
-                PromptTempDirectory = storageDir,
-                RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
-                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", $"parent-audit-r{nextRound}"]
-            }, cancellationToken).ConfigureAwait(false);
+            launched = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
+                adapter,
+                new AdapterLaunchRequest
+                {
+                    Task = parent,
+                    SessionTitle = $"[#{parent.Id}][ParentAudit-R{nextRound}]",
+                    Prompt = prompt,
+                    ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
+                    WorktreePath = hasParentWorktree ? parent.WorktreePath! : _boardService.Config.RepositoryRoot,
+                    ModelOverride = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel,
+                    ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+                    PromptTempDirectory = storageDir,
+                    RepositoryId = _boardService.Config.RepositoryId,
+                    ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", $"parent-audit-r{nextRound}"]
+                },
+                launchTimeoutSeconds: _boardService.Config.DispatchLaunchTimeoutSeconds,
+                maxRetries: _boardService.Config.ResolveTransientDispatchMaxRetries(),
+                baseDelayMs: _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                timeoutMessagePrefix: $"调用 {adapter.Name} 拉起父单第 {nextRound} 轮独立审计会话超时",
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "父单 #{ParentTaskId} 第 {Round} 轮独立审计通过 {Adapter} 拉起会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        parent.Id,
+                        nextRound,
+                        adapter.Name,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                    _boardService.AppendTaskNotice(
+                        parent.Id,
+                        $"第 {nextRound} 轮独立审计通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                },
+                delayAsync: DispatchRetryDelayAsync,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            int timeoutSec = Math.Max(1, reviewCfg.TimeoutSeconds);
             int pollMs = Math.Clamp(reviewCfg.PollIntervalMs, 20, 5000);
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSec);
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(auditTimeoutSec);
 
             while (DateTimeOffset.UtcNow < deadline)
             {
@@ -365,9 +391,23 @@ public sealed class ParentIndependentAuditService
         // 7) 解析结构化 JSON 裁决
         if (!ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out ParsedReviewVerdict parsed))
         {
+            bool verdictFileExists = File.Exists(verdictFilePath);
+            int summaryChars = lastStatus?.Summary?.Length ?? 0;
+            _logger.LogWarning(
+                "父单 #{ParentTaskId} 第 {Round} 轮独立审计未产出可解析裁决（Adapter={Adapter}, Model={Model}, SessionId={SessionId}, TimedOut={TimedOut}, TimeoutSeconds={TimeoutSeconds}, RunState={RunState}, VerdictFileExists={VerdictFileExists}, SummaryChars={SummaryChars}）",
+                parent.Id,
+                nextRound,
+                adapter.Name,
+                resolvedModel,
+                launched?.SessionId ?? "<none>",
+                timedOut,
+                auditTimeoutSec,
+                lastStatus?.RunState.ToString() ?? "Unknown",
+                verdictFileExists,
+                summaryChars);
             string failReason = timedOut
-                ? $"托管父单独立审计会话在 {Math.Max(1, reviewCfg.TimeoutSeconds)} 秒内未输出 JSON 裁决。"
-                : "托管父单独立审计会话结束但未生成有效 Passed/NeedsChanges/Blocked JSON 裁决。";
+                ? $"托管父单独立审计会话在 {auditTimeoutSec} 秒内未输出 JSON 裁决（Adapter={adapter.Name}，Model={resolvedModel}，RunState={lastStatus?.RunState.ToString() ?? "Unknown"}）。"
+                : $"托管父单独立审计会话结束但未生成有效 Passed/NeedsChanges/Blocked JSON 裁决（Adapter={adapter.Name}，VerdictFileExists={verdictFileExists}，SummaryChars={summaryChars}）。";
             return BuildFailureResult(
                 nextRound,
                 maxRounds,
@@ -375,7 +415,7 @@ public sealed class ParentIndependentAuditService
                 auditorId,
                 launched?.SessionId,
                 failReason,
-                $"可重试 `agentboard audit run {parentTaskId}`，或降级为手工派遣子代理后执行 `agentboard audit record {parentTaskId}`。");
+                $"可重试 `agentboard audit run {parentTaskId}`（可在 `.agentboard.json` 调大 `independentDiffReview.auditTimeoutSeconds`），或在 StrictNoNetwork 环境下确认直接输出严格 JSON 代码块，也可降级为手工派遣子代理后执行 `agentboard audit record {parentTaskId}`。");
         }
 
         // 8) 确定本轮审计基线/提交标识并保存非 Git 增量快照（供下一轮 R2+ 增量 Diff 对比）
@@ -451,7 +491,7 @@ public sealed class ParentIndependentAuditService
             AuditRound: recordedRound);
     }
 
-    internal static string BuildParentAuditPrompt(
+    public static string BuildParentAuditPrompt(
         TaskItem parent,
         IReadOnlyList<TaskItem> effectiveSubtasks,
         IReadOnlyList<string> aggregatedFiles,
@@ -552,10 +592,10 @@ public sealed class ParentIndependentAuditService
 
         string verdictRelativePath = $"audits/{Path.GetFileName(verdictFilePath)}";
         sb.AppendLine();
-        sb.AppendLine("## 输出严格 JSON 裁决");
+        sb.AppendLine("## 输出严格 JSON 裁决（StrictNoNetwork 只读兜底优先）");
         sb.AppendLine($"请通过以下任一只读安全通道输出严格 JSON 裁决（严禁修改代码仓库文件，不要调用审批/合入/治理写入命令；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `agentboard test run --wait` 托管队列而非终端裸跑）：");
-        sb.AppendLine($"1. 直接写入工单存储路径 `{verdictFilePath}`；");
-        sb.AppendLine($"2. 若处于严格只读禁写沙箱（如 Codex `-s read-only` / Claude Code `--permission-mode dontAsk` / Paseo `--mode plan`），直接在最终回复正文输出下方严格 JSON 代码块（会话结束后将自动从输出中解析；若可联网也可执行 `agentboard file write {parent.Id} --relative-path \"{verdictRelativePath}\" --content \"<下方JSON>\"` 写入工单独立存储区）。");
+        sb.AppendLine($"1. **首选兜底（StrictNoNetwork 零写入/零联网环境直接生效）**：直接在最终回复正文输出下方严格 ```json 代码块，无需依赖写盘权限或联网 CLI，会话结束后服务端将自动从你的最终回复中解析裁决；");
+        sb.AppendLine($"2. 若当前环境具备工单存储区写权限，也可同时写入 `{verdictFilePath}`（或执行 `agentboard file write {parent.Id} --relative-path \"{verdictRelativePath}\" --content \"<下方JSON>\"`）。");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges" | "Blocked", "summary": "一句话总结本轮审查结论", "findings": ["[P1] 文件路径:行号 具体缺陷说明", "[Nit] 可选改进建议"]}""");
         sb.AppendLine("```");
@@ -1042,6 +1082,17 @@ public sealed class ParentIndependentAuditService
             AggregateFingerprint: null,
             NextStepHint: nextStepHint,
             AuditRound: null);
+    }
+
+    public static int ResolveAuditTimeoutSeconds(IndependentDiffReviewConfig reviewCfg)
+    {
+        ArgumentNullException.ThrowIfNull(reviewCfg);
+        if (reviewCfg.AuditTimeoutSeconds > 0)
+        {
+            return reviewCfg.AuditTimeoutSeconds;
+        }
+
+        return Math.Max(300, reviewCfg.TimeoutSeconds);
     }
 
     private static bool IsTerminalRunState(Enum_SessionRunState? runState) =>

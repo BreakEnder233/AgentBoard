@@ -3109,7 +3109,14 @@ public sealed class TaskBoardService
             string stageNote;
             string eventMessage;
 
-            if (failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed)
+            if (failureKind == Enum_MergeFailureKind.TransientNetworkFailed)
+            {
+                countedAsFailure = false;
+                canAutoRetry = false;
+                stageNote = "远端推送/提交遇瞬时网络故障待恢复";
+                eventMessage = $"远端推送/提交遇纯网络故障（自动退避重试耗尽，不计入代码修复失败次数，不会拉起 LLM 修复会话；请待网络恢复后重试合入）：{failureReason}";
+            }
+            else if (failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed)
             {
                 task.RetryCount++;
                 countedAsFailure = true;
@@ -3188,10 +3195,15 @@ public sealed class TaskBoardService
         if (outcome.Task.Status == Enum_TaskStatus.Failed)
         {
             bool isDeliveryVerification = failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed;
-            string escalationKind = isDeliveryVerification ? "DeliveryVerificationFailed" : "MergeFailed";
+            bool isTransientNetwork = failureKind == Enum_MergeFailureKind.TransientNetworkFailed;
+            string escalationKind = isDeliveryVerification
+                ? "DeliveryVerificationFailed"
+                : (isTransientNetwork ? "TransientNetworkFailed" : "MergeFailed");
             string escalationMessage = isDeliveryVerification
                 ? $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》交付校验失败需要审核：{failureReason}"
-                : $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》合并失败需要介入：{failureReason}";
+                : isTransientNetwork
+                    ? $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》远端推送/提交遇纯网络故障（代码无异常，未拉起修复会话）：{failureReason}"
+                    : $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》合并失败需要介入：{failureReason}";
             _governanceService?.NotifyParentEscalation(
                 outcome.Task,
                 escalationMessage,

@@ -106,6 +106,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
     }
 
+    internal int TrackedWorkingDirCount => _sessionWorkingDirs.Count;
+    internal int TrackedMcpBindingCount => _sessionMcpBindings.Count;
+    internal bool HasTrackedSessionState(string sessionId) =>
+        _sessionWorkingDirs.ContainsKey(sessionId) || _sessionMcpBindings.ContainsKey(sessionId);
+
     public string Name => _profile.Name;
 
     public HarnessCapabilities Capabilities => new()
@@ -305,6 +310,8 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             catch
             {
                 _runningProcesses.TryRemove(new KeyValuePair<string, Process>(sessionId, process));
+                _sessionWorkingDirs.TryRemove(sessionId, out _);
+                _sessionMcpBindings.TryRemove(sessionId, out _);
                 TryKillProcess(process);
                 ClearPersistedProcessInfo(sessionId, startedPid);
                 throw;

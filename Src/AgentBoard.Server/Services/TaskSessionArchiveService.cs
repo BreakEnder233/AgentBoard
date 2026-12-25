@@ -403,6 +403,33 @@ public sealed partial class TaskSessionArchiveService
         return results;
     }
 
+    internal static bool ShouldDeleteBranchOnArchive(TaskItem task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (!TaskStateMachine.IsTerminal(task.Status))
+        {
+            return false;
+        }
+
+        if (task.Status == Enum_TaskStatus.Cancelled)
+        {
+            return true;
+        }
+
+        if (task.Status == Enum_TaskStatus.Done)
+        {
+            // 严格红线：分支交付未合入主干的成果严禁在归档时删除分支。
+            if (!string.IsNullOrWhiteSpace(task.DeliveredBranchHash) && string.IsNullOrWhiteSpace(task.MergedCommitHash))
+            {
+                return false;
+            }
+
+            return !string.IsNullOrWhiteSpace(task.MergedCommitHash);
+        }
+
+        return false;
+    }
+
     private async Task ReleaseTerminalTaskWorktreesAsync(
         IReadOnlyList<TaskDetailSnapshot> targetDetails,
         CancellationToken cancellationToken)
@@ -415,7 +442,19 @@ public sealed partial class TaskSessionArchiveService
         foreach (TaskDetailSnapshot detail in targetDetails)
         {
             TaskItem task = detail.Task;
-            if (!TaskStateMachine.IsTerminal(task.Status) || string.IsNullOrWhiteSpace(task.WorktreePath))
+            if (!TaskStateMachine.IsTerminal(task.Status))
+            {
+                continue;
+            }
+
+            bool canDeleteBranch = ShouldDeleteBranchOnArchive(task);
+            bool hasWorktreePath = !string.IsNullOrWhiteSpace(task.WorktreePath);
+            bool hasResidualTaskBranch = !hasWorktreePath
+                && canDeleteBranch
+                && !string.IsNullOrWhiteSpace(task.BranchName)
+                && task.BranchName.StartsWith(Core.Constants.BoardCoreConsts.TASK_BRANCH_PREFIX, StringComparison.Ordinal);
+
+            if (!hasWorktreePath && !hasResidualTaskBranch)
             {
                 continue;
             }
@@ -429,34 +468,42 @@ public sealed partial class TaskSessionArchiveService
                         .ConfigureAwait(false);
                 }
 
-                if (_vcsProvider is not null)
+                if (hasWorktreePath)
                 {
-                    await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                    if (_vcsProvider is not null)
+                    {
+                        await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: canDeleteBranch, cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (_gitManager is GitWorkspaceManager concreteGitManager)
+                    {
+                        await concreteGitManager.RemoveTaskWorktreeAsync(
+                            task.Id,
+                            task.BranchName,
+                            task.WorktreePath,
+                            deleteBranch: canDeleteBranch,
+                            treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (_gitManager is not null)
+                    {
+                        await _gitManager.RemoveTaskWorktreeAsync(
+                            task.Id,
+                            task.BranchName,
+                            task.WorktreePath,
+                            deleteBranch: canDeleteBranch,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    _boardService.ClearWorktreeLocation(task.Id);
                 }
-                else if (_gitManager is GitWorkspaceManager concreteGitManager)
+                else if (hasResidualTaskBranch && _gitManager is not null)
                 {
-                    await concreteGitManager.RemoveTaskWorktreeAsync(
-                        task.Id,
-                        task.BranchName,
-                        task.WorktreePath,
-                        deleteBranch: false,
-                        treatAsDelivered: task.Status == Enum_TaskStatus.Done,
-                        cancellationToken).ConfigureAwait(false);
+                    // 工作树已释放但残留已合入/已撤销的 task/t-* 分支，仅安全删除当前工单的专属分支。
+                    await _gitManager.DeleteTaskBranchIfNotCheckedOutAsync(task.BranchName!, cancellationToken).ConfigureAwait(false);
                 }
-                else if (_gitManager is not null)
-                {
-                    await _gitManager.RemoveTaskWorktreeAsync(
-                        task.Id,
-                        task.BranchName,
-                        task.WorktreePath,
-                        deleteBranch: false,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                _boardService.ClearWorktreeLocation(task.Id);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "归档工单 #{TaskId} 时归还工作区发生异常", task.Id);
+                _logger.LogWarning(ex, "归档工单 #{TaskId} 时归还工作区/清理分支发生异常", task.Id);
             }
         }
     }

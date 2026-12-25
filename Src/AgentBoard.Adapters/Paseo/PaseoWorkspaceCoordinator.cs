@@ -1,14 +1,18 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Adapters.Paseo;
 
 internal sealed class PaseoWorkspaceCoordinator
 {
     private readonly IPaseoCliRunner _cliRunner;
+    private readonly ILogger _logger;
 
-    public PaseoWorkspaceCoordinator(IPaseoCliRunner cliRunner)
+    public PaseoWorkspaceCoordinator(IPaseoCliRunner cliRunner, ILogger? logger = null)
     {
         _cliRunner = cliRunner;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     public async Task<(string? WorkspaceId, bool NewlyCreated)> FindOrCreateTaskWorkspaceAsync(
@@ -122,18 +126,35 @@ internal sealed class PaseoWorkspaceCoordinator
 
         if (!await IsDedicatedTaskWorkspaceAsync(workspaceId, cancellationToken).ConfigureAwait(false))
         {
+            _logger.LogDebug(
+                "跳过归档 Paseo 工作区 {WorkspaceId}：未识别为 AgentBoard 专用工单工作区或查询工作区列表失败。",
+                workspaceId);
             return;
         }
 
         try
         {
-            await _cliRunner
+            PaseoCliResult archiveResult = await _cliRunner
                 .RunAsync(["workspace", "archive", workspaceId, "--json"], workingDirectory: null, cancellationToken)
                 .ConfigureAwait(false);
+            if (!archiveResult.IsSuccess)
+            {
+                string detail = !string.IsNullOrWhiteSpace(archiveResult.StdErr)
+                    ? archiveResult.StdErr.Trim()
+                    : archiveResult.StdOut.Trim();
+                _logger.LogWarning(
+                    "归档 Paseo 专用工作区 {WorkspaceId} 返回非零退出码（exit={ExitCode}），可能导致工作区残留：{Detail}",
+                    workspaceId,
+                    archiveResult.ExitCode,
+                    detail.Length > 300 ? detail[..300] + "..." : detail);
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // 忽略工作区归档失败，不影响主流程。
+            _logger.LogWarning(
+                ex,
+                "归档 Paseo 专用工作区 {WorkspaceId} 时发生异常（不影响主流程，但可能导致工作区残留）",
+                workspaceId);
         }
     }
 

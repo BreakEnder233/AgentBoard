@@ -325,8 +325,36 @@ public sealed class WorktreePoolManager
         IReadOnlyList<OrphanWorktreeInfo> targets,
         bool deleteBranches,
         CancellationToken cancellationToken)
+        => CleanupOrphanWorktreesAsync(targets, deleteBranches, taskById: null, cancellationToken);
+
+    public Task<int> CleanupOrphanWorktreesAsync(
+        IReadOnlyList<OrphanWorktreeInfo> targets,
+        bool deleteBranches,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
+        CancellationToken cancellationToken)
     {
-        return _orphanService.CleanupOrphansAsync(targets, deleteBranches, _occupancyTracker.UntrackLease, cancellationToken);
+        return _orphanService.CleanupOrphansAsync(targets, deleteBranches, _occupancyTracker.UntrackLease, taskById, cancellationToken);
+    }
+
+    public Task<IReadOnlyList<string>> ListOrphanTaskBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        return _orphanService.ListOrphanTaskBranchesAsync(taskById, cancellationToken);
+    }
+
+    public Task<int> CleanupOrphanTaskBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        return _orphanService.CleanupOrphanTaskBranchesAsync(taskById, cancellationToken);
+    }
+
+    public Task<bool> DeleteTaskBranchIfNotCheckedOutAsync(
+        string branchName,
+        CancellationToken cancellationToken)
+    {
+        return _orphanService.DeleteTaskBranchIfNotCheckedOutAsync(branchName, cancellationToken);
     }
 
     private async Task<bool> TryPreparePoolSlotAsync(

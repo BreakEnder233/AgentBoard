@@ -117,6 +117,14 @@ public sealed class BoardProjectConfig
     public int MaxAutoRebaseOnPushRejected { get; set; } = 4;
     public int MaxTransientDispatchRetries { get; set; } = 2;
     public int MaxTransientPushRetries { get; set; } = 3;
+
+    public int ResolveTransientDispatchMaxRetries()
+    {
+        int configured = MaxTransientDispatchRetries != BoardCoreConsts.DEFAULT_DISPATCH_LAUNCH_MAX_RETRIES
+            ? MaxTransientDispatchRetries
+            : DispatchLaunchMaxRetries;
+        return Math.Clamp(configured, 0, BoardCoreConsts.MAX_DISPATCH_LAUNCH_MAX_RETRIES);
+    }
     public int MaxArbitrationTurnsPerSession { get; set; } = 6;
     public int ArbitrationBurstCooldownSeconds { get; set; } = 15;
     public int MaxSubtaskDepth { get; set; } = BoardCoreConsts.MAX_SUBTASK_DEPTH;
@@ -389,6 +397,7 @@ public sealed class IndependentDiffReviewConfig
     public string? AdapterName { get; set; }
     public string? Model { get; set; } = "flash";
     public int TimeoutSeconds { get; set; } = 180;
+    public int AuditTimeoutSeconds { get; set; } = 300;
     public int PollIntervalMs { get; set; } = 1000;
     public int MaxDiffBytes { get; set; } = 64 * 1024;
     public bool RequirePassedVerdict { get; set; } = true;

@@ -37,6 +37,9 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
     private WorkspaceSizeProbeResult? _cachedProbe;
     private DateTimeOffset _cachedProbeAtUtc;
 
+    internal Func<TimeSpan, CancellationToken, Task> TransientNetworkRetryDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
     public SvnWorkspaceProvider(
         BoardProjectConfig config,
         IProcessRunner processRunner,
@@ -1669,15 +1672,82 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         if (_config.SvnAutoCommit)
         {
             List<string> targets = applyResult.DeliveredFiles.Keys.ToList();
-            List<string> commitArgs = ["commit", "-m", $"AgentBoard task #{task.Id}: {task.Title}", .. targets];
-            CommandExecutionResult? commitRes = await RunSvnSafeAsync(commitArgs, cancellationToken).ConfigureAwait(false);
-            if (commitRes is null || !commitRes.Succeeded)
+            string commitMessage = $"AgentBoard task #{task.Id}: {task.Title}";
+            List<string> commitArgs = ["commit", "-m", commitMessage, .. targets];
+            int maxTransientRetries = Math.Clamp(_config.MaxTransientPushRetries, 0, 10);
+
+            CommandExecutionResult? commitRes = null;
+            bool sawTransientNetworkError = false;
+            bool confirmedCommittedAfterDrop = false;
+            bool transientExhausted = false;
+
+            for (int transientAttempt = 0; ; transientAttempt++)
+            {
+                commitRes = await RunSvnSafeAsync(commitArgs, cancellationToken).ConfigureAwait(false);
+                string attemptLabel = transientAttempt == 0
+                    ? "svn commit"
+                    : $"svn commit retry={transientAttempt}/{maxTransientRetries}";
+                if (commitRes is not null)
+                {
+                    logBuilder.AppendLine($"[{attemptLabel}] exit={commitRes.ExitCode}");
+                    if (!string.IsNullOrWhiteSpace(commitRes.CombinedOutput))
+                    {
+                        logBuilder.AppendLine(commitRes.CombinedOutput);
+                    }
+                }
+
+                if (commitRes is not null && commitRes.Succeeded)
+                {
+                    break;
+                }
+
+                if (commitRes is not null && TransientGitNetworkClassifier.IsTransientNetworkFailure(commitRes))
+                {
+                    sawTransientNetworkError = true;
+                    if (transientAttempt < maxTransientRetries)
+                    {
+                        int nextRetry = transientAttempt + 1;
+                        TimeSpan delay = TransientGitNetworkClassifier.ComputeBackoffDelay(nextRetry);
+                        logBuilder.AppendLine(
+                            $"[TransientSvnCommitRetry] svn commit 遇瞬时网络故障，保留本地工作副本与 metadata，退避 {(int)delay.TotalMilliseconds}ms 后执行第 {nextRetry}/{maxTransientRetries} 次重试。");
+                        await TransientNetworkRetryDelayAsync(delay, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    transientExhausted = true;
+                    break;
+                }
+
+                if (commitRes is not null && sawTransientNetworkError &&
+                    await TryConfirmSvnAlreadyCommittedAfterDropAsync(task.Id, targets, commitRes.CombinedOutput, logBuilder, cancellationToken).ConfigureAwait(false))
+                {
+                    confirmedCommittedAfterDrop = true;
+                }
+
+                break;
+            }
+
+            if (!confirmedCommittedAfterDrop && (commitRes is null || !commitRes.Succeeded))
+            {
+                // 耗尽前最后再检查一次服务端是否其实已入库（覆盖最后一次重连回包断连）。
+                if (sawTransientNetworkError &&
+                    await TryConfirmSvnAlreadyCommittedAfterDropAsync(task.Id, targets, commitRes?.CombinedOutput, logBuilder, cancellationToken).ConfigureAwait(false))
+                {
+                    confirmedCommittedAfterDrop = true;
+                }
+            }
+
+            if (!confirmedCommittedAfterDrop && (commitRes is null || !commitRes.Succeeded))
             {
                 return new VcsApplyResult
                 {
                     Succeeded = false,
-                    FailureKind = Core.Enums.Enum_MergeFailureKind.InternalError,
-                    FailureReason = $"文件已写回本地 SVN 工作副本，但 svn commit 失败：{commitRes?.CombinedOutput ?? "找不到 svn 命令"}",
+                    FailureKind = transientExhausted
+                        ? Core.Enums.Enum_MergeFailureKind.TransientNetworkFailed
+                        : Core.Enums.Enum_MergeFailureKind.InternalError,
+                    FailureReason = transientExhausted
+                        ? $"文件已写回本地 SVN 工作副本，但 svn commit 遇瞬时网络故障（已重试 {maxTransientRetries} 次仍失败，本地副本未回滚，待网络恢复后重试即可）：{commitRes?.CombinedOutput ?? "网络超时"}"
+                        : $"文件已写回本地 SVN 工作副本，但 svn commit 失败：{commitRes?.CombinedOutput ?? "找不到 svn 命令"}",
                     OutputLog = logBuilder.ToString()
                 };
             }
@@ -1700,6 +1770,53 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             AutoMergedFiles = applyResult.AutoMergedFiles,
             OutputLog = logBuilder.ToString()
         };
+    }
+
+    private async Task<bool> TryConfirmSvnAlreadyCommittedAfterDropAsync(
+        long taskId,
+        IReadOnlyList<string> targets,
+        string? retryErrorOutput,
+        StringBuilder logBuilder,
+        CancellationToken cancellationToken)
+    {
+        // 情形 1：目标文件在本地工作副本中已无任何未提交改动（说明前次提交已落库并完成本地元信息更新）。
+        if (targets.Count > 0)
+        {
+            List<string> statusArgs = ["status", .. targets];
+            CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
+            if (statusRes is not null && statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            {
+                logBuilder.AppendLine($"[TransientSvnCommitRetry] 复核 svn status 目标路径已无未提交改动，确认工单 #{taskId} 前次提交已成功入库。");
+                return true;
+            }
+        }
+
+        // 情形 2：前次 svn commit 服务端已落库但回包断连，导致再次提交报 out of date / nothing to commit / already exists。
+        bool looksLikePostCommitMismatch = !string.IsNullOrWhiteSpace(retryErrorOutput) &&
+            (retryErrorOutput.Contains("out of date", StringComparison.OrdinalIgnoreCase)
+             || retryErrorOutput.Contains("E155011", StringComparison.OrdinalIgnoreCase)
+             || retryErrorOutput.Contains("E160028", StringComparison.OrdinalIgnoreCase)
+             || retryErrorOutput.Contains("E170004", StringComparison.OrdinalIgnoreCase)
+             || retryErrorOutput.Contains("already exists", StringComparison.OrdinalIgnoreCase)
+             || retryErrorOutput.Contains("nothing to commit", StringComparison.OrdinalIgnoreCase));
+
+        if (!looksLikePostCommitMismatch)
+        {
+            return false;
+        }
+
+        string taskMarker = $"AgentBoard task #{taskId}:";
+        CommandExecutionResult? logRes = await RunSvnSafeAsync(
+            ["log", "-r", "HEAD:1", "-l", "5", "--non-interactive"],
+            cancellationToken).ConfigureAwait(false);
+        if (logRes is not null && logRes.Succeeded &&
+            logRes.StandardOutput.Contains(taskMarker, StringComparison.Ordinal))
+        {
+            logBuilder.AppendLine($"[TransientSvnCommitRetry] 复核远端 svn log 已包含 `{taskMarker}`，确认前次提交在回包断连前已成功入库。");
+            return true;
+        }
+
+        return false;
     }
 
     private async Task RollbackInPlaceAsync(

@@ -42,6 +42,9 @@ public sealed class ParentEscalationCoordinator
     private readonly ConcurrentDictionary<long, DateTimeOffset> _lastWokenPendingRevisionAt = new();
     private readonly ConcurrentDictionary<string, int> _arbitrationTurnsBySession = new(StringComparer.OrdinalIgnoreCase);
 
+    public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
     public ParentEscalationCoordinator(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
@@ -548,11 +551,11 @@ public sealed class ParentEscalationCoordinator
             Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "parent-arbitration"]
         };
 
-        AdapterLaunchResult launched = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+        AdapterLaunchResult launched = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
             adapter,
             launchRequest,
             _boardService.Config.DispatchLaunchTimeoutSeconds,
-            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.ResolveTransientDispatchMaxRetries(),
             _boardService.Config.DispatchLaunchRetryBaseDelayMs,
             timeoutMessagePrefix: $"调用 {adapter.Name} 拉起父单仲裁会话超时",
             onRetrying: (retryAttempt, maxRetries, delay, ex) =>
@@ -567,6 +570,7 @@ public sealed class ParentEscalationCoordinator
                     retryAttempt,
                     maxRetries);
             },
+            delayAsync: DispatchRetryDelayAsync,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         _arbitrationTurnsBySession[launched.SessionId] = 1;
@@ -720,21 +724,41 @@ public sealed class ParentEscalationCoordinator
 
         try
         {
-            AdapterLaunchResult launched = await arbiterAdapter.LaunchSessionAsync(new AdapterLaunchRequest
-            {
-                Task = parent,
-                SessionTitle = $"[#{parent.Id}][FastArbiter #{escalation.ChildTaskId}] {parent.Title}",
-                Prompt = prompt,
-                ExecutionMode = Enum_ExecutionMode.PlanOnly,
-                RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = _boardService.Config.RepositoryRoot,
-                ModelOverride = string.IsNullOrWhiteSpace(arbiterModel) ? null : arbiterModel,
-                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
-                PromptTempDirectory = storageDir,
-                RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
-                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "fast-scope-arbiter"]
-            }, timeoutCts.Token).ConfigureAwait(false);
+            AdapterLaunchResult launched = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
+                arbiterAdapter,
+                new AdapterLaunchRequest
+                {
+                    Task = parent,
+                    SessionTitle = $"[#{parent.Id}][FastArbiter #{escalation.ChildTaskId}] {parent.Title}",
+                    Prompt = prompt,
+                    ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
+                    WorktreePath = _boardService.Config.RepositoryRoot,
+                    ModelOverride = string.IsNullOrWhiteSpace(arbiterModel) ? null : arbiterModel,
+                    ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+                    PromptTempDirectory = storageDir,
+                    RepositoryId = _boardService.Config.RepositoryId,
+                    ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "fast-scope-arbiter"]
+                },
+                launchTimeoutSeconds: _boardService.Config.DispatchLaunchTimeoutSeconds,
+                maxRetries: _boardService.Config.ResolveTransientDispatchMaxRetries(),
+                baseDelayMs: _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                timeoutMessagePrefix: $"调用 {arbiterAdapter.Name} 拉起快速范围仲裁会话超时",
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "父单 #{ParentTaskId} 通过 {Adapter} 拉起 FastScopeArbiter（申请 #{RevId}）遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        parent.Id,
+                        arbiterAdapter.Name,
+                        pendingRevisionId,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                },
+                delayAsync: DispatchRetryDelayAsync,
+                cancellationToken: timeoutCts.Token).ConfigureAwait(false);
             launchedSessionId = launched.SessionId;
 
             while (!timeoutCts.IsCancellationRequested)

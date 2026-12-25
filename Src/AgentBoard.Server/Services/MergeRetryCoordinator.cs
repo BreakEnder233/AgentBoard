@@ -22,6 +22,9 @@ public sealed class MergeRetryCoordinator
     private readonly Action<long>? _onEnterInFlight;
     private readonly Action<long>? _onExitInFlight;
 
+    public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
     public MergeRetryCoordinator(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
@@ -223,23 +226,6 @@ public sealed class MergeRetryCoordinator
                 return;
             }
 
-            if (!string.IsNullOrWhiteSpace(updated.SessionId))
-            {
-                await TryCancelPreviousSessionAsync(updated, cancellationToken).ConfigureAwait(false);
-            }
-
-            TaskDetailSnapshot? afterCancelDetail = _boardService.GetTaskDetail(updated.Id);
-            if (afterCancelDetail is null ||
-                afterCancelDetail.Task.Status != Enum_TaskStatus.Running ||
-                !string.Equals(afterCancelDetail.Task.SessionId, updated.SessionId, StringComparison.Ordinal))
-            {
-                _logger.LogInformation(
-                    "工单 #{TaskId} 在中止原会话后状态或绑定会话已变化（Status={Status}），取消拉起新修复会话",
-                    updated.Id,
-                    afterCancelDetail?.Task.Status.ToString() ?? "Missing");
-                return;
-            }
-
             string retryTitle = countedAsFailure
                 ? $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}"
                 : $"[#{updated.Id}][Rebase-{updated.UpstreamConflictRetryCount}] {updated.Title}";
@@ -257,8 +243,9 @@ public sealed class MergeRetryCoordinator
                 effectiveRetryModel = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel.Trim();
             }
 
-            int timeoutSeconds = Math.Clamp(_boardService.Config.DispatchLaunchTimeoutSeconds, 10, 600);
-            AdapterLaunchResult launch = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            // 统一 DispatchLaunchTimeoutSeconds 口径（0 = 无限等待），并先保护原会话直至新修复会话拉起成功后再中止旧会话。
+            int timeoutSeconds = Math.Max(0, _boardService.Config.DispatchLaunchTimeoutSeconds);
+            AdapterLaunchResult launch = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                 adapter,
                 new AdapterLaunchRequest
                 {
@@ -275,7 +262,7 @@ public sealed class MergeRetryCoordinator
                     Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
                 },
                 timeoutSeconds,
-                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.ResolveTransientDispatchMaxRetries(),
                 _boardService.Config.DispatchLaunchRetryBaseDelayMs,
                 timeoutMessagePrefix: $"适配器 {adapter.Name} 未响应修复会话拉起请求",
                 onRetrying: (retryAttempt, maxRetries, delay, ex) =>
@@ -292,6 +279,7 @@ public sealed class MergeRetryCoordinator
                         updated.Id,
                         $"通过 {adapter.Name} 拉起合并修复会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                 },
+                delayAsync: DispatchRetryDelayAsync,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             TaskDetailSnapshot? postLaunchDetail = _boardService.GetTaskDetail(updated.Id);
@@ -319,6 +307,12 @@ public sealed class MergeRetryCoordinator
             }
 
             _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
+            if (!string.IsNullOrWhiteSpace(updated.SessionId) &&
+                !string.Equals(updated.SessionId, launch.SessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                await TryCancelPreviousSessionAsync(updated, cancellationToken).ConfigureAwait(false);
+            }
+
             string notice = isFallbackAfterGrace
                 ? $"原会话已空闲/超时未接取合并修复指令，已自动兜底拉起修复会话：{launch.SessionTitle}（新旧会话均已记录在本工单下，归档时将一并归档）。"
                 : $"合并/验证失败，已自动拉起轻量化修复会话：{launch.SessionTitle}（原会话与新修复会话均已记录在本工单下，归档时将一并归档）。";

@@ -16,21 +16,25 @@ namespace AgentBoard.Git.Services;
 public sealed class GitWorkspaceManager : IGitWorkspaceManager
 {
     private const int DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED = 4;
-    private const int MAX_REMOTE_FETCH_ATTEMPTS = 3;
+    private const int DEFAULT_MAX_TRANSIENT_PUSH_RETRIES = 3;
     private static readonly int[] PushRejectedBackoffBaseMs = [200, 500, 1200, 2500];
-    private static readonly TimeSpan[] RemoteFetchRetryDelays =
-    [
-        TimeSpan.FromMilliseconds(500),
-        TimeSpan.FromSeconds(1)
-    ];
 
     internal Func<TimeSpan, CancellationToken, Task> PushRejectedDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
+    internal Func<TimeSpan, CancellationToken, Task> TransientNetworkRetryDelayAsync { get; set; } =
         static (delay, ct) => Task.Delay(delay, ct);
 
     private int ResolveMaxAutoRebaseOnPushRejected()
     {
         int configured = _config.MaxAutoRebaseOnPushRejected;
         return configured < 0 ? DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED : Math.Clamp(configured, 0, 10);
+    }
+
+    private int ResolveMaxTransientPushRetries()
+    {
+        int configured = _config.MaxTransientPushRetries;
+        return configured < 0 ? DEFAULT_MAX_TRANSIENT_PUSH_RETRIES : Math.Clamp(configured, 0, 10);
     }
 
     internal static TimeSpan ComputePushRejectedBackoffDelay(int attemptNumber, double? jitterFraction = null)
@@ -479,7 +483,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         logBuilder.AppendLine($"[FetchBase] {baseResolution.FetchOutput}");
                     }
                     return Fail(
-                        Enum_MergeFailureKind.InternalError,
+                        baseResolution.IsTransientNetworkFailure
+                            ? Enum_MergeFailureKind.TransientNetworkFailed
+                            : Enum_MergeFailureKind.InternalError,
                         baseResolution.FailureReason ?? $"拉取远端 {_config.RemoteName}/{targetBranch} 失败。",
                         logBuilder.ToString());
                 }
@@ -767,15 +773,64 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         pushArgs.Add(_config.RemoteName);
         pushArgs.Add($"{taskHeadHash}:refs/heads/{effectiveRemoteBranch}");
 
-        CommandExecutionResult pushResult = await RunGitAsync(pushArgs, _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        logBuilder.AppendLine($"[PushBranch {(useForceWithLease ? "--force-with-lease" : "ff-only")}] exit={pushResult.ExitCode}");
-        if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+        int maxTransientPushRetries = ResolveMaxTransientPushRetries();
+        CommandExecutionResult pushResult = null!;
+        bool transientExhausted = false;
+        for (int transientAttempt = 0; ; transientAttempt++)
         {
-            logBuilder.AppendLine(pushResult.CombinedOutput);
+            pushResult = await RunGitAsync(pushArgs, _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            string attemptSuffix = transientAttempt == 0 ? string.Empty : $" retry={transientAttempt}/{maxTransientPushRetries}";
+            logBuilder.AppendLine($"[PushBranch {(useForceWithLease ? "--force-with-lease" : "ff-only")}{attemptSuffix}] exit={pushResult.ExitCode}");
+            if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+            {
+                logBuilder.AppendLine(pushResult.CombinedOutput);
+            }
+
+            if (pushResult.Succeeded)
+            {
+                break;
+            }
+
+            if (IsNonFastForwardPushFailure(pushResult.CombinedOutput))
+            {
+                break;
+            }
+
+            if (TransientGitNetworkClassifier.IsTransientNetworkFailure(pushResult))
+            {
+                if (transientAttempt < maxTransientPushRetries)
+                {
+                    int nextRetry = transientAttempt + 1;
+                    TimeSpan delay = TransientGitNetworkClassifier.ComputeBackoffDelay(nextRetry);
+                    logBuilder.AppendLine(
+                        $"[TransientPushRetry] 远端分支推送遇瞬时网络故障，退避 {(int)delay.TotalMilliseconds}ms 后执行第 {nextRetry}/{maxTransientPushRetries} 次重试。");
+                    await TransientNetworkRetryDelayAsync(delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                transientExhausted = true;
+            }
+
+            break;
         }
 
         if (!pushResult.Succeeded)
         {
+            if (transientExhausted)
+            {
+                return new VcsBranchPublishResult
+                {
+                    Succeeded = false,
+                    RemoteBranch = effectiveRemoteBranch,
+                    CommitHash = taskHeadHash,
+                    TreeHash = taskTreeHash,
+                    FailureKind = Enum_MergeFailureKind.TransientNetworkFailed,
+                    FailureCode = "TRANSIENT_NETWORK_FAILED",
+                    FailureReason = $"推送分支到远端 {_config.RemoteName}/{effectiveRemoteBranch} 遇瞬时网络故障（已重试 {maxTransientPushRetries} 次仍失败）：{TrimSnippet(pushResult.CombinedOutput)}",
+                    OutputLog = TrimSnippet(logBuilder.ToString())
+                };
+            }
+
             bool isNonFf = IsNonFastForwardPushFailure(pushResult.CombinedOutput);
             return new VcsBranchPublishResult
             {
@@ -892,8 +947,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     {
                         Succeeded = false,
                         TargetBranch = validatedTargetBranch,
-                        FailureKind = Enum_MergeFailureKind.InternalError,
-                        FailureCode = "FETCH_TARGET_BRANCH_FAILED",
+                        FailureKind = baseResolution.IsTransientNetworkFailure
+                            ? Enum_MergeFailureKind.TransientNetworkFailed
+                            : Enum_MergeFailureKind.InternalError,
+                        FailureCode = baseResolution.IsTransientNetworkFailure
+                            ? "TRANSIENT_NETWORK_FAILED"
+                            : "FETCH_TARGET_BRANCH_FAILED",
                         FailureReason = baseResolution.FailureReason ?? $"拉取目标分支 {validatedTargetBranch} 失败。",
                         OutputLog = TrimSnippet(logBuilder.ToString())
                     };
@@ -1523,15 +1582,59 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         return _poolManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
     }
 
+    public Task<int> CleanupOrphanWorktreesAsync(
+        IReadOnlyList<OrphanWorktreeInfo> targets,
+        bool deleteBranches,
+        CancellationToken cancellationToken)
+        => CleanupOrphanWorktreesAsync(targets, deleteBranches, taskById: null, cancellationToken);
+
     public async Task<int> CleanupOrphanWorktreesAsync(
         IReadOnlyList<OrphanWorktreeInfo> targets,
         bool deleteBranches,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
         CancellationToken cancellationToken)
     {
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await _poolManager.CleanupOrphanWorktreesAsync(targets, deleteBranches, cancellationToken).ConfigureAwait(false);
+            return await _poolManager.CleanupOrphanWorktreesAsync(targets, deleteBranches, taskById, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    public Task<IReadOnlyList<string>> ListOrphanTaskBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        return _poolManager.ListOrphanTaskBranchesAsync(taskById, cancellationToken);
+    }
+
+    public async Task<int> CleanupOrphanTaskBranchesAsync(
+        IReadOnlyDictionary<long, TaskItem> taskById,
+        CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await _poolManager.CleanupOrphanTaskBranchesAsync(taskById, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    public async Task<bool> DeleteTaskBranchIfNotCheckedOutAsync(
+        string branchName,
+        CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await _poolManager.DeleteTaskBranchIfNotCheckedOutAsync(branchName, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1789,7 +1892,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     logBuilder.AppendLine($"[FetchBase] {baseResolution.FetchOutput}");
                 }
                 return Fail(
-                    Enum_MergeFailureKind.InternalError,
+                    baseResolution.IsTransientNetworkFailure
+                        ? Enum_MergeFailureKind.TransientNetworkFailed
+                        : Enum_MergeFailureKind.InternalError,
                     baseResolution.FailureReason ?? $"拉取远端 {_config.RemoteName}/{targetBranch} 失败。",
                     logBuilder.ToString());
             }
@@ -2024,9 +2129,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
             if (remoteCheck.Succeeded)
             {
+                int maxTransientRetries = ResolveMaxTransientPushRetries();
                 CommandExecutionResult? lastFetchResult = null;
-                for (int attempt = 1; attempt <= MAX_REMOTE_FETCH_ATTEMPTS; attempt++)
+                bool isTransientFetchFailure = false;
+                int attemptsExecuted = 0;
+                for (int attempt = 0; ; attempt++)
                 {
+                    attemptsExecuted = attempt + 1;
                     lastFetchResult = await RunGitAsync(
                         ["fetch", _config.RemoteName, targetBranch],
                         _config.RepositoryRoot,
@@ -2040,21 +2149,26 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                             HasRemote: true);
                     }
 
-                    if (attempt < MAX_REMOTE_FETCH_ATTEMPTS)
+                    isTransientFetchFailure = TransientGitNetworkClassifier.IsTransientNetworkFailure(lastFetchResult);
+                    if (!isTransientFetchFailure || attempt >= maxTransientRetries)
                     {
-                        TimeSpan delay = RemoteFetchRetryDelays[Math.Min(attempt - 1, RemoteFetchRetryDelays.Length - 1)];
-                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                        break;
                     }
+
+                    TimeSpan delay = TransientGitNetworkClassifier.ComputeBackoffDelay(attempt + 1);
+                    await TransientNetworkRetryDelayAsync(delay, cancellationToken).ConfigureAwait(false);
                 }
 
                 string fetchOutput = TrimSnippet(lastFetchResult?.CombinedOutput ?? string.Empty);
                 string detailSuffix = string.IsNullOrWhiteSpace(fetchOutput) ? string.Empty : $"：{fetchOutput}";
+                string attemptText = attemptsExecuted > 1 ? $"（共尝试 {attemptsExecuted} 次，拒绝静默降级到本地 {targetBranch} 以避免分叉）" : $"（拒绝静默降级到本地 {targetBranch} 以避免分叉）";
                 return new BaseRefResolution(
                     Succeeded: false,
                     BaseRef: $"{_config.RemoteName}/{targetBranch}",
                     HasRemote: true,
-                    FailureReason: $"拉取远端 {_config.RemoteName}/{targetBranch} 失败（已重试 {MAX_REMOTE_FETCH_ATTEMPTS} 次，拒绝静默降级到本地 {targetBranch} 以避免分叉）{detailSuffix}",
-                    FetchOutput: fetchOutput);
+                    FailureReason: $"拉取远端 {_config.RemoteName}/{targetBranch} 失败{attemptText}{detailSuffix}",
+                    FetchOutput: fetchOutput,
+                    IsTransientNetworkFailure: isTransientFetchFailure);
             }
         }
 
@@ -2066,7 +2180,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string BaseRef,
         bool HasRemote,
         string? FailureReason = null,
-        string? FetchOutput = null);
+        string? FetchOutput = null,
+        bool IsTransientNetworkFailure = false);
 
     private async Task<(bool Updated, string Message)> TryFastForwardLocalBaseBranchAsync(
         string targetBranch,
@@ -2366,21 +2481,70 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 break;
             }
 
-            // 严格前向推送（严禁 --force / --force-with-lease 强推共享目标分支）
-            CommandExecutionResult pushResult = await RunGitAsync(
-                ["push", _config.RemoteName, $"HEAD:refs/heads/{options.TargetBranch}"],
-                options.WorkingDirectory,
-                cancellationToken).ConfigureAwait(false);
-            options.LogBuilder.AppendLine($"[{options.PushLogLabel}] exit={pushResult.ExitCode}");
-            if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+            // 严格前向推送（严禁 --force / --force-with-lease 强推共享目标分支）；
+            // 遇瞬时网络故障时在 ResetWorkingDirectoryIfNeededAsync 之前原地退避重试（独立于 autoRebaseAttempt，保留已变基验证树）。
+            int maxTransientPushRetries = ResolveMaxTransientPushRetries();
+            CommandExecutionResult pushResult = null!;
+            bool transientNetworkExhausted = false;
+            for (int transientAttempt = 0; ; transientAttempt++)
             {
-                options.LogBuilder.AppendLine(pushResult.CombinedOutput);
+                pushResult = await RunGitAsync(
+                    ["push", _config.RemoteName, $"HEAD:refs/heads/{options.TargetBranch}"],
+                    options.WorkingDirectory,
+                    cancellationToken).ConfigureAwait(false);
+                string attemptLabel = transientAttempt == 0
+                    ? options.PushLogLabel
+                    : $"{options.PushLogLabel} retry={transientAttempt}/{maxTransientPushRetries}";
+                options.LogBuilder.AppendLine($"[{attemptLabel}] exit={pushResult.ExitCode}");
+                if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+                {
+                    options.LogBuilder.AppendLine(pushResult.CombinedOutput);
+                }
+
+                if (pushResult.Succeeded)
+                {
+                    pushedToRemote = true;
+                    break;
+                }
+
+                if (IsNonFastForwardPushFailure(pushResult.CombinedOutput))
+                {
+                    break;
+                }
+
+                if (TransientGitNetworkClassifier.IsTransientNetworkFailure(pushResult))
+                {
+                    if (transientAttempt < maxTransientPushRetries)
+                    {
+                        int nextTransientRetry = transientAttempt + 1;
+                        TimeSpan transientDelay = TransientGitNetworkClassifier.ComputeBackoffDelay(nextTransientRetry);
+                        options.LogBuilder.AppendLine(
+                            $"[TransientPushRetry] 远端推送遇瞬时网络故障，保留已变基验证树，退避 {(int)transientDelay.TotalMilliseconds}ms 后执行第 {nextTransientRetry}/{maxTransientPushRetries} 次重试。");
+                        await TransientNetworkRetryDelayAsync(transientDelay, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    transientNetworkExhausted = true;
+                }
+
+                break;
             }
 
-            if (pushResult.Succeeded)
+            if (pushedToRemote)
             {
-                pushedToRemote = true;
                 break;
+            }
+
+            if (transientNetworkExhausted)
+            {
+                await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.TransientNetworkFailed,
+                    "TRANSIENT_NETWORK_FAILED",
+                    $"{options.PushFailureVerb} {_config.RemoteName}/{options.TargetBranch} 遇瞬时网络故障（已重试 {maxTransientPushRetries} 次仍失败，代码变更本身无问题，待网络恢复后重试合入即可）：{TrimSnippet(pushResult.CombinedOutput)}",
+                    baseHeadHash,
+                    mergedCommitHash,
+                    mergedTreeHash);
             }
 
             bool isNonFastForward = IsNonFastForwardPushFailure(pushResult.CombinedOutput);

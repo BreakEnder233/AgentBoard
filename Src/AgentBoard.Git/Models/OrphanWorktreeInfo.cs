@@ -6,4 +6,6 @@ public sealed class OrphanWorktreeInfo
     public string? BranchName { get; set; }
     public long? ParsedTaskId { get; set; }
     public string Reason { get; set; } = string.Empty;
+    public bool ResetPoolSlotToDetached { get; set; }
+    public bool ProtectUnmergedBranch { get; set; }
 }

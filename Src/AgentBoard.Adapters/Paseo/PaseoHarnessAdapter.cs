@@ -7,6 +7,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Adapters.Paseo;
 
@@ -20,11 +21,11 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private DaemonProbeSnapshot? _cachedProbe;
     private bool _probeInFlight;
 
-    public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "")
+    public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "", ILogger? logger = null)
     {
         _cliRunner = cliRunner;
         _modelResolver = new PaseoModelResolver(cliRunner);
-        _workspaceCoordinator = new PaseoWorkspaceCoordinator(cliRunner);
+        _workspaceCoordinator = new PaseoWorkspaceCoordinator(cliRunner, logger);
         _fallbackWorkingDir = fallbackWorkingDir;
     }
 
@@ -378,17 +379,31 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             return null;
         }
 
+        string trimmedId = sessionId.Trim();
         try
         {
-            PaseoCliResult result = await _cliRunner
-                .RunAsync(["inspect", sessionId.Trim(), "--json"], workingDirectory: null, cancellationToken)
+            PaseoCliResult inspectResult = await _cliRunner
+                .RunAsync(["inspect", trimmedId, "--json"], workingDirectory: null, cancellationToken)
                 .ConfigureAwait(false);
-            if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StdOut))
+            if (inspectResult.IsSuccess && !string.IsNullOrWhiteSpace(inspectResult.StdOut))
+            {
+                AdapterSessionUsage? inspectUsage = TryParseUsageFromInspectJson(trimmedId, inspectResult.StdOut);
+                if (HasMeaningfulUsage(inspectUsage))
+                {
+                    return inspectUsage;
+                }
+            }
+
+            // paseo inspect 未返回 Token 用量时，兜底读取 paseo logs <sessionId> --json 提取。
+            PaseoCliResult logsResult = await _cliRunner
+                .RunAsync(["logs", trimmedId, "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!logsResult.IsSuccess || string.IsNullOrWhiteSpace(logsResult.StdOut))
             {
                 return null;
             }
 
-            return TryParseUsageFromInspectJson(sessionId.Trim(), result.StdOut);
+            return TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
         }
         catch
         {
@@ -399,6 +414,273 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     internal static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson)
     {
         return AdapterUsageParser.TryParseFromJsonString(sessionId, AdapterConsts.ADAPTER_PASEO, rawJson, "paseo:inspect");
+    }
+
+    internal static AdapterSessionUsage? TryParseUsageFromLogsJson(string sessionId, string? rawLogs)
+    {
+        if (string.IsNullOrWhiteSpace(rawLogs))
+        {
+            return null;
+        }
+
+        string trimmed = rawLogs.Trim();
+        AdapterSessionUsage? parsedFromDoc = null;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            parsedFromDoc = ExtractUsageFromLogsElement(sessionId, doc.RootElement);
+        }
+        catch
+        {
+            // 兼容 JSONL 多行日志流。
+        }
+
+        if (HasMeaningfulUsage(parsedFromDoc))
+        {
+            return WithPaseoLogsSource(parsedFromDoc!);
+        }
+
+        if (trimmed.IndexOf('\n') >= 0)
+        {
+            AdapterUsageParser.CliUsageStreamAccumulator accumulator = new(AdapterConsts.ADAPTER_PASEO, sessionId);
+            AdapterSessionUsage? fallbackCombined = null;
+            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (line.Length < 2 || line[0] != '{' || line[^1] != '}')
+                {
+                    continue;
+                }
+
+                if (accumulator.TryProcessLine(line, out _, out _))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using JsonDocument lineDoc = JsonDocument.Parse(line);
+                    AdapterSessionUsage? nested = ExtractUsageFromLogsElement(sessionId, lineDoc.RootElement);
+                    if (HasMeaningfulUsage(nested))
+                    {
+                        fallbackCombined = AdapterUsageParser.CombineSessionUsage(sessionId, fallbackCombined, nested!);
+                    }
+                }
+                catch
+                {
+                    // 忽略非 JSON 行。
+                }
+            }
+
+            AdapterSessionUsage? streamed = accumulator.GetCurrentProcessUsage();
+            if (HasMeaningfulUsage(streamed))
+            {
+                return WithPaseoLogsSource(streamed!);
+            }
+
+            if (HasMeaningfulUsage(fallbackCombined))
+            {
+                return WithPaseoLogsSource(fallbackCombined!);
+            }
+        }
+
+        return null;
+    }
+
+    private static AdapterSessionUsage? ExtractUsageFromLogsElement(string sessionId, JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            return ExtractUsageFromLogsArray(sessionId, element);
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
+        {
+            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
+            {
+                AdapterSessionUsage? fromList = ExtractUsageFromLogsArray(sessionId, listEl);
+                if (HasMeaningfulUsage(fromList))
+                {
+                    return fromList;
+                }
+            }
+        }
+
+        AdapterSessionUsage? direct = AdapterUsageParser.TryParseFromJsonElement(
+            sessionId,
+            AdapterConsts.ADAPTER_PASEO,
+            element,
+            "paseo:logs");
+        if (HasMeaningfulUsage(direct))
+        {
+            return direct;
+        }
+
+        foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
+        {
+            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) &&
+                nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            {
+                AdapterSessionUsage? nestedUsage = ExtractUsageFromLogsElement(sessionId, nestedEl);
+                if (HasMeaningfulUsage(nestedUsage))
+                {
+                    return nestedUsage;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static AdapterSessionUsage? ExtractUsageFromLogsArray(string sessionId, JsonElement arrayEl)
+    {
+        AdapterSessionUsage? finalResultUsage = null;
+        AdapterSessionUsage? accumulated = null;
+        Dictionary<string, AdapterSessionUsage> byMessageId = new(StringComparer.Ordinal);
+        string? lastModel = null;
+
+        foreach (JsonElement item in arrayEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            AdapterSessionUsage? itemUsage = AdapterUsageParser.TryParseFromJsonElement(
+                sessionId,
+                AdapterConsts.ADAPTER_PASEO,
+                item,
+                "paseo:logs");
+            if (!HasMeaningfulUsage(itemUsage))
+            {
+                foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
+                {
+                    if (item.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
+                    {
+                        itemUsage = AdapterUsageParser.TryParseFromJsonElement(
+                            sessionId,
+                            AdapterConsts.ADAPTER_PASEO,
+                            nestedEl,
+                            "paseo:logs");
+                        if (HasMeaningfulUsage(itemUsage))
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!HasMeaningfulUsage(itemUsage))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(itemUsage!.Model))
+            {
+                lastModel = itemUsage.Model;
+            }
+
+            string? entryType = TryGetString(item, "type") ?? TryGetString(item, "kind") ?? TryGetString(item, "event");
+            if (string.Equals(entryType, "result", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(entryType, "summary", StringComparison.OrdinalIgnoreCase))
+            {
+                finalResultUsage = itemUsage;
+                continue;
+            }
+
+            string? msgId = null;
+            if (item.TryGetProperty("message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.Object)
+            {
+                msgId = TryGetString(msgEl, "id");
+            }
+            msgId ??= TryGetString(item, "messageId");
+
+            if (!string.IsNullOrWhiteSpace(msgId))
+            {
+                if (byMessageId.TryGetValue(msgId, out AdapterSessionUsage? existing))
+                {
+                    long mergedInput = Math.Max(existing.InputTokens, itemUsage.InputTokens);
+                    long mergedCached = Math.Max(existing.CachedTokens, itemUsage.CachedTokens);
+                    if (mergedCached > mergedInput)
+                    {
+                        mergedInput = mergedCached;
+                    }
+
+                    byMessageId[msgId] = new AdapterSessionUsage
+                    {
+                        SessionId = sessionId,
+                        AdapterName = AdapterConsts.ADAPTER_PASEO,
+                        Model = !string.IsNullOrWhiteSpace(itemUsage.Model) ? itemUsage.Model : existing.Model,
+                        InputTokens = mergedInput,
+                        OutputTokens = Math.Max(existing.OutputTokens, itemUsage.OutputTokens),
+                        CachedTokens = mergedCached,
+                        EstimatedCostUsd = Math.Max(existing.EstimatedCostUsd, itemUsage.EstimatedCostUsd),
+                        DurationMs = Math.Max(existing.DurationMs, itemUsage.DurationMs),
+                        Source = "paseo:logs"
+                    };
+                }
+                else
+                {
+                    byMessageId[msgId] = itemUsage;
+                }
+            }
+            else
+            {
+                accumulated = AdapterUsageParser.CombineSessionUsage(sessionId, accumulated, itemUsage);
+            }
+        }
+
+        if (HasMeaningfulUsage(finalResultUsage))
+        {
+            return new AdapterSessionUsage
+            {
+                SessionId = sessionId,
+                AdapterName = AdapterConsts.ADAPTER_PASEO,
+                Model = !string.IsNullOrWhiteSpace(finalResultUsage!.Model) ? finalResultUsage.Model : (lastModel ?? string.Empty),
+                InputTokens = finalResultUsage.InputTokens,
+                OutputTokens = finalResultUsage.OutputTokens,
+                CachedTokens = finalResultUsage.CachedTokens,
+                EstimatedCostUsd = finalResultUsage.EstimatedCostUsd,
+                DurationMs = finalResultUsage.DurationMs,
+                Source = "paseo:logs"
+            };
+        }
+
+        AdapterSessionUsage? total = accumulated;
+        foreach (AdapterSessionUsage msgUsage in byMessageId.Values)
+        {
+            total = AdapterUsageParser.CombineSessionUsage(sessionId, total, msgUsage);
+        }
+
+        return HasMeaningfulUsage(total) ? WithPaseoLogsSource(total!) : null;
+    }
+
+    private static bool HasMeaningfulUsage(AdapterSessionUsage? usage)
+    {
+        return usage is not null &&
+            (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CachedTokens > 0 || usage.EstimatedCostUsd > 0m);
+    }
+
+    private static AdapterSessionUsage WithPaseoLogsSource(AdapterSessionUsage usage)
+    {
+        return new AdapterSessionUsage
+        {
+            SessionId = usage.SessionId,
+            AdapterName = AdapterConsts.ADAPTER_PASEO,
+            Model = usage.Model,
+            InputTokens = usage.InputTokens,
+            OutputTokens = usage.OutputTokens,
+            CachedTokens = usage.CachedTokens,
+            EstimatedCostUsd = usage.EstimatedCostUsd,
+            DurationMs = usage.DurationMs,
+            Source = "paseo:logs"
+        };
     }
 
     public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)

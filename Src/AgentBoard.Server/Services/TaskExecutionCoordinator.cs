@@ -60,6 +60,18 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
     private WorkflowCoordinator? _workflowCoordinator;
     private IWorkflowMergeObserver? _workflowMergeObserver;
+    private Func<TimeSpan, CancellationToken, Task> _dispatchRetryDelayAsync =
+        static (delay, ct) => Task.Delay(delay, ct);
+
+    public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync
+    {
+        get => _dispatchRetryDelayAsync;
+        set
+        {
+            _dispatchRetryDelayAsync = value ?? (static (delay, ct) => Task.Delay(delay, ct));
+            _mergeRetryCoordinator.DispatchRetryDelayAsync = _dispatchRetryDelayAsync;
+        }
+    }
 
     private sealed record CachedLiveSessionStatus(AdapterSessionStatus? Status, DateTimeOffset FetchedAtUtc);
     private readonly ConcurrentDictionary<string, CachedLiveSessionStatus> _liveStatusCache = new(StringComparer.Ordinal);
@@ -569,11 +581,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
                 Tags = tags
             };
-            AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            AdapterLaunchResult launchResult = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                 adapter,
                 launchRequest,
                 launchTimeoutSeconds,
-                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.ResolveTransientDispatchMaxRetries(),
                 _boardService.Config.DispatchLaunchRetryBaseDelayMs,
                 onRetrying: (retryAttempt, maxRetries, delay, ex) =>
                 {
@@ -589,6 +601,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         task.Id,
                         $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                 },
+                delayAsync: DispatchRetryDelayAsync,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             _boardService.BindExecutionContext(
@@ -893,11 +906,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
         };
 
         int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-        AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+        AdapterLaunchResult launchResult = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
             adapter,
             launchRequest,
             launchTimeoutSeconds,
-            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.ResolveTransientDispatchMaxRetries(),
             _boardService.Config.DispatchLaunchRetryBaseDelayMs,
             timeoutMessagePrefix: $"调用 {adapter.Name} 拉起人工协助会话超时",
             onRetrying: (retryAttempt, maxRetries, delay, ex) =>
@@ -914,6 +927,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     task.Id,
                     $"通过 {adapter.Name} 拉起人工协助会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
             },
+            delayAsync: DispatchRetryDelayAsync,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         string recordedModel = string.IsNullOrWhiteSpace(effectiveLaunchModel) ? task.Model : effectiveLaunchModel;
@@ -1274,7 +1288,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
 
                 string sessionTitle = $"[#{updated.Id}][Dev] {updated.Title}";
-                AdapterLaunchResult launch = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+                AdapterLaunchResult launch = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                     adapter,
                     new AdapterLaunchRequest
                     {
@@ -1292,7 +1306,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
                     },
                     _boardService.Config.DispatchLaunchTimeoutSeconds,
-                    _boardService.Config.DispatchLaunchMaxRetries,
+                    _boardService.Config.ResolveTransientDispatchMaxRetries(),
                     _boardService.Config.DispatchLaunchRetryBaseDelayMs,
                     onRetrying: (retryAttempt, maxRetries, delay, ex) =>
                     {
@@ -1308,6 +1322,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             updated.Id,
                             $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                     },
+                    delayAsync: DispatchRetryDelayAsync,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 updated = _boardService.BindExecutionContext(
@@ -2298,7 +2313,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
             return Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
         }
 
-        Dictionary<long, TaskItem> taskById = _boardService.ListTasks().ToDictionary(t => t.Id);
+        Dictionary<long, TaskItem> taskById = _boardService
+            .ListTasks(new TaskFilterQuery { IncludeArchived = true })
+            .ToDictionary(t => t.Id);
         return _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
     }
 
@@ -2312,17 +2329,28 @@ public sealed class TaskExecutionCoordinator : IDisposable
             return 0;
         }
 
-        IReadOnlyList<OrphanWorktreeInfo> orphans = await ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
+        Dictionary<long, TaskItem> taskById = _boardService
+            .ListTasks(new TaskFilterQuery { IncludeArchived = true })
+            .ToDictionary(t => t.Id);
+        IReadOnlyList<OrphanWorktreeInfo> orphans = await _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<OrphanWorktreeInfo> selected = targetPaths is not null && targetPaths.Count > 0
             ? orphans.Where(o => targetPaths.Any(p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(o.WorktreePath), StringComparison.OrdinalIgnoreCase))).ToList()
             : orphans;
 
-        if (selected.Count == 0)
+        int cleaned = 0;
+        if (selected.Count > 0)
         {
-            return 0;
+            cleaned = _gitManager is GitWorkspaceManager concreteGitManager
+                ? await concreteGitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, taskById, cancellationToken).ConfigureAwait(false)
+                : await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
         }
 
-        return await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
+        if (deleteBranches && (targetPaths is null || targetPaths.Count == 0))
+        {
+            cleaned += await _gitManager.CleanupOrphanTaskBranchesAsync(taskById, cancellationToken).ConfigureAwait(false);
+        }
+
+        return cleaned;
     }
 
     public async Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
@@ -3127,11 +3155,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             };
 
             int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-            AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            AdapterLaunchResult launchResult = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                 adapter,
                 launchRequest,
                 launchTimeoutSeconds,
-                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.ResolveTransientDispatchMaxRetries(),
                 _boardService.Config.DispatchLaunchRetryBaseDelayMs,
                 onRetrying: (retryAttempt, maxRetries, delay, ex) =>
                 {
@@ -3147,6 +3175,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         restored.Id,
                         $"休眠恢复拉起 {adapter.Name} 会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                 },
+                delayAsync: DispatchRetryDelayAsync,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             _boardService.BindExecutionContext(
