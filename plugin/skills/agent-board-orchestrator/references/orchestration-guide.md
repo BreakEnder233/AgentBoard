@@ -43,7 +43,7 @@
 ## 四、低耗监控、预打包仲裁、外部会话与定时建单
 
 - **低耗进度查询**：优先调 `agentboard task progress <taskId> --budget-bytes 2048` 获取定长紧凑摘要。
-- **治理工具与预打包仲裁**：`agentboard gov` 支持 `get` / `check-scope` / `request-expand` / `approve-expand` / `reject-expand` / `record-review` / `run-parent-audit` / `record-parent-audit` / `export-report` / `grant-scale-waiver`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围）。子单触发仲裁时服务端自动预打包 ≤2.5KB 紧凑上下文（含 VCS DiffStat、活跃兄弟范围冲突预检与未读请示）；离线会话唤醒在 ≤4KB 预算内直接内联全部未读消息与附件路径并标记已读。
+- **治理工具与预打包仲裁**：`agentboard gov` 支持 `get` / `check-scope` / `request-expand` / `approve-expand` / `reject-expand` / `record-review` / `run-parent-audit` / `record-parent-audit` / `export-report` / `grant-scale-waiver` / `retry-child`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围；父单仲裁遇 `Failed` 子单且根因已排除或属瞬时派发异常时，可用 `gov retry-child <childId> --from-task-id <parentId> --reason "..." [-m "..."]` 受控重激活，受 `MaxParentArbitrationRetries` 熔断上限保护）。子单触发仲裁时服务端自动预打包 ≤2.5KB 紧凑上下文（含 VCS DiffStat、活跃兄弟范围冲突预检与未读请示）；离线会话唤醒在 ≤4KB 预算内直接内联全部未读消息与附件路径并标记已读。
 - **外部运行中会话追踪**：`agentboard session attach <sessionId> --title "..." --auto-complete-on-idle-push true`。
 - **定时自动建单**：`agentboard schedule list|create|update|delete|toggle|trigger-now|clear-warning` 支持固定间隔或 5 段 Cron；若同定时任务上个工单尚未终结，系统自动拦截并在看板保留警告标识。
 

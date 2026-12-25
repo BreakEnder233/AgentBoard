@@ -35,6 +35,6 @@ description: 使用 agentboard CLI 统筹研发流程：冲突排查、批量建
 | 自省/查询 | `agentboard schema`、`task list --active`、`task progress --brief`、`task get --full`、`open_agent_board` |
 | 建单/派发 | `task create\|create-batch\|update\|publish\|cancel\|archive\|commits`、`session bind-wait\|attach\|switch-new` |
 | 方案/测试/交卷 | `plan submit\|start`、`test --wait`、`submit -m "..."`、`complete -m "..."` |
-| 治理/检查点 | `gov get\|check-scope\|record-review\|approve-expand\|reject-expand`、`scope expand`、`audit run\|record`、`checkpoint save\|list\|diff\|rollback` |
+| 治理/检查点 | `gov get\|check-scope\|record-review\|approve-expand\|reject-expand\|retry-child`、`scope expand`、`audit run\|record`、`checkpoint save\|list\|diff\|rollback` |
 | 协同/附件 | `collab wait\|wake`、`wait test\|collab\|merge\|task\|wf-step`、`msg send\|steer\|list`、`file list\|write\|edit\|read\|upload\|import`、`block` |
 | 工作流/扩展/经验 | `wf start\|status\|prompt\|advance\|cancel\|list\|schema\|skills\|validate\|simulate\|save\|preview\|trace\|analytics`、`ext list\|describe\|schema\|plan\|run\|verify\|jobs`、`kb search\|record\|list` |

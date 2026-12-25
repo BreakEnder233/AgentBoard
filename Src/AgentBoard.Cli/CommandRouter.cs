@@ -622,7 +622,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard gov <get|check-scope|request-expand|record-review|approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver> [taskId] ...");
+            throw new CliUsageException("用法：agentboard gov <get|check-scope|request-expand|record-review|approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver|retry-child> [taskId] ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -638,6 +638,7 @@ internal static class CommandRouter
             "record-parent-audit" or "record_parent_audit" => "record_parent_audit",
             "export-report" or "export_report" => "export_report",
             "grant-scale-waiver" or "grant_scale_waiver" => "grant_scale_waiver",
+            "retry-child" or "retry_child" => "retry_child",
             _ => throw new CliUsageException($"不支持的 gov 动作：'{sub}'。")
         };
 

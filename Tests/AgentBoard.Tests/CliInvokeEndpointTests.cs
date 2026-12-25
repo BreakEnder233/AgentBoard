@@ -190,7 +190,7 @@ public sealed class CliInvokeEndpointTests : IDisposable
             }
         }
 
-        foreach (string disallowedAction in new[] { "approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver" })
+        foreach (string disallowedAction in new[] { "approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver", "retry_child" })
         {
             (HttpResponseMessage resp, JsonElement body) = await PostCliInvokeAsync(
                 host.Client,

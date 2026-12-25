@@ -122,6 +122,9 @@ public sealed class BoardProjectConfig
     public int StaleSessionIdleSeconds { get; set; } = BoardCoreConsts.DEFAULT_STALE_SESSION_IDLE_SECONDS;
     public int DispatchWorktreeTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_WORKTREE_TIMEOUT_SECONDS;
     public int DispatchLaunchTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_LAUNCH_TIMEOUT_SECONDS;
+    public int DispatchLaunchMaxRetries { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_LAUNCH_MAX_RETRIES;
+    public int DispatchLaunchRetryBaseDelayMs { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_LAUNCH_RETRY_BASE_DELAY_MS;
+    public int MaxParentArbitrationRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_PARENT_ARBITRATION_RETRIES;
     public int OrphanDispatchGraceSeconds { get; set; } = BoardCoreConsts.DEFAULT_ORPHAN_DISPATCH_GRACE_SECONDS;
     public int MergeRetryOriginalSessionGraceSeconds { get; set; } = BoardCoreConsts.DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_GRACE_SECONDS;
     public int MergeRetryOriginalSessionIdleConfirmSeconds { get; set; } = BoardCoreConsts.DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_IDLE_CONFIRM_SECONDS;

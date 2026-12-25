@@ -258,12 +258,9 @@ public sealed class MergeRetryCoordinator
             }
 
             int timeoutSeconds = Math.Clamp(_boardService.Config.DispatchLaunchTimeoutSeconds, 10, 600);
-            using CancellationTokenSource launchTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            launchTimeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
-            AdapterLaunchResult launch;
-            try
-            {
-                launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            AdapterLaunchResult launch = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+                adapter,
+                new AdapterLaunchRequest
                 {
                     Task = updated,
                     SessionTitle = retryTitle,
@@ -276,12 +273,26 @@ public sealed class MergeRetryCoordinator
                     RepositoryId = _boardService.Config.RepositoryId,
                     ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
                     Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
-                }, launchTimeoutCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && launchTimeoutCts.IsCancellationRequested)
-            {
-                throw new TimeoutException($"适配器 {adapter.Name} 在 {timeoutSeconds}s 内未响应修复会话拉起请求。");
-            }
+                },
+                timeoutSeconds,
+                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                timeoutMessagePrefix: $"适配器 {adapter.Name} 未响应修复会话拉起请求",
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "工单 #{TaskId} 通过 {Adapter} 拉起合并修复会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        updated.Id,
+                        adapter.Name,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                    _boardService.AppendTaskNotice(
+                        updated.Id,
+                        $"通过 {adapter.Name} 拉起合并修复会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             TaskDetailSnapshot? postLaunchDetail = _boardService.GetTaskDetail(updated.Id);
             if (postLaunchDetail is null ||

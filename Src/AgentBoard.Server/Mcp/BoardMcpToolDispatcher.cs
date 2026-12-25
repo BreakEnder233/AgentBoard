@@ -6,6 +6,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -1740,6 +1741,103 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     approvalSource,
                     callerFromTaskId: fromTaskId);
                 return new { waiver };
+            }
+
+            case "retry_child":
+            {
+                string? reason = McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "approvalText")
+                    ?? McpJsonArgReader.GetString(args, "summary");
+                if (string.IsNullOrWhiteSpace(reason))
+                {
+                    throw new ArgumentException("重试失败子工单必须提供明确原因（reason）。");
+                }
+
+                string? instruction = McpJsonArgReader.GetString(args, "summary")
+                    ?? McpJsonArgReader.GetString(args, "approvalText");
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
+                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
+                TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+                if (fromTaskId.HasValue && fromTaskId.Value == taskId)
+                {
+                    throw new InvalidOperationException("不允许子工单自批重试（fromTaskId 不得等于目标 taskId）。");
+                }
+
+                if (channel != ToolInvocationChannel.McpAppUi)
+                {
+                    bool hasParentAuth = detail.Task.ParentTaskId.HasValue
+                        && fromTaskId.HasValue
+                        && fromTaskId.Value > 0
+                        && fromTaskId.Value == detail.Task.ParentTaskId.Value;
+                    if (!hasParentAuth)
+                    {
+                        throw new InvalidOperationException(
+                            $"仅目标工单的父单（#{(detail.Task.ParentTaskId?.ToString() ?? "无")}）可通过 retry_child 重试失败子单；请携带正确的 fromTaskId 或在看板 UI 中手动重试。");
+                    }
+                }
+
+                if (detail.Task.Status != Enum_TaskStatus.Failed)
+                {
+                    throw new InvalidOperationException(
+                        $"工单 #{taskId} 当前状态为 {detail.Task.Status}，retry_child 仅允许重试处于 Failed 状态的子工单（已撤销 Cancelled 或等待审批/人工处理工单须由人工在看板 UI 操作）。");
+                }
+
+                long? expectedRevision = ResolveExpectedRevision(args);
+                _boardService.EnsureExpectedRevision(taskId, expectedRevision, "retry_child");
+
+                BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+                int maxParentRetries = Math.Clamp(
+                    _boardService.Config.MaxParentArbitrationRetries,
+                    0,
+                    BoardCoreConsts.MAX_PARENT_ARBITRATION_RETRIES);
+                int usedParentRetries = _boardService.CountConsecutiveParentArbitrationRetries(taskId);
+                if (maxParentRetries <= 0 || usedParentRetries >= maxParentRetries)
+                {
+                    throw new InvalidOperationException(
+                        $"子工单 #{taskId} 已达到父单仲裁自动重试上限（{usedParentRetries}/{maxParentRetries} 次），已停止自动重试以防死循环；请人工排查根因后在看板 UI 手动重试。");
+                }
+
+                TaskMessage? sentMessage = null;
+                if (!string.IsNullOrWhiteSpace(instruction) && _messageService is not null)
+                {
+                    sentMessage = _messageService.SendMessage(taskId, new SendTaskMessageRequest
+                    {
+                        FromTaskId = fromTaskId,
+                        SenderRole = Enum_MessageSenderRole.Agent,
+                        Kind = Enum_MessageKind.Instruction,
+                        Content = instruction.Trim()
+                    });
+                }
+
+                if (detail.Task.ExecutionMode != Enum_ExecutionMode.Workflow
+                    && detail.Task.DispatchMode != Enum_SessionDispatchMode.CreateNewSession)
+                {
+                    _boardService.SwitchDispatchToNewSession(taskId);
+                }
+
+                string eventDetail = $"{BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER}|from_task={fromTaskId ?? 0}|channel={agentChannelSource}";
+                string eventMsg = $"父单 #{fromTaskId} 仲裁重新激活失败子单（第 {usedParentRetries + 1}/{maxParentRetries} 次）：{reason.Trim()}";
+                TaskItem updated = await _coordinator.RetryTaskAsync(
+                    taskId,
+                    Enum_WorkflowRetryMode.ResumeFailedStep,
+                    cancellationToken,
+                    eventMessageOverride: eventMsg,
+                    eventDetail: eventDetail).ConfigureAwait(false);
+
+                return new
+                {
+                    taskId = updated.Id,
+                    parentTaskId = fromTaskId,
+                    revision = updated.Revision,
+                    status = updated.Status.ToString(),
+                    dispatchMode = updated.DispatchMode.ToString(),
+                    parentArbitrationRetryCount = usedParentRetries + 1,
+                    maxParentArbitrationRetries = maxParentRetries,
+                    instructionMessageId = sentMessage?.Id,
+                    reason = reason.Trim()
+                };
             }
 
             default:

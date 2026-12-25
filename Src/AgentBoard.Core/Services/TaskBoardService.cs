@@ -1797,7 +1797,7 @@ public sealed class TaskBoardService
         return cancelledTasks;
     }
 
-    public TaskItem RetryTask(long taskId)
+    public TaskItem RetryTask(long taskId, string? eventMessageOverride = null, string? eventDetail = null)
     {
         TaskItem updated;
         List<TaskItem> readyManualTasks;
@@ -1828,10 +1828,12 @@ public sealed class TaskBoardService
                 {
                     _repository.UpdateTask(task);
                     _repository.RecordStageTransition(task.Id, task.Status, now, "重新激活");
-                    string msg = IsManualHumanActionWaiting(task)
-                        ? "人工参与工单已重新激活，进入待人工处理状态。"
-                        : $"工单已重新激活，进入状态：{task.Status}";
-                    _repository.AppendEvent(task.Id, Enum_EventKind.Retried, msg);
+                    string msg = !string.IsNullOrWhiteSpace(eventMessageOverride)
+                        ? eventMessageOverride.Trim()
+                        : IsManualHumanActionWaiting(task)
+                            ? "人工参与工单已重新激活，进入待人工处理状态。"
+                            : $"工单已重新激活，进入状态：{task.Status}";
+                    _repository.AppendEvent(task.Id, Enum_EventKind.Retried, msg, eventDetail);
                 });
                 updated = task;
                 readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
@@ -1846,6 +1848,33 @@ public sealed class TaskBoardService
         DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_retried:{updated.Id}");
         return updated;
+    }
+
+    /// <summary>
+    /// 统计工单自上次人工重试以来，连续由父单仲裁触发的重试次数（用于防死循环熔断）。
+    /// </summary>
+    public int CountConsecutiveParentArbitrationRetries(long taskId)
+    {
+        IReadOnlyList<TaskEvent> events = _repository.GetTaskEvents(taskId, BoardCoreConsts.DEFAULT_EVENT_LIMIT);
+        int count = 0;
+        foreach (TaskEvent ev in events.OrderByDescending(e => e.Id))
+        {
+            if (ev.Kind != Enum_EventKind.Retried)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ev.Detail) &&
+                ev.Detail.Contains(BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER, StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+                continue;
+            }
+
+            break;
+        }
+
+        return count;
     }
 
     public bool RequiresInPlaceWorkspace(TaskItem task)

@@ -69,7 +69,7 @@ internal static class CliHelpText
             Console.WriteLine("  plan submit [taskId] -m <s|@file> [--scopes ...]     提交方案切 PlanReady");
             Console.WriteLine("  plan start [taskId] [--scopes ...] [--plan-sha256 H] 方案获批后隔离工作区开工");
             Console.WriteLine("  session attach|bind-wait|switch-new                  绑定/登记等待/重置会话");
-            Console.WriteLine("  gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver");
+            Console.WriteLine("  gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver|retry-child");
             Console.WriteLine("  audit run [taskId] / audit record [taskId]           父单独立审计快捷别名");
             Console.WriteLine("  kb search|record|list|reindex                        检索与沉淀项目经验库");
             Console.WriteLine("  ext list|describe|schema|plan|run|verify|jobs        声明式受控扩展预检、幂等执行与核验");
@@ -128,6 +128,7 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard gov record-parent-audit [taskId] --verdict Passed|NeedsChanges|Blocked --auditor-id A [--findings ...] (别名: audit record)");
                 Console.WriteLine("  agentboard gov export-report [taskId] [--output-path P] [--write-walkthrough-skeleton]");
                 Console.WriteLine("  agentboard gov grant-scale-waiver [taskId] [--reason R] [--max-added-test-methods N] [--max-added-test-lines N] [--allow-unbounded]");
+                Console.WriteLine("  agentboard gov retry-child <childTaskId> --from-task-id <parentId> --reason <r|@file> [-m|--summary <instruction|@file>]");
                 break;
 
             case "checkpoint":

@@ -125,6 +125,19 @@ public static class BoardConfigLoader
             config.DispatchLaunchTimeoutSeconds = 0;
         }
 
+        config.DispatchLaunchMaxRetries = Math.Clamp(
+            config.DispatchLaunchMaxRetries,
+            0,
+            BoardCoreConsts.MAX_DISPATCH_LAUNCH_MAX_RETRIES);
+        config.DispatchLaunchRetryBaseDelayMs = Math.Clamp(
+            config.DispatchLaunchRetryBaseDelayMs,
+            0,
+            BoardCoreConsts.MAX_DISPATCH_LAUNCH_RETRY_BASE_DELAY_MS);
+        config.MaxParentArbitrationRetries = Math.Clamp(
+            config.MaxParentArbitrationRetries,
+            0,
+            BoardCoreConsts.MAX_PARENT_ARBITRATION_RETRIES);
+
         if (config.OrphanDispatchGraceSeconds < 0)
         {
             config.OrphanDispatchGraceSeconds = 0;

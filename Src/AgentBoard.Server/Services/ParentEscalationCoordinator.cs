@@ -422,7 +422,26 @@ public sealed class ParentEscalationCoordinator
             Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "parent-arbitration"]
         };
 
-        AdapterLaunchResult launched = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
+        AdapterLaunchResult launched = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            adapter,
+            launchRequest,
+            _boardService.Config.DispatchLaunchTimeoutSeconds,
+            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+            timeoutMessagePrefix: $"调用 {adapter.Name} 拉起父单仲裁会话超时",
+            onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+            {
+                _logger.LogWarning(
+                    ex,
+                    "父单 #{ParentTaskId} 通过 {Adapter} 拉起仲裁会话（子单 #{ChildTaskId}）遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                    parent.Id,
+                    adapter.Name,
+                    escalation.ChildTaskId,
+                    (int)delay.TotalMilliseconds,
+                    retryAttempt,
+                    maxRetries);
+            },
+            cancellationToken: cancellationToken).ConfigureAwait(false);
         _boardService.RegisterAssociatedSession(
             parent.Id,
             launched.SessionId,
@@ -1112,12 +1131,14 @@ public sealed class ParentEscalationCoordinator
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
-            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
+            sb.AppendLine($"2. 若子单仍活跃/等待中，发指令修复：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`；");
+            sb.AppendLine($"   若子单已处于 `Failed` 且根因已修复/属瞬时异常，可直接受控重激活：`agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<修复指导>\"{repoFlag}`（受父单重试上限保护，达上限或需人工拍板时停止并说明权衡）。");
         }
         else
         {
-            sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复问题与任务拆分边界调整。");
-            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
+            sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复/瞬时派发故障与任务拆分边界调整。");
+            sb.AppendLine($"2. 若子单处于 `Failed` 且根因已排除或属瞬时派发异常，请先按需调整范围/说明，再直接受控重激活：`agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`（受父单重试上限保护，达上限或需人工拍板时列明权衡后结束本轮）；");
+            sb.AppendLine($"   若子单仍活跃/等待中，则发指令指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
         sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再执行 `agentboard msg list {parent.Id} --unread{repoFlag}` / `agentboard task commits {escalation.ChildTaskId}{repoFlag}` / `agentboard task progress {escalation.ChildTaskId}{repoFlag}`。");
         sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");

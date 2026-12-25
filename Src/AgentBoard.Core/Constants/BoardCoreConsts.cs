@@ -56,6 +56,13 @@ public static class BoardCoreConsts
     public const int DEFAULT_STALE_SESSION_IDLE_SECONDS = 120;
     public const int DEFAULT_DISPATCH_WORKTREE_TIMEOUT_SECONDS = 0;
     public const int DEFAULT_DISPATCH_LAUNCH_TIMEOUT_SECONDS = 60;
+    public const int DEFAULT_DISPATCH_LAUNCH_MAX_RETRIES = 2;
+    public const int MAX_DISPATCH_LAUNCH_MAX_RETRIES = 5;
+    public const int DEFAULT_DISPATCH_LAUNCH_RETRY_BASE_DELAY_MS = 2000;
+    public const int MAX_DISPATCH_LAUNCH_RETRY_BASE_DELAY_MS = 30_000;
+    public const int DEFAULT_MAX_PARENT_ARBITRATION_RETRIES = 3;
+    public const int MAX_PARENT_ARBITRATION_RETRIES = 10;
+    public const string PARENT_ARBITRATION_RETRY_MARKER = "parent_arbitration_retry";
     public const int DEFAULT_ORPHAN_DISPATCH_GRACE_SECONDS = 0;
     public const int DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 15;
     public const int DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_GRACE_SECONDS = 45;

@@ -1466,7 +1466,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "run_parent_audit", "export_report", "grant_scale_waiver" } },
+                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "run_parent_audit", "export_report", "grant_scale_waiver", "retry_child" } },
                         paths = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         reason = new { type = "string" },
                         maxAddedTestMethods = new { type = "integer" },

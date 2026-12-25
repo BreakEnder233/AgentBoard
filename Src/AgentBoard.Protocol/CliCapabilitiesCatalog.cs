@@ -618,14 +618,16 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard gov get 61 --brief"),
 
-        Cmd("gov", "gov approve-expand|reject-expand|run-parent-audit|record-parent-audit [taskId]", "board_manage_governance", RolesOrchOps, true, true, "recommended", true,
+        Cmd("gov", "gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|retry-child [taskId]", "board_manage_governance", RolesOrchOps, true, true, "recommended", true,
             "Orchestrator/Ops governance decisions with revision anti-staleness protection",
             Schema(["action"], new()
             {
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
-                ["action"] = Prop("string", "positional[1]", enumVals: ["approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver"]),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver", "retry_child"]),
+                ["fromTaskId"] = Prop("integer", "--from-task-id"),
                 ["pendingRevisionId"] = Prop("integer", "--pending-revision-id"),
                 ["approvalText"] = Prop("string", "--approval-text"),
+                ["summary"] = Prop("string", "--summary|-m"),
                 ["reason"] = Prop("string", "--reason|-r"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),

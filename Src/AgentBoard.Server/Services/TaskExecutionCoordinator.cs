@@ -544,7 +544,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
             ];
 
             int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-            AdapterLaunchResult launchResult;
             string? effectiveLaunchModel = ResolveEffectiveLaunchModel(task, adapter);
             AdapterLaunchRequest launchRequest = new()
             {
@@ -561,23 +560,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
                 Tags = tags
             };
-            if (launchTimeoutSeconds > 0)
-            {
-                using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
-                try
+            AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+                adapter,
+                launchRequest,
+                launchTimeoutSeconds,
+                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
                 {
-                    launchResult = await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException($"调用 {adapter.Name} 拉起会话超时（超过 {launchTimeoutSeconds} 秒）。");
-                }
-            }
-            else
-            {
-                launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
-            }
+                    _logger.LogWarning(
+                        ex,
+                        "工单 #{TaskId} 通过 {Adapter} 拉起会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        task.Id,
+                        adapter.Name,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                    _boardService.AppendTaskNotice(
+                        task.Id,
+                        $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             _boardService.BindExecutionContext(
                 task.Id,
@@ -881,24 +884,28 @@ public sealed class TaskExecutionCoordinator : IDisposable
         };
 
         int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-        AdapterLaunchResult launchResult;
-        if (launchTimeoutSeconds > 0)
-        {
-            using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
-            try
+        AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            adapter,
+            launchRequest,
+            launchTimeoutSeconds,
+            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+            timeoutMessagePrefix: $"调用 {adapter.Name} 拉起人工协助会话超时",
+            onRetrying: (retryAttempt, maxRetries, delay, ex) =>
             {
-                launchResult = await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException($"调用 {adapter.Name} 拉起人工协助会话超时（超过 {launchTimeoutSeconds} 秒）。");
-            }
-        }
-        else
-        {
-            launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
-        }
+                _logger.LogWarning(
+                    ex,
+                    "人工协助工单 #{TaskId} 通过 {Adapter} 拉起会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                    task.Id,
+                    adapter.Name,
+                    (int)delay.TotalMilliseconds,
+                    retryAttempt,
+                    maxRetries);
+                _boardService.AppendTaskNotice(
+                    task.Id,
+                    $"通过 {adapter.Name} 拉起人工协助会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+            },
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         string recordedModel = string.IsNullOrWhiteSpace(effectiveLaunchModel) ? task.Model : effectiveLaunchModel;
         TaskItem updated = _boardService.BindAssistSessionForManualTask(
@@ -1258,21 +1265,41 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
 
                 string sessionTitle = $"[#{updated.Id}][Dev] {updated.Title}";
-                AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
-                {
-                    Task = updated,
-                    SessionTitle = sessionTitle,
-                    Prompt = fullPrompt,
-                    ExecutionMode = Enum_ExecutionMode.AutoImplement,
-                    RepositoryRoot = _boardService.Config.RepositoryRoot,
-                    WorktreePath = lease.WorkspacePath,
-                    ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
-                    ReadOnlyMode = false,
-                    PromptTempDirectory = latestDetail.StorageDirPath,
-                    RepositoryId = _boardService.Config.RepositoryId,
-                    ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0, updated.ParentTaskId.HasValue),
-                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
-                }, cancellationToken).ConfigureAwait(false);
+                AdapterLaunchResult launch = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+                    adapter,
+                    new AdapterLaunchRequest
+                    {
+                        Task = updated,
+                        SessionTitle = sessionTitle,
+                        Prompt = fullPrompt,
+                        ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                        RepositoryRoot = _boardService.Config.RepositoryRoot,
+                        WorktreePath = lease.WorkspacePath,
+                        ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
+                        ReadOnlyMode = false,
+                        PromptTempDirectory = latestDetail.StorageDirPath,
+                        RepositoryId = _boardService.Config.RepositoryId,
+                        ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0, updated.ParentTaskId.HasValue),
+                        Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
+                    },
+                    _boardService.Config.DispatchLaunchTimeoutSeconds,
+                    _boardService.Config.DispatchLaunchMaxRetries,
+                    _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                    onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "工单 #{TaskId} 方案开工拉起 {Adapter} 会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                            updated.Id,
+                            adapter.Name,
+                            (int)delay.TotalMilliseconds,
+                            retryAttempt,
+                            maxRetries);
+                        _boardService.AppendTaskNotice(
+                            updated.Id,
+                            $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                    },
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 updated = _boardService.BindExecutionContext(
                     updated.Id,
@@ -1297,7 +1324,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
     public async Task<TaskItem> RetryTaskAsync(
         long taskId,
         Enum_WorkflowRetryMode retryMode = Enum_WorkflowRetryMode.ResumeFailedStep,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? eventMessageOverride = null,
+        string? eventDetail = null)
     {
         TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
         if (detail is not null
@@ -1305,11 +1334,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             && _workflowCoordinator is not null)
         {
             return await _workflowCoordinator
-                .RetryWorkflowTaskAsync(taskId, retryMode, cancellationToken)
+                .RetryWorkflowTaskAsync(taskId, retryMode, cancellationToken, eventMessageOverride, eventDetail)
                 .ConfigureAwait(false);
         }
 
-        return _boardService.RetryTask(taskId);
+        return _boardService.RetryTask(taskId, eventMessageOverride, eventDetail);
     }
 
     public async Task<TaskItem> RequeueTaskAsync(
@@ -3043,17 +3072,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
             };
 
             int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-            AdapterLaunchResult launchResult;
-            if (launchTimeoutSeconds > 0)
-            {
-                using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
-                launchResult = await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
-            }
+            AdapterLaunchResult launchResult = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+                adapter,
+                launchRequest,
+                launchTimeoutSeconds,
+                _boardService.Config.DispatchLaunchMaxRetries,
+                _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "工单 #{TaskId} 休眠恢复拉起 {Adapter} 会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        restored.Id,
+                        adapter.Name,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                    _boardService.AppendTaskNotice(
+                        restored.Id,
+                        $"休眠恢复拉起 {adapter.Name} 会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             _boardService.BindExecutionContext(
                 restored.Id,

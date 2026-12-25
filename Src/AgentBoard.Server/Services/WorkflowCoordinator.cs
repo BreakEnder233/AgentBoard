@@ -1995,11 +1995,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     public Task<TaskItem> RetryWorkflowTaskAsync(
         long taskId,
         Enum_WorkflowRetryMode retryMode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? eventMessageOverride = null,
+        string? eventDetail = null)
     {
         return retryMode == Enum_WorkflowRetryMode.RestartWorkflow
             ? RestartWorkflowTaskAsync(taskId, cancellationToken)
-            : ResumeFailedWorkflowStepAsync(taskId, cancellationToken);
+            : ResumeFailedWorkflowStepAsync(taskId, cancellationToken, eventMessageOverride, eventDetail);
     }
 
     public async Task<TaskItem> RequeueWorkflowTaskAsync(
@@ -6116,7 +6118,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    private Task<TaskItem> ResumeFailedWorkflowStepAsync(long taskId, CancellationToken cancellationToken)
+    private Task<TaskItem> ResumeFailedWorkflowStepAsync(
+        long taskId,
+        CancellationToken cancellationToken,
+        string? eventMessageOverride = null,
+        string? eventDetail = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -6152,7 +6158,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     task.UpdatedAtUtc = now;
                     repo.UpdateTask(task);
                     repo.RecordStageTransition(task.Id, task.Status, now, "重新激活工作流工单");
-                    repo.AppendEvent(task.Id, Enum_EventKind.Retried, $"工作流工单已重新激活，进入状态：{task.Status}");
+                    string unstartedMsg = !string.IsNullOrWhiteSpace(eventMessageOverride)
+                        ? eventMessageOverride.Trim()
+                        : $"工作流工单已重新激活，进入状态：{task.Status}";
+                    repo.AppendEvent(task.Id, Enum_EventKind.Retried, unstartedMsg, eventDetail);
                     return (task, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null);
                 }
 
@@ -6208,10 +6217,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                 repo.UpdateTask(task);
                 repo.RecordStageTransition(task.Id, task.Status, now, $"恢复失败步骤 {run.CurrentStepId}");
+                string resumedMsg = !string.IsNullOrWhiteSpace(eventMessageOverride)
+                    ? eventMessageOverride.Trim()
+                    : $"已按 resume_failed_step 恢复工作流运行 {run.RunId}（步骤：{run.CurrentStepId}，保留既有循环计数与产物），进入状态：{task.Status}";
                 repo.AppendEvent(
                     task.Id,
                     Enum_EventKind.Retried,
-                    $"已按 resume_failed_step 恢复工作流运行 {run.RunId}（步骤：{run.CurrentStepId}，保留既有循环计数与产物），进入状态：{task.Status}");
+                    resumedMsg,
+                    eventDetail);
                 return (task, run, compiledGraph);
             }, $"task_retried:{taskId}");
 
@@ -6788,27 +6801,33 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return sb.ToString().TrimEnd();
     }
 
-    private async Task<AdapterLaunchResult> LaunchWithTimeoutAsync(
+    private Task<AdapterLaunchResult> LaunchWithTimeoutAsync(
         IHarnessAdapter adapter,
         AdapterLaunchRequest launchRequest,
         CancellationToken cancellationToken)
     {
-        int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
-        if (launchTimeoutSeconds > 0)
-        {
-            using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
-            try
+        return HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            adapter,
+            launchRequest,
+            _boardService.Config.DispatchLaunchTimeoutSeconds,
+            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+            timeoutMessagePrefix: $"调用 {adapter.Name} 拉起工作流会话超时",
+            onRetrying: (retryAttempt, maxRetries, delay, ex) =>
             {
-                return await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException($"调用 {adapter.Name} 拉起工作流会话超时（超过 {launchTimeoutSeconds} 秒）。");
-            }
-        }
-
-        return await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning(
+                    ex,
+                    "工作流工单 #{TaskId} 通过 {Adapter} 拉起会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                    launchRequest.Task.Id,
+                    adapter.Name,
+                    (int)delay.TotalMilliseconds,
+                    retryAttempt,
+                    maxRetries);
+                _boardService.AppendTaskNotice(
+                    launchRequest.Task.Id,
+                    $"工作流通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+            },
+            cancellationToken: cancellationToken);
     }
 
     private static bool IsStepExecutionTerminal(WorkflowStepExecutionRecord exec) =>
