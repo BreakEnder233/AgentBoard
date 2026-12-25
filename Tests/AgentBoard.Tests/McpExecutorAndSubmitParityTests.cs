@@ -191,9 +191,9 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
         IReadOnlyList<McpToolSpec> specs = McpToolCatalog.GetToolSpecs();
         McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
 
-        Assert.Equal(51, specs.Count);
-        Assert.Equal(51, snapshot.TotalToolCount);
-        Assert.Equal(38, snapshot.ModelVisibleToolCount);
+        Assert.Equal(52, specs.Count);
+        Assert.Equal(52, snapshot.TotalToolCount);
+        Assert.Equal(39, snapshot.ModelVisibleToolCount);
         Assert.Equal(13, snapshot.AppOnlyToolCount);
         Assert.Equal(20, snapshot.EagerToolCount);
         Assert.Equal(13, snapshot.WorkerToolCount);

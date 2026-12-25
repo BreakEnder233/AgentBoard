@@ -1441,6 +1441,121 @@ export const taskSteeringListSchema = z.object({
 
 export type TaskSteeringList = z.infer<typeof taskSteeringListSchema>;
 
+export const extensionCommandSchema = z.object({
+  name: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  checkPreset: z.string().nullable().optional(),
+  reportFormat: z.string().nullable().optional(),
+  requiresTask: z.boolean().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+});
+
+export type ExtensionCommand = z.infer<typeof extensionCommandSchema>;
+
+export const extensionSummarySchema = z.object({
+  ref: z.string(),
+  id: z.string(),
+  layer: z.string(),
+  version: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  kind: z.string(),
+  permissions: z.array(z.string()),
+  manifestSha256: z.string(),
+  shadowed: z.boolean().optional(),
+  shadowedByRef: z.string().nullable().optional(),
+  commands: z.array(extensionCommandSchema),
+});
+
+export type ExtensionSummary = z.infer<typeof extensionSummarySchema>;
+
+export const extensionPlanSchema = z.object({
+  protocol: z.string(),
+  planId: z.string(),
+  signature: z.string(),
+  repoId: z.string(),
+  extensionRef: z.string(),
+  extensionId: z.string(),
+  extensionVersion: z.string(),
+  extensionKind: z.string(),
+  manifestSha256: z.string(),
+  command: z.string(),
+  permissions: z.array(z.string()),
+  normalizedInput: z.record(z.string(), z.unknown()),
+  taskId: z.number().nullable().optional(),
+  ifRevision: z.number().nullable().optional(),
+  taskRevisionAtPlan: z.number().nullable().optional(),
+  previewSummary: z.string(),
+  createdAtUtc: z.string(),
+  expiresAtUtc: z.string(),
+});
+
+export type ExtensionPlan = z.infer<typeof extensionPlanSchema>;
+
+export const extensionArtifactSchema = z.object({
+  path: z.string(),
+  relativePath: z.string(),
+  size: z.number(),
+  sha256: z.string(),
+  contentType: z.string().optional(),
+});
+
+export const extensionJobSchema = z.object({
+  protocol: z.string(),
+  jobId: z.string(),
+  planId: z.string(),
+  planSignature: z.string(),
+  idempotencyKey: z.string(),
+  repoId: z.string(),
+  extensionRef: z.string(),
+  extensionId: z.string(),
+  command: z.string(),
+  taskId: z.number().nullable().optional(),
+  status: z.string(),
+  statusHistory: z.array(z.string()),
+  terminal: z.boolean(),
+  passed: z.boolean(),
+  stateChanged: z.boolean().nullable().optional(),
+  replayed: z.boolean(),
+  verified: z.boolean().nullable().optional(),
+  summary: z.string(),
+  artifacts: z.array(extensionArtifactSchema),
+  errorCode: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
+  createdAtUtc: z.string(),
+  completedAtUtc: z.string().nullable().optional(),
+});
+
+export type ExtensionJob = z.infer<typeof extensionJobSchema>;
+
+export const extensionVerifyResultSchema = z.object({
+  protocol: z.string(),
+  jobId: z.string(),
+  idempotencyKey: z.string(),
+  extensionRef: z.string(),
+  command: z.string(),
+  status: z.string(),
+  verified: z.boolean(),
+  summary: z.string(),
+  artifacts: z.array(
+    z.object({
+      path: z.string(),
+      relativePath: z.string(),
+      exists: z.boolean(),
+      expectedSize: z.number(),
+      actualSize: z.number().nullable().optional(),
+      expectedSha256: z.string(),
+      actualSha256: z.string().nullable().optional(),
+      verified: z.boolean(),
+      mismatchReason: z.string().nullable().optional(),
+    }),
+  ),
+  verifiedAtUtc: z.string(),
+});
+
+export type ExtensionVerifyResult = z.infer<typeof extensionVerifyResultSchema>;
+
 export const queryBoardDataRpc = defineRpc({
   name: "board.query",
   input: z.object({
@@ -1468,6 +1583,8 @@ export const queryBoardDataRpc = defineRpc({
       "checkpoint-diff",
       "steering",
       "recent-events",
+      "extensions",
+      "extension-jobs",
     ]),
     taskId: z.number().optional(),
     sinceSeq: z.number().optional(),
@@ -1494,6 +1611,7 @@ export const queryBoardDataRpc = defineRpc({
     tailLines: z.number().optional(),
     scope: z.enum(["all", "current"]).optional(),
     repoId: z.string().optional(),
+    extensionRef: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -1523,6 +1641,8 @@ export const queryBoardDataRpc = defineRpc({
     activityEvents: z.array(boardActivityEventSchema).optional(),
     latestActivitySeq: z.number().optional(),
     resyncRequired: z.boolean().optional(),
+    extensions: z.array(extensionSummarySchema).optional(),
+    extensionJobs: z.array(extensionJobSchema).optional(),
   }),
 });
 
@@ -1593,6 +1713,9 @@ export const runBoardActionRpc = defineRpc({
       "system_shutdown",
       "hibernate",
       "resume",
+      "extension-plan",
+      "extension-run",
+      "extension-verify",
     ]),
     repoId: z.string().optional(),
     scope: z.enum(["all", "current"]).optional(),
@@ -1665,6 +1788,12 @@ export const runBoardActionRpc = defineRpc({
     expectedRevision: z.number().optional(),
     expectedPlanSha256: z.string().optional(),
     expectedTaskRevision: z.number().optional(),
+    extensionRef: z.string().optional(),
+    extensionCommand: z.string().optional(),
+    extensionInput: z.record(z.string(), z.unknown()).optional(),
+    extensionPlanId: z.string().optional(),
+    extensionKey: z.string().optional(),
+    extensionJobId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -1676,5 +1805,8 @@ export const runBoardActionRpc = defineRpc({
     updateStatus: updateStatusSchema.nullable().optional(),
     hibernateReport: hibernateOperationReportSchema.nullable().optional(),
     resumeReport: resumeOperationReportSchema.nullable().optional(),
+    extensionPlan: extensionPlanSchema.nullable().optional(),
+    extensionJob: extensionJobSchema.nullable().optional(),
+    extensionVerify: extensionVerifyResultSchema.nullable().optional(),
   }),
 });

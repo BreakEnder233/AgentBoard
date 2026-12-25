@@ -404,6 +404,7 @@ app.MapLogApi();
 app.MapUpdateApi();
 app.MapSystemApi();
 app.MapWorkflowApi();
+app.MapExtensionApi();
 app.MapCliApi();
 app.MapMcpEndpoints();
 

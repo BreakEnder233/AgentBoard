@@ -82,8 +82,8 @@ public sealed class CheckpointMcpHttpCliTests : IDisposable
         Assert.Contains("board_manage_checkpoints", McpToolCatalog.UiAllowedToolNames);
 
         McpTieredSchemaBudgetSnapshot budget = McpToolCatalog.GetSchemaBudgetSnapshot();
-        Assert.Equal(51, budget.TotalToolCount);
-        Assert.Equal(38, budget.ModelVisibleToolCount);
+        Assert.Equal(52, budget.TotalToolCount);
+        Assert.Equal(39, budget.ModelVisibleToolCount);
         Assert.Equal(20, budget.EagerToolCount);
         Assert.Equal(13, budget.WorkerToolCount);
         Assert.True(budget.ModelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES);

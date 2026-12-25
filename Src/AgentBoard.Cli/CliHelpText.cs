@@ -72,6 +72,7 @@ internal static class CliHelpText
             Console.WriteLine("  gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver");
             Console.WriteLine("  audit run [taskId] / audit record [taskId]           父单独立审计快捷别名");
             Console.WriteLine("  kb search|record|list|reindex                        检索与沉淀项目经验库");
+            Console.WriteLine("  ext list|describe|schema|plan|run|verify|jobs        声明式受控扩展预检、幂等执行与核验");
             Console.WriteLine("  wf list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics");
             Console.WriteLine();
         }
@@ -162,6 +163,19 @@ internal static class CliHelpText
             case "schema":
                 Console.WriteLine("用法:");
                 Console.WriteLine("  agentboard schema [topic] [--role worker|orchestrator|ops] [--example] [--pretty|--text]");
+                break;
+
+            case "ext":
+            case "extension":
+            case "extensions":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard ext list [--include-shadowed]");
+                Console.WriteLine("  agentboard ext describe <extensionRef>");
+                Console.WriteLine("  agentboard ext schema <extensionRef> [--command <cmd>]");
+                Console.WriteLine("  agentboard ext plan <extensionRef> <command> [--args <json|@file>] [--input <file>] [--task <id>] [--if-revision <N>]");
+                Console.WriteLine("  agentboard ext run <planId> --key <idempotencyKey>");
+                Console.WriteLine("  agentboard ext verify [<jobId>] [--key <idempotencyKey>]");
+                Console.WriteLine("  agentboard ext jobs [<jobId>] [--ext <ref>] [--task <id>] [--limit <N>]");
                 break;
 
             default:

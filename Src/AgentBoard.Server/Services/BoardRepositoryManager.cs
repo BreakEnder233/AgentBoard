@@ -1733,7 +1733,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 _performancePlanService,
                 _loggerFactory,
                 Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"),
-                _resourceLockManager);
+                _resourceLockManager,
+                _userConfigStore.UserHomeDirectory);
             context.BoardService.HumanActionReady += task => HandleHumanActionTaskReady(context.Registration.Name, task);
 
             BoardRepositoryContext? duplicateToDispose = null;

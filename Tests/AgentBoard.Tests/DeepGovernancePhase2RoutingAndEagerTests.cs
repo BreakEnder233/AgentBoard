@@ -662,8 +662,8 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         }
 
         Assert.True(verifiedSubmitProps);
-        Assert.Equal(38, allModelVisible.Count);
-        Assert.Equal(28, McpToolCatalog.GetOrchestratorToolNames().Count);
+        Assert.Equal(39, allModelVisible.Count);
+        Assert.Equal(29, McpToolCatalog.GetOrchestratorToolNames().Count);
         Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
         Assert.True(eagerSchemaBytes <= 15000, $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 15000 bytes 分层预算防线");

@@ -12,6 +12,12 @@ import type {
   BoardLogsQueryResult,
   BoardPayload,
   BoardRepositorySummary,
+  ExtensionJobListPayload,
+  ExtensionJobRecord,
+  ExtensionListPayload,
+  ExtensionPlanRecord,
+  ExtensionSummary,
+  ExtensionVerifyResult,
   FastForwardMainResult,
   FileSystemBrowseResult,
   FollowConnectionState,
@@ -254,6 +260,12 @@ export interface BoardTransport {
   getTestProfiler(top?: number, recentRuns?: number): Promise<TestProfilerRadarReport>;
   previewSmartTest(params?: { preset?: string; changedPaths?: string[]; forceFull?: boolean }): Promise<SmartTestPreviewResult>;
   generateSmartTest(params?: { preset?: string; writeFile?: boolean; outputPath?: string }): Promise<SmartTestAutoDraftResult>;
+  listExtensions(includeShadowed?: boolean): Promise<ExtensionListPayload>;
+  describeExtension(extensionRef: string): Promise<ExtensionSummary>;
+  planExtension(payload: { extensionRef: string; command: string; input?: Record<string, unknown>; taskId?: number; ifRevision?: number }): Promise<ExtensionPlanRecord>;
+  runExtension(payload: { planId: string; key: string }): Promise<ExtensionJobRecord>;
+  verifyExtension(payload: { jobId?: string; key?: string }): Promise<ExtensionVerifyResult>;
+  listExtensionJobs(params?: { extensionRef?: string; taskId?: number; limit?: number }): Promise<ExtensionJobListPayload>;
   stopAutoSync(): void;
   resumeAutoSync(): void;
 }
@@ -1240,5 +1252,44 @@ export class WebBoardTransport implements BoardTransport {
       method: 'POST',
       body: JSON.stringify(params || {})
     });
+  }
+
+  listExtensions(includeShadowed = false): Promise<ExtensionListPayload> {
+    return apiJson<ExtensionListPayload>(`/api/extensions${toQueryString({
+      includeShadowed: includeShadowed ? 'true' : undefined
+    })}`);
+  }
+
+  describeExtension(extensionRef: string): Promise<ExtensionSummary> {
+    return apiJson<ExtensionSummary>(`/api/extensions/${encodeURIComponent(extensionRef)}`);
+  }
+
+  planExtension(payload: { extensionRef: string; command: string; input?: Record<string, unknown>; taskId?: number; ifRevision?: number }): Promise<ExtensionPlanRecord> {
+    return apiJson<ExtensionPlanRecord>('/api/extensions/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  runExtension(payload: { planId: string; key: string }): Promise<ExtensionJobRecord> {
+    return apiJson<ExtensionJobRecord>('/api/extensions/run', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  verifyExtension(payload: { jobId?: string; key?: string }): Promise<ExtensionVerifyResult> {
+    return apiJson<ExtensionVerifyResult>('/api/extensions/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  listExtensionJobs(params?: { extensionRef?: string; taskId?: number; limit?: number }): Promise<ExtensionJobListPayload> {
+    return apiJson<ExtensionJobListPayload>(`/api/extensions/jobs${toQueryString({
+      extensionRef: params?.extensionRef,
+      taskId: params?.taskId,
+      limit: params?.limit
+    })}`);
   }
 }

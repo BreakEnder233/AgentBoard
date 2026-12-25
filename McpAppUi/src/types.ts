@@ -2147,3 +2147,150 @@ export interface WorkflowAnalyticsPayload {
   modelUsage: WorkflowModelUsageSummaryItem[];
   rounds?: WorkflowRoundAnalyticsItem[] | null;
 }
+
+export interface ExtensionJsonSchema {
+  type: 'object' | 'string' | 'integer' | 'number' | 'boolean' | 'array' | string;
+  title?: string;
+  description?: string;
+  additionalProperties?: boolean;
+  required?: string[];
+  properties?: Record<string, ExtensionJsonSchema>;
+  items?: ExtensionJsonSchema;
+  enum?: Array<string | number | boolean>;
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+}
+
+export interface ExtensionCommandDescriptor {
+  name: string;
+  title?: string;
+  description?: string;
+  handler?: string;
+  checkPreset?: string | null;
+  reportFormat?: string | null;
+  requiresTask?: boolean;
+  inputSchema: ExtensionJsonSchema;
+}
+
+export interface ExtensionSummary {
+  ref: string;
+  id: string;
+  layer: string;
+  version: string;
+  name: string;
+  description?: string;
+  kind: string;
+  permissions: string[];
+  manifestSha256: string;
+  shadowed?: boolean;
+  shadowedByRef?: string | null;
+  commands: ExtensionCommandDescriptor[];
+}
+
+export interface ExtensionDiscoveryIssue {
+  layer: string;
+  sourcePath: string;
+  code: string;
+  message: string;
+}
+
+export interface ExtensionListPayload {
+  protocol: string;
+  repoId?: string | null;
+  count: number;
+  extensions: ExtensionSummary[];
+  issues?: ExtensionDiscoveryIssue[];
+}
+
+export interface ExtensionPlanRecord {
+  protocol: string;
+  planId: string;
+  signature: string;
+  repoId: string;
+  extensionRef: string;
+  extensionId: string;
+  extensionVersion: string;
+  extensionKind: string;
+  manifestSha256: string;
+  command: string;
+  permissions: string[];
+  normalizedInput: Record<string, unknown>;
+  taskId?: number | null;
+  ifRevision?: number | null;
+  taskRevisionAtPlan?: number | null;
+  previewSummary: string;
+  createdAtUtc: string;
+  expiresAtUtc: string;
+}
+
+export interface ExtensionArtifactDescriptor {
+  path: string;
+  relativePath: string;
+  size: number;
+  sha256: string;
+  contentType?: string;
+}
+
+export interface ExtensionJobRecord {
+  protocol: string;
+  jobId: string;
+  planId: string;
+  planSignature: string;
+  idempotencyKey: string;
+  repoId: string;
+  extensionRef: string;
+  extensionId: string;
+  command: string;
+  taskId?: number | null;
+  status: string;
+  statusHistory: string[];
+  terminal: boolean;
+  passed: boolean;
+  stateChanged?: boolean | null;
+  replayed: boolean;
+  verified?: boolean | null;
+  summary: string;
+  output?: unknown;
+  artifacts: ExtensionArtifactDescriptor[];
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  createdAtUtc: string;
+  completedAtUtc?: string | null;
+}
+
+export interface ExtensionJobListPayload {
+  protocol: string;
+  repoId?: string | null;
+  count: number;
+  jobs: ExtensionJobRecord[];
+}
+
+export interface ExtensionArtifactVerification {
+  path: string;
+  relativePath: string;
+  exists: boolean;
+  expectedSize: number;
+  actualSize?: number | null;
+  expectedSha256: string;
+  actualSha256?: string | null;
+  verified: boolean;
+  mismatchReason?: string | null;
+}
+
+export interface ExtensionVerifyResult {
+  protocol: string;
+  jobId: string;
+  idempotencyKey: string;
+  extensionRef: string;
+  command: string;
+  status: string;
+  verified: boolean;
+  summary: string;
+  artifacts: ExtensionArtifactVerification[];
+  verifiedAtUtc: string;
+}

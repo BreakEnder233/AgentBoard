@@ -84,6 +84,7 @@ public static class McpToolCatalog
         "board_manage_antigravity",
         "board_manage_attachments",
         "board_manage_checkpoints",
+        "board_manage_extensions",
         "board_manage_governance",
         "board_manage_performance_plans",
         "board_manage_repositories",
@@ -122,6 +123,7 @@ public static class McpToolCatalog
         "board_archive_task",
         "board_inspect_task_commits",
         "board_manage_workflows",
+        "board_manage_extensions",
         "board_search_knowledge"
     };
 
@@ -714,22 +716,7 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        action = new
-                        {
-                            type = "string",
-                            @enum = new[]
-                            {
-                                "get",
-                                "set_enabled",
-                                "save_preset",
-                                "delete_preset",
-                                "apply_preset",
-                                "save_rule",
-                                "delete_rule",
-                                "toggle_rule",
-                                "apply_template"
-                            }
-                        },
+                        action = new { type = "string" },
                         enabled = new { type = "boolean" },
                         id = new { type = "string" },
                         presetId = new { type = "string" },
@@ -792,14 +779,14 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_update",
-                description = "自动更新(UI)",
+                description = "更新(UI)",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "action" },
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "status", "check", "apply", "cancel", "dismiss_result" } },
+                        action = new { type = "string" },
                         forceDuringMerge = new { type = "boolean" }
                     }
                 },
@@ -808,14 +795,14 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_system",
-                description = "服务启停与休眠(UI)",
+                description = "系统(UI)",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "action" },
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "status", "restart", "shutdown", "hibernate_status", "hibernate_all", "resume_all" } },
+                        action = new { type = "string" },
                         scope = new { type = "string" },
                         repoId = new { type = "string" },
                         reason = new { type = "string" },
@@ -1567,16 +1554,7 @@ public static class McpToolCatalog
                         force = new { type = "boolean" },
                         defaultAdapter = new { type = "string" },
                         defaultModel = new { type = "string" },
-                        modelTiers = new
-                        {
-                            type = "object",
-                            properties = new
-                            {
-                                pro = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },
-                                flash = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },
-                                lite = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } }
-                            }
-                        },
+                        modelTiers = new { type = "object" },
                         defaultWorktreeRoot = new { type = "string" },
                         serverHost = new { type = "string" },
                         serverPort = new { type = "integer" },
@@ -1670,6 +1648,31 @@ public static class McpToolCatalog
                         category = new { type = "string" },
                         taskId = new { type = "integer" },
                         tags = new { type = "array", items = new { type = "string" } }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_manage_extensions",
+                description = "受控扩展(find/info/execute/job)",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "action" },
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "find", "info", "execute", "job" } },
+                        mode = new { type = "string" },
+                        extensionRef = new { type = "string" },
+                        command = new { type = "string" },
+                        input = new { type = "object" },
+                        planId = new { type = "string" },
+                        jobId = new { type = "string" },
+                        key = new { type = "string" },
+                        taskId = new { type = "integer" },
+                        ifRevision = new { type = "integer" },
+                        includeShadowed = new { type = "boolean" },
+                        limit = new { type = "integer" }
                     }
                 }
             },

@@ -105,6 +105,7 @@
     <button type="button" id="menuScheduleBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="clock">定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuPerfPlanBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="sliders">性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
     <button type="button" id="menuTestProfilerBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="flask">测试画像与分片</span></button>
+    <button type="button" id="menuExtensionsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="zap">扩展工具</span><span class="text-muted">extensions/1</span></button>
     <button type="button" id="menuTagBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="tag">标签管理</span></button>
     <button type="button" id="menuAttachBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="link">绑定现有会话</span></button>
     <div class="menu-sep"></div>
@@ -1007,6 +1008,26 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 声明式受控扩展工具弹窗（agentboard.extensions/1） -->
+  <div id="extensionModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide wf-lib-modal-card">
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:15px;">🧩 扩展工具（agentboard.extensions/1）</h2>
+          <div class="view-switch">
+            <button type="button" id="extTabRunBtn" class="view-btn active">预检与执行</button>
+            <button type="button" id="extTabJobsBtn" class="view-btn">作业与核验记录</button>
+          </div>
+        </div>
+        <div class="action-bar" style="gap:6px;">
+          <button type="button" id="extRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeExtensionModalBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div id="extensionPanelBody" class="panel-body"></div>
     </div>
   </div>
 

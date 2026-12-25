@@ -69,8 +69,8 @@ public sealed class CliInvokeEndpointTests : IDisposable
             .Select(s => s.Name)
             .ToList();
 
-        Assert.Equal(38, modelVisible.Count);
-        Assert.Equal(28, orchestrator.Count);
+        Assert.Equal(39, modelVisible.Count);
+        Assert.Equal(29, orchestrator.Count);
         Assert.Equal(13, worker.Count);
         Assert.Equal(13, appOnlyTools.Count);
 

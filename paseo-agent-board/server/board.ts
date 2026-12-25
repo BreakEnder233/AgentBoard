@@ -17,6 +17,10 @@ import type {
   BoardSnapshotOutput,
   BoardTag,
   BoardTask,
+  ExtensionJob,
+  ExtensionPlan,
+  ExtensionSummary,
+  ExtensionVerifyResult,
   HibernateManualStopItem,
   HibernateOperationReport,
   HibernatePendingMergeItem,
@@ -2593,6 +2597,30 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           resyncRequired: asBoolean(raw.resyncRequired, false),
         };
       }
+
+      case "extensions": {
+        const qs = toQueryString({
+          includeShadowed: input.includeShadowed ? "true" : undefined,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/extensions${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `查询扩展列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json()) ?? {};
+        const extensions = Array.isArray(raw.extensions) ? (raw.extensions as ExtensionSummary[]) : [];
+        return { ok: true, error: null, extensions };
+      }
+
+      case "extension-jobs": {
+        const qs = toQueryString({
+          extensionRef: input.extensionRef,
+          taskId: input.taskId,
+          limit: input.limit ?? 20,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/extensions/jobs${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `查询扩展作业列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json()) ?? {};
+        const extensionJobs = Array.isArray(raw.jobs) ? (raw.jobs as ExtensionJob[]) : [];
+        return { ok: true, error: null, extensionJobs };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -3274,6 +3302,40 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         defaultOkMessage = "已清理残留工作树。";
         break;
 
+      case "extension-plan":
+        url = `${serverUrl}/api/extensions/plan`;
+        method = "POST";
+        body = JSON.stringify({
+          extensionRef: input.extensionRef ?? "",
+          command: input.extensionCommand ?? "",
+          input: input.extensionInput ?? {},
+          taskId: input.taskId,
+          ifRevision: input.expectedRevision,
+        });
+        defaultOkMessage = "扩展预检计划已签发。";
+        break;
+
+      case "extension-run":
+        url = `${serverUrl}/api/extensions/run`;
+        method = "POST";
+        body = JSON.stringify({
+          planId: input.extensionPlanId ?? "",
+          key: input.extensionKey ?? "",
+        });
+        timeoutMs = 60000;
+        defaultOkMessage = "扩展计划已执行完成。";
+        break;
+
+      case "extension-verify":
+        url = `${serverUrl}/api/extensions/verify`;
+        method = "POST";
+        body = JSON.stringify({
+          jobId: input.extensionJobId,
+          key: input.extensionKey,
+        });
+        defaultOkMessage = "产物独立回读核验已完成。";
+        break;
+
       default:
         if (!input.taskId) {
           return { ok: false, message: "缺少工单编号 taskId。" };
@@ -3397,6 +3459,33 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         ? parsed.message
         : "提交被门禁拦截，请先确认未读紧急指令或完成托管测试验证。";
       return { ok: false, message: blockedMsg };
+    }
+
+    if (input.action === "extension-plan" && parsed) {
+      const extensionPlan = parsed as unknown as ExtensionPlan;
+      return {
+        ok: true,
+        message: extensionPlan.previewSummary || defaultOkMessage,
+        extensionPlan,
+      };
+    }
+
+    if (input.action === "extension-run" && parsed) {
+      const extensionJob = parsed as unknown as ExtensionJob;
+      return {
+        ok: true,
+        message: extensionJob.summary || defaultOkMessage,
+        extensionJob,
+      };
+    }
+
+    if (input.action === "extension-verify" && parsed) {
+      const extensionVerify = parsed as unknown as ExtensionVerifyResult;
+      return {
+        ok: true,
+        message: extensionVerify.summary || defaultOkMessage,
+        extensionVerify,
+      };
     }
 
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {

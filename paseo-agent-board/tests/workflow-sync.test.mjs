@@ -699,3 +699,144 @@ test("paseo-agent-board supports mid-flight steering query, steer-task action an
     globalThis.fetch = originalFetch;
   }
 });
+
+test("paseo-agent-board supports agentboard.extensions/1 discovery, plan, run and verify RPCs", async () => {
+  const planInput = shared.runBoardActionRpc.input.parse({
+    action: "extension-plan",
+    extensionRef: "builtin:repo-health-audit",
+    extensionCommand: "audit",
+    extensionInput: { focus: "all", maxItems: 20 },
+  });
+  assert.equal(planInput.extensionRef, "builtin:repo-health-audit");
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/api/extensions/plan")) {
+      return new Response(
+        JSON.stringify({
+          protocol: "agentboard.extensions/1",
+          planId: "a".repeat(64),
+          signature: "a".repeat(64),
+          repoId: "repo-1",
+          extensionRef: "builtin:repo-health-audit",
+          extensionId: "repo-health-audit",
+          extensionVersion: "1.0.0",
+          extensionKind: "read_only_analyzer",
+          manifestSha256: "b".repeat(64),
+          command: "audit",
+          permissions: ["tasks.read"],
+          normalizedInput: { focus: "all", maxItems: 20 },
+          previewSummary: "预检通过",
+          createdAtUtc: "2026-12-25T10:00:00Z",
+          expiresAtUtc: "2026-12-25T10:15:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/extensions/run")) {
+      return new Response(
+        JSON.stringify({
+          protocol: "agentboard.extensions/1",
+          jobId: "extjob_1",
+          planId: "a".repeat(64),
+          planSignature: "a".repeat(64),
+          idempotencyKey: "k-1",
+          repoId: "repo-1",
+          extensionRef: "builtin:repo-health-audit",
+          extensionId: "repo-health-audit",
+          command: "audit",
+          status: "succeeded",
+          statusHistory: ["checking", "queued", "running", "publishing", "succeeded"],
+          terminal: true,
+          passed: true,
+          stateChanged: true,
+          replayed: false,
+          verified: true,
+          summary: "审计完成",
+          artifacts: [{ path: "/tmp/out.json", relativePath: "extensions/jobs/extjob_1/out.json", size: 128, sha256: "c".repeat(64) }],
+          createdAtUtc: "2026-12-25T10:00:01Z",
+          completedAtUtc: "2026-12-25T10:00:02Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/extensions/verify")) {
+      return new Response(
+        JSON.stringify({
+          protocol: "agentboard.extensions/1",
+          jobId: "extjob_1",
+          idempotencyKey: "k-1",
+          extensionRef: "builtin:repo-health-audit",
+          command: "audit",
+          status: "succeeded",
+          verified: true,
+          summary: "核验通过",
+          artifacts: [],
+          verifiedAtUtc: "2026-12-25T10:00:03Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/extensions")) {
+      return new Response(
+        JSON.stringify({
+          protocol: "agentboard.extensions/1",
+          count: 1,
+          extensions: [
+            {
+              ref: "builtin:repo-health-audit",
+              id: "repo-health-audit",
+              layer: "builtin",
+              version: "1.0.0",
+              name: "仓库健康度只读审计",
+              kind: "read_only_analyzer",
+              permissions: ["tasks.read"],
+              manifestSha256: "b".repeat(64),
+              commands: [
+                {
+                  name: "audit",
+                  inputSchema: { type: "object", additionalProperties: false, properties: {} },
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const extRes = await server.queryBoardData({ kind: "extensions" });
+    assert.equal(extRes.ok, true);
+    assert.equal(extRes.extensions?.length, 1);
+
+    const planRes = await server.runBoardAction({
+      action: "extension-plan",
+      extensionRef: "builtin:repo-health-audit",
+      extensionCommand: "audit",
+      extensionInput: { focus: "all" },
+    });
+    assert.equal(planRes.ok, true);
+    assert.equal(planRes.extensionPlan?.planId, "a".repeat(64));
+
+    const runRes = await server.runBoardAction({
+      action: "extension-run",
+      extensionPlanId: "a".repeat(64),
+      extensionKey: "k-1",
+    });
+    assert.equal(runRes.ok, true);
+    assert.equal(runRes.extensionJob?.status, "succeeded");
+
+    const verifyRes = await server.runBoardAction({
+      action: "extension-verify",
+      extensionJobId: "extjob_1",
+    });
+    assert.equal(verifyRes.ok, true);
+    assert.equal(verifyRes.extensionVerify?.verified, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

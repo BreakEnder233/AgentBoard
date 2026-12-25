@@ -1,6 +1,7 @@
 import { createBatchEditModal } from './components/batchEditModal';
 import { clearDetailDrawerCaches, hasUnsavedDetailChanges, openDetailCheckpointsForTask, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { createDocViewerModal } from './components/docViewerModal';
+import { createExtensionPanelModal } from './components/extensionPanel';
 import { createFollowAgentController } from './components/followAgent';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
 import { createLogViewerModal } from './components/logViewerModal';
@@ -279,6 +280,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     clearDetailDrawerCaches();
     invalidateWorkflowCatalogCache();
     testProfilerModal.reset();
+    extensionPanelModal.reset();
     sessionLocalDrawer.resetCaches();
     archivedSectionExpanded = false;
     collapsedTaskIds.clear();
@@ -387,6 +389,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       taskModal.openCreate(boardState, null, { title, description });
     }
   });
+  const extensionPanelModal = createExtensionPanelModal(transport);
   const updateModal = createUpdateModal(transport, {
     onOpenUpdateFeedSettings: () => {
       repoManagerModal.open(boardState, 'user');
@@ -2285,6 +2288,10 @@ export function mountBoardApp(transport: BoardTransport): void {
     closeAllPopovers();
     if (hasActiveRepo(boardState)) void testProfilerModal.open(boardState);
     else showToast('请先添加或选择一个 Git 仓库');
+  };
+  document.getElementById('menuExtensionsBtn')!.onclick = () => {
+    closeAllPopovers();
+    void extensionPanelModal.open(boardState);
   };
   document.getElementById('menuFastForwardMainBtn')!.onclick = () => { closeAllPopovers(); openFastForwardModal(); };
   document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) scheduleModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };

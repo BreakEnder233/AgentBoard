@@ -8,6 +8,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Services.Presets;
 using AgentBoard.Git.Vcs;
+using AgentBoard.Server.Extensions;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Workflow.Storage;
@@ -34,7 +35,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         PerformancePlanService? performancePlanService,
         ILoggerFactory loggerFactory,
         string? globalWorkflowsRoot = null,
-        WorkflowResourceLockManager? resourceLockManager = null)
+        WorkflowResourceLockManager? resourceLockManager = null,
+        string? userHomeDirectory = null)
     {
         Registration = registration;
         Config = config;
@@ -204,6 +206,17 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         string resolvedGlobalWorkflowsRoot = !string.IsNullOrWhiteSpace(globalWorkflowsRoot)
             ? globalWorkflowsRoot
             : Path.Combine(UserBoardConfigStore.ResolveUserHomeDirectory(), "workflows");
+        string resolvedUserHome = !string.IsNullOrWhiteSpace(userHomeDirectory)
+            ? userHomeDirectory
+            : (Path.GetDirectoryName(resolvedGlobalWorkflowsRoot) ?? UserBoardConfigStore.ResolveUserHomeDirectory());
+        ExtensionEngine = new ExtensionExecutionEngine(
+            config,
+            BoardService,
+            GovernanceService,
+            KnowledgeService,
+            processRunner,
+            notifier,
+            resolvedUserHome);
         WorkflowCoordinator = new WorkflowCoordinator(
             BoardService,
             WorkflowRunRepository,
@@ -422,6 +435,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public IndependentDiffReviewService IndependentDiffReviewService { get; }
     public ParentIndependentAuditService ParentIndependentAuditService { get; }
     public TaskExecutionCoordinator Coordinator { get; }
+    public ExtensionExecutionEngine ExtensionEngine { get; }
     public BoardMcpToolDispatcher McpDispatcher { get; }
 
     public void UpdateRegistrationMetadata(RegisteredRepositoryEntry updated)

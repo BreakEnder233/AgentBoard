@@ -79,6 +79,7 @@ internal static class CommandRouter
             "task" => await HandleTaskAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "session" => await HandleSessionAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "kb" => await HandleKnowledgeAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "ext" => await HandleExtensionAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "repo" => await HandleRepoAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "config" => await HandleConfigAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "fs" => await HandleFsAsync(client, context, args, cancellationToken).ConfigureAwait(false),
@@ -1844,6 +1845,151 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "includeArchived", args.GetBool("include-archived"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_get_timeline", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleExtensionAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1
+            ? args.Positionals[1].Trim().ToLowerInvariant()
+            : "list";
+        JsonObject payload = new();
+
+        switch (sub)
+        {
+            case "list" or "find":
+            {
+                payload["action"] = "find";
+                ParsedCommandArgs.SetIfNotNull(payload, "includeShadowed", args.GetBool("include-shadowed"));
+                break;
+            }
+
+            case "describe" or "info":
+            {
+                string extRef = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("ext", "extension", "extension-ref")
+                    ?? throw new CliUsageException("用法：agentboard ext describe <extensionRef>");
+                payload["action"] = "info";
+                payload["mode"] = "describe";
+                payload["extensionRef"] = extRef.Trim();
+                break;
+            }
+
+            case "schema":
+            {
+                string extRef = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("ext", "extension", "extension-ref")
+                    ?? throw new CliUsageException("用法：agentboard ext schema <extensionRef> [--command <cmd>]");
+                string? command = args.GetRawString("command", "cmd")
+                    ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null);
+                payload["action"] = "info";
+                payload["mode"] = "schema";
+                payload["extensionRef"] = extRef.Trim();
+                ParsedCommandArgs.SetIfNotNull(payload, "command", command?.Trim());
+                break;
+            }
+
+            case "plan":
+            {
+                string extRef = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("ext", "extension", "extension-ref")
+                    ?? throw new CliUsageException("用法：agentboard ext plan <extensionRef> <command> [--args <json|@file>] [--input <file>] [--task <id>] [--if-revision <N>]");
+                string command = (args.Positionals.Count > 3 ? args.Positionals[3] : null)
+                    ?? args.GetRawString("command", "cmd")
+                    ?? throw new CliUsageException("用法：agentboard ext plan <extensionRef> <command> [--args <json|@file>]");
+
+                JsonObject inputObj = args.CreateArgsBuilder();
+                JsonNode? explicitArgs = args.GetJsonNode("args");
+                if (explicitArgs is JsonObject explicitObj)
+                {
+                    foreach (KeyValuePair<string, JsonNode?> kv in explicitObj)
+                    {
+                        inputObj[kv.Key] = kv.Value?.DeepClone();
+                    }
+                }
+                else if (explicitArgs is not null)
+                {
+                    throw new CliUsageException("--args 必须为 JSON 对象。");
+                }
+
+                payload["action"] = "execute";
+                payload["mode"] = "plan";
+                payload["extensionRef"] = extRef.Trim();
+                payload["command"] = command.Trim();
+                payload["input"] = inputObj;
+                long? taskId = args.GetLong("task-id") ?? context.TaskId;
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "ifRevision", context.IfRevision);
+                break;
+            }
+
+            case "run":
+            {
+                string planId = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("plan-id", "plan")
+                    ?? throw new CliUsageException("用法：agentboard ext run <planId> --key <idempotencyKey>");
+                string? key = context.IdempotencyKey ?? args.GetRawString("key", "idempotency-key");
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    throw new CliUsageException("agentboard ext run 必须提供幂等执行键：--key <idempotencyKey>");
+                }
+
+                payload["action"] = "execute";
+                payload["mode"] = "run";
+                payload["planId"] = planId.Trim();
+                payload["key"] = key.Trim();
+                break;
+            }
+
+            case "verify":
+            {
+                string? jobId = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("job", "job-id");
+                string? key = context.IdempotencyKey ?? args.GetRawString("key", "idempotency-key");
+                if (string.IsNullOrWhiteSpace(jobId) && string.IsNullOrWhiteSpace(key))
+                {
+                    throw new CliUsageException("用法：agentboard ext verify <jobId> 或 agentboard ext verify --key <idempotencyKey>");
+                }
+
+                payload["action"] = "job";
+                payload["mode"] = "verify";
+                ParsedCommandArgs.SetIfNotNull(payload, "jobId", jobId?.Trim());
+                ParsedCommandArgs.SetIfNotNull(payload, "key", key?.Trim());
+                break;
+            }
+
+            case "jobs" or "job":
+            {
+                string? jobId = (args.Positionals.Count > 2 ? args.Positionals[2] : null)
+                    ?? args.GetRawString("job", "job-id");
+                string? key = context.IdempotencyKey ?? args.GetRawString("key", "idempotency-key");
+                payload["action"] = "job";
+                if (!string.IsNullOrWhiteSpace(jobId) || !string.IsNullOrWhiteSpace(key))
+                {
+                    payload["mode"] = "get";
+                    ParsedCommandArgs.SetIfNotNull(payload, "jobId", jobId?.Trim());
+                    ParsedCommandArgs.SetIfNotNull(payload, "key", key?.Trim());
+                }
+                else
+                {
+                    payload["mode"] = "list";
+                    ParsedCommandArgs.SetIfNotNull(payload, "extensionRef", args.GetRawString("ext", "extension", "extension-ref")?.Trim());
+                    ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id"));
+                    ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+                }
+                break;
+            }
+
+            default:
+                throw new CliUsageException($"未知 ext 子命令 '{sub}'（支持 list | describe | schema | plan | run | verify | jobs）。");
+        }
+
+        return PrintInvokeResult(
+            await client.InvokeToolAsync("board_manage_extensions", payload, ct).ConfigureAwait(false),
+            context);
     }
 
     private static int PrintInvokeResult(CliInvokeCallResult res, ResolvedCliContext context)

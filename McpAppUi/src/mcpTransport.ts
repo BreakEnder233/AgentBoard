@@ -14,6 +14,12 @@ import type {
   BoardLogsQueryResult,
   BoardPayload,
   BoardRepositorySummary,
+  ExtensionJobListPayload,
+  ExtensionJobRecord,
+  ExtensionListPayload,
+  ExtensionPlanRecord,
+  ExtensionSummary,
+  ExtensionVerifyResult,
   FastForwardMainResult,
   FileSystemBrowseResult,
   HarnessProbeResult,
@@ -1210,6 +1216,61 @@ export class McpBoardTransport implements BoardTransport {
       preset: params?.preset || undefined,
       writeFile: params?.writeFile ?? false,
       outputPath: params?.outputPath || undefined
+    });
+  }
+
+  listExtensions(includeShadowed = false): Promise<ExtensionListPayload> {
+    return this.callTool<ExtensionListPayload>('board_manage_extensions', {
+      action: 'find',
+      includeShadowed
+    });
+  }
+
+  describeExtension(extensionRef: string): Promise<ExtensionSummary> {
+    return this.callTool<ExtensionSummary>('board_manage_extensions', {
+      action: 'info',
+      mode: 'describe',
+      extensionRef
+    });
+  }
+
+  planExtension(payload: { extensionRef: string; command: string; input?: Record<string, unknown>; taskId?: number; ifRevision?: number }): Promise<ExtensionPlanRecord> {
+    return this.callTool<ExtensionPlanRecord>('board_manage_extensions', {
+      action: 'execute',
+      mode: 'plan',
+      extensionRef: payload.extensionRef,
+      command: payload.command,
+      input: payload.input || {},
+      taskId: payload.taskId,
+      ifRevision: payload.ifRevision
+    });
+  }
+
+  runExtension(payload: { planId: string; key: string }): Promise<ExtensionJobRecord> {
+    return this.callTool<ExtensionJobRecord>('board_manage_extensions', {
+      action: 'execute',
+      mode: 'run',
+      planId: payload.planId,
+      key: payload.key
+    });
+  }
+
+  verifyExtension(payload: { jobId?: string; key?: string }): Promise<ExtensionVerifyResult> {
+    return this.callTool<ExtensionVerifyResult>('board_manage_extensions', {
+      action: 'job',
+      mode: 'verify',
+      jobId: payload.jobId,
+      key: payload.key
+    });
+  }
+
+  listExtensionJobs(params?: { extensionRef?: string; taskId?: number; limit?: number }): Promise<ExtensionJobListPayload> {
+    return this.callTool<ExtensionJobListPayload>('board_manage_extensions', {
+      action: 'job',
+      mode: 'list',
+      extensionRef: params?.extensionRef,
+      taskId: params?.taskId,
+      limit: params?.limit ?? 30
     });
   }
 }

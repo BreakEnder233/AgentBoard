@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
+using AgentBoard.Core.Extensions;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
@@ -110,6 +111,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly BoardMcpAdapterHandler _globalAdapterHandler;
     private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
     private readonly BoardMcpWorkflowHandler _workflowHandler;
+    private readonly BoardMcpExtensionHandler _extensionHandler;
     private readonly McpSessionStore _sessionStore;
     private readonly UpdateService? _updateService;
     private readonly ServerLifecycleService? _lifecycleService;
@@ -145,6 +147,7 @@ public sealed class MultiRepoMcpDispatcher
             repoManager,
             sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
             logger);
+        _extensionHandler = new BoardMcpExtensionHandler(repoManager);
     }
 
     public McpSessionStore SessionStore => _sessionStore;
@@ -509,10 +512,12 @@ public sealed class MultiRepoMcpDispatcher
             ? TryGetPositiveTaskRevision(preCtx, preTaskId.Value)
             : null;
 
+        bool useOuterIdempotencyStore = !string.IsNullOrWhiteSpace(idempotencyKey)
+            && !string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal);
         CliIdempotencyStore? idempotencyStore = null;
         string? idempotencyRepoScope = null;
         string? requestSha256 = null;
-        if (!string.IsNullOrWhiteSpace(idempotencyKey))
+        if (useOuterIdempotencyStore)
         {
             idempotencyStore = preCtx?.IdempotencyStore ?? _repoManager.GlobalIdempotencyStore;
             idempotencyRepoScope = CliIdempotencyStore.NormalizeRepoScope(preRepoId);
@@ -526,7 +531,7 @@ public sealed class MultiRepoMcpDispatcher
             CliIdempotencyLookupResult lookup = idempotencyStore.Lookup(
                 idempotencyRepoScope,
                 toolName,
-                idempotencyKey,
+                idempotencyKey!,
                 requestSha256);
 
             if (lookup.Status == CliIdempotencyLookupStatus.DigestConflict && lookup.Record is not null)
@@ -602,8 +607,9 @@ public sealed class MultiRepoMcpDispatcher
             ? TryGetPositiveTaskRevision(postCtx, effectiveTaskIdAfter.Value)
             : null;
 
-        bool? stateChanged = DetermineStateChanged(toolName, args, revisionBefore, revisionAfter);
-        bool? verified = DetermineVerified(toolName, args, coreResult.Data);
+        bool? stateChanged = coreResult.StateChanged ?? DetermineStateChanged(toolName, args, revisionBefore, revisionAfter);
+        bool? verified = coreResult.Verified ?? DetermineVerified(toolName, args, coreResult.Data);
+        bool replayed = coreResult.Replayed ?? false;
         string receiptId = $"rcpt_{Guid.NewGuid():N}";
 
         if (idempotencyStore is not null &&
@@ -650,7 +656,7 @@ public sealed class MultiRepoMcpDispatcher
             ElapsedMs = totalSw.ElapsedMilliseconds,
             Protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
             StateChanged = stateChanged,
-            Replayed = false,
+            Replayed = replayed,
             RevisionBefore = revisionBefore,
             RevisionAfter = revisionAfter,
             Verified = verified,
@@ -865,6 +871,43 @@ public sealed class MultiRepoMcpDispatcher
                 return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
             }
 
+            if (string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal))
+            {
+                string? extRepoSelector = softRepoSelector;
+                if (BoardMcpExtensionHandler.RequiresRegisteredRepo(args))
+                {
+                    RepoRoutingResolution strictExtRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                        _repoManager,
+                        args,
+                        session,
+                        requestContext,
+                        requireRegisteredWorkspaceCwd: enforceRegisteredWorkspaceCwd,
+                        explicitRepoOverride: explicitRepoId);
+                    if (strictExtRouting.HasError)
+                    {
+                        return BuildRoutingError(toolName, strictExtRouting, sw);
+                    }
+
+                    extRepoSelector = strictExtRouting.RepoSelector;
+                }
+
+                ExtensionMcpExecutionOutcome outcome = await _extensionHandler
+                    .HandleAsync(args, extRepoSelector, context, cancellationToken)
+                    .ConfigureAwait(false);
+                sw.Stop();
+                return new ToolInvocationResult(
+                    Ok: true,
+                    ToolName: toolName,
+                    Data: outcome.Payload,
+                    Text: JsonSerializer.Serialize(outcome.Payload, JsonOptions),
+                    ResolvedRepoId: outcome.ResolvedRepoId,
+                    BoundTaskId: outcome.BoundTaskId,
+                    ElapsedMs: sw.ElapsedMilliseconds,
+                    StateChanged: outcome.StateChanged,
+                    Replayed: outcome.Replayed,
+                    Verified: outcome.Verified);
+            }
+
             if (string.Equals(toolName, McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
             {
                 // 第二层强验：即便调用方绕过 tools/list 直接伪造调用，也必须在会话级强验 SupportsMcpAppUi == true 且禁止 CLI 通道。
@@ -961,6 +1004,23 @@ public sealed class MultiRepoMcpDispatcher
                 ErrorMessage: execResult.TextContent,
                 ErrorDetails: execResult.StructuredContent,
                 SuggestedHttpStatusCode: httpStatus);
+        }
+        catch (ExtensionException eex)
+        {
+            sw.Stop();
+            object payload = eex.ToPayload();
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: JsonSerializer.Serialize(payload, JsonOptions),
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: eex.Code,
+                ErrorMessage: eex.Message,
+                ErrorDetails: payload,
+                SuggestedHttpStatusCode: eex.HttpStatusCode);
         }
         catch (StaleRevisionException srex)
         {
@@ -1934,6 +1994,7 @@ public sealed class MultiRepoMcpDispatcher
             "board_manage_performance_plans" => action is "" or "list" or "get",
             "board_manage_update" => action is "" or "status" or "check",
             "board_manage_system" => action is "" or "status" or "hibernate_status",
+            "board_manage_extensions" => action is "" or "find" or "list" or "info" or "describe" or "schema" or "job" or "jobs" or "verify",
             _ => false
         };
     }
@@ -2012,6 +2073,15 @@ public sealed class MultiRepoMcpDispatcher
                 }
 
                 return null;
+            }
+
+            if (string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal))
+            {
+                if (el.TryGetProperty("verified", out JsonElement verEl) &&
+                    verEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return verEl.GetBoolean();
+                }
             }
 
             if (string.Equals(toolName, "board_manage_workflows", StringComparison.Ordinal))

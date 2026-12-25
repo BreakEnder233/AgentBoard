@@ -14,6 +14,7 @@ import {
   runBoardActionRpc,
 } from "../shared/board";
 import { CreateTaskPanel } from "./create-task-panel";
+import { ExtensionToolsPanel } from "./extension-panel";
 import {
   AttachSessionPanel,
   LogViewerPanel,
@@ -58,6 +59,7 @@ type ActiveToolPanel =
   | "schedules"
   | "sessionLocal"
   | "workflowLibrary"
+  | "extensions"
   | "perf"
   | "tags"
   | "attach"
@@ -687,6 +689,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
               </>
             ) : null}
             <BoardButton label="流程库预览 (Workflow Library)" size="xs" theme={theme} onPress={() => toggleTool("workflowLibrary")} />
+            <BoardButton label="🧩 扩展工具" size="xs" theme={theme} onPress={() => toggleTool("extensions")} />
             <BoardButton
               label="轻量流程 (session_local)"
               size="xs"
@@ -1122,6 +1125,14 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
             setSessionLocalPresetWfId(workflowId);
             setActiveTool("sessionLocal");
           }}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "extensions" ? (
+        <ExtensionToolsPanel
+          snapshot={data}
+          theme={theme}
           onClose={() => setActiveTool(null)}
         />
       ) : null}

@@ -183,6 +183,7 @@ public static class CliCapabilitiesCatalog
             "message" or "messages" => "msg",
             "files" or "attachment" or "attachments" => "file",
             "knowledge" => "kb",
+            "extension" or "extensions" => "ext",
             "tasks" => "task",
             _ => normalized
         };
@@ -717,6 +718,73 @@ public static class CliCapabilitiesCatalog
                 ["workflowId"] = Prop("string", "--workflow-id|positional[2]")
             }),
             "agentboard wf schema"),
+
+        // ext (agentboard.extensions/1)
+        Cmd("ext", "ext list", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
+            "List discovered declarative extensions (repo > global > builtin)",
+            Schema([], new()
+            {
+                ["includeShadowed"] = Prop("boolean", "--include-shadowed")
+            }),
+            "agentboard ext list"),
+
+        Cmd("ext", "ext describe <extensionRef>", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
+            "Describe an extension manifest, permissions, and commands",
+            Schema(["extensionRef"], new()
+            {
+                ["extensionRef"] = Prop("string", "positional[2]|--ext")
+            }),
+            "agentboard ext describe builtin:repo-health-audit"),
+
+        Cmd("ext", "ext schema <extensionRef> [--command <cmd>]", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
+            "Show compact closed parameter schema for an extension",
+            Schema(["extensionRef"], new()
+            {
+                ["extensionRef"] = Prop("string", "positional[2]|--ext"),
+                ["command"] = Prop("string", "--command|positional[3]")
+            }),
+            "agentboard ext schema builtin:repo-health-audit"),
+
+        Cmd("ext", "ext plan <extensionRef> <command> [--args <json|@file>] [--task <id>] [--if-revision <N>]", "board_manage_extensions", RolesOrchOps, false, true, "optional", false,
+            "Validate closed input schema and issue a 15-minute signed extension plan",
+            Schema(["extensionRef", "command"], new()
+            {
+                ["extensionRef"] = Prop("string", "positional[2]|--ext"),
+                ["command"] = Prop("string", "positional[3]|--command"),
+                ["input"] = Prop("object", "--args|--input"),
+                ["taskId"] = Prop("integer", "--task|--task-id"),
+                ["ifRevision"] = Prop("integer", "--if-revision")
+            }),
+            "agentboard ext plan builtin:repo-health-audit audit --args '{\"focus\":\"all\"}'"),
+
+        Cmd("ext", "ext run <planId> --key <idempotencyKey>", "board_manage_extensions", RolesOrchOps, true, true, "none", false,
+            "Execute a signed extension plan idempotently and publish verifiable artifacts",
+            Schema(["planId", "key"], new()
+            {
+                ["planId"] = Prop("string", "positional[2]|--plan-id"),
+                ["key"] = Prop("string", "--key|--idempotency-key")
+            }),
+            "agentboard ext run <planId> --key audit-run-1"),
+
+        Cmd("ext", "ext verify [<jobId>] [--key <idempotencyKey>]", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
+            "Independently re-read extension artifacts and verify byte size and SHA-256",
+            Schema([], new()
+            {
+                ["jobId"] = Prop("string", "positional[2]|--job|--job-id"),
+                ["key"] = Prop("string", "--key|--idempotency-key")
+            }),
+            "agentboard ext verify --key audit-run-1"),
+
+        Cmd("ext", "ext jobs [<jobId>] [--ext <ref>] [--task <id>] [--limit <N>]", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
+            "List or inspect extension execution jobs",
+            Schema([], new()
+            {
+                ["jobId"] = Prop("string", "positional[2]|--job|--job-id"),
+                ["extensionRef"] = Prop("string", "--ext|--extension"),
+                ["taskId"] = Prop("integer", "--task|--task-id"),
+                ["limit"] = Prop("integer", "--limit")
+            }),
+            "agentboard ext jobs --limit 20"),
 
         // kb
         Cmd("kb", "kb search|record|list|reindex", "board_search_knowledge", RolesOrchOps, true, true, "none", false,
