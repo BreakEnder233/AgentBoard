@@ -11,6 +11,9 @@ public interface ITaskRepository
     IReadOnlyList<TaskEvent> GetTaskEvents(long taskId, int limit);
     long InsertTask(TaskItem item);
     void UpdateTask(TaskItem item);
+    long GetTaskRevision(long taskId);
+    void EnsureTaskRevision(long taskId, long expectedRevision, string? reason = null);
+    long BumpTaskRevision(long taskId, long? expectedRevision = null, string? reason = null);
     void ReplaceDependencies(long taskId, IReadOnlyList<long> dependencyIds);
     void ReplaceTaskTags(long taskId, IReadOnlyList<long> tagIds);
     void RemoveDependencyEdge(long taskId, long dependsOnTaskId);

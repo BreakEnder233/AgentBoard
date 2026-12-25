@@ -33,7 +33,8 @@ public static class CliExitCodes
                 or CliErrorCodes.UI_CAPABILITY_REQUIRED
                 or CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED
                 or CliErrorCodes.HUMAN_ACTION_REQUIRED
-                or CliErrorCodes.UI_TOOL_FORBIDDEN)
+                or CliErrorCodes.UI_TOOL_FORBIDDEN
+                or CliErrorCodes.EXTENSION_FORBIDDEN)
             {
                 return Forbidden;
             }
@@ -42,7 +43,12 @@ public static class CliExitCodes
                 or CliErrorCodes.GOVERNANCE_GATE
                 or CliErrorCodes.WORKFLOW_CONFLICT
                 or CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN
-                or CliErrorCodes.CONFLICT)
+                or CliErrorCodes.CONFLICT
+                or CliErrorCodes.STALE_REVISION
+                or CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT
+                or CliErrorCodes.WORKSPACE_DIVERGED
+                or CliErrorCodes.STEERING_REJECTED
+                or CliErrorCodes.EXTENSION_PLAN_EXPIRED)
             {
                 return ConflictOrGovernanceGate;
             }
@@ -52,7 +58,7 @@ public static class CliExitCodes
                 return NotFound;
             }
 
-            if (code == CliErrorCodes.INVALID_ARGUMENTS)
+            if (code is CliErrorCodes.INVALID_ARGUMENTS or CliErrorCodes.EXTENSION_INVALID_INPUT)
             {
                 return InvalidArguments;
             }
@@ -91,5 +97,12 @@ public static class CliErrorCodes
     public const string HUMAN_ACTION_REQUIRED = "HUMAN_ACTION_REQUIRED";
     public const string MCP_UI_ONLY_MODE = "MCP_UI_ONLY_MODE";
     public const string SESSION_EXPIRED = "SESSION_EXPIRED";
+    public const string STALE_REVISION = "STALE_REVISION";
+    public const string IDEMPOTENCY_KEY_CONFLICT = "IDEMPOTENCY_KEY_CONFLICT";
+    public const string WORKSPACE_DIVERGED = "WORKSPACE_DIVERGED";
+    public const string STEERING_REJECTED = "STEERING_REJECTED";
+    public const string EXTENSION_FORBIDDEN = "EXTENSION_FORBIDDEN";
+    public const string EXTENSION_INVALID_INPUT = "EXTENSION_INVALID_INPUT";
+    public const string EXTENSION_PLAN_EXPIRED = "EXTENSION_PLAN_EXPIRED";
     public const string INTERNAL_ERROR = "INTERNAL_ERROR";
 }

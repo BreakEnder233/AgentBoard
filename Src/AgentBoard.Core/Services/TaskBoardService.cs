@@ -87,6 +87,48 @@ public sealed class TaskBoardService
     }
 
     /// <summary>
+    /// 乐观并发校验：若传入 expectedRevision 且与数据库当前 Revision 不一致，抛出 StaleRevisionException（HTTP 409 / retryable=false）。
+    /// </summary>
+    public void EnsureExpectedRevision(long taskId, long? expectedRevision, string? operationReason = null)
+    {
+        if (!expectedRevision.HasValue)
+        {
+            return;
+        }
+
+        _repository.EnsureTaskRevision(taskId, expectedRevision.Value, operationReason);
+    }
+
+    public long GetTaskRevision(long taskId) => _repository.GetTaskRevision(taskId);
+
+    /// <summary>
+    /// 确认工单消息并原子递增工单 Revision（若实际确认条数 > 0）。
+    /// </summary>
+    public int AcknowledgeTaskMessages(long taskId, IReadOnlyList<long>? messageIds = null, long? expectedRevision = null)
+    {
+        if (_messageService is null)
+        {
+            return 0;
+        }
+
+        lock (_mutationLock)
+        {
+            if (expectedRevision.HasValue)
+            {
+                _repository.EnsureTaskRevision(taskId, expectedRevision.Value, "acknowledge_messages");
+            }
+
+            int acked = _messageService.AcknowledgeMessages(taskId, messageIds);
+            if (acked > 0)
+            {
+                _repository.BumpTaskRevision(taskId, expectedRevision, "acknowledge_messages");
+            }
+
+            return acked;
+        }
+    }
+
+    /// <summary>
     /// 工作流引擎专用单向事务入口：严格遵循 _mutationLock → _syncRoot(ExecuteInTransaction) 锁序，
     /// 并在全部锁释放后再发送变更通知，确保 Tasks 与 WorkflowRuns 跨表写入原子且零死锁。
     /// </summary>
@@ -398,7 +440,8 @@ public sealed class TaskBoardService
                 created.Id,
                 BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
                 request.SharedContextContent,
-                caption: "共享调研上下文底稿");
+                caption: "共享调研上下文底稿",
+                bumpTaskRevision: false);
         }
 
         if (hasAttachments)
@@ -500,7 +543,8 @@ public sealed class TaskBoardService
                     item.Id,
                     BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
                     spec.SharedContextContent,
-                    caption: "共享调研上下文底稿");
+                    caption: "共享调研上下文底稿",
+                    bumpTaskRevision: false);
             }
         }
 
@@ -577,6 +621,11 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem task = RequireTask(taskById, taskId);
+
+            if (request.ExpectedRevision.HasValue)
+            {
+                _repository.EnsureTaskRevision(taskId, request.ExpectedRevision.Value, "update_task");
+            }
 
             if (TaskStateMachine.IsTerminal(task.Status))
             {
@@ -859,7 +908,8 @@ public sealed class TaskBoardService
                 taskId,
                 BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
                 request.SharedContextContent,
-                caption: "共享调研上下文底稿");
+                caption: "共享调研上下文底稿",
+                bumpTaskRevision: false);
         }
 
         DispatchHumanActionReadyNotifications(readyManualTasks);
@@ -2354,11 +2404,16 @@ public sealed class TaskBoardService
         string? planDocPath,
         string? planContent = null,
         IReadOnlyList<string>? proposedScopes = null,
-        string? submittedBySessionId = null)
+        string? submittedBySessionId = null,
+        long? expectedRevision = null)
     {
         lock (_mutationLock)
         {
             TaskItem preCheck = RequireTask(taskId);
+            if (expectedRevision.HasValue)
+            {
+                _repository.EnsureTaskRevision(taskId, expectedRevision.Value, "submit_plan");
+            }
             EnsureNotWorkflowApprovalWaiting(preCheck, "提交方案");
             EnsureNotActiveWorkflowLegacyLifecycle(preCheck, "提交方案");
         }
@@ -2372,7 +2427,7 @@ public sealed class TaskBoardService
             string targetRelative = resolvedPlanPath is not null
                 ? (_storageService.TryNormalizeTaskStoragePath(taskId, resolvedPlanPath) ?? BoardCoreConsts.DEFAULT_PLAN_FILE_NAME)
                 : BoardCoreConsts.DEFAULT_PLAN_FILE_NAME;
-            _storageService.WriteTextDocument(taskId, targetRelative, planContent, "工单实现方案");
+            _storageService.WriteTextDocument(taskId, targetRelative, planContent, "工单实现方案", bumpTaskRevision: false);
             resolvedPlanPath = targetRelative;
         }
         else if (resolvedPlanPath is not null)
@@ -2388,6 +2443,10 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            if (expectedRevision.HasValue)
+            {
+                _repository.EnsureTaskRevision(taskId, expectedRevision.Value, "submit_plan");
+            }
             EnsureNotManualExecutionMode(task, "提交方案");
             EnsureNotWorkflowApprovalWaiting(task, "提交方案");
             EnsureNotActiveWorkflowLegacyLifecycle(task, "提交方案");
@@ -4105,6 +4164,7 @@ public sealed class TaskBoardService
             ContextRefs = NormalizeStringList(request.ContextRefs),
             ExcludedScopes = validatedExcludedScopes,
             AllowedScopes = validatedAllowedScopes,
+            CurrentScopeRevision = validatedAllowedScopes.Count > 0 && _governanceService is not null ? 1 : 0,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -4114,7 +4174,7 @@ public sealed class TaskBoardService
             _repository.InsertTask(item);
             if (validatedAllowedScopes.Count > 0)
             {
-                _governanceService?.RecordCreatorInitialScopeUnderTransaction(item, validatedAllowedScopes);
+                _governanceService?.RecordCreatorInitialScopeUnderTransaction(item, validatedAllowedScopes, updateTaskRow: false);
             }
             if (initialWaitKind == Enum_WaitKind.HumanAction)
             {

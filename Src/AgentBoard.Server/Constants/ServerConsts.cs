@@ -9,8 +9,10 @@ public static class ServerConsts
     public const string MCP_SERVER_VERSION = "0.1.0";
     public const string MCP_APP_RESOURCE_URI = "ui://agentboard/board.html";
     public const string MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+    public const string COLLAB_PROTOCOL_VERSION = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
     public const string ROUTE_MCP = ProtocolConsts.ROUTE_MCP;
     public const string ROUTE_CLI_INVOKE = ProtocolConsts.ROUTE_CLI_INVOKE;
+    public const string ROUTE_CLI_SCHEMA = ProtocolConsts.ROUTE_CLI_SCHEMA;
     public const string ROUTE_SSE_EVENTS = "/api/events";
     public const string ROUTE_ANTIGRAVITY_HANDSHAKE = "/api/adapters/antigravity/handshake";
     public const string ROUTE_ANTIGRAVITY_PROBE = "/api/adapters/antigravity/probe";

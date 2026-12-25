@@ -7,6 +7,7 @@ namespace AgentBoard.Core.Models;
 /// </summary>
 public sealed class TaskGovernanceSummary
 {
+    public long TaskRevision { get; set; } = 1;
     public int PlanVersion { get; set; }
     public string? PlanSha256 { get; set; }
     public int ScopeRevision { get; set; }
@@ -30,6 +31,7 @@ public sealed class TaskGovernanceSummary
 public sealed class TaskGovernanceDetail
 {
     public long TaskId { get; set; }
+    public long TaskRevision { get; set; } = 1;
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy ReviewPolicy { get; set; }
     public bool AllowAgentSelfExpandScope { get; set; }

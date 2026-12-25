@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
@@ -7,6 +8,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Logging;
@@ -285,6 +287,7 @@ public static class BoardApiEndpoints
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                request.ExpectedRevision = ResolveExpectedRevision(httpContext, request.ExpectedRevision);
                 return Results.Ok(ctx.BoardService.UpdateTask(taskId, request));
             }));
 
@@ -363,12 +366,14 @@ public static class BoardApiEndpoints
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = ResolveExpectedRevision(httpContext, request.ExpectedRevision);
                 return Results.Ok(ctx.BoardService.MarkPlanSubmitted(
                     taskId,
                     request.Summary,
                     request.PlanDocPath,
                     request.PlanContent,
-                    request.ProposedScopes));
+                    request.ProposedScopes,
+                    expectedRevision: expectedRevision));
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/approve-plan", async (
@@ -380,6 +385,8 @@ public static class BoardApiEndpoints
             await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = ResolveExpectedRevision(httpContext, request?.ExpectedRevision);
+                ctx.BoardService.EnsureExpectedRevision(taskId, expectedRevision, "approve_plan");
                 TaskItem updated = await ctx.Coordinator.StartImplementationAsync(
                     taskId,
                     request?.LaunchNewSession ?? true,
@@ -417,7 +424,7 @@ public static class BoardApiEndpoints
 
                 if (ackMessages)
                 {
-                    ctx.MessageService.AcknowledgeMessages(taskId);
+                    ctx.BoardService.AcknowledgeTaskMessages(taskId);
                 }
 
                 string? completionSummary = !string.IsNullOrWhiteSpace(request?.CompletionSummary)
@@ -523,11 +530,13 @@ public static class BoardApiEndpoints
             await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = ResolveExpectedRevision(httpContext, request.ExpectedRevision);
                 var (revision, autoApproved, newlyAdded) = ctx.GovernanceService.RequestExpandScope(
                     taskId,
                     request.Paths,
                     request.Reason,
-                    request.PlanVersion);
+                    request.PlanVersion,
+                    expectedRevision: expectedRevision);
                 IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
                     revision,
                     autoApproved,
@@ -552,6 +561,7 @@ public static class BoardApiEndpoints
             await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = ResolveExpectedRevision(httpContext, request.ExpectedRevision);
                 var (revision, newlyAdded) = ctx.GovernanceService.ApproveExpandScope(
                     taskId,
                     request.PendingRevisionId,
@@ -559,7 +569,8 @@ public static class BoardApiEndpoints
                     request.Reason,
                     request.ApprovalText,
                     approvedBy: "user",
-                    approvalSource: "user:ui");
+                    approvalSource: "user:ui",
+                    expectedRevision: expectedRevision);
                 if (newlyAdded.Count > 0)
                 {
                     TaskItem? t = ctx.BoardService.GetTaskDetail(taskId)?.Task;
@@ -1064,11 +1075,44 @@ public static class BoardApiEndpoints
         return filter;
     }
 
+    internal static long? ResolveExpectedRevision(HttpContext httpContext, long? bodyExpectedRevision)
+    {
+        long? headerRevision = null;
+        string? rawHeader = httpContext.Request.Headers[ProtocolConsts.HEADER_IF_REVISION].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawHeader))
+        {
+            if (!long.TryParse(rawHeader.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) || parsed <= 0)
+            {
+                throw new ArgumentException($"请求头 {ProtocolConsts.HEADER_IF_REVISION} 必须为正整数，实际收到：{rawHeader}");
+            }
+
+            headerRevision = parsed;
+        }
+
+        if (headerRevision.HasValue && bodyExpectedRevision.HasValue && headerRevision.Value != bodyExpectedRevision.Value)
+        {
+            throw new ArgumentException(
+                $"请求头 {ProtocolConsts.HEADER_IF_REVISION} ({headerRevision.Value}) 与请求体 expectedRevision ({bodyExpectedRevision.Value}) 不一致。");
+        }
+
+        long? resolved = bodyExpectedRevision ?? headerRevision;
+        if (resolved.HasValue && resolved.Value <= 0)
+        {
+            throw new ArgumentException($"expectedRevision 必须为正整数，实际收到：{resolved.Value}");
+        }
+
+        return resolved;
+    }
+
     internal static IResult ExecuteSafe(Func<IResult> action)
     {
         try
         {
             return action();
+        }
+        catch (StaleRevisionException ex)
+        {
+            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
         }
         catch (GovernanceGateException ex)
         {
@@ -1097,6 +1141,10 @@ public static class BoardApiEndpoints
         try
         {
             return await action().ConfigureAwait(false);
+        }
+        catch (StaleRevisionException ex)
+        {
+            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
         }
         catch (GovernanceGateException ex)
         {

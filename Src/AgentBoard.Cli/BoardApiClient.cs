@@ -43,7 +43,10 @@ internal sealed class BoardApiClient : IDisposable
             Tool = toolName,
             Args = args is not null && args.Count > 0 ? CliJson.ToJsonElement(args) : null,
             RepoId = ResolvedCliContext.FirstNonEmpty(repoOverride, _context.RepoId),
-            TaskId = taskIdOverride is > 0 ? taskIdOverride : _context.TaskId
+            TaskId = taskIdOverride is > 0 ? taskIdOverride : _context.TaskId,
+            IfRevision = _context.IfRevision,
+            IdempotencyKey = _context.IdempotencyKey,
+            Brief = _context.Brief ? true : null
         };
         string requestBody = CliJson.Serialize(payload, CliProtocolJsonContext.Default.CliInvokeRequest, pretty: false);
 

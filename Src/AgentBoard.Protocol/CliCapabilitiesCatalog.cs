@@ -1,0 +1,871 @@
+using System.Text;
+
+namespace AgentBoard.Protocol;
+
+public sealed class CliParameterPropertySchema
+{
+    public string Type { get; set; } = "string";
+    public string? Flag { get; set; }
+    public string[]? Enum { get; set; }
+    public string? Default { get; set; }
+    public string? Description { get; set; }
+}
+
+public sealed class CliClosedParameterSchema
+{
+    public string Type { get; set; } = "object";
+    public bool AdditionalProperties { get; set; } = false;
+    public string[] Required { get; set; } = [];
+    public Dictionary<string, CliParameterPropertySchema> Properties { get; set; } = new(StringComparer.Ordinal);
+}
+
+public sealed class CliCommandSchemaDescriptor
+{
+    public string Topic { get; set; } = string.Empty;
+    public string Command { get; set; } = string.Empty;
+    public string? Tool { get; set; }
+    public string[] Roles { get; set; } = [];
+    public bool Mutating { get; set; }
+    public bool Idempotent { get; set; }
+    public string RevisionCheck { get; set; } = "none";
+    public bool SupportsBrief { get; set; }
+    public string Summary { get; set; } = string.Empty;
+    public CliClosedParameterSchema Parameters { get; set; } = new();
+    public string? Example { get; set; }
+}
+
+public sealed class CliErrorCodeDescriptor
+{
+    public int HttpStatus { get; set; }
+    public int ExitCode { get; set; }
+    public bool Retryable { get; set; }
+    public string Description { get; set; } = string.Empty;
+}
+
+public sealed class CliCapabilitiesSchemaResponse
+{
+    public string Protocol { get; set; } = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
+    public int SchemaVersion { get; set; } = 1;
+    public string RoleFilter { get; set; } = "all";
+    public string? Topic { get; set; }
+    public string IdempotencyKeyPattern { get; set; } = ProtocolConsts.IDEMPOTENCY_KEY_PATTERN;
+    public Dictionary<string, string> Headers { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> ExitCodes { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, CliErrorCodeDescriptor> ErrorCodes { get; set; } = new(StringComparer.Ordinal);
+    public CliClosedParameterSchema GlobalOptions { get; set; } = new();
+    public string[] AvailableTopics { get; set; } = [];
+    public int CommandCount { get; set; }
+    public List<CliCommandSchemaDescriptor> Commands { get; set; } = [];
+}
+
+/// <summary>
+/// 离线机器自省能力目录（零服务端依赖、NativeAOT 零反射）：
+/// 供 `agentboard schema [topic] [--role worker|orchestrator|ops] [--example]` 与 `GET /api/cli/schema` 共用，
+/// 输出封闭参数子集 Schema（additionalProperties: false）、角色权限、读写/幂等/修订号要求、退出码表与最小可运行样例。
+/// </summary>
+public static class CliCapabilitiesCatalog
+{
+    private static readonly string[] RolesWorkerAll = [ProtocolConsts.ROLE_WORKER, ProtocolConsts.ROLE_ORCHESTRATOR, ProtocolConsts.ROLE_OPS];
+    private static readonly string[] RolesOrchOps = [ProtocolConsts.ROLE_ORCHESTRATOR, ProtocolConsts.ROLE_OPS];
+    private static readonly string[] RolesOpsOnly = [ProtocolConsts.ROLE_OPS];
+
+    private static readonly CliCommandSchemaDescriptor[] AllCommands = BuildAllCommands();
+    private static readonly string[] AllTopics = BuildAllTopics(AllCommands);
+
+    public static IReadOnlyList<string> GetAvailableTopics() => AllTopics;
+
+    public static CliCapabilitiesSchemaResponse BuildSchema(
+        string? topic = null,
+        string? role = null,
+        bool includeExamples = false)
+    {
+        string normalizedRole = NormalizeRoleFilter(role);
+        string? normalizedTopic = NormalizeTopicFilter(topic);
+
+        List<CliCommandSchemaDescriptor> matched = [];
+        foreach (CliCommandSchemaDescriptor item in AllCommands)
+        {
+            if (normalizedTopic is not null &&
+                !string.Equals(item.Topic, normalizedTopic, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (normalizedRole != "all" && !ContainsRole(item.Roles, normalizedRole))
+            {
+                continue;
+            }
+
+            matched.Add(CloneDescriptor(item, includeExamples || normalizedTopic is not null));
+        }
+
+        string[] topicsForRole = BuildRoleTopics(normalizedRole);
+
+        return new CliCapabilitiesSchemaResponse
+        {
+            Protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+            SchemaVersion = 1,
+            RoleFilter = normalizedRole,
+            Topic = normalizedTopic,
+            IdempotencyKeyPattern = ProtocolConsts.IDEMPOTENCY_KEY_PATTERN,
+            Headers = BuildHeadersMap(),
+            ExitCodes = BuildExitCodesMap(),
+            ErrorCodes = BuildErrorCodesMap(),
+            GlobalOptions = BuildGlobalOptionsSchema(),
+            AvailableTopics = topicsForRole,
+            CommandCount = matched.Count,
+            Commands = matched
+        };
+    }
+
+    public static string FormatTextSummary(CliCapabilitiesSchemaResponse schema)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine($"AgentBoard CLI Schema ({schema.Protocol}, v{schema.SchemaVersion}) | role={schema.RoleFilter}{(schema.Topic is null ? string.Empty : $" | topic={schema.Topic}")}");
+        sb.AppendLine($"Topics: {string.Join(", ", schema.AvailableTopics)}");
+        sb.AppendLine($"Commands ({schema.CommandCount}):");
+        foreach (CliCommandSchemaDescriptor cmd in schema.Commands)
+        {
+            string flags = cmd.Mutating ? "write" : "read";
+            if (cmd.Idempotent)
+            {
+                flags += ",idempotent";
+            }
+            if (cmd.RevisionCheck != "none")
+            {
+                flags += $",rev:{cmd.RevisionCheck}";
+            }
+            if (cmd.SupportsBrief)
+            {
+                flags += ",brief";
+            }
+
+            sb.AppendLine($"  {cmd.Command} [{flags}] -> {cmd.Tool ?? "local"} | {cmd.Summary}");
+            if (!string.IsNullOrWhiteSpace(cmd.Example))
+            {
+                sb.AppendLine($"    example: {cmd.Example}");
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string NormalizeRoleFilter(string? rawRole)
+    {
+        if (string.IsNullOrWhiteSpace(rawRole))
+        {
+            return "all";
+        }
+
+        string trimmed = rawRole.Trim().ToLowerInvariant();
+        return trimmed switch
+        {
+            ProtocolConsts.ROLE_WORKER => ProtocolConsts.ROLE_WORKER,
+            ProtocolConsts.ROLE_ORCHESTRATOR => ProtocolConsts.ROLE_ORCHESTRATOR,
+            ProtocolConsts.ROLE_OPS => ProtocolConsts.ROLE_OPS,
+            "all" or "full" or "default" => "all",
+            _ => throw new ArgumentException($"不支持的 --role 值 '{rawRole}'（仅支持 worker / orchestrator / ops）。")
+        };
+    }
+
+    private static string? NormalizeTopicFilter(string? rawTopic)
+    {
+        if (string.IsNullOrWhiteSpace(rawTopic))
+        {
+            return null;
+        }
+
+        string normalized = rawTopic.Trim().ToLowerInvariant();
+        normalized = normalized switch
+        {
+            "scope" or "audit" => "gov",
+            "workflow" => "wf",
+            "message" or "messages" => "msg",
+            "files" or "attachment" or "attachments" => "file",
+            "knowledge" => "kb",
+            "tasks" => "task",
+            _ => normalized
+        };
+
+        foreach (string candidate in AllTopics)
+        {
+            if (string.Equals(candidate, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+        }
+
+        throw new ArgumentException($"未知的 schema topic '{rawTopic}'。可用主题：{string.Join(", ", AllTopics)}");
+    }
+
+    private static bool ContainsRole(string[] roles, string role)
+    {
+        foreach (string r in roles)
+        {
+            if (string.Equals(r, role, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string[] BuildRoleTopics(string normalizedRole)
+    {
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (CliCommandSchemaDescriptor cmd in AllCommands)
+        {
+            if (normalizedRole != "all" && !ContainsRole(cmd.Roles, normalizedRole))
+            {
+                continue;
+            }
+
+            if (seen.Add(cmd.Topic))
+            {
+                result.Add(cmd.Topic);
+            }
+        }
+
+        return [.. result];
+    }
+
+    private static CliCommandSchemaDescriptor CloneDescriptor(CliCommandSchemaDescriptor src, bool includeExample)
+    {
+        Dictionary<string, CliParameterPropertySchema> clonedProps = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, CliParameterPropertySchema> kv in src.Parameters.Properties)
+        {
+            clonedProps[kv.Key] = new CliParameterPropertySchema
+            {
+                Type = kv.Value.Type,
+                Flag = kv.Value.Flag,
+                Enum = kv.Value.Enum is null ? null : [.. kv.Value.Enum],
+                Default = kv.Value.Default,
+                Description = kv.Value.Description
+            };
+        }
+
+        return new CliCommandSchemaDescriptor
+        {
+            Topic = src.Topic,
+            Command = src.Command,
+            Tool = src.Tool,
+            Roles = [.. src.Roles],
+            Mutating = src.Mutating,
+            Idempotent = src.Idempotent,
+            RevisionCheck = src.RevisionCheck,
+            SupportsBrief = src.SupportsBrief,
+            Summary = src.Summary,
+            Parameters = new CliClosedParameterSchema
+            {
+                Type = "object",
+                AdditionalProperties = false,
+                Required = [.. src.Parameters.Required],
+                Properties = clonedProps
+            },
+            Example = includeExample ? src.Example : null
+        };
+    }
+
+    private static string[] BuildAllTopics(CliCommandSchemaDescriptor[] commands)
+    {
+        List<string> topics = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (CliCommandSchemaDescriptor c in commands)
+        {
+            if (seen.Add(c.Topic))
+            {
+                topics.Add(c.Topic);
+            }
+        }
+
+        return [.. topics];
+    }
+
+    private static Dictionary<string, string> BuildHeadersMap() => new(StringComparer.Ordinal)
+    {
+        [ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+        [ProtocolConsts.HEADER_IF_REVISION] = "Expected task Revision (positive integer) for optimistic concurrency",
+        [ProtocolConsts.HEADER_IDEMPOTENCY_KEY] = $"Idempotency key matching {ProtocolConsts.IDEMPOTENCY_KEY_PATTERN}",
+        [ProtocolConsts.HEADER_BRIEF] = "true|false to enable compact response projection",
+        [ProtocolConsts.HEADER_REPO] = "Target repository ID or path",
+        [ProtocolConsts.HEADER_TASK] = "Target task ID",
+        [ProtocolConsts.HEADER_ROLE] = "worker|orchestrator|ops (narrow-only)",
+        [ProtocolConsts.HEADER_BOOT_ID] = "Server process boot identifier"
+    };
+
+    private static Dictionary<string, string> BuildExitCodesMap() => new(StringComparer.Ordinal)
+    {
+        ["0"] = "Success",
+        ["1"] = "ServerOrUnknownError",
+        ["2"] = "InvalidArguments",
+        ["3"] = "NotFound",
+        ["4"] = "ConflictOrGovernanceGate",
+        ["5"] = "Forbidden",
+        ["6"] = "ServerUnreachable",
+        ["130"] = "Interrupted"
+    };
+
+    private static Dictionary<string, CliErrorCodeDescriptor> BuildErrorCodesMap() => new(StringComparer.Ordinal)
+    {
+        [CliErrorCodes.STALE_REVISION] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Optimistic concurrency conflict; re-read task state and never silently overwrite."
+        },
+        [CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Same idempotency key reused with a different canonical request digest."
+        },
+        [CliErrorCodes.WORKSPACE_DIVERGED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Workspace fingerprint diverged from expected checkpoint."
+        },
+        [CliErrorCodes.STEERING_REJECTED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Mid-flight steering note rejected by current workflow/task state."
+        },
+        [CliErrorCodes.EXTENSION_FORBIDDEN] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Extension execution forbidden by policy or role."
+        },
+        [CliErrorCodes.EXTENSION_INVALID_INPUT] = new()
+        {
+            HttpStatus = 400,
+            ExitCode = CliExitCodes.InvalidArguments,
+            Retryable = false,
+            Description = "Extension input failed closed schema validation."
+        },
+        [CliErrorCodes.EXTENSION_PLAN_EXPIRED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Signed extension execution plan expired."
+        },
+        [CliErrorCodes.GOVERNANCE_GATE] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Blocked by scope, review, plan, or delivery governance gate."
+        },
+        [CliErrorCodes.CLI_ROLE_FORBIDDEN] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Tool or action disallowed for current role."
+        },
+        [CliErrorCodes.CLI_TOOL_FORBIDDEN] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "App-only or unknown tool forbidden via CLI."
+        },
+        [CliErrorCodes.INVALID_ARGUMENTS] = new()
+        {
+            HttpStatus = 400,
+            ExitCode = CliExitCodes.InvalidArguments,
+            Retryable = false,
+            Description = "Malformed or missing CLI arguments or headers."
+        },
+        [CliErrorCodes.NOT_FOUND] = new()
+        {
+            HttpStatus = 404,
+            ExitCode = CliExitCodes.NotFound,
+            Retryable = false,
+            Description = "Requested task, file, or resource not found."
+        }
+    };
+
+    private static CliClosedParameterSchema BuildGlobalOptionsSchema() => Schema(
+        required: [],
+        props: new Dictionary<string, CliParameterPropertySchema>(StringComparer.Ordinal)
+        {
+            ["repo"] = Prop("string", "--repo", description: "Target repository ID or local path"),
+            ["task"] = Prop("integer", "--task", description: "Target task ID"),
+            ["ifRevision"] = Prop("integer", "--if-revision", description: "Optimistic concurrency revision guard (returns 409 STALE_REVISION on mismatch)"),
+            ["idempotencyKey"] = Prop("string", "--key|--idempotency-key", description: $"Idempotency key ({ProtocolConsts.IDEMPOTENCY_KEY_PATTERN})"),
+            ["brief"] = Prop("boolean", "--brief", defaultVal: "false", description: "Compact projected output for large responses"),
+            ["role"] = Prop("string", "--role", enumVals: ["worker", "orchestrator", "ops"], description: "Narrow-only tool permission role"),
+            ["input"] = Prop("string", "--input", description: "Base JSON object file path or '-' for stdin"),
+            ["pretty"] = Prop("boolean", "--pretty", defaultVal: "false", description: "Pretty-print JSON output"),
+            ["text"] = Prop("boolean", "--text", defaultVal: "false", description: "Plain text output")
+        });
+
+    private static CliCommandSchemaDescriptor[] BuildAllCommands() =>
+    [
+        // schema (offline)
+        Cmd("schema", "schema [topic]", null, RolesWorkerAll, false, true, "none", false,
+            "Offline machine-introspectable CLI schema and capabilities catalog",
+            Schema([], new()
+            {
+                ["topic"] = Prop("string", "positional[1]", description: "Optional command topic filter"),
+                ["role"] = Prop("string", "--role", enumVals: ["worker", "orchestrator", "ops"]),
+                ["example"] = Prop("boolean", "--example", defaultVal: "false", description: "Include runnable minimal examples")
+            }),
+            "agentboard schema task --role worker --example"),
+
+        // task
+        Cmd("task", "task get [taskId]", "board_get_task", RolesWorkerAll, false, true, "none", true,
+            "Get task detail, governance summary, files, and unread messages",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["includeFull"] = Prop("boolean", "--full|--include-full", defaultVal: "false")
+            }),
+            "agentboard task get 61 --brief"),
+
+        Cmd("task", "task progress [taskId]", "board_get_progress", RolesWorkerAll, false, true, "none", false,
+            "Get fixed-budget progress summary for a task",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["budgetBytes"] = Prop("integer", "--budget-bytes")
+            }),
+            "agentboard task progress 61"),
+
+        Cmd("task", "task list", "board_list_tasks", RolesOrchOps, false, true, "none", true,
+            "List tasks with optional status/tag/parent filters",
+            Schema([], new()
+            {
+                ["status"] = Prop("string", "--status"),
+                ["activeOnly"] = Prop("boolean", "--active|--active-only"),
+                ["parentTaskId"] = Prop("integer", "--parent"),
+                ["limit"] = Prop("integer", "--limit"),
+                ["offset"] = Prop("integer", "--offset")
+            }),
+            "agentboard task list --active --brief"),
+
+        Cmd("task", "task create", "board_create_task", RolesOrchOps, true, true, "none", false,
+            "Create a single task",
+            Schema(["title"], new()
+            {
+                ["title"] = Prop("string", "--title|-t"),
+                ["description"] = Prop("string", "--description|-d"),
+                ["parentTaskId"] = Prop("integer", "--parent"),
+                ["priority"] = Prop("integer", "--priority"),
+                ["executionMode"] = Prop("string", "--mode|--execution-mode", enumVals: ["AutoImplement", "PlanOnly", "Workflow", "Manual"]),
+                ["allowedScopes"] = Prop("array", "--allowed-scopes"),
+                ["excludedScopes"] = Prop("array", "--excluded-scopes"),
+                ["publishImmediately"] = Prop("boolean", "--publish", defaultVal: "false")
+            }),
+            "agentboard task create -t \"Fix bug\" --publish --key create-fix-1"),
+
+        Cmd("task", "task create-batch", "board_create_task_batch", RolesOrchOps, true, true, "none", false,
+            "Create multiple tasks atomically with DAG dependencies",
+            Schema(["tasks"], new()
+            {
+                ["tasks"] = Prop("array", "--tasks")
+            }),
+            "agentboard task create-batch --input batch.json --key batch-61"),
+
+        Cmd("task", "task update [taskId]", "board_update_task", RolesOrchOps, true, true, "optional", false,
+            "Update task metadata, scopes, dependencies, or model",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["title"] = Prop("string", "--title|-t"),
+                ["description"] = Prop("string", "--description|-d"),
+                ["priority"] = Prop("integer", "--priority"),
+                ["allowedScopes"] = Prop("array", "--allowed-scopes"),
+                ["excludedScopes"] = Prop("array", "--excluded-scopes"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard task update 61 -t \"Updated title\" --if-revision 3 --key upd-61-r3"),
+
+        Cmd("task", "task publish <taskId>", "board_publish_task", RolesOrchOps, true, true, "optional", false,
+            "Publish a Draft task to Queued/Blocked",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]")
+            }),
+            "agentboard task publish 61 --key pub-61"),
+
+        Cmd("task", "task cancel <taskId>", "board_cancel_task", RolesOrchOps, true, true, "optional", false,
+            "Cancel a task and optionally cascade to dependents",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["cleanupWorktree"] = Prop("boolean", "--cleanup-worktree", defaultVal: "false")
+            }),
+            "agentboard task cancel 61 -r \"Superseded\""),
+
+        Cmd("task", "task archive <taskId>", "board_archive_task", RolesOrchOps, true, true, "optional", false,
+            "Archive or unarchive a terminal task",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["archived"] = Prop("boolean", "--unarchive", defaultVal: "true")
+            }),
+            "agentboard task archive 61"),
+
+        Cmd("task", "task commits <taskId>", "board_inspect_task_commits", RolesOrchOps, false, true, "none", false,
+            "Inspect commits/changes for a task workspace",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]")
+            }),
+            "agentboard task commits 61"),
+
+        // plan
+        Cmd("plan", "plan submit [taskId]", "board_submit_plan", RolesOrchOps, true, true, "optional", false,
+            "Submit an implementation plan and move task to PlanReady",
+            Schema(["summary"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["summary"] = Prop("string", "-m|--summary"),
+                ["planDocPath"] = Prop("string", "--plan-doc-path"),
+                ["planContent"] = Prop("string", "--plan-content"),
+                ["proposedScopes"] = Prop("array", "--scopes|--proposed-scopes"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard plan submit 61 -m \"Architecture plan\" --if-revision 2 --key plan-61-v1"),
+
+        Cmd("plan", "plan start [taskId]", "board_start_implementation", RolesOrchOps, true, true, "recommended", false,
+            "Start implementation after plan approval",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["approvedScopes"] = Prop("array", "--scopes|--approved-scopes"),
+                ["approvalText"] = Prop("string", "--approval-text"),
+                ["expectedPlanSha256"] = Prop("string", "--plan-sha256"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard plan start 61 --if-revision 3"),
+
+        // test
+        Cmd("test", "test [run] [taskId]", "board_run_tests", RolesWorkerAll, true, true, "none", true,
+            "Submit managed tests to the test queue (use --wait for single-step blocking)",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["verifyPreset"] = Prop("string", "--preset|-p"),
+                ["filter"] = Prop("string", "--filter"),
+                ["wait"] = Prop("boolean", "--wait", defaultVal: "false")
+            }),
+            "agentboard test --wait --brief"),
+
+        Cmd("test", "test queue [runId]", "board_get_test_queue", RolesOpsOnly, false, true, "none", false,
+            "Inspect test queue status or a specific test run",
+            Schema([], new()
+            {
+                ["runId"] = Prop("string", "--run-id|positional[2]")
+            }),
+            "agentboard test queue"),
+
+        // submit / complete / block
+        Cmd("submit", "submit [taskId]", "board_submit_for_merge", RolesWorkerAll, true, true, "optional", true,
+            "Submit task deliverable into merge/delivery queue",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[1]"),
+                ["summary"] = Prop("string", "-m|--summary"),
+                ["acknowledgeMessages"] = Prop("boolean", "--ack", defaultVal: "false"),
+                ["walkthroughDocPath"] = Prop("string", "--walkthrough-path"),
+                ["wait"] = Prop("boolean", "--wait", defaultVal: "false")
+            }),
+            "agentboard submit 61 -m \"Implemented collab/1\" --brief --key submit-61"),
+
+        Cmd("complete", "complete [taskId]", "board_complete_task", RolesWorkerAll, true, true, "optional", false,
+            "Complete a task directly when eligible",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[1]"),
+                ["summary"] = Prop("string", "-m|--summary")
+            }),
+            "agentboard complete 61 -m \"Done\""),
+
+        Cmd("block", "block [taskId]", "board_report_blocked", RolesWorkerAll, true, true, "optional", false,
+            "Report a task as blocked and notify parent/human",
+            Schema(["reason"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[1]"),
+                ["reason"] = Prop("string", "--reason|-r")
+            }),
+            "agentboard block 61 --reason \"Need API decision\""),
+
+        // gov / scope / audit
+        Cmd("gov", "gov get|check-scope|request-expand|record-review [taskId]", "board_manage_governance", RolesWorkerAll, true, true, "optional", true,
+            "Worker governance operations (get, check_scope, request_expand, record_review)",
+            Schema(["action"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["get", "check_scope", "request_expand", "record_review"]),
+                ["paths"] = Prop("array", "--paths"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["verdict"] = Prop("string", "--verdict", enumVals: ["Passed", "NeedsChanges", "Blocked"]),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard gov get 61 --brief"),
+
+        Cmd("gov", "gov approve-expand|reject-expand|run-parent-audit|record-parent-audit [taskId]", "board_manage_governance", RolesOrchOps, true, true, "recommended", true,
+            "Orchestrator/Ops governance decisions with revision anti-staleness protection",
+            Schema(["action"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver"]),
+                ["pendingRevisionId"] = Prop("integer", "--pending-revision-id"),
+                ["approvalText"] = Prop("string", "--approval-text"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard gov approve-expand 61 --pending-revision-id 2 --approval-text \"Approved\" --if-revision 4"),
+
+        // checkpoint
+        Cmd("checkpoint", "checkpoint save|list|diff|rollback [taskId]", "board_manage_checkpoints", RolesWorkerAll, true, true, "none", false,
+            "Manage out-of-repo VCS checkpoints across all 6 VCS/isolation modes",
+            Schema(["action"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["save", "list", "diff", "rollback"]),
+                ["checkpointId"] = Prop("string", "--id|--from"),
+                ["label"] = Prop("string", "--label")
+            }),
+            "agentboard checkpoint list 61"),
+
+        // msg
+        Cmd("msg", "msg send <targetTaskId>", "board_send_message", RolesWorkerAll, true, true, "none", false,
+            "Send a message/instruction to another task mailbox",
+            Schema(["targetTaskId", "content"], new()
+            {
+                ["targetTaskId"] = Prop("integer", "positional[2]"),
+                ["content"] = Prop("string", "-m|--content"),
+                ["kind"] = Prop("string", "--kind", enumVals: ["Note", "Question", "Reply", "Instruction"])
+            }),
+            "agentboard msg send 60 -m \"Status update\" --key msg-61-1"),
+
+        Cmd("msg", "msg list [taskId]", "board_list_messages", RolesWorkerAll, false, true, "none", true,
+            "Read mailbox messages for a task",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["unreadOnly"] = Prop("boolean", "--unread", defaultVal: "false"),
+                ["markRead"] = Prop("boolean", "--mark-read|--no-mark-read", defaultVal: "true"),
+                ["ackAll"] = Prop("boolean", "--ack-all", defaultVal: "false")
+            }),
+            "agentboard msg list 61 --brief"),
+
+        // file
+        Cmd("file", "file list|write|edit|read|delete|import|upload|download [taskId]", "board_manage_attachments", RolesWorkerAll, true, true, "optional", true,
+            "Manage managed documents and attachments in task storage",
+            Schema(["action"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "write_text", "edit_text", "read_text", "delete", "import_path", "upload_base64", "open_folder"]),
+                ["relativePath"] = Prop("string", "--path"),
+                ["content"] = Prop("string", "--content"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard file list 61 --brief"),
+
+        // collab
+        Cmd("collab", "collab wait [taskId]", "board_wait_tasks", RolesWorkerAll, true, true, "none", false,
+            "Enter waiting state and release execution slot",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["targetTaskIds"] = Prop("array", "--targets"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["block"] = Prop("boolean", "--block", defaultVal: "false")
+            }),
+            "agentboard collab wait 61 --reason \"Waiting for parent\""),
+
+        Cmd("collab", "collab wake <taskId>", "board_force_wake", RolesOpsOnly, true, true, "none", false,
+            "Force wake a waiting task",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "positional[2]"),
+                ["reason"] = Prop("string", "--reason|-r")
+            }),
+            "agentboard collab wake 61"),
+
+        // wf
+        Cmd("wf", "wf start|status|prompt|advance|cancel", "board_workflow_run", RolesWorkerAll, true, true, "none", true,
+            "Run and advance workflow state machine",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["start", "status", "current_prompt", "advance", "cancel"]),
+                ["runId"] = Prop("string", "--run-id|positional[2]"),
+                ["stepToken"] = Prop("string", "--step-token")
+            }),
+            "agentboard wf status wfrun_123 --brief"),
+
+        Cmd("wf", "wf list|get|validate|save|delete|schema|trace|analytics", "board_manage_workflows", RolesOrchOps, true, true, "none", false,
+            "Manage workflow library definitions and analytics",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "get", "validate", "parse", "serialize", "save", "delete", "preview", "trace", "skills", "describe_schema", "simulate", "analytics"]),
+                ["workflowId"] = Prop("string", "--workflow-id|positional[2]")
+            }),
+            "agentboard wf schema"),
+
+        // kb
+        Cmd("kb", "kb search|record|list|reindex", "board_search_knowledge", RolesOrchOps, true, true, "none", false,
+            "Search or record repository lessons and knowledge",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["search", "record", "list", "reindex"]),
+                ["query"] = Prop("string", "--query|positional[2]"),
+                ["title"] = Prop("string", "--title|-t"),
+                ["content"] = Prop("string", "--content|-m")
+            }),
+            "agentboard kb search \"revision\""),
+
+        // session
+        Cmd("session", "session attach|bind-wait|switch-new", "board_attach_session", RolesOrchOps, true, true, "none", false,
+            "Attach, bind wait session, or switch task session",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["attach", "bind-wait", "switch-new"]),
+                ["taskId"] = Prop("integer", "--task-id|positional[2]")
+            }),
+            "agentboard session bind-wait 61"),
+
+        // ops commands
+        Cmd("repo", "repo list|add|create|update|switch|remove", "board_manage_repositories", RolesOpsOnly, true, true, "none", false,
+            "Manage registered local repositories",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "add", "create", "update", "switch", "remove"])
+            }),
+            "agentboard repo list"),
+
+        Cmd("config", "config get|set", "board_manage_repositories", RolesOpsOnly, true, true, "none", false,
+            "Read or update user global configuration",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["get", "set"])
+            }),
+            "agentboard config get"),
+
+        Cmd("adapter", "adapter list|probe|connect|refresh-models", "board_manage_adapter", RolesOpsOnly, true, true, "none", false,
+            "Inspect or connect harness adapters",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "probe", "connect", "refresh_models"])
+            }),
+            "agentboard adapter list"),
+
+        Cmd("model", "model list|save|delete", "board_list_models", RolesOpsOnly, true, true, "none", false,
+            "Manage adapter model catalog",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "save", "delete"])
+            }),
+            "agentboard model list"),
+
+        Cmd("tag", "tag list|create|update|delete|seed-defaults", "board_manage_tags", RolesOpsOnly, true, true, "none", false,
+            "Manage hierarchical task tags",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "create", "update", "delete", "seed_defaults"])
+            }),
+            "agentboard tag list"),
+
+        Cmd("schedule", "schedule list|create|update|delete|toggle|trigger-now", "board_manage_schedules", RolesOpsOnly, true, true, "none", false,
+            "Manage recurring scheduled tasks",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "create", "update", "delete", "toggle", "trigger_now", "clear_warning"])
+            }),
+            "agentboard schedule list"),
+
+        Cmd("log", "log recent|files|read", "board_get_logs", RolesOpsOnly, false, true, "none", false,
+            "Query server and test logs",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["recent", "files", "read"])
+            }),
+            "agentboard log recent"),
+
+        Cmd("analytics", "analytics timeline", "board_get_timeline", RolesOpsOnly, false, true, "none", false,
+            "Query task timeline and concurrency analytics",
+            Schema([], new()
+            {
+                ["days"] = Prop("integer", "--days")
+            }),
+            "agentboard analytics timeline"),
+
+        Cmd("wait", "wait test|collab|merge|task|wf-step", null, RolesWorkerAll, false, true, "none", false,
+            "Block until async test, collaboration, merge, task, or workflow step event completes",
+            Schema(["kind"], new()
+            {
+                ["kind"] = Prop("string", "positional[1]", enumVals: ["test", "collab", "merge", "task", "wf-step"])
+            }),
+            "agentboard wait merge 61"),
+
+        Cmd("status", "status", null, RolesOpsOnly, false, true, "none", false,
+            "Query server health, version, and bootId",
+            Schema([], []),
+            "agentboard status")
+    ];
+
+    private static CliCommandSchemaDescriptor Cmd(
+        string topic,
+        string command,
+        string? tool,
+        string[] roles,
+        bool mutating,
+        bool idempotent,
+        string revisionCheck,
+        bool supportsBrief,
+        string summary,
+        CliClosedParameterSchema parameters,
+        string example) => new()
+        {
+            Topic = topic,
+            Command = command,
+            Tool = tool,
+            Roles = roles,
+            Mutating = mutating,
+            Idempotent = idempotent,
+            RevisionCheck = revisionCheck,
+            SupportsBrief = supportsBrief,
+            Summary = summary,
+            Parameters = parameters,
+            Example = example
+        };
+
+    private static CliClosedParameterSchema Schema(
+        string[] required,
+        Dictionary<string, CliParameterPropertySchema> props) => new()
+        {
+            Type = "object",
+            AdditionalProperties = false,
+            Required = required,
+            Properties = props
+        };
+
+    private static CliParameterPropertySchema Prop(
+        string type,
+        string? flag = null,
+        string[]? enumVals = null,
+        string? defaultVal = null,
+        string? description = null) => new()
+        {
+            Type = type,
+            Flag = flag,
+            Enum = enumVals,
+            Default = defaultVal,
+            Description = description
+        };
+}

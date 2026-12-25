@@ -6,4 +6,5 @@ public sealed class ApprovePlanApiRequest
     public List<string>? ApprovedScopes { get; set; }
     public string? ApprovalText { get; set; }
     public string? ExpectedPlanSha256 { get; set; }
+    public long? ExpectedRevision { get; set; }
 }

@@ -6,6 +6,7 @@ namespace AgentBoard.Core.Models;
 public sealed class TaskItem
 {
     public long Id { get; set; }
+    public long Revision { get; set; } = 1;
     public long? ParentTaskId { get; set; }
     public long? ScheduledTaskId { get; set; }
     public string? ScheduledIssueKey { get; set; }

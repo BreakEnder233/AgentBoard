@@ -189,10 +189,16 @@ public sealed class TaskStorageService
         long taskId,
         string relativePath,
         string content,
-        string? caption = null)
+        string? caption = null,
+        long? expectedRevision = null,
+        bool bumpTaskRevision = true)
     {
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        if (expectedRevision.HasValue)
+        {
+            _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, $"write_text:{relativePath}");
+        }
         if (content is null)
         {
             throw new ArgumentNullException(nameof(content), "文档内容不能为 null。");
@@ -233,6 +239,11 @@ public sealed class TaskStorageService
             }
             ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
             File.WriteAllBytes(fullPath, bytes);
+        }
+
+        if (bumpTaskRevision)
+        {
+            _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"write_text:{normalized}");
         }
 
         _notifier.NotifyChanged($"task_storage:{taskId}");
@@ -309,8 +320,15 @@ public sealed class TaskStorageService
         string? newText,
         bool replaceAll = false,
         string? appendText = null,
-        string? caption = null)
+        string? caption = null,
+        long? expectedRevision = null,
+        bool bumpTaskRevision = true)
     {
+        if (expectedRevision.HasValue)
+        {
+            _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, $"edit_text:{relativePath}");
+        }
+
         (TaskStorageFileInfo existingInfo, string currentText, _, _, _) = ReadTextDocument(taskId, relativePath);
         string updated = currentText;
         int replacedCount = 0;
@@ -359,7 +377,13 @@ public sealed class TaskStorageService
             updated += appendText;
         }
 
-        TaskStorageFileInfo saved = WriteTextDocument(taskId, existingInfo.RelativePath, updated, caption);
+        TaskStorageFileInfo saved = WriteTextDocument(
+            taskId,
+            existingInfo.RelativePath,
+            updated,
+            caption,
+            expectedRevision: expectedRevision,
+            bumpTaskRevision: bumpTaskRevision);
         return (saved, replacedCount);
     }
 
@@ -370,10 +394,16 @@ public sealed class TaskStorageService
         string? mimeType = null,
         string? caption = null,
         string? sourcePath = null,
-        bool overwrite = true)
+        bool overwrite = true,
+        long? expectedRevision = null,
+        bool bumpTaskRevision = true)
     {
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        if (expectedRevision.HasValue)
+        {
+            _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, $"write_binary:{relativePath}");
+        }
         if (data is null || data.Length == 0)
         {
             throw new ArgumentException("文件内容不能为空。", nameof(data));
@@ -417,15 +447,29 @@ public sealed class TaskStorageService
             File.WriteAllBytes(fullPath, data);
         }
 
+        if (bumpTaskRevision)
+        {
+            _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"write_binary:{normalized}");
+        }
+
         _notifier.NotifyChanged($"task_storage:{taskId}");
         return BuildWrittenFileInfo(taskId, task, normalized, fullPath, data.LongLength, savedAttachment);
     }
 
-    public bool DeleteFile(long taskId, string relativePath)
+    public bool DeleteFile(
+        long taskId,
+        string relativePath,
+        long? expectedRevision = null,
+        bool bumpTaskRevision = true)
     {
         if (_taskRepository.GetTask(taskId) is null)
         {
             throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        }
+
+        if (expectedRevision.HasValue)
+        {
+            _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, $"delete_file:{relativePath}");
         }
 
         string normalized = NormalizeRelativePath(relativePath);
@@ -441,6 +485,11 @@ public sealed class TaskStorageService
         bool deletedRecord = _attachmentService?.DeleteTaskAttachmentRecordByRelativePath(taskId, normalized, notify: false) ?? false;
         if (existed || deletedRecord)
         {
+            if (bumpTaskRevision)
+            {
+                _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"delete_file:{normalized}");
+            }
+
             _notifier.NotifyChanged($"task_storage_deleted:{taskId}");
             return true;
         }

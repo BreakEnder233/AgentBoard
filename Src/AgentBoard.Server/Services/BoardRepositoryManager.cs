@@ -7,6 +7,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Logging;
@@ -41,6 +42,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
     private readonly HashSet<string> _reloadingRepoIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CliIdempotencyStore _globalIdempotencyStore;
     private PerformancePlanService? _performancePlanService;
     private volatile SessionLocalWorkflowService? _sessionLocalWorkflowService;
     private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
@@ -67,9 +69,27 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<BoardRepositoryManager>();
         _notificationSender = notificationSender;
+        _globalIdempotencyStore = new CliIdempotencyStore(
+            Path.Combine(_userConfigStore.UserHomeDirectory, "cli-idempotency.db"));
+        _globalIdempotencyStore.Initialize();
     }
 
     public UserBoardConfigStore UserConfigStore => _userConfigStore;
+    public CliIdempotencyStore GlobalIdempotencyStore => _globalIdempotencyStore;
+
+    public CliIdempotencyStore ResolveIdempotencyStore(string? repoId)
+    {
+        if (!string.IsNullOrWhiteSpace(repoId))
+        {
+            BoardRepositoryContext? ctx = TryGetContext(repoId);
+            if (ctx is not null)
+            {
+                return ctx.IdempotencyStore;
+            }
+        }
+
+        return _globalIdempotencyStore;
+    }
     public BoardChangeNotifier Notifier => _notifier;
     public WorkflowResourceLockManager ResourceLockManager => _resourceLockManager;
     public HarnessAdapterRegistry AdapterRegistry => _adapterRegistry;

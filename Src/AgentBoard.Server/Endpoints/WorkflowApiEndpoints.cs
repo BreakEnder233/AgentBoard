@@ -86,6 +86,7 @@ public sealed class ResolveWorkflowApprovalApiRequest
     public string ApprovalNonce { get; set; } = string.Empty;
     public string? Note { get; set; }
     public List<string>? ApprovedScopes { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
 }
 
 public sealed class CancelWorkflowRunApiRequest
@@ -676,6 +677,7 @@ public static class WorkflowApiEndpoints
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
                     BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    long? expectedTaskRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedTaskRevision);
                     WorkflowTaskOperationResult taskResolved = await ctx.WorkflowCoordinator
                         .ResolveApprovalAsync(
                             normalizedRunId,
@@ -685,7 +687,8 @@ public static class WorkflowApiEndpoints
                             request.ApprovedScopes,
                             approvedBy: "user",
                             approvalSource: auditSource,
-                            cancellationToken: cancellationToken)
+                            cancellationToken: cancellationToken,
+                            expectedTaskRevision: expectedTaskRevision)
                         .ConfigureAwait(false);
 
                     LogHttpApprovalAudit(logger, "resolve_approval", "POST /api/workflows/runs/{runId}/approval", httpContext, normalizedRunId, taskResolved.Run?.TaskId, taskResolved.Run?.CurrentStepId, request.Approved, taskResolved.Succeeded);

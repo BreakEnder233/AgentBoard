@@ -22,6 +22,9 @@ internal sealed class CliRuntimeOptions
     public string? Role { get; set; }
     public string? ToolProfile { get; set; }
     public string? InputPath { get; set; }
+    public long? IfRevision { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public bool Brief { get; set; }
     public bool Pretty { get; set; }
     public bool TextOutput { get; set; }
     public bool NoAutoStart { get; set; }
@@ -43,6 +46,9 @@ internal sealed class ResolvedCliContext
     public string? CurrentDirectory { get; init; }
     public bool AutoStartEnabled { get; init; }
     public bool SyncEnvEnabled { get; init; }
+    public long? IfRevision { get; init; }
+    public string? IdempotencyKey { get; init; }
+    public bool Brief { get; init; }
     public bool Pretty { get; init; }
     public bool TextOutput { get; init; }
 
@@ -100,6 +106,9 @@ internal sealed class ResolvedCliContext
             CurrentDirectory = cwd,
             AutoStartEnabled = !options.NoAutoStart,
             SyncEnvEnabled = !options.NoSyncEnv,
+            IfRevision = options.IfRevision,
+            IdempotencyKey = options.IdempotencyKey,
+            Brief = options.Brief,
             Pretty = options.Pretty,
             TextOutput = options.TextOutput
         };
@@ -213,8 +222,24 @@ internal sealed class ResolvedCliContext
 
         Dictionary<string, string> asciiHeaders = new(StringComparer.OrdinalIgnoreCase)
         {
-            [ProtocolConsts.HEADER_CLIENT] = $"agentboard-cli/{CliVersionInfo.GetVersion()}"
+            [ProtocolConsts.HEADER_CLIENT] = $"agentboard-cli/{CliVersionInfo.GetVersion()}",
+            [ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION
         };
+
+        if (IfRevision.HasValue)
+        {
+            asciiHeaders[ProtocolConsts.HEADER_IF_REVISION] = IfRevision.Value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (!string.IsNullOrWhiteSpace(IdempotencyKey) && ProtocolConsts.IsSafeAsciiHeaderValue(IdempotencyKey))
+        {
+            asciiHeaders[ProtocolConsts.HEADER_IDEMPOTENCY_KEY] = IdempotencyKey.Trim();
+        }
+
+        if (Brief)
+        {
+            asciiHeaders[ProtocolConsts.HEADER_BRIEF] = "true";
+        }
 
         void AttachContextValue(string headerName, string queryName, string? value)
         {

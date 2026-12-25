@@ -5,7 +5,16 @@ namespace AgentBoard.Protocol;
 /// </summary>
 public static class ProtocolConsts
 {
+    // 协作协议版本标识
+    public const string COLLAB_PROTOCOL_VERSION = "agentboard.collab/1";
+    public const string EXTENSIONS_PROTOCOL_VERSION = "agentboard.extensions/1";
+    public const string IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$";
+
     // HTTP 请求/响应头
+    public const string HEADER_PROTOCOL = "X-AgentBoard-Protocol";
+    public const string HEADER_IF_REVISION = "X-AgentBoard-If-Revision";
+    public const string HEADER_IDEMPOTENCY_KEY = "X-AgentBoard-Idempotency-Key";
+    public const string HEADER_BRIEF = "X-AgentBoard-Brief";
     public const string HEADER_REPO = "X-AgentBoard-Repo";
     public const string HEADER_TASK = "X-AgentBoard-Task";
     public const string HEADER_SESSION = "X-AgentBoard-Session";
@@ -31,6 +40,7 @@ public static class ProtocolConsts
 
     // 核心端点路径
     public const string ROUTE_CLI_INVOKE = "/api/cli/invoke";
+    public const string ROUTE_CLI_SCHEMA = "/api/cli/schema";
     public const string ROUTE_MCP = "/mcp";
     public const string ROUTE_BOARD = "/api/board";
     public const string ROUTE_SYSTEM_STATUS = "/api/system/status";
@@ -102,5 +112,41 @@ public static class ProtocolConsts
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 校验幂等执行键是否符合统一格式约束：^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$。
+    /// </summary>
+    public static bool IsValidIdempotencyKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key) || key.Length > 128)
+        {
+            return false;
+        }
+
+        char first = key[0];
+        if (!IsAsciiAlphaNumOrUnderscore(first))
+        {
+            return false;
+        }
+
+        for (int i = 1; i < key.Length; i++)
+        {
+            char c = key[i];
+            if (!IsAsciiAlphaNumOrUnderscore(c) && c != '.' && c != '-')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsAsciiAlphaNumOrUnderscore(char c)
+    {
+        return (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_';
     }
 }

@@ -49,7 +49,8 @@ public sealed record WorkflowPendingApprovalSnapshot(
     bool RequireNoteOnReject,
     string ApprovalNonce,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    long? TaskRevision = null);
 
 /// <summary>
 /// task_bound 工作流运行时协调器：
@@ -543,7 +544,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             RequireNoteOnReject: step.RequireNoteOnReject,
             ApprovalNonce: run.ApprovalNonce,
             CreatedAtUtc: run.CreatedAtUtc,
-            UpdatedAtUtc: run.UpdatedAtUtc);
+            UpdatedAtUtc: run.UpdatedAtUtc,
+            TaskRevision: task?.Revision);
     }
 
     public async Task<WorkflowTaskOperationResult> DispatchClaimedWorkflowTaskAsync(
@@ -1676,7 +1678,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         IReadOnlyList<string>? approvedScopes = null,
         string approvedBy = "user",
         string approvalSource = "user:ui",
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long? expectedTaskRevision = null)
     {
         WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
             ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
@@ -1686,6 +1689,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         long taskId = initialRun.TaskId.Value;
+        if (expectedTaskRevision.HasValue)
+        {
+            _boardService.EnsureExpectedRevision(taskId, expectedTaskRevision.Value, "workflow_approval");
+        }
         CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
 
         if (initialRun.Status != WorkflowRunStatus.WaitingApproval
@@ -1741,6 +1748,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 {
                     WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                         ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                    if (expectedTaskRevision.HasValue)
+                    {
+                        repo.EnsureTaskRevision(taskId, expectedTaskRevision.Value, "workflow_approval");
+                    }
                     if (run.Status != WorkflowRunStatus.WaitingApproval || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
                     {
                         WorkflowAdvanceResult invalid = new(

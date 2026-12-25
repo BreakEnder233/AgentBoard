@@ -65,6 +65,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         SqliteTaskRepository taskRepo = new(databasePath);
         taskRepo.Initialize();
         TaskRepository = taskRepo;
+        CliIdempotencyStore idempotencyStore = new(databasePath);
+        idempotencyStore.Initialize();
+        IdempotencyStore = idempotencyStore;
         SqliteWorkflowRunRepository workflowRunRepo = new(taskRepo);
         workflowRunRepo.Initialize();
         WorkflowRunRepository = workflowRunRepo;
@@ -366,6 +369,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public BoardLogStore LogStore { get; }
     public BoardRuntimeController RuntimeController { get; }
     public ITaskRepository TaskRepository { get; }
+    public CliIdempotencyStore IdempotencyStore { get; }
     public IWorkflowRunRepository WorkflowRunRepository { get; }
     public ITagRepository TagRepository { get; }
     public ITaskTimelineRepository TimelineRepository { get; }

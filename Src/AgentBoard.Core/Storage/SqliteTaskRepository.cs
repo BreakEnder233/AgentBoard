@@ -18,7 +18,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly
+        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision
         """;
 
     private readonly string _connectionString;
@@ -85,7 +85,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     SessionIdsJson TEXT NULL,
                     LastMergeConflictBaseHash TEXT NULL,
                     UpstreamConflictRetryCount INTEGER NOT NULL DEFAULT 0,
-                    ScheduledIssueKey TEXT NULL
+                    ScheduledIssueKey TEXT NULL,
+                    Revision INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS TaskDependencies (
@@ -490,6 +491,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WorkflowInputsJson", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "BaseBranchOverride", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionLaunchedReadOnly", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "Revision", "INTEGER NOT NULL DEFAULT 1");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
@@ -663,7 +665,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly
+                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -675,11 +677,14 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
-                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly
+                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision
                     );
                     SELECT last_insert_rowid();
                     """);
+                long initialRevision = Math.Max(1L, item.Revision);
+                item.Revision = initialRevision;
                 BindTaskParameters(command, item);
+                command.Parameters.AddWithValue("$revision", initialRevision);
                 long insertedId = (long)(command.ExecuteScalar() ?? throw new InvalidOperationException("插入工单失败。"));
                 item.Id = insertedId;
                 ReplaceDependenciesInternal(connection, insertedId, item.DependencyIds);
@@ -756,15 +761,136 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         SessionRecordsJson = $sessionRecordsJson,
                         WorkflowInputsJson = $workflowInputsJson,
                         BaseBranchOverride = $baseBranchOverride,
-                        SessionLaunchedReadOnly = $sessionLaunchedReadOnly
+                        SessionLaunchedReadOnly = $sessionLaunchedReadOnly,
+                        Revision = Revision + 1
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
                 BindTaskParameters(command, item);
                 command.ExecuteNonQuery();
+
+                long? updatedRevision = TryReadTaskRevisionInternal(connection, item.Id);
+                if (updatedRevision.HasValue)
+                {
+                    item.Revision = updatedRevision.Value;
+                }
                 return 0;
             });
         }
+    }
+
+    public long GetTaskRevision(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return WithConnection(connection => TryReadTaskRevisionInternal(connection, taskId) ?? 0L);
+        }
+    }
+
+    public void EnsureTaskRevision(long taskId, long expectedRevision, string? reason = null)
+    {
+        lock (_syncRoot)
+        {
+            WithConnection(connection =>
+            {
+                long? current = TryReadTaskRevisionInternal(connection, taskId);
+                if (!current.HasValue)
+                {
+                    throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                }
+
+                if (current.Value != expectedRevision)
+                {
+                    string? lastReason = TryGetLatestEventMessageInternal(connection, taskId) ?? reason;
+                    throw new StaleRevisionException(taskId, expectedRevision, current.Value, lastReason);
+                }
+
+                return 0;
+            });
+        }
+    }
+
+    public long BumpTaskRevision(long taskId, long? expectedRevision = null, string? reason = null)
+    {
+        lock (_syncRoot)
+        {
+            return WithConnection(connection =>
+            {
+                long? current = TryReadTaskRevisionInternal(connection, taskId);
+                if (!current.HasValue)
+                {
+                    throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                }
+
+                if (expectedRevision.HasValue && current.Value != expectedRevision.Value)
+                {
+                    string? lastReason = TryGetLatestEventMessageInternal(connection, taskId) ?? reason;
+                    throw new StaleRevisionException(taskId, expectedRevision.Value, current.Value, lastReason);
+                }
+
+                using SqliteCommand cmd = CreateCommand(connection, expectedRevision.HasValue
+                    ? """
+                      UPDATE Tasks
+                      SET Revision = Revision + 1,
+                          UpdatedAtUtc = $updatedAtUtc
+                      WHERE Id = $id AND Revision = $expectedRevision;
+                      """
+                    : """
+                      UPDATE Tasks
+                      SET Revision = Revision + 1,
+                          UpdatedAtUtc = $updatedAtUtc
+                      WHERE Id = $id;
+                      """);
+                cmd.Parameters.AddWithValue("$id", taskId);
+                cmd.Parameters.AddWithValue("$updatedAtUtc", DateTimeOffset.UtcNow.ToString("O"));
+                if (expectedRevision.HasValue)
+                {
+                    cmd.Parameters.AddWithValue("$expectedRevision", expectedRevision.Value);
+                }
+
+                int rows = cmd.ExecuteNonQuery();
+                if (rows == 0)
+                {
+                    long latest = TryReadTaskRevisionInternal(connection, taskId) ?? 0L;
+                    if (expectedRevision.HasValue && latest > 0)
+                    {
+                        string? lastReason = TryGetLatestEventMessageInternal(connection, taskId) ?? reason;
+                        throw new StaleRevisionException(taskId, expectedRevision.Value, latest, lastReason);
+                    }
+
+                    throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                }
+
+                return TryReadTaskRevisionInternal(connection, taskId) ?? (current.Value + 1);
+            });
+        }
+    }
+
+    private long? TryReadTaskRevisionInternal(SqliteConnection connection, long taskId)
+    {
+        using SqliteCommand cmd = CreateCommand(connection, "SELECT Revision FROM Tasks WHERE Id = $id;");
+        cmd.Parameters.AddWithValue("$id", taskId);
+        object? raw = cmd.ExecuteScalar();
+        if (raw is null or DBNull)
+        {
+            return null;
+        }
+
+        return Math.Max(1L, Convert.ToInt64(raw));
+    }
+
+    private string? TryGetLatestEventMessageInternal(SqliteConnection connection, long taskId)
+    {
+        using SqliteCommand cmd = CreateCommand(connection, """
+            SELECT Message
+            FROM TaskEvents
+            WHERE TaskId = $taskId
+            ORDER BY Id DESC
+            LIMIT 1;
+            """);
+        cmd.Parameters.AddWithValue("$taskId", taskId);
+        object? raw = cmd.ExecuteScalar();
+        return raw is string s && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
     }
 
     public void ReplaceDependencies(long taskId, IReadOnlyList<long> dependencyIds)
@@ -1272,7 +1398,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SessionRecords = ReadSessionRecordsJson(reader, 56),
             WorkflowInputs = ReadStringDictionaryJson(reader, 57),
             BaseBranchOverride = reader.IsDBNull(58) ? null : reader.GetString(58),
-            SessionLaunchedReadOnly = !reader.IsDBNull(59) && reader.GetInt32(59) != 0
+            SessionLaunchedReadOnly = !reader.IsDBNull(59) && reader.GetInt32(59) != 0,
+            Revision = reader.IsDBNull(60) ? 1L : Math.Max(1L, reader.GetInt64(60))
         };
     }
 

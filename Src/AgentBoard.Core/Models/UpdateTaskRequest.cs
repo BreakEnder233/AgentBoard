@@ -34,4 +34,5 @@ public sealed class UpdateTaskRequest
     public List<string>? ExcludedScopes { get; set; }
     public List<string>? AllowedScopes { get; set; }
     public string? SharedContextContent { get; set; }
+    public long? ExpectedRevision { get; set; }
 }

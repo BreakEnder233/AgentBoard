@@ -24,6 +24,51 @@ namespace AgentBoard.Server.Mcp;
 
 public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 {
+    private static readonly AsyncLocal<long?> AmbientExpectedRevision = new();
+
+    internal static long? CurrentAmbientExpectedRevision => AmbientExpectedRevision.Value;
+
+    internal static IDisposable BeginExpectedRevisionScope(long? expectedRevision)
+    {
+        long? previous = AmbientExpectedRevision.Value;
+        AmbientExpectedRevision.Value = expectedRevision;
+        return new AmbientExpectedRevisionScope(previous);
+    }
+
+    private sealed class AmbientExpectedRevisionScope(long? previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            AmbientExpectedRevision.Value = previous;
+        }
+    }
+
+    internal static long? ResolveExpectedRevision(JsonElement args)
+    {
+        long? fromArgs = McpJsonArgReader.GetLong(args, "expectedRevision")
+            ?? McpJsonArgReader.GetLong(args, "ifRevision")
+            ?? McpJsonArgReader.GetLong(args, "expectedTaskRevision");
+        long? ambient = AmbientExpectedRevision.Value;
+        if (fromArgs.HasValue && ambient.HasValue && fromArgs.Value != ambient.Value)
+        {
+            throw new ArgumentException($"请求信封 ifRevision ({ambient.Value}) 与参数 expectedRevision ({fromArgs.Value}) 不一致。");
+        }
+
+        long? resolved = fromArgs ?? ambient;
+        if (resolved.HasValue && resolved.Value <= 0)
+        {
+            throw new ArgumentException($"expectedRevision 必须为正整数，实际收到：{resolved.Value}");
+        }
+
+        return resolved;
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -271,8 +316,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_wait_tasks" => _collabHandler.HandleWaitTasks(args, defaultTaskId),
                 "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_send_message" => _collabHandler.HandleSendMessage(args, defaultTaskId),
-                "board_list_messages" => _collabHandler.HandleListMessages(args, defaultTaskId),
-                "board_manage_attachments" => _attachmentHandler.HandleManageAttachments(args, defaultTaskId),
+                "board_list_messages" => HandleListMessagesWithRevision(args, defaultTaskId),
+                "board_manage_attachments" => HandleManageAttachmentsWithRevision(args, defaultTaskId),
                 "board_force_wake" => await _collabHandler.HandleForceWakeAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
@@ -297,6 +342,19 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 : JsonSerializer.Serialize(payload, string.Equals(toolName, "board_get_progress", StringComparison.Ordinal) ? BoardJsonOptions.McpCompact : JsonOptions);
 
             return new McpToolExecutionResult(textContent, payload, IsError: false);
+        }
+        catch (StaleRevisionException srex)
+        {
+            sw.Stop();
+            _logger.LogWarning("MCP 工具 {ToolName} 命中乐观并发冲突：Task #{TaskId} expected=r{Expected} current=r{Current}",
+                toolName, srex.TaskId, srex.ExpectedRevision, srex.CurrentRevision);
+            object errorPayload = srex.ToPayload();
+            return new McpToolExecutionResult(
+                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
+                errorPayload,
+                IsError: true,
+                ErrorCode: CliErrorCodes.STALE_REVISION,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
         catch (GovernanceGateException gex)
         {
@@ -333,6 +391,54 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 ErrorCode: errCode,
                 SuggestedHttpStatusCode: httpStatus);
         }
+    }
+
+    private object HandleListMessagesWithRevision(JsonElement args, long? defaultTaskId)
+    {
+        bool ackAll = McpJsonArgReader.GetBool(args, "ackAll") ?? false;
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId") ?? defaultTaskId;
+        long? expectedRevision = ResolveExpectedRevision(args);
+        if (ackAll && taskId.HasValue && taskId.Value > 0 && expectedRevision.HasValue)
+        {
+            _boardService.EnsureExpectedRevision(taskId.Value, expectedRevision.Value, "ack_messages");
+        }
+
+        int unackedBefore = 0;
+        if (ackAll && taskId.HasValue && taskId.Value > 0 && _messageService is not null)
+        {
+            unackedBefore = _messageService.GetMessages(taskId.Value).Count(m => m.AckedAtUtc is null);
+        }
+
+        object result = _collabHandler.HandleListMessages(args, defaultTaskId);
+
+        if (ackAll && unackedBefore > 0 && taskId.HasValue && taskId.Value > 0)
+        {
+            _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            {
+                repo.BumpTaskRevision(taskId.Value, reason: "ack_messages");
+            });
+        }
+
+        return result;
+    }
+
+    private object HandleManageAttachmentsWithRevision(JsonElement args, long? defaultTaskId)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        if (action is "write_text" or "edit_text" or "delete")
+        {
+            long? expectedRevision = ResolveExpectedRevision(args);
+            if (expectedRevision.HasValue)
+            {
+                long? taskId = McpJsonArgReader.GetLong(args, "taskId") ?? defaultTaskId;
+                if (taskId.HasValue && taskId.Value > 0)
+                {
+                    _boardService.EnsureExpectedRevision(taskId.Value, expectedRevision.Value, $"attachments:{action}");
+                }
+            }
+        }
+
+        return _attachmentHandler.HandleManageAttachments(args, defaultTaskId);
     }
 
     private object HandleGetLogs(JsonElement args)
@@ -408,6 +514,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         EnsureNotWorkflowManagedForMcp(taskId, "board_approve_plan");
+        long? expectedRevision = ResolveExpectedRevision(args);
+        _boardService.EnsureExpectedRevision(taskId, expectedRevision, "approve_plan");
         bool launchNewSession = McpJsonArgReader.GetBool(args, "launchNewSession") ?? true;
         IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
             ? McpJsonArgReader.GetStringList(args, "approvedScopes")
@@ -426,6 +534,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         return new
         {
             updated.Id,
+            updated.Revision,
             status = updated.Status.ToString(),
             updated.BranchName,
             updated.WorktreePath,
@@ -735,13 +844,15 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             ContextRefs = McpJsonArgReader.HasProperty(args, "contextRefs") ? McpJsonArgReader.GetStringList(args, "contextRefs") : null,
             ExcludedScopes = McpJsonArgReader.HasProperty(args, "excludedScopes") ? McpJsonArgReader.GetStringList(args, "excludedScopes") : null,
             AllowedScopes = McpJsonArgReader.HasProperty(args, "allowedScopes") ? McpJsonArgReader.GetStringList(args, "allowedScopes") : null,
-            SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent")
+            SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent"),
+            ExpectedRevision = ResolveExpectedRevision(args)
         };
 
         TaskItem updated = _boardService.UpdateTask(taskId, request);
         return new
         {
             updated.Id,
+            updated.Revision,
             updated.ParentTaskId,
             updated.Title,
             status = updated.Status.ToString(),
@@ -921,6 +1032,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         return new
         {
             created.Id,
+            created.Revision,
             created.ParentTaskId,
             created.Title,
             status = created.Status.ToString(),
@@ -1020,13 +1132,15 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     private object HandlePublishTask(JsonElement args)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "publish_task");
         TaskItem published = _boardService.PublishTask(taskId);
-        return new { published.Id, status = published.Status.ToString() };
+        return new { published.Id, published.Revision, status = published.Status.ToString() };
     }
 
     private async Task<object> HandleCancelTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "cancel_task");
         Enum_CancelCascadePolicy policy = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "cascadePolicy"), Enum_CancelCascadePolicy.KeepDependentsBlocked);
         bool cleanupWorktree = McpJsonArgReader.GetBool(args, "cleanupWorktree") ?? false;
         string? reason = McpJsonArgReader.GetString(args, "reason");
@@ -1045,11 +1159,19 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         IReadOnlyList<string>? proposedScopes = McpJsonArgReader.HasProperty(args, "proposedScopes")
             ? McpJsonArgReader.GetStringList(args, "proposedScopes")
             : null;
-        TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath, planContent, proposedScopes);
+        long? expectedRevision = ResolveExpectedRevision(args);
+        TaskItem updated = _boardService.MarkPlanSubmitted(
+            taskId,
+            summary,
+            planDocPath,
+            planContent,
+            proposedScopes,
+            expectedRevision: expectedRevision);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         return new
         {
             updated.Id,
+            updated.Revision,
             status = updated.Status.ToString(),
             updated.PlanDocPath,
             updated.CurrentPlanVersion,
@@ -1062,6 +1184,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_start_implementation");
+        _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "start_implementation");
         bool wasSessionReadOnly = _boardService.GetTaskDetail(taskId)?.Task.SessionLaunchedReadOnly == true;
         IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
             ? McpJsonArgReader.GetStringList(args, "approvedScopes")
@@ -1118,6 +1241,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_submit_for_merge");
+        _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "submit_for_merge");
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
@@ -1148,7 +1272,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
             if (ackMessages)
             {
-                _messageService.AcknowledgeMessages(taskId);
+                _boardService.AcknowledgeTaskMessages(taskId);
             }
         }
 
@@ -1207,6 +1331,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         return new
         {
             updated.Id,
+            updated.Revision,
             status = updated.Status.ToString(),
             updated.AutoMerge,
             updated.BranchName,
@@ -1248,7 +1373,13 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 IReadOnlyList<string> paths = McpJsonArgReader.GetStringList(args, "paths");
                 string reason = McpJsonArgReader.GetString(args, "reason") ?? string.Empty;
                 int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
-                var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(taskId, paths, reason, planVersion);
+                long? expectedRevision = ResolveExpectedRevision(args);
+                var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(
+                    taskId,
+                    paths,
+                    reason,
+                    planVersion,
+                    expectedRevision: expectedRevision);
                 TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
                 IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
                     revision,
@@ -1280,6 +1411,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
                 string approvedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                long? expectedRevision = ResolveExpectedRevision(args);
                 var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
                     taskId,
                     pendingId,
@@ -1288,7 +1420,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     approvalText,
                     approvedBy,
                     approvalSource,
-                    fromTaskId);
+                    fromTaskId,
+                    expectedRevision: expectedRevision);
                 if (newlyAdded.Count > 0 && _vcsProvider is not null)
                 {
                     TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
@@ -1310,13 +1443,15 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
                 string rejectedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                long? expectedRevision = ResolveExpectedRevision(args);
                 TaskScopeRevision revision = _governanceService.RejectExpandScope(
                     taskId,
                     pendingId,
                     reason,
                     rejectedBy,
                     rejectionSource,
-                    fromTaskId);
+                    fromTaskId,
+                    expectedRevision: expectedRevision);
                 return new { revision };
             }
 

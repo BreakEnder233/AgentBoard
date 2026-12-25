@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
 using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints;
@@ -26,7 +28,10 @@ public sealed record ToolInvocationContext(
     McpRequestContext? RequestContext = null,
     string? ExplicitRepoId = null,
     long? ExplicitTaskId = null,
-    string? Role = null);
+    string? Role = null,
+    long? IfRevision = null,
+    string? IdempotencyKey = null,
+    bool Brief = false);
 
 public sealed record ToolInvocationResult(
     bool Ok,
@@ -39,7 +44,14 @@ public sealed record ToolInvocationResult(
     string? ErrorCode = null,
     string? ErrorMessage = null,
     object? ErrorDetails = null,
-    int SuggestedHttpStatusCode = StatusCodes.Status200OK)
+    int SuggestedHttpStatusCode = StatusCodes.Status200OK,
+    string Protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+    bool? StateChanged = null,
+    bool? Replayed = null,
+    long? RevisionBefore = null,
+    long? RevisionAfter = null,
+    bool? Verified = null,
+    string? ReceiptId = null)
 {
     public object ToMcpProtocolResult()
     {
@@ -416,8 +428,237 @@ public sealed class MultiRepoMcpDispatcher
 
     /// <summary>
     /// 统一工具执行内核（SSOT）：供 /api/cli/invoke、/mcp (Full) 与 /mcp board_ui_call 共享全部路由、门禁与业务执行。
+    /// 统一承载 agentboard.collab/1 乐观并发修订校验、幂等执行键台账、四态回执与 --brief 投影。
     /// </summary>
     public async Task<ToolInvocationResult> InvokeToolAsync(
+        string toolName,
+        JsonElement args,
+        ToolInvocationContext context,
+        CancellationToken cancellationToken)
+    {
+        Stopwatch totalSw = Stopwatch.StartNew();
+
+        string? idempotencyKey = FirstNonEmpty(
+            context.IdempotencyKey,
+            McpJsonArgReader.GetString(args, "idempotencyKey"));
+        if (!string.IsNullOrWhiteSpace(idempotencyKey) && !ProtocolConsts.IsValidIdempotencyKey(idempotencyKey))
+        {
+            string msg = $"幂等执行键 '{idempotencyKey}' 格式无效，须满足 {ProtocolConsts.IDEMPOTENCY_KEY_PATTERN}。";
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: msg,
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: totalSw.ElapsedMilliseconds,
+                ErrorCode: CliErrorCodes.INVALID_ARGUMENTS,
+                ErrorMessage: msg,
+                ErrorDetails: new
+                {
+                    code = CliErrorCodes.INVALID_ARGUMENTS,
+                    idempotencyKey,
+                    pattern = ProtocolConsts.IDEMPOTENCY_KEY_PATTERN
+                },
+                SuggestedHttpStatusCode: StatusCodes.Status400BadRequest);
+        }
+
+        if (context.IfRevision.HasValue && context.IfRevision.Value <= 0)
+        {
+            string msg = $"ifRevision 必须为正整数，实际收到：{context.IfRevision.Value}";
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: msg,
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: totalSw.ElapsedMilliseconds,
+                ErrorCode: CliErrorCodes.INVALID_ARGUMENTS,
+                ErrorMessage: msg,
+                SuggestedHttpStatusCode: StatusCodes.Status400BadRequest);
+        }
+
+        bool brief = context.Brief || (McpJsonArgReader.GetBool(args, "brief") ?? false);
+
+        RepoRoutingResolution preRouting = BoardRequestContextResolver.ResolveRepoRouting(
+            _repoManager,
+            args,
+            context.Session,
+            context.RequestContext,
+            requireRegisteredWorkspaceCwd: false,
+            explicitRepoOverride: context.ExplicitRepoId);
+        BoardRepositoryContext? preCtx = !string.IsNullOrWhiteSpace(preRouting.RepoSelector)
+            ? _repoManager.TryGetContext(preRouting.RepoSelector)
+            : _repoManager.TryGetContext(null);
+        string? preRepoId = preCtx?.Config.RepositoryId;
+        long? preTaskId = McpJsonArgReader.GetLong(args, "taskId")
+            ?? context.ExplicitTaskId
+            ?? (preCtx is not null
+                ? BoardRequestContextResolver.ResolveBoundTaskId(
+                    _repoManager,
+                    args,
+                    preCtx,
+                    context.Session,
+                    context.RequestContext,
+                    explicitTaskIdOverride: context.ExplicitTaskId,
+                    explicitRepoOverride: context.ExplicitRepoId)
+                : null);
+
+        long? revisionBefore = preCtx is not null && preTaskId is > 0
+            ? TryGetPositiveTaskRevision(preCtx, preTaskId.Value)
+            : null;
+
+        CliIdempotencyStore? idempotencyStore = null;
+        string? idempotencyRepoScope = null;
+        string? requestSha256 = null;
+        if (!string.IsNullOrWhiteSpace(idempotencyKey))
+        {
+            idempotencyStore = preCtx?.IdempotencyStore ?? _repoManager.GlobalIdempotencyStore;
+            idempotencyRepoScope = CliIdempotencyStore.NormalizeRepoScope(preRepoId);
+            requestSha256 = ComputeCanonicalInvocationDigest(
+                toolName,
+                idempotencyRepoScope,
+                context.ExplicitTaskId,
+                context.IfRevision,
+                args);
+
+            CliIdempotencyLookupResult lookup = idempotencyStore.Lookup(
+                idempotencyRepoScope,
+                toolName,
+                idempotencyKey,
+                requestSha256);
+
+            if (lookup.Status == CliIdempotencyLookupStatus.DigestConflict && lookup.Record is not null)
+            {
+                string conflictMsg = $"幂等执行键 '{idempotencyKey}' 已被用于不同参数的 '{toolName}' 请求，拒绝重复执行。";
+                return new ToolInvocationResult(
+                    Ok: false,
+                    ToolName: toolName,
+                    Data: null,
+                    Text: conflictMsg,
+                    ResolvedRepoId: preRepoId,
+                    BoundTaskId: preTaskId,
+                    ElapsedMs: totalSw.ElapsedMilliseconds,
+                    ErrorCode: CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT,
+                    ErrorMessage: conflictMsg,
+                    ErrorDetails: new
+                    {
+                        code = CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT,
+                        idempotencyKey,
+                        tool = toolName,
+                        repoId = idempotencyRepoScope,
+                        existingRequestSha256 = lookup.Record.RequestSha256,
+                        incomingRequestSha256 = requestSha256,
+                        retryable = false
+                    },
+                    SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (lookup.Status == CliIdempotencyLookupStatus.ReplayHit && lookup.Record is not null)
+            {
+                JsonElement cachedData = ParseJsonElementOrNull(lookup.Record.ResponseDataJson);
+                object? replayData = cachedData.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined
+                    ? null
+                    : (brief ? CliBriefResponseProjector.Project(toolName, cachedData) : cachedData);
+                string replayText = brief && replayData is JsonElement projEl
+                    ? JsonSerializer.Serialize(projEl, JsonOptions)
+                    : lookup.Record.ResponseText;
+                return new ToolInvocationResult(
+                    Ok: true,
+                    ToolName: toolName,
+                    Data: replayData,
+                    Text: replayText,
+                    ResolvedRepoId: string.Equals(lookup.Record.RepoId, CliIdempotencyStore.GLOBAL_REPO_SCOPE, StringComparison.Ordinal)
+                        ? preRepoId
+                        : lookup.Record.RepoId,
+                    BoundTaskId: lookup.Record.BoundTaskId ?? preTaskId,
+                    ElapsedMs: totalSw.ElapsedMilliseconds,
+                    Protocol: ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                    StateChanged: false,
+                    Replayed: true,
+                    RevisionBefore: lookup.Record.RevisionBefore,
+                    RevisionAfter: lookup.Record.RevisionAfter,
+                    Verified: lookup.Record.Verified,
+                    ReceiptId: lookup.Record.ReceiptId);
+            }
+        }
+
+        using IDisposable revisionScope = BoardMcpToolDispatcher.BeginExpectedRevisionScope(context.IfRevision);
+        ToolInvocationResult coreResult = await InvokeToolCoreAsync(toolName, args, context, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!coreResult.Ok)
+        {
+            return coreResult with { Protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION };
+        }
+
+        string? resolvedRepoId = coreResult.ResolvedRepoId ?? preRepoId;
+        BoardRepositoryContext? postCtx = !string.IsNullOrWhiteSpace(resolvedRepoId)
+            ? _repoManager.TryGetContext(resolvedRepoId)
+            : preCtx;
+        long? effectiveTaskIdAfter = coreResult.BoundTaskId ?? preTaskId ?? TryExtractTaskIdFromData(coreResult.Data);
+        long? revisionAfter = postCtx is not null && effectiveTaskIdAfter is > 0
+            ? TryGetPositiveTaskRevision(postCtx, effectiveTaskIdAfter.Value)
+            : null;
+
+        bool? stateChanged = DetermineStateChanged(toolName, args, revisionBefore, revisionAfter);
+        bool? verified = DetermineVerified(toolName, args, coreResult.Data);
+        string receiptId = $"rcpt_{Guid.NewGuid():N}";
+
+        if (idempotencyStore is not null &&
+            !string.IsNullOrWhiteSpace(idempotencyKey) &&
+            !string.IsNullOrWhiteSpace(requestSha256))
+        {
+            string fullDataJson = coreResult.Data is null
+                ? "null"
+                : JsonSerializer.Serialize(coreResult.Data, JsonOptions);
+            idempotencyStore.Save(new CliIdempotencyRecord
+            {
+                RepoId = idempotencyRepoScope ?? CliIdempotencyStore.GLOBAL_REPO_SCOPE,
+                Tool = toolName,
+                IdempotencyKey = idempotencyKey,
+                RequestSha256 = requestSha256,
+                HttpStatusCode = StatusCodes.Status200OK,
+                ResponseDataJson = fullDataJson,
+                ResponseText = coreResult.Text,
+                ReceiptId = receiptId,
+                BoundTaskId = effectiveTaskIdAfter,
+                RevisionBefore = revisionBefore,
+                RevisionAfter = revisionAfter,
+                Verified = verified,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+        }
+
+        object? finalData = coreResult.Data;
+        string finalText = coreResult.Text;
+        if (brief && finalData is not null)
+        {
+            JsonElement rawEl = finalData is JsonElement existingEl
+                ? existingEl
+                : JsonSerializer.SerializeToElement(finalData, JsonOptions);
+            JsonElement projected = CliBriefResponseProjector.Project(toolName, rawEl);
+            finalData = projected;
+            finalText = JsonSerializer.Serialize(projected, JsonOptions);
+        }
+
+        return coreResult with
+        {
+            Data = finalData,
+            Text = finalText,
+            ElapsedMs = totalSw.ElapsedMilliseconds,
+            Protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+            StateChanged = stateChanged,
+            Replayed = false,
+            RevisionBefore = revisionBefore,
+            RevisionAfter = revisionAfter,
+            Verified = verified,
+            ReceiptId = receiptId
+        };
+    }
+
+    private async Task<ToolInvocationResult> InvokeToolCoreAsync(
         string toolName,
         JsonElement args,
         ToolInvocationContext context,
@@ -720,6 +961,23 @@ public sealed class MultiRepoMcpDispatcher
                 ErrorMessage: execResult.TextContent,
                 ErrorDetails: execResult.StructuredContent,
                 SuggestedHttpStatusCode: httpStatus);
+        }
+        catch (StaleRevisionException srex)
+        {
+            sw.Stop();
+            object payload = srex.ToPayload();
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: JsonSerializer.Serialize(payload, JsonOptions),
+                ResolvedRepoId: null,
+                BoundTaskId: srex.TaskId,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: CliErrorCodes.STALE_REVISION,
+                ErrorMessage: srex.Message,
+                ErrorDetails: payload,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
         catch (WorkflowConflictException wex)
         {
@@ -1505,6 +1763,274 @@ public sealed class MultiRepoMcpDispatcher
             structuredContent = payload,
             isError = true
         };
+    }
+
+    private static long? TryGetPositiveTaskRevision(BoardRepositoryContext ctx, long taskId)
+    {
+        try
+        {
+            long rev = ctx.TaskRepository.GetTaskRevision(taskId);
+            return rev > 0 ? rev : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ComputeCanonicalInvocationDigest(
+        string toolName,
+        string repoScope,
+        long? explicitTaskId,
+        long? ifRevision,
+        JsonElement args)
+    {
+        JsonObject envelope = new()
+        {
+            ["tool"] = toolName,
+            ["repoId"] = repoScope
+        };
+        if (explicitTaskId.HasValue)
+        {
+            envelope["taskId"] = explicitTaskId.Value;
+        }
+        if (ifRevision.HasValue)
+        {
+            envelope["ifRevision"] = ifRevision.Value;
+        }
+
+        if (args.ValueKind == JsonValueKind.Object)
+        {
+            JsonObject cleanArgs = new();
+            foreach (JsonProperty prop in args.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "idempotencyKey", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(prop.Name, "brief", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                cleanArgs[prop.Name] = JsonNode.Parse(prop.Value.GetRawText());
+            }
+            envelope["args"] = cleanArgs;
+        }
+        else
+        {
+            envelope["args"] = new JsonObject();
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(envelope.ToJsonString());
+        return CanonicalJsonHasher.ComputeCanonicalSha256(doc.RootElement);
+    }
+
+    private static JsonElement ParseJsonElementOrNull(string? rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson))
+        {
+            return default;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson);
+            return doc.RootElement.Clone();
+        }
+        catch
+        {
+            return default;
+        }
+    }
+
+    private static long? TryExtractTaskIdFromData(object? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            JsonElement el = data is JsonElement existing
+                ? existing
+                : JsonSerializer.SerializeToElement(data, JsonOptions);
+            if (el.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (el.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt64(out long id) && id > 0)
+            {
+                return id;
+            }
+
+            if (el.TryGetProperty("taskId", out JsonElement tidEl) && tidEl.ValueKind == JsonValueKind.Number && tidEl.TryGetInt64(out long tid) && tid > 0)
+            {
+                return tid;
+            }
+        }
+        catch
+        {
+            // 忽略提取失败
+        }
+
+        return null;
+    }
+
+    private static bool? DetermineStateChanged(string toolName, JsonElement args, long? revisionBefore, long? revisionAfter)
+    {
+        if (IsReadOnlyInvocation(toolName, args))
+        {
+            return false;
+        }
+
+        if (revisionBefore.HasValue && revisionAfter.HasValue)
+        {
+            return revisionAfter.Value != revisionBefore.Value;
+        }
+
+        if (!revisionBefore.HasValue && revisionAfter.HasValue)
+        {
+            return true;
+        }
+
+        return toolName switch
+        {
+            "board_create_task" or "board_create_task_batch" or "board_update_task" or "board_publish_task"
+                or "board_cancel_task" or "board_archive_task" or "board_submit_plan" or "board_approve_plan"
+                or "board_start_implementation" or "board_submit_for_merge" or "board_complete_task"
+                or "board_report_blocked" or "board_send_message" or "board_wait_tasks" or "board_force_wake"
+                or "board_retry_task" or "board_requeue_task" or "board_start_task_now"
+                or "board_update_runtime" or "board_workflow_approval" => true,
+            "board_manage_governance" or "board_manage_attachments" or "board_manage_checkpoints"
+                or "board_manage_workflows" or "board_workflow_run" or "board_search_knowledge"
+                or "board_manage_tags" or "board_manage_schedules" or "board_manage_repositories"
+                or "board_list_models" => true,
+            _ => null
+        };
+    }
+
+    private static bool IsReadOnlyInvocation(string toolName, JsonElement args)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? string.Empty).Trim().ToLowerInvariant();
+        return toolName switch
+        {
+            "open_agent_board" or "board_get_snapshot" or "board_list_tasks" or "board_get_task"
+                or "board_get_progress" or "board_get_timeline" or "board_get_logs"
+                or "board_get_test_queue" or "board_inspect_task_commits" => true,
+            "board_list_messages" => !(McpJsonArgReader.GetBool(args, "ackAll") ?? false),
+            "board_list_models" => action is "" or "list",
+            "board_manage_governance" => action is "" or "get" or "check_scope",
+            "board_manage_attachments" => action is "" or "list" or "read_text" or "read_content" or "open_folder",
+            "board_manage_checkpoints" => action is "" or "list" or "diff",
+            "board_manage_workflows" => action is "" or "list" or "get" or "validate" or "parse" or "serialize"
+                or "preview" or "trace" or "export_trace" or "skills" or "describe_schema" or "simulate" or "analytics",
+            "board_workflow_run" => action is "" or "status" or "current_prompt",
+            "board_workflow_approval" => action is "" or "get",
+            "board_search_knowledge" => action is "" or "search" or "list",
+            "board_manage_repositories" => action is "" or "list" or "get_user_config" or "browse_fs",
+            "board_manage_tags" => action is "" or "list",
+            "board_manage_schedules" => action is "" or "list",
+            "board_manage_adapter" => action is "" or "list" or "probe",
+            "board_manage_antigravity" => action is "" or "status" or "probe",
+            "board_manage_performance_plans" => action is "" or "list" or "get",
+            "board_manage_update" => action is "" or "status" or "check",
+            "board_manage_system" => action is "" or "status" or "hibernate_status",
+            _ => false
+        };
+    }
+
+    private static bool? DetermineVerified(string toolName, JsonElement args, object? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            JsonElement el = data is JsonElement existing
+                ? existing
+                : JsonSerializer.SerializeToElement(data, JsonOptions);
+            if (el.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (string.Equals(toolName, "board_run_tests", StringComparison.Ordinal))
+            {
+                JsonElement runEl = el.TryGetProperty("run", out JsonElement nested) && nested.ValueKind == JsonValueKind.Object
+                    ? nested
+                    : el;
+                if (runEl.TryGetProperty("status", out JsonElement statusEl) && statusEl.ValueKind == JsonValueKind.String)
+                {
+                    string status = statusEl.GetString() ?? string.Empty;
+                    if (string.Equals(status, "Passed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (string.Equals(status, "Failed", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(status, "Cancelled", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+                return null;
+            }
+
+            if (string.Equals(toolName, "board_manage_governance", StringComparison.Ordinal))
+            {
+                string action = (McpJsonArgReader.GetString(args, "action") ?? string.Empty).Trim().ToLowerInvariant();
+                if (action == "check_scope" &&
+                    el.TryGetProperty("isViolation", out JsonElement violEl) &&
+                    violEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return !violEl.GetBoolean();
+                }
+
+                if (action is "record_review" or "record_parent_audit" &&
+                    el.TryGetProperty("verdict", out JsonElement verdEl) &&
+                    verdEl.ValueKind == JsonValueKind.String)
+                {
+                    return string.Equals(verdEl.GetString(), "Passed", StringComparison.OrdinalIgnoreCase);
+                }
+
+                return null;
+            }
+
+            if (string.Equals(toolName, "board_submit_for_merge", StringComparison.Ordinal))
+            {
+                if (el.TryGetProperty("blockedByUnreadMessages", out JsonElement blockedEl) &&
+                    blockedEl.ValueKind == JsonValueKind.True)
+                {
+                    return false;
+                }
+
+                if (el.TryGetProperty("status", out JsonElement statusEl) &&
+                    statusEl.ValueKind == JsonValueKind.String &&
+                    string.Equals(statusEl.GetString(), "Done", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                return null;
+            }
+
+            if (string.Equals(toolName, "board_manage_workflows", StringComparison.Ordinal))
+            {
+                string action = (McpJsonArgReader.GetString(args, "action") ?? string.Empty).Trim().ToLowerInvariant();
+                if (action == "validate" &&
+                    el.TryGetProperty("valid", out JsonElement validEl) &&
+                    validEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return validEl.GetBoolean();
+                }
+            }
+        }
+        catch
+        {
+            // 不从异常或 200 猜测核验结果
+        }
+
+        return null;
     }
 
     private static object? ExtractJsonValue(JsonElement element)

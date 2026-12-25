@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -30,6 +31,50 @@ public static class CliApiEndpoints
 
     public static void MapCliApi(this WebApplication app)
     {
+        app.MapGet(ServerConsts.ROUTE_CLI_SCHEMA, (HttpContext httpContext) =>
+        {
+            UpdateService? updateService = httpContext.RequestServices.GetService<UpdateService>();
+            string? bootId = updateService?.BootId;
+            httpContext.Response.Headers[ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
+            if (!string.IsNullOrWhiteSpace(bootId))
+            {
+                httpContext.Response.Headers[ProtocolConsts.HEADER_BOOT_ID] = bootId;
+            }
+
+            if (!UpdateApiEndpoints.IsLoopbackRequest(httpContext))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: "schema",
+                    code: CliErrorCodes.CLI_LOOPBACK_ONLY,
+                    message: "仅允许本机回环地址调用 /api/cli/schema 接口。");
+            }
+
+            string? topic = httpContext.Request.Query["topic"].FirstOrDefault();
+            string? role = httpContext.Request.Query["role"].FirstOrDefault();
+            string? rawExample = httpContext.Request.Query["example"].FirstOrDefault();
+            bool includeExample = string.Equals(rawExample, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawExample, "1", StringComparison.Ordinal);
+
+            try
+            {
+                CliCapabilitiesSchemaResponse schema = CliCapabilitiesCatalog.BuildSchema(topic, role, includeExample);
+                return Results.Text(
+                    JsonSerializer.Serialize(schema, CliProtocolJsonContext.Default.CliCapabilitiesSchemaResponse),
+                    "application/json",
+                    Encoding.UTF8,
+                    statusCode: StatusCodes.Status200OK);
+            }
+            catch (ArgumentException ex)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: "schema",
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: ex.Message);
+            }
+        });
+
         app.MapPost(ServerConsts.ROUTE_CLI_INVOKE, async (
             HttpContext httpContext,
             MultiRepoMcpDispatcher dispatcher,
@@ -37,6 +82,7 @@ public static class CliApiEndpoints
         {
             UpdateService? updateService = httpContext.RequestServices.GetService<UpdateService>();
             string? bootId = updateService?.BootId;
+            httpContext.Response.Headers[ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
             if (!string.IsNullOrWhiteSpace(bootId))
             {
                 httpContext.Response.Headers[ProtocolConsts.HEADER_BOOT_ID] = bootId;
@@ -146,6 +192,29 @@ public static class CliApiEndpoints
                     message: roleDenial);
             }
 
+            // 2.5 解析 agentboard.collab/1 信封与头参数（If-Revision / Idempotency-Key / Brief）
+            (long? effectiveIfRevision, string? ifRevErr) = ResolveIfRevision(httpContext, request.IfRevision);
+            if (!string.IsNullOrWhiteSpace(ifRevErr))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: toolName,
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: ifRevErr);
+            }
+
+            (string? effectiveIdempotencyKey, string? keyErr) = ResolveIdempotencyKey(httpContext, request.IdempotencyKey);
+            if (!string.IsNullOrWhiteSpace(keyErr))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: toolName,
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: keyErr);
+            }
+
+            bool effectiveBrief = ResolveBriefFlag(httpContext, request.Brief);
+
             // 3. 汇聚至统一分发内核（自动施加 Cli 通道钳制：agent:cli、rejectCommandVerify=true 等）。
             ToolInvocationResult result = await dispatcher.InvokeToolAsync(
                 toolName,
@@ -156,7 +225,10 @@ public static class CliApiEndpoints
                     RequestContext: reqCtx,
                     ExplicitRepoId: string.IsNullOrWhiteSpace(request.RepoId) ? null : request.RepoId.Trim(),
                     ExplicitTaskId: request.TaskId is > 0 ? request.TaskId : null,
-                    Role: effectiveRole),
+                    Role: effectiveRole,
+                    IfRevision: effectiveIfRevision,
+                    IdempotencyKey: effectiveIdempotencyKey,
+                    Brief: effectiveBrief),
                 cancellationToken).ConfigureAwait(false);
 
             if (result.Ok)
@@ -169,10 +241,17 @@ public static class CliApiEndpoints
                     text = result.Text,
                     meta = new
                     {
+                        protocol = result.Protocol,
                         repoId = result.ResolvedRepoId,
                         boundTaskId = result.BoundTaskId,
                         elapsedMs = result.ElapsedMs,
-                        bootId
+                        bootId,
+                        stateChanged = result.StateChanged,
+                        replayed = result.Replayed,
+                        revisionBefore = result.RevisionBefore,
+                        revisionAfter = result.RevisionAfter,
+                        verified = result.Verified,
+                        receiptId = result.ReceiptId
                     }
                 };
                 return Results.Text(
@@ -192,6 +271,68 @@ public static class CliApiEndpoints
                 message: string.IsNullOrWhiteSpace(result.ErrorMessage) ? result.Text : result.ErrorMessage,
                 details: result.ErrorDetails);
         });
+    }
+
+    private static (long? Value, string? Error) ResolveIfRevision(HttpContext httpContext, long? bodyValue)
+    {
+        long? headerValue = null;
+        string? rawHeader = httpContext.Request.Headers[ProtocolConsts.HEADER_IF_REVISION].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawHeader))
+        {
+            if (!long.TryParse(rawHeader.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) || parsed <= 0)
+            {
+                return (null, $"请求头 {ProtocolConsts.HEADER_IF_REVISION} 必须为正整数，实际收到：{rawHeader}");
+            }
+            headerValue = parsed;
+        }
+
+        if (bodyValue.HasValue && bodyValue.Value <= 0)
+        {
+            return (null, $"字段 ifRevision 必须为正整数，实际收到：{bodyValue.Value}");
+        }
+
+        if (headerValue.HasValue && bodyValue.HasValue && headerValue.Value != bodyValue.Value)
+        {
+            return (null, $"请求头 {ProtocolConsts.HEADER_IF_REVISION} ({headerValue.Value}) 与请求体 ifRevision ({bodyValue.Value}) 不一致。");
+        }
+
+        return (bodyValue ?? headerValue, null);
+    }
+
+    private static (string? Value, string? Error) ResolveIdempotencyKey(HttpContext httpContext, string? bodyValue)
+    {
+        string? headerValue = httpContext.Request.Headers[ProtocolConsts.HEADER_IDEMPOTENCY_KEY].FirstOrDefault()?.Trim();
+        string? normalizedBody = string.IsNullOrWhiteSpace(bodyValue) ? null : bodyValue.Trim();
+        if (string.IsNullOrWhiteSpace(headerValue))
+        {
+            headerValue = null;
+        }
+
+        if (headerValue is not null && normalizedBody is not null &&
+            !string.Equals(headerValue, normalizedBody, StringComparison.Ordinal))
+        {
+            return (null, $"请求头 {ProtocolConsts.HEADER_IDEMPOTENCY_KEY} 与请求体 idempotencyKey 不一致。");
+        }
+
+        string? resolved = normalizedBody ?? headerValue;
+        if (resolved is not null && !ProtocolConsts.IsValidIdempotencyKey(resolved))
+        {
+            return (null, $"幂等执行键 '{resolved}' 格式无效，须满足 {ProtocolConsts.IDEMPOTENCY_KEY_PATTERN}。");
+        }
+
+        return (resolved, null);
+    }
+
+    private static bool ResolveBriefFlag(HttpContext httpContext, bool? bodyValue)
+    {
+        if (bodyValue.HasValue)
+        {
+            return bodyValue.Value;
+        }
+
+        string? rawHeader = httpContext.Request.Headers[ProtocolConsts.HEADER_BRIEF].FirstOrDefault()?.Trim();
+        return string.Equals(rawHeader, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(rawHeader, "1", StringComparison.Ordinal);
     }
 
     internal static (string? EffectiveRole, string? ErrorMessage) ResolveNarrowestRole(string? rawRole, string? rawProfile)

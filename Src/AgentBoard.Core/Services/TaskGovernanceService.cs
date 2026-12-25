@@ -318,7 +318,8 @@ public sealed partial class TaskGovernanceService
     public void RecordCreatorInitialScopeUnderTransaction(
         TaskItem task,
         IReadOnlyList<string> allowedScopes,
-        string? reason = null)
+        string? reason = null,
+        bool updateTaskRow = true)
     {
         List<string> normalized = ValidateAndNormalizeScopePatterns(allowedScopes, _config.RepositoryRoot, task.WorktreePath);
         if (normalized.Count == 0)
@@ -327,15 +328,20 @@ public sealed partial class TaskGovernanceService
         }
 
         List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalized, out List<string> added);
-        if (added.Count == 0 && task.CurrentScopeRevision > 0)
+        if (updateTaskRow && added.Count == 0 && task.CurrentScopeRevision > 0)
         {
             return;
         }
 
-        int nextRevision = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+        int nextRevision = updateTaskRow
+            ? Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1
+            : Math.Max(1, task.CurrentScopeRevision);
         task.AllowedScopes = cumulative;
         task.CurrentScopeRevision = nextRevision;
-        _taskRepository.UpdateTask(task);
+        if (updateTaskRow)
+        {
+            _taskRepository.UpdateTask(task);
+        }
 
         _govRepository.InsertScopeRevision(new TaskScopeRevision
         {
@@ -631,7 +637,8 @@ public sealed partial class TaskGovernanceService
         IReadOnlyList<string> paths,
         string reason,
         int? planVersion = null,
-        string? requestedBy = null)
+        string? requestedBy = null,
+        long? expectedRevision = null)
     {
         if (paths is null || paths.Count == 0)
         {
@@ -645,6 +652,11 @@ public sealed partial class TaskGovernanceService
 
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        if (expectedRevision.HasValue)
+        {
+            _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "request_expand_scope");
+        }
 
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
@@ -682,7 +694,8 @@ public sealed partial class TaskGovernanceService
                 approvalText: evidenceApprovalText,
                 expectedPlanVersion: planVersion,
                 bypassExcludedCheck: true,
-                evidenceRepairRejectReason: null);
+                evidenceRepairRejectReason: null,
+                expectedRevision: expectedRevision);
         }
 
         EnsureNoExcludedIntersection(task, normalizedNew, evidenceRepairRejectReason);
@@ -699,7 +712,8 @@ public sealed partial class TaskGovernanceService
                 now,
                 expectedPlanVersion: planVersion,
                 bypassExcludedCheck: false,
-                evidenceRepairRejectReason: evidenceRepairRejectReason);
+                evidenceRepairRejectReason: evidenceRepairRejectReason,
+                expectedRevision: expectedRevision);
         }
 
         if (_config.AllowGuardedTestAutoExpand && IsEligibleForGuardedTestAutoExpand(task, normalizedNew))
@@ -713,7 +727,8 @@ public sealed partial class TaskGovernanceService
                 now,
                 expectedPlanVersion: planVersion,
                 bypassExcludedCheck: false,
-                evidenceRepairRejectReason: evidenceRepairRejectReason);
+                evidenceRepairRejectReason: evidenceRepairRejectReason,
+                expectedRevision: expectedRevision);
         }
 
         TaskScopeRevision pending = null!;
@@ -722,6 +737,10 @@ public sealed partial class TaskGovernanceService
         {
             TaskItem freshTask = _taskRepository.GetTask(taskId)
                 ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            if (expectedRevision.HasValue)
+            {
+                _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "request_expand_scope");
+            }
             if (planVersion.HasValue && freshTask.CurrentPlanVersion > 0 && planVersion.Value != freshTask.CurrentPlanVersion)
             {
                 throw new GovernanceGateException(
@@ -746,6 +765,7 @@ public sealed partial class TaskGovernanceService
                 CreatedAtUtc = now
             };
             _govRepository.InsertScopeRevision(pending);
+            _taskRepository.BumpTaskRevision(freshTask.Id, expectedRevision, "request_expand_scope");
             _taskRepository.AppendEvent(
                 freshTask.Id,
                 Enum_EventKind.SystemNotice,
@@ -773,7 +793,8 @@ public sealed partial class TaskGovernanceService
         string? approvalText = null,
         string approvedBy = "user",
         string approvalSource = "user:ui",
-        long? callerFromTaskId = null)
+        long? callerFromTaskId = null,
+        long? expectedRevision = null)
     {
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
@@ -810,6 +831,11 @@ public sealed partial class TaskGovernanceService
         {
             TaskItem task = _taskRepository.GetTask(taskId)
                 ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+            if (expectedRevision.HasValue)
+            {
+                _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "approve_expand_scope");
+            }
 
             IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
             TaskScopeRevision? targetPending = null;
@@ -902,7 +928,8 @@ public sealed partial class TaskGovernanceService
         string reason,
         string rejectedBy = "user",
         string rejectionSource = "user:ui",
-        long? callerFromTaskId = null)
+        long? callerFromTaskId = null,
+        long? expectedRevision = null)
     {
         if (string.IsNullOrWhiteSpace(reason))
         {
@@ -925,6 +952,11 @@ public sealed partial class TaskGovernanceService
         {
             TaskItem task = _taskRepository.GetTask(taskId)
                 ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+            if (expectedRevision.HasValue)
+            {
+                _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "reject_expand_scope");
+            }
 
             IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
             TaskScopeRevision? found = pendingRevisionId.HasValue && pendingRevisionId.Value > 0
@@ -1857,6 +1889,7 @@ public sealed partial class TaskGovernanceService
         _taskRepository.ExecuteInTransaction(() =>
         {
             _govRepository.InsertDeliveredChangeSet(record);
+            _taskRepository.BumpTaskRevision(task.Id, reason: "delivery_verified");
             _taskRepository.AppendEvent(
                 task.Id,
                 Enum_EventKind.DeliveryVerified,
@@ -2001,6 +2034,7 @@ public sealed partial class TaskGovernanceService
         return new TaskGovernanceDetail
         {
             TaskId = taskId,
+            TaskRevision = task.Revision,
             ScopeEnforcement = _config.ScopeEnforcement,
             ReviewPolicy = _config.ReviewPolicy,
             AllowAgentSelfExpandScope = _config.AllowAgentSelfExpandScope,
@@ -2044,6 +2078,7 @@ public sealed partial class TaskGovernanceService
 
         return new TaskGovernanceSummary
         {
+            TaskRevision = task.Revision,
             PlanVersion = task.CurrentPlanVersion,
             PlanSha256 = task.CurrentPlanSha256,
             ScopeRevision = task.CurrentScopeRevision,
@@ -2290,6 +2325,7 @@ public sealed partial class TaskGovernanceService
         _taskRepository.ExecuteInTransaction(() =>
         {
             _govRepository.InsertScaleWaiver(waiver);
+            _taskRepository.BumpTaskRevision(task.Id, reason: "grant_scale_waiver");
             _taskRepository.AppendEvent(
                 task.Id,
                 Enum_EventKind.SystemNotice,
@@ -2325,7 +2361,8 @@ public sealed partial class TaskGovernanceService
         string? approvalText = null,
         int? expectedPlanVersion = null,
         bool bypassExcludedCheck = false,
-        string? evidenceRepairRejectReason = null)
+        string? evidenceRepairRejectReason = null,
+        long? expectedRevision = null)
     {
         TaskScopeRevision approved = null!;
         List<string> addedPaths = [];
@@ -2334,6 +2371,10 @@ public sealed partial class TaskGovernanceService
         {
             TaskItem freshTask = _taskRepository.GetTask(taskId)
                 ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            if (expectedRevision.HasValue)
+            {
+                _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "request_expand_scope");
+            }
             if (expectedPlanVersion.HasValue &&
                 freshTask.CurrentPlanVersion > 0 &&
                 expectedPlanVersion.Value != freshTask.CurrentPlanVersion)

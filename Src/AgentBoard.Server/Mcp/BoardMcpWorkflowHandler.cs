@@ -286,6 +286,10 @@ public sealed class BoardMcpWorkflowHandler
             IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
                 ? McpJsonArgReader.GetStringList(args, "approvedScopes")
                 : null;
+            long? expectedTaskRevision = McpJsonArgReader.GetLong(args, "expectedTaskRevision")
+                ?? McpJsonArgReader.GetLong(args, "expectedRevision")
+                ?? McpJsonArgReader.GetLong(args, "ifRevision")
+                ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
 
             if (runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
             {
@@ -324,7 +328,8 @@ public sealed class BoardMcpWorkflowHandler
                         approvedScopes,
                         approvedBy: "user",
                         approvalSource: auditSource,
-                        cancellationToken: cancellationToken)
+                        cancellationToken: cancellationToken,
+                        expectedTaskRevision: expectedTaskRevision)
                     .ConfigureAwait(false);
 
                 _logger.LogInformation(
@@ -2048,6 +2053,7 @@ public sealed class BoardMcpWorkflowHandler
             runId = pending.RunId,
             carrierKind = WorkflowCarrierKind.TaskBound,
             taskId = pending.TaskId,
+            taskRevision = pending.TaskRevision,
             repoId,
             waitingApproval = true,
             workflowId = pending.WorkflowId,

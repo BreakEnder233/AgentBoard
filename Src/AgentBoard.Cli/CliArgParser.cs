@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Cli;
 
@@ -183,6 +184,29 @@ internal sealed class ParsedCommandArgs
                 global.InputPath = RequireOptionValue(key, inlineValue, rawArgs, ref index);
                 return true;
 
+            case "if-revision":
+                string rawRev = RequireOptionValue(key, inlineValue, rawArgs, ref index);
+                if (!long.TryParse(rawRev.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long rev) || rev <= 0)
+                {
+                    throw new CliUsageException($"--if-revision 需要正整数修订号，实际收到：{rawRev}");
+                }
+                global.IfRevision = rev;
+                return true;
+
+            case "key":
+            case "idempotency-key":
+                string rawKey = RequireOptionValue(key, inlineValue, rawArgs, ref index).Trim();
+                if (!ProtocolConsts.IsValidIdempotencyKey(rawKey))
+                {
+                    throw new CliUsageException($"--{key} 格式无效（须满足 {ProtocolConsts.IDEMPOTENCY_KEY_PATTERN}）：{rawKey}");
+                }
+                global.IdempotencyKey = rawKey;
+                return true;
+
+            case "brief":
+                global.Brief = ParseInlineBoolOrTrue(inlineValue);
+                return true;
+
             case "pretty":
                 global.Pretty = ParseInlineBoolOrTrue(inlineValue);
                 return true;
@@ -253,7 +277,7 @@ internal sealed class ParsedCommandArgs
                 or "require-walkthrough" or "require-parent-audit-round" or "unread" or "unread-only"
                 or "mark-read" or "no-mark-read" or "ack-all" or "overwrite" or "replace-all"
                 or "mark-as-plan" or "mark-plan" or "mark-as-walkthrough" or "mark-walkthrough"
-                or "include-messages" or "raw"
+                or "include-messages" or "raw" or "example" or "brief"
                 or "read-content" or "quiet" or "auto-start" or "hook-mode" or "no-browser"
                 or "include-subtasks" or "sync-in-background" or "wait-for-session-sync"
                 or "unarchive" or "diff-stat" or "no-diff-stat" or "cleanup-worktree"

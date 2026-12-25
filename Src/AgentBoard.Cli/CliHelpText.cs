@@ -21,6 +21,9 @@ internal static class CliHelpText
         Console.WriteLine("  --server <url>          服务端地址（覆盖 AGENTBOARD_SERVER_URL）");
         Console.WriteLine("  --user-home <path>      自定义用户配置目录（默认 ~/.agentboard）");
         Console.WriteLine("  --role <role>           约束工具角色权限：worker | orchestrator | ops");
+        Console.WriteLine("  --if-revision <N>       乐观并发修订号门禁（冲突返回 409 STALE_REVISION，退出码 4）");
+        Console.WriteLine("  --key <id>              幂等执行键（别名 --idempotency-key；同键同参重放，异参 409）");
+        Console.WriteLine("  --brief                 精简投影模式，压缩高频大响应体积");
         Console.WriteLine("  --input <file|->        从 JSON 文件或标准输入加载基础参数对象");
         Console.WriteLine("  --pretty                格式化缩进输出 JSON");
         Console.WriteLine("  --text                  以人类可读纯文本模式输出");
@@ -53,6 +56,7 @@ internal static class CliHelpText
             Console.WriteLine("  collab wait [taskId] [--targets ...] [--block]       进入等待并释放执行槽（--block 同进程阻塞）");
             Console.WriteLine("  wf start|status|prompt|advance|cancel                运行与推进工作流状态机");
             Console.WriteLine("  wait test <runId> | collab [id] | merge [id] | task <id> | wf-step <runId> <execId>");
+            Console.WriteLine("  schema [topic] [--role worker|orchestrator|ops] [--example]  离线机器自省全量命令 Schema");
             Console.WriteLine();
         }
 
@@ -151,6 +155,11 @@ internal static class CliHelpText
             case "sync-env":
                 Console.WriteLine("用法:");
                 Console.WriteLine("  agentboard sync-env [--quiet] [--force] [--auto-start] [--hook-mode]");
+                break;
+
+            case "schema":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard schema [topic] [--role worker|orchestrator|ops] [--example] [--pretty|--text]");
                 break;
 
             default:

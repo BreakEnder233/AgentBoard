@@ -44,6 +44,11 @@ internal static class CommandRouter
             return PrintVersion(args.Global);
         }
 
+        if (cmd == "schema")
+        {
+            return HandleSchemaOffline(args);
+        }
+
         ResolvedCliContext context = ResolvedCliContext.Resolve(args.Global);
         using BoardApiClient client = new(context);
 
@@ -86,6 +91,37 @@ internal static class CommandRouter
 
             _ => throw new CliUsageException($"未知子命令：'{args.Positionals[0]}'。请运行 `agentboard help` 查看可用命令。")
         };
+    }
+
+    private static int HandleSchemaOffline(ParsedCommandArgs args)
+    {
+        string? topic = args.Positionals.Count > 1 ? args.Positionals[1] : args.GetRawString("topic");
+        string? role = ResolvedCliContext.ResolveNarrowestRoleConstraint(
+            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE),
+            args.Global.Role);
+        bool includeExample = args.GetBool("example") ?? false;
+
+        CliCapabilitiesSchemaResponse schema;
+        try
+        {
+            schema = CliCapabilitiesCatalog.BuildSchema(topic, role, includeExample);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliUsageException(ex.Message);
+        }
+
+        if (args.Global.TextOutput)
+        {
+            Console.WriteLine(CliCapabilitiesCatalog.FormatTextSummary(schema));
+            return CliExitCodes.Success;
+        }
+
+        Console.WriteLine(CliJson.Serialize(
+            schema,
+            CliProtocolJsonContext.Default.CliCapabilitiesSchemaResponse,
+            args.Global.Pretty));
+        return CliExitCodes.Success;
     }
 
     private static int PrintVersion(CliRuntimeOptions global)

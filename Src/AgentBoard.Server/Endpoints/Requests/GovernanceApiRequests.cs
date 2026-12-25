@@ -8,6 +8,7 @@ public sealed class SubmitPlanApiRequest
     public string? PlanDocPath { get; set; }
     public string? PlanContent { get; set; }
     public List<string>? ProposedScopes { get; set; }
+    public long? ExpectedRevision { get; set; }
 }
 
 public sealed class CheckScopeApiRequest
@@ -20,6 +21,7 @@ public sealed class RequestExpandScopeApiRequest
     public List<string> Paths { get; set; } = [];
     public string Reason { get; set; } = string.Empty;
     public int? PlanVersion { get; set; }
+    public long? ExpectedRevision { get; set; }
 }
 
 public sealed class ApproveExpandScopeApiRequest
@@ -28,6 +30,7 @@ public sealed class ApproveExpandScopeApiRequest
     public List<string>? Paths { get; set; }
     public string? Reason { get; set; }
     public string? ApprovalText { get; set; }
+    public long? ExpectedRevision { get; set; }
 }
 
 public sealed class RecordReviewApiRequest
