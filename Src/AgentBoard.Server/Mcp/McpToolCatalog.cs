@@ -626,7 +626,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_start_task_now",
-                description = "立即启动或拉起协助会话(UI)",
+                description = "启动/协助(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -645,7 +645,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_requeue_task",
-                description = "重置工单回排队(UI)",
+                description = "回排队(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -661,7 +661,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_runtime",
-                description = "调整并发设置(UI)",
+                description = "并发设置(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -761,13 +761,13 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_antigravity",
-                description = "配置Antigravity(UI)",
+                description = "AG配置(UI)",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "probe", "connect" } },
+                        action = new { type = "string" },
                         lsAddress = new { type = "string" },
                         csrfToken = new { type = "string" },
                         projectId = new { type = "string" },
@@ -795,14 +795,14 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_system",
-                description = "系统(UI)",
+                description = "系统休眠(UI)",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "action" },
                     properties = new
                     {
-                        action = new { type = "string" },
+                        action = new { type = "string", @enum = new[] { "status", "restart", "shutdown", "hibernate_status", "hibernate_all", "resume_all" } },
                         scope = new { type = "string" },
                         repoId = new { type = "string" },
                         reason = new { type = "string" },
