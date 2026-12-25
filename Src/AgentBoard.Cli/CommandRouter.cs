@@ -461,6 +461,7 @@ internal static class CommandRouter
         long? taskId = args.OptionalTaskId(taskPositionalIndex, context);
         ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
         ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+        ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
         ParsedCommandArgs.SetIfNotNull(payload, "acknowledgeMessages", args.GetBool("ack", "acknowledge-messages"));
         ParsedCommandArgs.SetIfNotNull(payload, "skipTestCheck", args.GetBool("skip-test-check"));
         ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-path", "walkthrough-doc-path"));
@@ -1288,7 +1289,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard task <list|get|progress|create|create-batch|update|publish|cancel|archive|commits|submit|complete|block> ...");
+            throw new CliUsageException("用法：agentboard task <list|get|progress|create|create-batch|update|publish|cancel|archive|commits|retry|submit|complete|block> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -1453,6 +1454,24 @@ internal static class CommandRouter
                 return PrintInvokeResult(await client.InvokeToolAsync("board_inspect_task_commits", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
             }
 
+            case "retry":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                long? fromTaskId = args.GetLong("from-task-id", "from-task")
+                    ?? (payload["fromTaskId"] is JsonValue fv && fv.TryGetValue(out long fId) ? fId : null);
+                string? reason = args.GetText("reason", "message")
+                    ?? (payload["reason"] is JsonValue rv && rv.TryGetValue(out string? rStr) ? rStr : null);
+                string? retryMode = args.GetRawString("retry-mode")
+                    ?? (payload["retryMode"] is JsonValue mv && mv.TryGetValue(out string? mStr) ? mStr : null);
+                CliInvokeCallResult res = await client.RetryChildTaskAsync(
+                    taskId,
+                    fromTaskId ?? 0,
+                    reason ?? string.Empty,
+                    retryMode,
+                    ct).ConfigureAwait(false);
+                return PrintInvokeResult(res, context);
+            }
+
             default:
                 throw new CliUsageException($"不支持的 task 子命令：'{sub}'。");
         }
@@ -1489,6 +1508,7 @@ internal static class CommandRouter
                 payload["taskId"] = taskId;
                 ParsedCommandArgs.SetIfNotNull(payload, "sessionId", args.GetRawString("session-id") ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null));
                 ParsedCommandArgs.SetIfNotNull(payload, "sessionTitle", args.GetText("session-title", "title"));
+                ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
                 ParsedCommandArgs.SetIfNotNull(payload, "wakeExistingSession", args.GetBool("wake-existing", "wake-existing-session"));
                 return PrintInvokeResult(await client.InvokeToolAsync("board_bind_wait_session", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
             }

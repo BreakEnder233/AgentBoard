@@ -758,11 +758,12 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string sessionId = McpJsonArgReader.RequireString(args, "sessionId");
         string? sessionTitle = McpJsonArgReader.GetString(args, "sessionTitle");
+        string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
         bool wakeExistingSession = McpJsonArgReader.GetBool(args, "wakeExistingSession") ?? false;
 
         if (!wakeExistingSession)
         {
-            TaskItem registered = _boardService.RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle);
+            TaskItem registered = _boardService.RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName);
             return new
             {
                 registered.Id,
@@ -1281,6 +1282,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         EnsureNotWorkflowManagedForMcp(taskId, "board_submit_for_merge");
         _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "submit_for_merge");
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
+        bool? autoMergeOverride = McpJsonArgReader.GetBool(args, "autoMerge");
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
         string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
@@ -1315,9 +1317,10 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         }
 
         TaskDetailSnapshot? preSubmitDetail = _boardService.GetTaskDetail(taskId);
+        bool preEffectiveAutoMerge = autoMergeOverride ?? preSubmitDetail?.Task.AutoMerge ?? false;
         bool asyncSubmitEligible = preSubmitDetail is not null &&
             _boardService.Config.EnableAsyncSubmitVerification &&
-            preSubmitDetail.Task.AutoMerge &&
+            preEffectiveAutoMerge &&
             _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
 
         TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(
@@ -1327,15 +1330,17 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             walkthroughDocPath,
             walkthroughContent,
             unresolved,
+            autoMergeOverride: autoMergeOverride,
             skipTestCheck: skipTestCheck,
             selfReviewSummary: selfReviewSummary,
             reviewFindings: reviewFindings).ConfigureAwait(false);
-        bool asyncVerificationQueued = asyncSubmitEligible && updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
+        bool effectiveAutoMerge = autoMergeOverride ?? updated.AutoMerge;
+        bool asyncVerificationQueued = asyncSubmitEligible && effectiveAutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;
         string? waitMergeCommand = null;
         string? instruction = null;
-        if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
+        if (effectiveAutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
         {
             if (_boardService.Config.RequireWaitMergeAfterSubmit && !asyncVerificationQueued)
             {
@@ -1357,7 +1362,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             }
         }
 
-        string msg = updated.AutoMerge
+        string msg = effectiveAutoMerge
             ? (asyncVerificationQueued
                 ? "已交由后台异步队列执行托管验证、独立 Diff 审查与合并，可直接结束本轮。"
                 : (_boardService.Config.RequireWaitMergeAfterSubmit
@@ -1371,7 +1376,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             updated.Id,
             updated.Revision,
             status = updated.Status.ToString(),
-            updated.AutoMerge,
+            autoMerge = effectiveAutoMerge,
             updated.BranchName,
             updated.DeliveredBranchHash,
             asyncVerificationQueued,

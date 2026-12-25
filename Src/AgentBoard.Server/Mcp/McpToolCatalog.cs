@@ -1033,6 +1033,7 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         sessionId = new { type = "string" },
                         sessionTitle = new { type = "string" },
+                        adapterName = new { type = "string" },
                         wakeExistingSession = new { type = "boolean" }
                     }
                 }
@@ -1122,6 +1123,7 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
+                        autoMerge = new { type = "boolean" },
                         acknowledgeMessages = new { type = "boolean" },
                         skipTestCheck = new { type = "boolean" },
                         walkthroughDocPath = new { type = "string" },

@@ -92,6 +92,66 @@ internal sealed class BoardApiClient : IDisposable
         return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
     }
 
+    public async Task<CliInvokeCallResult> RetryChildTaskAsync(
+        long taskId,
+        long fromTaskId,
+        string reason,
+        string? retryMode,
+        CancellationToken cancellationToken,
+        string? repoOverride = null)
+    {
+        CliRetryTaskRequest payload = new()
+        {
+            FromTaskId = fromTaskId,
+            Reason = reason,
+            RepoId = ResolvedCliContext.FirstNonEmpty(repoOverride, _context.RepoId),
+            RetryMode = string.IsNullOrWhiteSpace(retryMode) ? null : retryMode.Trim(),
+            IfRevision = _context.IfRevision
+        };
+        string requestBody = CliJson.Serialize(payload, CliProtocolJsonContext.Default.CliRetryTaskRequest, pretty: false);
+        string route = $"{ProtocolConsts.ROUTE_CLI_TASKS_PREFIX}/{taskId}/retry";
+
+        using HttpResponseMessage response = await SendWithAutoStartAsync(
+            () =>
+            {
+                HttpRequestMessage req = _context.BuildContextRequest(
+                    HttpMethod.Post,
+                    route,
+                    repoOverride,
+                    taskIdOverride: taskId);
+                req.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
+                return req;
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        string rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        string? bootId = AntigravityEnvSync.TryReadBootIdHeader(response);
+
+        await AntigravityEnvSync
+            .TryPiggybackSyncAsync(_httpClient, _context, bootId, cancellationToken)
+            .ConfigureAwait(false);
+
+        CliInvokeResponse? parsed = null;
+        if (!string.IsNullOrWhiteSpace(rawBody))
+        {
+            try
+            {
+                parsed = JsonSerializer.Deserialize(rawBody, CliProtocolJsonContext.Default.CliInvokeResponse);
+            }
+            catch
+            {
+                // 非标准错误体
+            }
+        }
+
+        int statusCode = (int)response.StatusCode;
+        int exitCode = parsed is not null && parsed.Ok && statusCode is >= 200 and < 300
+            ? CliExitCodes.Success
+            : CliExitCodes.FromHttpStatusAndErrorCode(statusCode, parsed?.Error?.Code);
+
+        return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
+    }
+
     public async Task<(int ExitCode, string RawBody, int StatusCode)> GetSystemStatusAsync(CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await SendWithAutoStartAsync(

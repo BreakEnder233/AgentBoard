@@ -405,33 +405,42 @@ public sealed class TaskExecutionCoordinator : IDisposable
             {
                 _governanceService?.ValidatePlanAndResolveStartScope(task);
 
-                int worktreeTimeoutSeconds = _boardService.Config.DispatchWorktreeTimeoutSeconds;
-                if (worktreeTimeoutSeconds > 0)
+                bool hasExistingWorkspace = !string.IsNullOrWhiteSpace(worktreePath)
+                    && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
+                if (!hasExistingWorkspace)
                 {
-                    using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
-                    try
+                    int worktreeTimeoutSeconds = _boardService.Config.DispatchWorktreeTimeoutSeconds;
+                    if (worktreeTimeoutSeconds > 0)
                     {
-                        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+                        using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
+                        try
+                        {
+                            VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+                            SyncIsolationStateToRuntime();
+                            acquiredInPlaceLease = lease.IsInPlace;
+                            branchName = lease.BranchName;
+                            worktreePath = lease.WorkspacePath;
+                            _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
+                        }
+                    }
+                    else
+                    {
+                        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, cancellationToken).ConfigureAwait(false);
                         SyncIsolationStateToRuntime();
                         acquiredInPlaceLease = lease.IsInPlace;
                         branchName = lease.BranchName;
                         worktreePath = lease.WorkspacePath;
                         _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
                     }
-                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
-                    }
                 }
                 else
                 {
-                    VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, cancellationToken).ConfigureAwait(false);
                     SyncIsolationStateToRuntime();
-                    acquiredInPlaceLease = lease.IsInPlace;
-                    branchName = lease.BranchName;
-                    worktreePath = lease.WorkspacePath;
-                    _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
                 }
             }
 
@@ -2059,6 +2068,52 @@ public sealed class TaskExecutionCoordinator : IDisposable
         else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
         {
             _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint: null);
+        }
+
+        // 防父单 [收尾] 审计修复静默遗落在未合入分支/隔离目录（全 6 VCS 统一拦截）：
+        // 仅当顶层父单存在实际代码改动、当前 AutoMerge=false、仓库默认合入主干、且调用方未显式传 autoMergeOverride=false 时阻断。
+        bool isTopLevelParent = detail.Subtasks.Count > 0 && !detail.Task.ParentTaskId.HasValue;
+        if (isTopLevelParent &&
+            applyCodeGates &&
+            !effectiveAutoMerge &&
+            _boardService.Config.AutoMergeByDefault &&
+            autoMergeOverride != false)
+        {
+            IReadOnlySet<string>? parentChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
+                ? candidate.ChangedPaths
+                : preChangedPaths;
+            if (parentChangedPaths is null)
+            {
+                try
+                {
+                    parentChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 无法探测时按工作区存在潜在改动保守检查
+                }
+            }
+
+            bool hasActualCodeChanges = parentChangedPaths is null
+                ? (candidate?.Files.Count > 0 || !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                : parentChangedPaths.Count > 0;
+            if (hasActualCodeChanges)
+            {
+                string changedPreview = parentChangedPaths is { Count: > 0 }
+                    ? string.Join("、", parentChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(6).Select(p => $"`{p}`")) +
+                      (parentChangedPaths.Count > 6 ? $" 等共 {parentChangedPaths.Count} 个文件" : string.Empty)
+                    : "收尾工作区存在代码改动";
+                throw new GovernanceGateException(
+                    "PARENT_CODE_FIX_UNMERGED",
+                    detail.Task.Id,
+                    $"顶层父单 #{detail.Task.Id} 在收尾工作区存在实际代码改动（{changedPreview}），但当前 AutoMerge=false 且仓库默认合入主干（AutoMergeByDefault=true），直接分支交付会导致修复静默遗落在未合入分支/隔离目录。请显式二选一确认交付方式。",
+                    candidateFingerprint: candidate?.Fingerprint,
+                    suggestedActions:
+                    [
+                        $"agentboard submit {detail.Task.Id} --auto-merge true -m \"...\"（合入主干）",
+                        $"agentboard submit {detail.Task.Id} --auto-merge false -m \"...\"（确认仅留分支/隔离交付）"
+                    ]);
+            }
         }
 
         if (!effectiveAutoMerge)

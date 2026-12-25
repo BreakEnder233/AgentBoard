@@ -41,6 +41,8 @@ public static class ProtocolConsts
     // 核心端点路径
     public const string ROUTE_CLI_INVOKE = "/api/cli/invoke";
     public const string ROUTE_CLI_SCHEMA = "/api/cli/schema";
+    public const string ROUTE_CLI_TASKS_PREFIX = "/api/cli/tasks";
+    public const string ROUTE_CLI_TASK_RETRY_TEMPLATE = "/api/cli/tasks/{taskId:long}/retry";
     public const string ROUTE_MCP = "/mcp";
     public const string ROUTE_BOARD = "/api/board";
     public const string ROUTE_SYSTEM_STATUS = "/api/system/status";

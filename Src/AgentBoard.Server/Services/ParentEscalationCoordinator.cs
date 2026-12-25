@@ -37,6 +37,10 @@ public sealed class ParentEscalationCoordinator
     private readonly IVcsWorkspaceProvider? _vcsProvider;
     private readonly TaskLedgerService? _ledgerService;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDispatches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<long, SemaphoreSlim> _parentArbitrationLocks = new();
+    private readonly ConcurrentDictionary<(long ParentTaskId, long ChildTaskId), DateTimeOffset> _lastArbitrationWakeByPair = new();
+    private readonly ConcurrentDictionary<long, DateTimeOffset> _lastWokenPendingRevisionAt = new();
+    private readonly ConcurrentDictionary<string, int> _arbitrationTurnsBySession = new(StringComparer.OrdinalIgnoreCase);
 
     public ParentEscalationCoordinator(
         TaskBoardService boardService,
@@ -310,6 +314,24 @@ public sealed class ParentEscalationCoordinator
 
     public async Task<bool> TryWakeParentDesignerAsync(ParentEscalationEvent escalation, CancellationToken cancellationToken)
     {
+        SemaphoreSlim parentLock = _parentArbitrationLocks.GetOrAdd(
+            escalation.ParentTaskId,
+            static _ => new SemaphoreSlim(1, 1));
+        await parentLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await TryWakeParentDesignerUnderLockAsync(escalation, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            parentLock.Release();
+        }
+    }
+
+    private async Task<bool> TryWakeParentDesignerUnderLockAsync(
+        ParentEscalationEvent escalation,
+        CancellationToken cancellationToken)
+    {
         TaskItem? parent = _boardService.GetTaskDetail(escalation.ParentTaskId)?.Task;
         if (parent is null || TaskStateMachine.IsTerminal(parent.Status))
         {
@@ -326,6 +348,25 @@ public sealed class ParentEscalationCoordinator
             return true;
         }
 
+        // 锁内二次复核：若携带 PendingScopeRevisionId 且该申请已被裁决（Approved/Rejected/Superseded），直接跳过重复唤醒。
+        if (escalation.PendingScopeRevisionId.HasValue && _governanceService is not null)
+        {
+            TaskScopeRevision? rev = _governanceService
+                .GetGovernanceDetail(escalation.ChildTaskId)
+                .ScopeRevisions
+                .FirstOrDefault(r => r.Id == escalation.PendingScopeRevisionId.Value);
+            if (rev is not null && rev.Status != Enum_ScopeRevisionStatus.Pending)
+            {
+                _logger.LogInformation(
+                    "父单 #{ParentTaskId} 收到子单 #{ChildTaskId} 扩范围申请 #{RevId} 唤醒，但锁内复核已裁决为 {Status}，跳过重复唤醒。",
+                    parent.Id,
+                    escalation.ChildTaskId,
+                    rev.Id,
+                    rev.Status);
+                return true;
+            }
+        }
+
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
         if (_boardService.Config.EnableFastScopeArbiter &&
             _governanceService is not null &&
@@ -335,6 +376,42 @@ public sealed class ParentEscalationCoordinator
             if (await TryRunFastScopeArbiterAsync(parent, escalation, cancellationToken).ConfigureAwait(false))
             {
                 return true;
+            }
+        }
+
+        // 智能冷却抑制唤醒风暴：
+        // - 不携带新 PendingScopeRevisionId 的事件按 (ParentTaskId, ChildTaskId) 冷却，依赖未读信箱抑制短时重复唤醒；
+        // - 携带新 PendingScopeRevisionId 的事件允许进锁复核仍为 Pending 后唤醒（仅对同一 PendingScopeRevisionId 去重冷却），防止漏批。
+        int burstCooldownSeconds = Math.Max(0, _boardService.Config.ArbitrationBurstCooldownSeconds);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        (long ParentTaskId, long ChildTaskId) pairKey = (parent.Id, escalation.ChildTaskId);
+        if (burstCooldownSeconds > 0)
+        {
+            TimeSpan cooldown = TimeSpan.FromSeconds(burstCooldownSeconds);
+            if (!escalation.PendingScopeRevisionId.HasValue)
+            {
+                if (_lastArbitrationWakeByPair.TryGetValue(pairKey, out DateTimeOffset lastPairWake) &&
+                    (now - lastPairWake) < cooldown)
+                {
+                    _logger.LogInformation(
+                        "父单 #{ParentTaskId} ← 子单 #{ChildTaskId}（{Kind}）命中 {Cooldown}s 仲裁冷却窗口，依赖未读信箱抑制二次唤醒。",
+                        parent.Id,
+                        escalation.ChildTaskId,
+                        escalation.EscalationKind,
+                        burstCooldownSeconds);
+                    return false;
+                }
+            }
+            else if (_lastWokenPendingRevisionAt.TryGetValue(escalation.PendingScopeRevisionId.Value, out DateTimeOffset lastRevWake) &&
+                     (now - lastRevWake) < cooldown)
+            {
+                _logger.LogInformation(
+                    "父单 #{ParentTaskId} ← 子单 #{ChildTaskId} 同一待审扩范围申请 #{RevId} 命中 {Cooldown}s 冷却窗口，跳过重复唤醒。",
+                    parent.Id,
+                    escalation.ChildTaskId,
+                    escalation.PendingScopeRevisionId.Value,
+                    burstCooldownSeconds);
+                return false;
             }
         }
 
@@ -357,7 +434,11 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        string? existingDesignerSessionId = ResolveDesignerSessionId(parent);
+        int maxTurnsPerSession = _boardService.Config.MaxArbitrationTurnsPerSession;
+        bool rotatedDueToTurnLimit = false;
+        int previousTurnCount = 0;
+
+        string? existingDesignerSessionId = ResolveDesignerSessionId(parent, adapter.Name);
         if (!string.IsNullOrWhiteSpace(existingDesignerSessionId))
         {
             string sessionAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(parent, existingDesignerSessionId);
@@ -376,29 +457,74 @@ public sealed class ParentEscalationCoordinator
 
             if (sessionAdapter is not null && sessionAdapter.IsAvailable)
             {
-                string sessionPrompt = await BuildDesignerArbitrationPromptAsync(
-                    parent,
-                    escalation,
-                    sessionAdapter.Capabilities.PromptProfile,
+                // 追发前区分 Busy 与 Dead：若当前仲裁会话仍在 Running，不打断、不双开第二个仲裁会话。
+                AdapterSessionStatus? preStatus = await TryGetSessionStatusSafeAsync(
+                    sessionAdapter,
+                    existingDesignerSessionId,
                     cancellationToken).ConfigureAwait(false);
-                bool sent = await sessionAdapter
-                    .SendPromptToSessionAsync(existingDesignerSessionId, sessionPrompt, cancellationToken)
-                    .ConfigureAwait(false);
-                if (sent)
+                if (preStatus?.RunState == Enum_SessionRunState.Running)
                 {
                     _boardService.AppendTaskNotice(
                         parent.Id,
-                        $"已自动唤醒原设计师会话（{existingDesignerSessionId}）评估子工单 #{escalation.ChildTaskId} 的{FormatKindLabel(escalation.EscalationKind)}。");
-                    _boardService.AppendTaskNotice(
-                        escalation.ChildTaskId,
-                        $"已自动通知父单 #{parent.Id} 的原设计师会话进行评估裁决，请等待裁决结果。");
+                        $"父单仲裁会话（{existingDesignerSessionId}）正在运行中（Running），跳过本次重复追发/双开；子工单 #{escalation.ChildTaskId} 的{FormatKindLabel(escalation.EscalationKind)}已留在信箱待处理。");
                     _logger.LogInformation(
-                        "已通过 {Adapter} 向父单 #{ParentTaskId} 原设计师会话 {SessionId} 投递仲裁请求（子单 #{ChildTaskId}）",
-                        sessionAdapter.Name,
+                        "父单 #{ParentTaskId} 仲裁会话 {SessionId} 仍为 Running，跳过对子单 #{ChildTaskId} 的重复唤醒",
                         parent.Id,
                         existingDesignerSessionId,
                         escalation.ChildTaskId);
-                    return true;
+                    return false;
+                }
+
+                previousTurnCount = _arbitrationTurnsBySession.TryGetValue(existingDesignerSessionId, out int recordedTurns)
+                    ? recordedTurns
+                    : 0;
+                rotatedDueToTurnLimit = maxTurnsPerSession > 0 && previousTurnCount >= maxTurnsPerSession;
+
+                if (!rotatedDueToTurnLimit && preStatus?.RunState != Enum_SessionRunState.NotFound)
+                {
+                    string sessionPrompt = await BuildDesignerArbitrationPromptAsync(
+                        parent,
+                        escalation,
+                        sessionAdapter.Capabilities.PromptProfile,
+                        cancellationToken).ConfigureAwait(false);
+                    bool sent = await sessionAdapter
+                        .SendPromptToSessionAsync(existingDesignerSessionId, sessionPrompt, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (sent)
+                    {
+                        _arbitrationTurnsBySession.AddOrUpdate(existingDesignerSessionId, 1, static (_, c) => c + 1);
+                        RecordArbitrationWakeTimestamp(pairKey, escalation.PendingScopeRevisionId, DateTimeOffset.UtcNow, burstCooldownSeconds);
+                        _boardService.AppendTaskNotice(
+                            parent.Id,
+                            $"已自动唤醒原设计师会话（{existingDesignerSessionId}）评估子工单 #{escalation.ChildTaskId} 的{FormatKindLabel(escalation.EscalationKind)}。");
+                        _boardService.AppendTaskNotice(
+                            escalation.ChildTaskId,
+                            $"已自动通知父单 #{parent.Id} 的原设计师会话进行评估裁决，请等待裁决结果。");
+                        _logger.LogInformation(
+                            "已通过 {Adapter} 向父单 #{ParentTaskId} 原设计师会话 {SessionId} 投递仲裁请求（子单 #{ChildTaskId}）",
+                            sessionAdapter.Name,
+                            parent.Id,
+                            existingDesignerSessionId,
+                            escalation.ChildTaskId);
+                        return true;
+                    }
+
+                    // 追发失败后再次探测状态：若确认会话已转入 Running，仍不双开第二个仲裁会话。
+                    AdapterSessionStatus? postStatus = await TryGetSessionStatusSafeAsync(
+                        sessionAdapter,
+                        existingDesignerSessionId,
+                        cancellationToken).ConfigureAwait(false);
+                    if (postStatus?.RunState == Enum_SessionRunState.Running)
+                    {
+                        _boardService.AppendTaskNotice(
+                            parent.Id,
+                            $"向父单仲裁会话（{existingDesignerSessionId}）追发未成功但探测其仍为 Running，跳过双开新仲裁会话；子工单 #{escalation.ChildTaskId} 升级事件已留在信箱。");
+                        _logger.LogInformation(
+                            "父单 #{ParentTaskId} 仲裁会话 {SessionId} 追发失败后确认仍为 Running，跳过双开",
+                            parent.Id,
+                            existingDesignerSessionId);
+                        return false;
+                    }
                 }
             }
         }
@@ -442,10 +568,22 @@ public sealed class ParentEscalationCoordinator
                     maxRetries);
             },
             cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        _arbitrationTurnsBySession[launched.SessionId] = 1;
+        RecordArbitrationWakeTimestamp(pairKey, escalation.PendingScopeRevisionId, DateTimeOffset.UtcNow, burstCooldownSeconds);
+
+        string launchNotice = rotatedDueToTurnLimit
+            ? $"原仲裁会话（{existingDesignerSessionId}）已达单会话仲裁轮次上限（{previousTurnCount}/{maxTurnsPerSession}），已自动轮换干净新仲裁会话（{launched.SessionId}）评估子工单 #{escalation.ChildTaskId}。"
+            : string.IsNullOrWhiteSpace(existingDesignerSessionId)
+                ? $"已自动拉起父单仲裁会话（{launched.SessionId}，适配器：{adapter.Name}）评估子工单 #{escalation.ChildTaskId}。"
+                : $"原设计师会话不可直接追发，已自动拉起父单仲裁会话（{launched.SessionId}）评估子工单 #{escalation.ChildTaskId}。";
+
         _boardService.RegisterAssociatedSession(
             parent.Id,
             launched.SessionId,
-            $"原设计师会话不可直接追发，已自动拉起父单仲裁会话（{launched.SessionId}）评估子工单 #{escalation.ChildTaskId}。");
+            launchNotice,
+            adapterName: adapter.Name,
+            purpose: "Arbitration");
         _boardService.AppendTaskNotice(
             escalation.ChildTaskId,
             $"已自动拉起父单 #{parent.Id} 仲裁会话进行评估裁决，请等待裁决结果。");
@@ -456,6 +594,58 @@ public sealed class ParentEscalationCoordinator
             launched.SessionId,
             escalation.ChildTaskId);
         return true;
+    }
+
+    private async Task<AdapterSessionStatus?> TryGetSessionStatusSafeAsync(
+        IHarnessAdapter adapter,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await adapter.GetSessionStatusAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "探测仲裁会话 {SessionId}（适配器 {Adapter}）状态失败（按可尝试追发处理）", sessionId, adapter.Name);
+            return null;
+        }
+    }
+
+    private void RecordArbitrationWakeTimestamp(
+        (long ParentTaskId, long ChildTaskId) pairKey,
+        long? pendingScopeRevisionId,
+        DateTimeOffset nowUtc,
+        int cooldownSeconds)
+    {
+        _lastArbitrationWakeByPair[pairKey] = nowUtc;
+        if (pendingScopeRevisionId.HasValue)
+        {
+            _lastWokenPendingRevisionAt[pendingScopeRevisionId.Value] = nowUtc;
+        }
+
+        TimeSpan expiry = TimeSpan.FromSeconds(Math.Max(60, cooldownSeconds * 4));
+        if (_lastArbitrationWakeByPair.Count >= 256)
+        {
+            foreach (KeyValuePair<(long ParentTaskId, long ChildTaskId), DateTimeOffset> kv in _lastArbitrationWakeByPair)
+            {
+                if (nowUtc - kv.Value >= expiry)
+                {
+                    _lastArbitrationWakeByPair.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        if (_lastWokenPendingRevisionAt.Count >= 256)
+        {
+            foreach (KeyValuePair<long, DateTimeOffset> kv in _lastWokenPendingRevisionAt)
+            {
+                if (nowUtc - kv.Value >= expiry)
+                {
+                    _lastWokenPendingRevisionAt.TryRemove(kv.Key, out _);
+                }
+            }
+        }
     }
 
     private async Task<bool> TryRunFastScopeArbiterAsync(
@@ -1040,22 +1230,92 @@ public sealed class ParentEscalationCoordinator
         string.Equals(escalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(escalationKind, "MergeFailed", StringComparison.OrdinalIgnoreCase);
 
-    internal static string? ResolveDesignerSessionId(TaskItem parent)
-    {
-        if (!string.IsNullOrWhiteSpace(parent.SessionId))
-        {
-            return parent.SessionId.Trim();
-        }
+    public static string? ResolveDesignerSessionId(TaskItem parent)
+        => ResolveDesignerSessionId(parent, expectedAdapterName: null);
 
+    public static string? ResolveDesignerSessionId(TaskItem parent, string? expectedAdapterName)
+    {
+        string? targetAdapter = string.IsNullOrWhiteSpace(expectedAdapterName)
+            ? parent.AdapterName
+            : expectedAdapterName.Trim();
+
+        // 1. 优先复用最新登记的 Arbitration 专用会话，确保轮换后优先命中新仲裁会话。
         for (int i = parent.SessionIds.Count - 1; i >= 0; i--)
         {
-            if (!string.IsNullOrWhiteSpace(parent.SessionIds[i]))
+            string? sid = parent.SessionIds[i]?.Trim();
+            if (string.IsNullOrWhiteSpace(sid))
             {
-                return parent.SessionIds[i].Trim();
+                continue;
+            }
+
+            TaskSessionRecord? rec = FindSessionRecord(parent, sid);
+            if (rec is not null && string.Equals(rec.Purpose, "Arbitration", StringComparison.OrdinalIgnoreCase))
+            {
+                return sid;
+            }
+        }
+
+        // 2. 其次检查当前主 SessionId（跳过不可追发的 SourceDesign 会话）。
+        if (!string.IsNullOrWhiteSpace(parent.SessionId))
+        {
+            string primaryId = parent.SessionId.Trim();
+            if (IsEligibleDesignerSession(parent, primaryId, targetAdapter))
+            {
+                return primaryId;
+            }
+        }
+
+        // 3. 倒序扫描历史关联会话（兼容 RegisterAssociatedSession 默认 Purpose=null，跳过 SourceDesign）。
+        for (int i = parent.SessionIds.Count - 1; i >= 0; i--)
+        {
+            string? sid = parent.SessionIds[i]?.Trim();
+            if (string.IsNullOrWhiteSpace(sid))
+            {
+                continue;
+            }
+
+            if (IsEligibleDesignerSession(parent, sid, targetAdapter))
+            {
+                return sid;
             }
         }
 
         return null;
+    }
+
+    private static TaskSessionRecord? FindSessionRecord(TaskItem task, string sessionId)
+    {
+        for (int i = task.SessionRecords.Count - 1; i >= 0; i--)
+        {
+            TaskSessionRecord rec = task.SessionRecords[i];
+            if (string.Equals(rec.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return rec;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsEligibleDesignerSession(TaskItem parent, string sessionId, string? targetAdapter)
+    {
+        TaskSessionRecord? rec = FindSessionRecord(parent, sessionId);
+        if (rec is not null && string.Equals(rec.Purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase))
+        {
+            if (parent.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(rec.AdapterName) &&
+                !string.IsNullOrWhiteSpace(targetAdapter) &&
+                !string.Equals(rec.AdapterName, targetAdapter, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal string BuildDesignerArbitrationPrompt(
@@ -1132,12 +1392,12 @@ public sealed class ParentEscalationCoordinator
         {
             sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
             sb.AppendLine($"2. 若子单仍活跃/等待中，发指令修复：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`；");
-            sb.AppendLine($"   若子单已处于 `Failed` 且根因已修复/属瞬时异常，可直接受控重激活：`agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<修复指导>\"{repoFlag}`（受父单重试上限保护，达上限或需人工拍板时停止并说明权衡）。");
+            sb.AppendLine($"   若子单已处于 `Failed` 且根因已修复/属瞬时异常，请先发修复指令 `agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"<修复指导>\"{repoFlag}`（重派发会自动内联未读消息），再执行 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\"{repoFlag}`（或等价命令 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<修复指导>\"{repoFlag}`，受父单重试上限保护，达上限或需人工拍板时停止并说明权衡）。");
         }
         else
         {
             sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复/瞬时派发故障与任务拆分边界调整。");
-            sb.AppendLine($"2. 若子单处于 `Failed` 且根因已排除或属瞬时派发异常，请先按需调整范围/说明，再直接受控重激活：`agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`（受父单重试上限保护，达上限或需人工拍板时列明权衡后结束本轮）；");
+            sb.AppendLine($"2. 若子单处于 `Failed` 且根因已排除或属瞬时派发异常，请先发指令补充上下文：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`（重派发时服务端会自动内联未读消息），再执行 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\"{repoFlag}`（或等价命令 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`，受父单重试上限保护，达上限或需人工拍板时列明权衡后结束本轮）；");
             sb.AppendLine($"   若子单仍活跃/等待中，则发指令指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
         sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再执行 `agentboard msg list {parent.Id} --unread{repoFlag}` / `agentboard task commits {escalation.ChildTaskId}{repoFlag}` / `agentboard task progress {escalation.ChildTaskId}{repoFlag}`。");
@@ -1240,6 +1500,17 @@ public sealed class ParentEscalationCoordinator
                         ctx.AppendLine($"    - 附件 `{att.FileName}` — `{att.StoragePath}`");
                     }
                 }
+            }
+        }
+
+        // 最近 3~5 条父单裁决摘要（供轮换新会话快速接续上下文，严格受 2.5KB 预算约束）
+        List<string> recentDecisions = CollectRecentArbitrationDecisionSummaries(parent, parentDetail, childDetail);
+        if (recentDecisions.Count > 0)
+        {
+            ctx.AppendLine($"- 最近裁决摘要（{recentDecisions.Count} 条）：");
+            foreach (string summaryLine in recentDecisions)
+            {
+                ctx.AppendLine($"  - {summaryLine}");
             }
         }
 
@@ -1529,6 +1800,94 @@ public sealed class ParentEscalationCoordinator
         }
 
         return sb.ToString();
+    }
+
+    private List<string> CollectRecentArbitrationDecisionSummaries(
+        TaskItem parent,
+        TaskDetailSnapshot? parentDetail,
+        TaskDetailSnapshot? childDetail)
+    {
+        List<(DateTimeOffset Timestamp, string Line)> entries = [];
+        IReadOnlyList<TaskItem> subtasks = parentDetail?.Subtasks ?? [];
+
+        if (_governanceService is not null && subtasks.Count > 0)
+        {
+            foreach (TaskItem sub in subtasks)
+            {
+                try
+                {
+                    TaskGovernanceDetail govDetail = _governanceService.GetGovernanceDetail(sub.Id);
+                    foreach (TaskScopeRevision rev in govDetail.ScopeRevisions)
+                    {
+                        if (rev.Status is not (Enum_ScopeRevisionStatus.Approved or Enum_ScopeRevisionStatus.Rejected))
+                        {
+                            continue;
+                        }
+
+                        DateTimeOffset ts = rev.CreatedAtUtc;
+                        string note = TruncateForSummary(
+                            !string.IsNullOrWhiteSpace(rev.ApprovalText) ? rev.ApprovalText : rev.Reason,
+                            72);
+                        string pathsText = rev.AddedPaths.Count > 0
+                            ? string.Join(",", rev.AddedPaths.Take(2))
+                            : string.Empty;
+                        string detailPart = string.IsNullOrWhiteSpace(pathsText) ? note : $"{pathsText} — {note}";
+                        entries.Add((ts, $"[子单#{sub.Id} 扩范围#{rev.Id} {rev.Status}] {detailPart}"));
+                    }
+                }
+                catch
+                {
+                    // 忽略单个子单治理摘要读取异常
+                }
+            }
+        }
+
+        if (_messageService is not null && subtasks.Count > 0)
+        {
+            foreach (TaskItem sub in subtasks)
+            {
+                try
+                {
+                    IReadOnlyList<TaskMessage> subMsgs = _messageService.GetMessages(sub.Id, unreadOnly: false);
+                    foreach (TaskMessage msg in subMsgs
+                        .Where(m => m.FromTaskId == parent.Id && m.Kind is Enum_MessageKind.Reply or Enum_MessageKind.Instruction)
+                        .OrderByDescending(m => m.Id)
+                        .Take(2))
+                    {
+                        string content = TruncateForSummary(msg.Content, 72);
+                        if (!string.IsNullOrWhiteSpace(content))
+                        {
+                            entries.Add((msg.CreatedAtUtc, $"[子单#{sub.Id} {msg.Kind}] {content}"));
+                        }
+                    }
+                }
+                catch
+                {
+                    // 忽略消息读取异常
+                }
+            }
+        }
+
+        if (childDetail is not null)
+        {
+            foreach (TaskEvent ev in childDetail.Events
+                .Where(e => e.Kind == Enum_EventKind.Retried &&
+                            !string.IsNullOrWhiteSpace(e.Detail) &&
+                            e.Detail.Contains(BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(e => e.Id)
+                .Take(2))
+            {
+                entries.Add((ev.CreatedAtUtc, $"[子单#{childDetail.Task.Id} 受控重试] {TruncateForSummary(ev.Message, 72)}"));
+            }
+        }
+
+        return entries
+            .OrderByDescending(e => e.Timestamp)
+            .Select(e => e.Line)
+            .Distinct(StringComparer.Ordinal)
+            .Take(5)
+            .Reverse()
+            .ToList();
     }
 
     private static string TruncateForSummary(string? text, int maxChars)

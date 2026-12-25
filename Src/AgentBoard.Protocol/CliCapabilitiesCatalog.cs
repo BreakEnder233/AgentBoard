@@ -527,6 +527,18 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard task commits 61"),
 
+        Cmd("task", "task retry <childTaskId>", null, RolesOrchOps, true, false, "optional", false,
+            "Controlled parent-authorized retry of a Failed child task (capped by parent retry limit, never revives Cancelled)",
+            Schema(["taskId", "fromTaskId", "reason"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["fromTaskId"] = Prop("integer", "--from-task-id"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["retryMode"] = Prop("string", "--retry-mode", enumVals: ["ResumeFailedStep", "RestartWorkflow"], defaultVal: "ResumeFailedStep"),
+                ["ifRevision"] = Prop("integer", "--if-revision")
+            }),
+            "agentboard task retry 70 --from-task-id 68 --reason \"Transient launch failure\""),
+
         // plan
         Cmd("plan", "plan submit [taskId]", "board_submit_plan", RolesOrchOps, true, true, "optional", false,
             "Submit an implementation plan and move task to PlanReady",
@@ -580,6 +592,7 @@ public static class CliCapabilitiesCatalog
             {
                 ["taskId"] = Prop("integer", "--task-id|positional[1]"),
                 ["summary"] = Prop("string", "-m|--summary"),
+                ["autoMerge"] = Prop("boolean", "--auto-merge", description: "Explicitly override autoMerge (true=merge to main, false=branch/isolated delivery)"),
                 ["acknowledgeMessages"] = Prop("boolean", "--ack", defaultVal: "false"),
                 ["walkthroughDocPath"] = Prop("string", "--walkthrough-path"),
                 ["wait"] = Prop("boolean", "--wait", defaultVal: "false")
@@ -807,7 +820,8 @@ public static class CliCapabilitiesCatalog
             Schema(["action"], new()
             {
                 ["action"] = Prop("string", "positional[1]", enumVals: ["attach", "bind-wait", "switch-new"]),
-                ["taskId"] = Prop("integer", "--task-id|positional[2]")
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for attach or bind-wait source session")
             }),
             "agentboard session bind-wait 61"),
 

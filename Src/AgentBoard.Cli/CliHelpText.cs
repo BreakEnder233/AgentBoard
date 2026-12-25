@@ -45,7 +45,7 @@ internal static class CliHelpText
             Console.WriteLine("  task get [taskId] [--full]                           查看工单详情与未读消息");
             Console.WriteLine("  task progress [taskId] [--budget-bytes N]            查看定长进度摘要");
             Console.WriteLine("  test [run] [taskId] [--preset P] [--filter F] [--wait] 提交托管测试（--wait 单步阻塞等待）");
-            Console.WriteLine("  submit [taskId] -m <s|@file> [--ack] [--wait]        提交验收/入合入队列（别名 task submit）");
+            Console.WriteLine("  submit [taskId] -m <s|@file> [--auto-merge true|false] [--ack] [--wait]  提交验收/入合入队列（别名 task submit）");
             Console.WriteLine("  complete [taskId] [-m <s|@file>]                     直接完成工单（别名 task complete）");
             Console.WriteLine("  block [taskId] --reason <r|@file>                    上报阻塞并通知人工（别名 task block）");
             Console.WriteLine("  gov get|check-scope|request-expand|record-review     治理门禁查询/扩范围/自审（别名 scope expand）");
@@ -65,7 +65,7 @@ internal static class CliHelpText
         if (showOrchestrator)
         {
             Console.WriteLine("Orchestrator 编排命令 (+15 工具):");
-            Console.WriteLine("  task list|create|create-batch|update|publish|cancel|archive|commits");
+            Console.WriteLine("  task list|create|create-batch|update|publish|cancel|archive|commits|retry");
             Console.WriteLine("  plan submit [taskId] -m <s|@file> [--scopes ...]     提交方案切 PlanReady");
             Console.WriteLine("  plan start [taskId] [--scopes ...] [--plan-sha256 H] 方案获批后隔离工作区开工");
             Console.WriteLine("  session attach|bind-wait|switch-new                  绑定/登记等待/重置会话");
@@ -112,7 +112,20 @@ internal static class CliHelpText
 
             case "submit":
                 Console.WriteLine("用法:");
-                Console.WriteLine("  agentboard submit [taskId] -m|--summary <s|@file> [--ack] [--skip-test-check] [--walkthrough-path P] [--walkthrough-file F] [--self-review S] [--findings ...] [--unresolved ...] [--wait]");
+                Console.WriteLine("  agentboard submit [taskId] -m|--summary <s|@file> [--auto-merge true|false] [--ack] [--skip-test-check] [--walkthrough-path P] [--walkthrough-file F] [--self-review S] [--findings ...] [--unresolved ...] [--wait]");
+                break;
+
+            case "task":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard task list|get|progress|create|create-batch|update|publish|cancel|archive|commits ...");
+                Console.WriteLine("  agentboard task retry <childTaskId> --from-task-id <parentId> --reason <r|@file> [--retry-mode ResumeFailedStep|RestartWorkflow]");
+                break;
+
+            case "session":
+                Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard session attach <sessionId> [--adapter A] [--title T]");
+                Console.WriteLine("  agentboard session bind-wait <taskId> <sessionId> [--adapter A] [--session-title T] [--wake-existing]");
+                Console.WriteLine("  agentboard session switch-new <taskId>");
                 break;
 
             case "gov":

@@ -14,6 +14,15 @@ public sealed class CliInvokeRequest
     public bool? Brief { get; set; }
 }
 
+public sealed class CliRetryTaskRequest
+{
+    public long FromTaskId { get; set; }
+    public string Reason { get; set; } = string.Empty;
+    public string? RepoId { get; set; }
+    public string? RetryMode { get; set; }
+    public long? IfRevision { get; set; }
+}
+
 public sealed class CliInvokeMeta
 {
     public string? Protocol { get; set; }
@@ -65,6 +74,7 @@ public sealed class ServerHostDescriptor
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(CliInvokeRequest))]
+[JsonSerializable(typeof(CliRetryTaskRequest))]
 [JsonSerializable(typeof(CliInvokeMeta))]
 [JsonSerializable(typeof(CliErrorPayload))]
 [JsonSerializable(typeof(CliInvokeResponse))]

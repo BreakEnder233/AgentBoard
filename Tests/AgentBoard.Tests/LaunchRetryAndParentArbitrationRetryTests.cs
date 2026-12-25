@@ -800,6 +800,11 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
         {
             psi.ArgumentList.Add(arg);
         }
+        psi.Environment.Remove(ProtocolConsts.ENV_ROLE);
+        psi.Environment.Remove(ProtocolConsts.ENV_TOOL_PROFILE);
+        psi.Environment.Remove(ProtocolConsts.ENV_TASK_ID);
+        psi.Environment.Remove(ProtocolConsts.ENV_REPO_ID);
+        psi.Environment.Remove(ProtocolConsts.ENV_SESSION_ID);
         psi.Environment[ProtocolConsts.ENV_SERVER_URL] = serverUrl;
         psi.Environment["AGENTBOARD_USER_HOME"] = userHome;
 

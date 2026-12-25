@@ -804,6 +804,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         Assert.Equal(Enum_ScopeRevisionStatus.Rejected, govRepo.GetScopeRevisions(child.Id).Single(r => r.Id == revEscalate.Id).Status);
 
         // D) 仲裁超时 + 并发 user:ui 先裁决 -> 超时安全 cancel+archive 并回退唤醒设计师；并发已裁决不抛异常且不覆写
+        designerAdapter.StayRunning = false;
         flashAdapter.SuppressOutput = true;
         flashAdapter.StayRunning = true;
         cfg.FastScopeArbiterTimeoutSeconds = 1;
