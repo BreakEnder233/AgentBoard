@@ -91,7 +91,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _pendingTokenBackfills = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
-    private static readonly TimeSpan StepUsageQueryTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan StepUsageQueryTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan AsyncTokenBackfillTimeout = TimeSpan.FromSeconds(120);
 
     public int ActiveAdvanceGateCount => _runAdvanceGates.Count;

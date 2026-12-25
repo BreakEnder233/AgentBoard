@@ -65,6 +65,10 @@ public static class AntigravityModelDiscovery
 
             return ParseAgyModelsOutput(stdOut);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             return [];

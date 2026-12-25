@@ -91,7 +91,10 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
         return new PaseoCliResult(process.ExitCode, stdOut.ToString().Trim(), stdErr.ToString().Trim());
     }
 
-    internal ProcessStartInfo BuildStartInfo(IReadOnlyList<string> arguments, string? workingDirectory)
+    internal ProcessStartInfo BuildStartInfo(
+        IReadOnlyList<string> arguments,
+        string? workingDirectory,
+        IReadOnlyDictionary<string, string?>? sourceEnv = null)
     {
         ProcessStartInfo startInfo = new()
         {
@@ -103,10 +106,22 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
             StandardErrorEncoding = Encoding.UTF8
         };
 
+        if (sourceEnv is not null)
+        {
+            startInfo.Environment.Clear();
+            foreach ((string key, string? value) in sourceEnv)
+            {
+                if (!string.IsNullOrWhiteSpace(key) && value is not null)
+                {
+                    startInfo.Environment[key] = value;
+                }
+            }
+        }
+
         // 剥离瞬态 Paseo 会话上下文，防止调用方会话归档后子进程携带已失效的 Caller agent ID。
         foreach (string envName in s_transientContextEnvVars)
         {
-            startInfo.Environment.Remove(envName);
+            RemoveEnvironmentVariableCaseInsensitive(startInfo.Environment, envName);
         }
 
         if (!string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory))
@@ -256,6 +271,23 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
         }
 
         return cliPath;
+    }
+
+    private static void RemoveEnvironmentVariableCaseInsensitive(IDictionary<string, string?> environment, string name)
+    {
+        List<string> matchedKeys = [];
+        foreach (string key in environment.Keys)
+        {
+            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedKeys.Add(key);
+            }
+        }
+
+        foreach (string key in matchedKeys)
+        {
+            environment.Remove(key);
+        }
     }
 
     private static void TryKillProcess(Process process)

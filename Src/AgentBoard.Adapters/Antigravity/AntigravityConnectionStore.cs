@@ -2,6 +2,8 @@ using System.Text.Json;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Adapters.Antigravity;
 
@@ -15,21 +17,23 @@ public sealed class AntigravityConnectionStore
 
     private readonly Lock _syncRoot = new();
     private readonly string? _persistenceFilePath;
+    private readonly ILogger _logger;
     private AntigravityConnectionInfo _current;
     private List<AdapterModelOption> _syncedModels = [];
     private string _lastKnownProjectId = string.Empty;
     private string _lastKnownEnvironmentId = string.Empty;
 
     public AntigravityConnectionStore()
-        : this(null)
+        : this(null, null)
     {
     }
 
-    public AntigravityConnectionStore(string? persistenceFilePath)
+    public AntigravityConnectionStore(string? persistenceFilePath, ILogger? logger = null)
     {
         _persistenceFilePath = string.IsNullOrWhiteSpace(persistenceFilePath)
             ? null
             : Path.GetFullPath(persistenceFilePath);
+        _logger = logger ?? NullLogger<AntigravityConnectionStore>.Instance;
 
         _current = CreateInitialInfo();
         RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
@@ -203,9 +207,9 @@ public sealed class AntigravityConnectionStore
                 {
                     File.Delete(_persistenceFilePath);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // 忽略临时文件锁或权限异常，避免影响主流程。
+                    _logger.LogWarning(ex, "删除 Antigravity 持久化连接文件失败：{Path}", _persistenceFilePath);
                 }
             }
         }
@@ -338,8 +342,9 @@ public sealed class AntigravityConnectionStore
 
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "加载 Antigravity 持久化连接文件失败：{Path}", _persistenceFilePath);
             return false;
         }
     }
@@ -374,9 +379,9 @@ public sealed class AntigravityConnectionStore
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, _persistenceFilePath, overwrite: true);
         }
-        catch
+        catch (Exception ex)
         {
-            // 持久化失败不影响内存连接状态。
+            _logger.LogWarning(ex, "持久化 Antigravity 连接配置失败：{Path}", _persistenceFilePath);
         }
     }
 

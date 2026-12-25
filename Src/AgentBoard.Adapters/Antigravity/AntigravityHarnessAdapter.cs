@@ -6,6 +6,8 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Adapters.Antigravity;
 
@@ -14,17 +16,20 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
     private readonly AntigravityConnectionStore _connectionStore;
     private readonly HttpClient _httpClient;
     private readonly Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? _modelDiscoverer;
+    private readonly ILogger _logger;
     private readonly Lock _modelsLock = new();
     private IReadOnlyList<AdapterModelOption> _cachedCliModels = [];
 
     public AntigravityHarnessAdapter(
         AntigravityConnectionStore connectionStore,
         HttpClient httpClient,
-        Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? modelDiscoverer = null)
+        Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? modelDiscoverer = null,
+        ILogger? logger = null)
     {
         _connectionStore = connectionStore;
         _httpClient = httpClient;
         _modelDiscoverer = modelDiscoverer;
+        _logger = logger ?? NullLogger<AntigravityHarnessAdapter>.Instance;
     }
 
     public string Name => AdapterConsts.ADAPTER_ANTIGRAVITY;
@@ -157,9 +162,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                     }
                 }
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // 刷新失败时保留现有缓存与内置档位。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "刷新 Antigravity 模型列表失败，继续保留现有缓存与内置档位。");
             }
         }
 
@@ -267,8 +276,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 cancellationToken).ConfigureAwait(false);
             return (int)statusCode >= 200 && (int)statusCode < 300;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "向 Antigravity 会话 {SessionId} 追加消息失败。", sessionId);
             return false;
         }
     }
@@ -374,8 +388,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             using JsonDocument responseDoc = JsonDocument.Parse(rawBody);
             return TryParseUsageFromConversationJson(sessionId.Trim(), Name, responseDoc.RootElement);
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "查询 Antigravity 会话 {SessionId} 用量失败。", sessionId);
             return null;
         }
     }
@@ -411,8 +430,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "取消 Antigravity 会话 {SessionId} 失败。", sessionId);
             return false;
         }
     }
@@ -439,8 +463,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "归档 Antigravity 会话 {SessionId}（archived={Archived}）失败。", sessionId, archived);
             return false;
         }
     }
@@ -504,8 +533,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 }
             }
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "枚举工单 #{TaskId} 的 Antigravity 会话列表中断，已返回部分结果（{Count} 条）。", taskId, results.Count);
             return results;
         }
 
@@ -574,8 +608,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 LatestUpdateTimeUtc = latestUpdateTimeUtc
             };
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "查询 Antigravity 父会话 {SessionId} 子代理活跃度失败。", parentSessionId);
             return null;
         }
     }
@@ -617,8 +656,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "标记 Antigravity 会话 {SessionId} 已合入（工单 #{TaskId}）失败。", sessionId, taskId);
             return false;
         }
     }
@@ -796,6 +840,10 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             }
 
             return (false, $"Antigravity 返回 HTTP {(int)statusCode}：{(string.IsNullOrWhiteSpace(body) ? "鉴权失败或接口不可用" : body)}");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

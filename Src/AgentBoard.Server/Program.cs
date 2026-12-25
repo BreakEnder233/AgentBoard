@@ -276,8 +276,12 @@ builder.Services.AddSingleton<BoardChangeNotifier>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
 builder.Services.AddSingleton<ISystemCpuPerformanceController, WindowsCpuPerformanceController>();
 builder.Services.AddSingleton<ISystemNotificationSender, WindowsSystemNotificationSender>();
-builder.Services.AddSingleton(_ => new AntigravityConnectionStore(antigravityConnectionPath));
-builder.Services.AddSingleton(_ => new RemoteBridgeConnectionStore(remoteBridgeStorePath));
+builder.Services.AddSingleton(sp => new AntigravityConnectionStore(
+    antigravityConnectionPath,
+    sp.GetRequiredService<ILogger<AntigravityConnectionStore>>()));
+builder.Services.AddSingleton(sp => new RemoteBridgeConnectionStore(
+    remoteBridgeStorePath,
+    sp.GetRequiredService<ILogger<RemoteBridgeConnectionStore>>()));
 
 builder.Services.AddHttpClient(AdapterConsts.ADAPTER_ANTIGRAVITY, client =>
 {
@@ -302,7 +306,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
     return new AntigravityHarnessAdapter(
         sp.GetRequiredService<AntigravityConnectionStore>(),
         client,
-        AntigravityModelDiscovery.DiscoverFromCliAsync);
+        AntigravityModelDiscovery.DiscoverFromCliAsync,
+        sp.GetRequiredService<ILogger<AntigravityHarnessAdapter>>());
 });
 
 builder.Services.AddSingleton<IPaseoCliRunner>(_ => new PaseoCliRunner());
@@ -311,11 +316,13 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
         sp.GetRequiredService<IPaseoCliRunner>(),
         logger: sp.GetRequiredService<ILogger<PaseoHarnessAdapter>>()));
 
-builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
-    CliHarnessProfile.CreateClaudeCodeProfile(sessionIdStorePath: claudeSessionMapPath)));
+builder.Services.AddSingleton<IHarnessAdapter>(sp => new CliHarnessAdapter(
+    CliHarnessProfile.CreateClaudeCodeProfile(sessionIdStorePath: claudeSessionMapPath),
+    logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CliHarnessAdapter>()));
 
-builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
-    CliHarnessProfile.CreateCodexProfile(sessionIdStorePath: codexSessionMapPath)));
+builder.Services.AddSingleton<IHarnessAdapter>(sp => new CliHarnessAdapter(
+    CliHarnessProfile.CreateCodexProfile(sessionIdStorePath: codexSessionMapPath),
+    logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CliHarnessAdapter>()));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
 builder.Services.AddSingleton<BoardRepositoryManager>();
@@ -340,7 +347,8 @@ builder.Services.AddSingleton(sp =>
         sp.GetRequiredService<ISystemNotificationSender>(),
         onTestConcurrencyChanged: () => repoManager.NotifyAllTestQueuesConcurrencyChanged(),
         runtimeControllersProvider: () => repoManager.GetAllRuntimeControllers(),
-        hibernateCoordinator: hibernateCoordinator);
+        hibernateCoordinator: hibernateCoordinator,
+        logger: sp.GetRequiredService<ILogger<PerformancePlanService>>());
     repoManager.AttachPerformancePlanService(service);
     return service;
 });

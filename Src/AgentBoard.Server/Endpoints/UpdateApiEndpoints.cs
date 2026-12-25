@@ -88,7 +88,8 @@ public static class UpdateApiEndpoints
         app.MapPost("/api/system/shutdown", (
             HttpContext httpContext,
             UserBoardConfigStore userConfigStore,
-            IHostApplicationLifetime lifetime) =>
+            IHostApplicationLifetime lifetime,
+            ILoggerFactory loggerFactory) =>
         {
             if (!IsLoopbackRequest(httpContext))
             {
@@ -103,10 +104,18 @@ public static class UpdateApiEndpoints
                     statusCode: StatusCodes.Status403Forbidden);
             }
 
+            ILogger logger = loggerFactory.CreateLogger("AgentBoard.Server.Endpoints.UpdateApiEndpoints");
             _ = Task.Run(async () =>
             {
-                await Task.Delay(150).ConfigureAwait(false);
-                lifetime.StopApplication();
+                try
+                {
+                    await Task.Delay(150).ConfigureAwait(false);
+                    lifetime.StopApplication();
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "触发更新延迟优雅停机（/api/system/shutdown）时发生异常。");
+                }
             }, CancellationToken.None);
 
             return Results.Accepted(value: new { accepted = true });

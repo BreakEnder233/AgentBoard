@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
@@ -18,6 +19,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -1018,6 +1020,190 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
         public void Dispose()
         {
             Interlocked.Increment(ref _disposeCount);
+        }
+    }
+
+    // 行为: AllowedScopesJson/ExcludedScopesJson 损坏时 ListTasks 不 500、打 Error 日志并在派发/续跑/交付门禁 Fail-Closed 拦截
+    [Fact]
+    public async Task CorruptedScopeJson_KeepsBoardReadable_LogsError_AndFailClosesCoordinatorGates()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "corrupt-scope-repo");
+        string dataDir = Path.Combine(_tempRoot, "corrupt-scope-data");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "corrupt-scope-repo",
+            RepositoryName = "CorruptScopeRepo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            DefaultAdapter = "stub",
+            ReviewPolicy = Enum_ReviewPolicy.None
+        };
+
+        CapturingLogger taskRepoLogger = new();
+        string dbPath = cfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(dbPath, taskRepoLogger);
+        taskRepo.Initialize();
+        BoardChangeNotifier notifier = new();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        TaskStorageService storage = new(taskRepo, cfg, notifier);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, storageService: storage, governanceService: gov);
+
+        TaskItem corruptedTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "范围损坏工单",
+            AdapterName = "stub",
+            AllowedScopes = ["Src/A.cs"],
+            ExcludedScopes = ["Secrets/**"],
+            PublishImmediately = true
+        });
+        TaskItem healthyTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "非安全字段损坏但范围正常工单",
+            AdapterName = "stub",
+            AllowedScopes = ["Src/B.cs"],
+            PublishImmediately = true
+        });
+
+        // 直接破坏数据库中的安全范围 JSON 与非安全展示字段 JSON
+        using (SqliteConnection conn = new($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using SqliteCommand cmd1 = conn.CreateCommand();
+            cmd1.CommandText = "UPDATE Tasks SET AllowedScopesJson = '{broken-json', ExcludedScopesJson = '[not-closed' WHERE Id = $id;";
+            cmd1.Parameters.AddWithValue("$id", corruptedTask.Id);
+            cmd1.ExecuteNonQuery();
+
+            using SqliteCommand cmd2 = conn.CreateCommand();
+            cmd2.CommandText = "UPDATE Tasks SET ContextRefsJson = '{bad-context-ref' WHERE Id = $id;";
+            cmd2.Parameters.AddWithValue("$id", healthyTask.Id);
+            cmd2.ExecuteNonQuery();
+        }
+
+        // 1) ListTasks() 不抛 500，看板保持可读，损坏任务带标记且记录 Error 日志
+        IReadOnlyList<TaskItem> listed = board.ListTasks(new TaskFilterQuery { IncludeArchived = true });
+        Assert.Equal(2, listed.Count);
+
+        TaskItem loadedCorrupted = listed.Single(t => t.Id == corruptedTask.Id);
+        Assert.True(loadedCorrupted.ScopeConfigCorrupted);
+        Assert.False(string.IsNullOrWhiteSpace(loadedCorrupted.ScopeCorruptionError));
+        Assert.Contains("AllowedScopesJson", loadedCorrupted.ScopeCorruptionError!, StringComparison.Ordinal);
+        Assert.Contains("ExcludedScopesJson", loadedCorrupted.ScopeCorruptionError!, StringComparison.Ordinal);
+        Assert.Contains(taskRepoLogger.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("ScopeConfigCorrupted", StringComparison.Ordinal));
+
+        TaskItem loadedHealthy = listed.Single(t => t.Id == healthyTask.Id);
+        Assert.False(loadedHealthy.ScopeConfigCorrupted);
+        Assert.Contains(taskRepoLogger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("ContextRefsJson", StringComparison.Ordinal));
+
+        // 2) TaskExecutionCoordinator 派发 / 续跑 / 提交 / 合并门禁全部无条件 Fail-Closed 阻断
+        MinimalStubAdapter stubAdapter = new("stub", isAvailable: true);
+        HarnessAdapterRegistry registry = new([stubAdapter]);
+        SessionWakeHub wakeHub = new(notifier);
+        using TaskExecutionCoordinator coordinator = new(
+            board,
+            gitManager: null,
+            registry,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            governanceService: gov);
+
+        Assert.False(coordinator.CanDispatchTask(loadedCorrupted));
+        Assert.True(coordinator.CanDispatchTask(loadedHealthy));
+
+        GovernanceGateException manualStartEx = Assert.Throws<GovernanceGateException>(
+            () => coordinator.ManualStartQueuedTask(corruptedTask.Id));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", manualStartEx.Code);
+
+        GovernanceGateException submitEx = await Assert.ThrowsAsync<GovernanceGateException>(
+            () => coordinator.SubmitTaskDeliverableAsync(corruptedTask.Id, "summary", CancellationToken.None));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", submitEx.Code);
+
+        Assert.False(coordinator.CanResumeUserPausedTask(loadedCorrupted, out string? deferReason));
+        Assert.Contains("Fail-Closed", deferReason ?? string.Empty, StringComparison.Ordinal);
+
+        GovernanceGateException resumeEx = await Assert.ThrowsAsync<GovernanceGateException>(
+            () => coordinator.ResumeUserPausedTaskAsync(corruptedTask.Id, "resume", CancellationToken.None));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", resumeEx.Code);
+
+        GovernanceGateException mergeEx = await Assert.ThrowsAsync<GovernanceGateException>(
+            () => coordinator.ProcessMergeAsync(loadedCorrupted, CancellationToken.None));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", mergeEx.Code);
+
+        // DispatchClaimedTaskAsync 遇到损坏范围配置标记 Failed/阻塞上报且不拉起会话
+        await coordinator.DispatchClaimedTaskAsync(loadedCorrupted, CancellationToken.None);
+        TaskItem? afterDispatch = taskRepo.GetTask(corruptedTask.Id);
+        Assert.NotNull(afterDispatch);
+        Assert.Equal(Enum_TaskStatus.Failed, afterDispatch!.Status);
+        Assert.Contains("Fail-Closed", afterDispatch.LastError ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    // 行为: 可选 ILogger 在核心存储/性能计划/Antigravity 适配器中记录异常且严禁吞掉 OperationCanceledException
+    [Fact]
+    public async Task OptionalLoggers_LogWarningsAndPreserveOperationCanceledException()
+    {
+        // 1) PerformancePlanService 读取损坏 JSON 记录 Warning 日志
+        string badPerfPath = Path.Combine(_tempRoot, "corrupt-perf.json");
+        File.WriteAllText(badPerfPath, "{not-valid-json", Encoding.UTF8);
+        CapturingLogger perfLogger = new();
+        using PerformancePlanService perfService = new(
+            badPerfPath,
+            runtime: null,
+            new BoardChangeNotifier(),
+            new NoopCpuController(),
+            new NoopNotificationSender(),
+            logger: perfLogger);
+        Assert.Contains(perfLogger.Entries, e => e.Level == LogLevel.Warning);
+
+        // 2) AntigravityHarnessAdapter 严禁吞掉调用方取消引发的 OperationCanceledException
+        AntigravityConnectionStore connStore = new();
+        connStore.Update("127.0.0.1:65530", "csrf-token", "proj-1");
+        CapturingLogger agLogger = new();
+        using HttpClient cancelledClient = new(new CancellingHttpHandler());
+        AntigravityHarnessAdapter agAdapter = new(connStore, cancelledClient, logger: agLogger);
+
+        using CancellationTokenSource cts = new();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => agAdapter.SendPromptToSessionAsync("conv-1", "hello", cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => agAdapter.GetSessionUsageAsync("conv-1", cts.Token));
+    }
+
+    private sealed class CapturingLogger : ILogger
+    {
+        public ConcurrentQueue<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Enqueue((logLevel, formatter(state, exception), exception));
+        }
+    }
+
+    private sealed class NoopCpuController : ISystemCpuPerformanceController
+    {
+        public bool IsSupported => false;
+        public Task<int?> GetMaxCpuPerformancePercentAsync(CancellationToken cancellationToken) => Task.FromResult<int?>(null);
+        public Task<(bool Succeeded, string? ErrorMessage)> SetMaxCpuPerformancePercentAsync(int percent, CancellationToken cancellationToken)
+            => Task.FromResult<(bool, string?)>((true, null));
+    }
+
+    private sealed class CancellingHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
         }
     }
 }

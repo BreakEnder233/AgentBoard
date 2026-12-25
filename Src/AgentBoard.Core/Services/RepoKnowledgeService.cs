@@ -5,6 +5,8 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Storage;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Core.Services;
 
@@ -22,6 +24,7 @@ public sealed class RepoKnowledgeService
     private readonly ITaskGovernanceRepository? _governanceRepository;
     private readonly TaskStorageService? _storageService;
     private readonly BoardChangeNotifier? _notifier;
+    private readonly ILogger _logger;
     private volatile bool _fts5Available = true;
     private volatile bool _usageStatsTableEnsured;
 
@@ -30,13 +33,15 @@ public sealed class RepoKnowledgeService
         ITaskRepository taskRepository,
         ITaskGovernanceRepository? governanceRepository = null,
         TaskStorageService? storageService = null,
-        BoardChangeNotifier? notifier = null)
+        BoardChangeNotifier? notifier = null,
+        ILogger? logger = null)
     {
         _scope = scope ?? throw new ArgumentNullException(nameof(scope));
         _taskRepository = taskRepository ?? throw new ArgumentNullException(nameof(taskRepository));
         _governanceRepository = governanceRepository;
         _storageService = storageService;
         _notifier = notifier;
+        _logger = logger ?? NullLogger<RepoKnowledgeService>.Instance;
         if (taskRepository is SqliteTaskRepository sqliteRepo)
         {
             _fts5Available = sqliteRepo.IsFts5Supported;
@@ -284,7 +289,7 @@ public sealed class RepoKnowledgeService
         return new RecordRepoLessonsBatchResult(resultLessons, insertedCount, updatedCount);
     }
 
-    private static RepoLesson? FindLessonByKey(
+    private RepoLesson? FindLessonByKey(
         SqliteConnection conn,
         SqliteTransaction? tx,
         string category,
@@ -781,7 +786,7 @@ public sealed class RepoKnowledgeService
         }
     }
 
-    private static RepoLessonUsageStats? ReadLessonUsageStatsById(SqliteConnection conn, SqliteTransaction? tx, long lessonId)
+    private RepoLessonUsageStats? ReadLessonUsageStatsById(SqliteConnection conn, SqliteTransaction? tx, long lessonId)
     {
         using SqliteCommand cmd = CreateCommand(conn, tx, """
             SELECT LessonId, InjectedCount, DistinctTaskIdsJson, SubsequentReworkCount, SubsequentSuccessCount,
@@ -794,7 +799,7 @@ public sealed class RepoKnowledgeService
         return reader.Read() ? ReadLessonUsageStats(reader) : null;
     }
 
-    private static List<RepoLessonUsageStats> ReadAllLessonUsageStats(SqliteConnection conn, SqliteTransaction? tx)
+    private List<RepoLessonUsageStats> ReadAllLessonUsageStats(SqliteConnection conn, SqliteTransaction? tx)
     {
         List<RepoLessonUsageStats> list = [];
         using SqliteCommand cmd = CreateCommand(conn, tx, """
@@ -847,7 +852,7 @@ public sealed class RepoKnowledgeService
         cmd.ExecuteNonQuery();
     }
 
-    private static RepoLessonUsageStats ReadLessonUsageStats(SqliteDataReader reader)
+    private RepoLessonUsageStats ReadLessonUsageStats(SqliteDataReader reader)
     {
         string rawTaskIds = reader.IsDBNull(2) ? "[]" : reader.GetString(2);
         List<long> taskIds = ParseDistinctTaskIdsJson(rawTaskIds);
@@ -868,7 +873,7 @@ public sealed class RepoKnowledgeService
         };
     }
 
-    private static List<long> ParseDistinctTaskIdsJson(string json)
+    private List<long> ParseDistinctTaskIdsJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -882,8 +887,9 @@ public sealed class RepoKnowledgeService
                 ? []
                 : parsed.Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "解析教训使用统计的 DistinctTaskIdsJson 失败，已回退为空列表。");
             return [];
         }
     }
@@ -948,9 +954,9 @@ public sealed class RepoKnowledgeService
         {
             IndexTask(task, walkthroughText);
         }
-        catch
+        catch (Exception ex)
         {
-            // 索引写入失败不阻断工单主生命周期。
+            _logger.LogWarning(ex, "静默索引工单 #{TaskId} 至知识库失败（已跳过，不阻断主生命周期）。", task?.Id);
         }
     }
 
@@ -987,9 +993,9 @@ public sealed class RepoKnowledgeService
         {
             IndexParentAudit(round, taskTitle);
         }
-        catch
+        catch (Exception ex)
         {
-            // 索引写入失败不阻断审计登记流程。
+            _logger.LogWarning(ex, "静默索引父单 #{TaskId} 第 {Round} 轮审计至知识库失败（已跳过）。", round?.TaskId, round?.RoundNumber);
         }
     }
 
@@ -1035,9 +1041,9 @@ public sealed class RepoKnowledgeService
         {
             IndexWorkflowRun(runId, workflowId, workflowName, status, taskId, outcomeSummary, stepSummaryText, tags);
         }
-        catch
+        catch (Exception ex)
         {
-            // 索引写入失败不阻断工作流主生命周期。
+            _logger.LogWarning(ex, "静默索引工作流运行 {RunId}（Workflow={WorkflowId}）至知识库失败（已跳过）。", runId, workflowId);
         }
     }
 
@@ -1355,8 +1361,9 @@ public sealed class RepoKnowledgeService
                 long lessonCount = ExecuteCount(conn, tx, "SELECT COUNT(1) FROM RepoLessons;");
                 return taskCount > 0 || lessonCount > 0;
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.LogWarning(ex, "探测 TaskKnowledgeFts FTS5 表失败，已降级为 LIKE 检索。");
                 _fts5Available = false;
                 return false;
             }
@@ -1368,9 +1375,9 @@ public sealed class RepoKnowledgeService
             {
                 RebuildIndex();
             }
-            catch
+            catch (Exception ex)
             {
-                // 延迟建索引失败时不阻断后续 fallback 检索。
+                _logger.LogWarning(ex, "延迟重建知识库 FTS5 索引失败，继续走回退检索。");
             }
         }
     }
@@ -1435,8 +1442,9 @@ public sealed class RepoKnowledgeService
             succeeded = true;
             return hits;
         }
-        catch (SqliteException)
+        catch (SqliteException ex)
         {
+            _logger.LogDebug(ex, "FTS5 查询执行失败（表达式={Match}），将回退至 LIKE 检索。", ftsMatchExpression);
             succeeded = false;
             return [];
         }
@@ -1690,8 +1698,9 @@ public sealed class RepoKnowledgeService
             insertCmd.Parameters.AddWithValue("$tags", tags);
             insertCmd.ExecuteNonQuery();
         }
-        catch (SqliteException)
+        catch (SqliteException ex)
         {
+            _logger.LogWarning(ex, "写入 TaskKnowledgeFts FTS5 索引失败（SourceId={SourceId}），后续将降级为 LIKE 检索。", sourceId);
             _fts5Available = false;
         }
     }
@@ -1715,8 +1724,9 @@ public sealed class RepoKnowledgeService
                 ? text[..MAX_WALKTHROUGH_INDEX_CHARS]
                 : text;
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogDebug(ex, "读取工单 #{TaskId} Walkthrough 文档（{Path}）用于知识索引失败。", task.Id, task.WalkthroughDocPath);
             return null;
         }
     }
@@ -1812,7 +1822,7 @@ public sealed class RepoKnowledgeService
         return val is null or DBNull ? 0L : Convert.ToInt64(val, CultureInfo.InvariantCulture);
     }
 
-    private static RepoLesson ReadLesson(SqliteDataReader reader) => new()
+    private RepoLesson ReadLesson(SqliteDataReader reader) => new()
     {
         Id = reader.GetInt64(0),
         Category = reader.GetString(1),
@@ -1825,7 +1835,7 @@ public sealed class RepoKnowledgeService
         UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
     };
 
-    private static List<string> ReadTagsJson(SqliteDataReader reader, int ordinal)
+    private List<string> ReadTagsJson(SqliteDataReader reader, int ordinal)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -1836,8 +1846,9 @@ public sealed class RepoKnowledgeService
         {
             return JsonSerializer.Deserialize<List<string>>(reader.GetString(ordinal), BoardJsonOptions.McpCompact) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "解析仓库教训 TagsJson 失败，已回退为空标签列表。");
             return [];
         }
     }

@@ -784,7 +784,19 @@ public sealed class ParentEscalationCoordinator
                 requestedModel: UserConfigConsts.MODEL_TIER_FLASH,
                 inheritedTagModel: null,
                 defaultAdapter: parent.AdapterName,
-                defaultModel: _boardService.Config.DefaultModel)
+                defaultModel: _boardService.Config.DefaultModel,
+                unconfiguredTierFallback: (adapterName, tierKey, fallback) =>
+                {
+                    try
+                    {
+                        IHarnessAdapter resolved = _adapterRegistry.Resolve(adapterName);
+                        return resolved.ResolveUnconfiguredTierFallback(tierKey, fallback);
+                    }
+                    catch
+                    {
+                        return fallback;
+                    }
+                })
             : (parent.AdapterName, string.Empty);
 
         IHarnessAdapter arbiterAdapter;

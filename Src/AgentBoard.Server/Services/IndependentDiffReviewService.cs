@@ -4,6 +4,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -37,6 +38,9 @@ public sealed class IndependentDiffReviewService
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskLedgerService? _ledgerService;
     private readonly ILogger<IndependentDiffReviewService> _logger;
+
+    public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
 
     public IndependentDiffReviewService(
         TaskBoardService boardService,
@@ -73,9 +77,7 @@ public sealed class IndependentDiffReviewService
         string? preFingerprint = string.IsNullOrWhiteSpace(preCandidate.Fingerprint) ? null : preCandidate.Fingerprint;
         long? preExistingReviewId = _governanceService?.GetGovernanceDetail(task.Id).LatestReview?.Id;
 
-        string targetAdapterName = !string.IsNullOrWhiteSpace(cfg.AdapterName)
-            ? cfg.AdapterName.Trim()
-            : TaskBoardService.ResolveCurrentSessionAdapter(task);
+        (string targetAdapterName, string resolvedModel) = ResolveReviewerAdapterAndModel(task, cfg);
         IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
         if (!adapter.IsAvailable)
         {
@@ -94,9 +96,9 @@ public sealed class IndependentDiffReviewService
             .ConfigureAwait(false);
         string prompt = BuildDiffReviewPrompt(task, preCandidate, diffSummary, verdictFilePath);
 
-        string resolvedModel = !string.IsNullOrWhiteSpace(cfg.Model)
-            ? cfg.Model.Trim()
-            : (string.IsNullOrWhiteSpace(task.Model) ? "flash" : task.Model.Trim());
+        string effectiveModelOverride = string.IsNullOrWhiteSpace(resolvedModel)
+            ? UserConfigConsts.ADAPTER_AUTO
+            : resolvedModel.Trim();
 
         AdapterLaunchResult? launched = null;
         AdapterSessionStatus? lastStatus = null;
@@ -105,23 +107,45 @@ public sealed class IndependentDiffReviewService
 
         try
         {
-            launched = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
-            {
-                Task = task,
-                SessionTitle = $"[#{task.Id}][DiffReview]",
-                Prompt = prompt,
-                ExecutionMode = Enum_ExecutionMode.PlanOnly,
-                RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
-                    ? task.WorktreePath
-                    : _boardService.Config.RepositoryRoot,
-                ModelOverride = resolvedModel,
-                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
-                PromptTempDirectory = storageDir,
-                RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
-                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{task.Id}", "diff-review"]
-            }, cancellationToken).ConfigureAwait(false);
+            launched = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
+                adapter,
+                new AdapterLaunchRequest
+                {
+                    Task = task,
+                    SessionTitle = $"[#{task.Id}][DiffReview]",
+                    Prompt = prompt,
+                    ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
+                    WorktreePath = !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
+                        ? task.WorktreePath
+                        : _boardService.Config.RepositoryRoot,
+                    ModelOverride = effectiveModelOverride,
+                    ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+                    PromptTempDirectory = storageDir,
+                    RepositoryId = _boardService.Config.RepositoryId,
+                    ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{task.Id}", "diff-review"]
+                },
+                launchTimeoutSeconds: _boardService.Config.DispatchLaunchTimeoutSeconds,
+                maxRetries: _boardService.Config.ResolveTransientDispatchMaxRetries(),
+                baseDelayMs: _boardService.Config.DispatchLaunchRetryBaseDelayMs,
+                timeoutMessagePrefix: $"调用 {adapter.Name} 拉起独立 Diff 审查会话超时",
+                onRetrying: (retryAttempt, maxRetries, delay, ex) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "工单 #{TaskId} 独立 Diff 审查通过 {Adapter} 拉起会话遇瞬时异常，将在 {DelayMs}ms 后进行第 {RetryAttempt}/{MaxRetries} 次重试",
+                        task.Id,
+                        adapter.Name,
+                        (int)delay.TotalMilliseconds,
+                        retryAttempt,
+                        maxRetries);
+                    _boardService.AppendTaskNotice(
+                        task.Id,
+                        $"独立 Diff 审查通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
+                },
+                delayAsync: DispatchRetryDelayAsync,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             int timeoutSec = Math.Max(1, cfg.TimeoutSeconds);
             int pollMs = Math.Clamp(cfg.PollIntervalMs, 20, 5000);
@@ -330,6 +354,50 @@ public sealed class IndependentDiffReviewService
             [],
             launched?.SessionId,
             preFingerprint);
+    }
+
+    private (string AdapterName, string Model) ResolveReviewerAdapterAndModel(
+        TaskItem task,
+        IndependentDiffReviewConfig reviewCfg)
+    {
+        BoardProjectConfig boardCfg = _boardService.Config;
+        string requestedAdapter = !string.IsNullOrWhiteSpace(reviewCfg.AdapterName)
+            ? reviewCfg.AdapterName.Trim()
+            : TaskBoardService.ResolveCurrentSessionAdapter(task);
+
+        string targetModel = !string.IsNullOrWhiteSpace(reviewCfg.Model)
+            ? reviewCfg.Model.Trim()
+            : (!string.IsNullOrWhiteSpace(task.Model)
+                ? task.Model.Trim()
+                : boardCfg.DefaultModel);
+
+        if (UserModelTiersConfig.TryNormalizeTierKey(targetModel, out _))
+        {
+            string safeDefaultModel = UserModelTiersConfig.TryNormalizeTierKey(boardCfg.DefaultModel, out _)
+                ? string.Empty
+                : boardCfg.DefaultModel;
+            (string resolvedAdapter, string resolvedModel) = boardCfg.UserModelTiers.ResolveAdapterAndModel(
+                requestedAdapter: requestedAdapter,
+                requestedModel: targetModel,
+                inheritedTagModel: null,
+                defaultAdapter: boardCfg.DefaultAdapter,
+                defaultModel: safeDefaultModel,
+                unconfiguredTierFallback: (adapterName, tierKey, fallback) =>
+                {
+                    try
+                    {
+                        IHarnessAdapter resolved = _adapterRegistry.Resolve(adapterName);
+                        return resolved.ResolveUnconfiguredTierFallback(tierKey, fallback);
+                    }
+                    catch
+                    {
+                        return fallback;
+                    }
+                });
+            return (string.IsNullOrWhiteSpace(resolvedAdapter) ? requestedAdapter : resolvedAdapter, resolvedModel);
+        }
+
+        return (requestedAdapter, targetModel);
     }
 
     private static bool IsTerminalRunState(Enum_SessionRunState? runState) =>

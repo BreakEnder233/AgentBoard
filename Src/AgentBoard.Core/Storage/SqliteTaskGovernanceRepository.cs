@@ -7,6 +7,8 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Vcs;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Core.Storage;
 
@@ -19,16 +21,19 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
     internal const int MANIFEST_DEDUP_MIN_BYTES = 256;
 
     private readonly ISqliteTransactionScope _scope;
+    private readonly ILogger _logger;
     private volatile bool _scopeRevisionColumnsEnsured;
 
-    public SqliteTaskGovernanceRepository(ISqliteTransactionScope scope)
+    public SqliteTaskGovernanceRepository(ISqliteTransactionScope scope, ILogger? logger = null)
     {
         _scope = scope;
+        _logger = logger ?? NullLogger<SqliteTaskGovernanceRepository>.Instance;
     }
 
-    public SqliteTaskGovernanceRepository(string databasePath)
+    public SqliteTaskGovernanceRepository(string databasePath, ILogger? logger = null)
     {
-        SqliteTaskRepository repo = new(databasePath);
+        _logger = logger ?? NullLogger<SqliteTaskGovernanceRepository>.Instance;
+        SqliteTaskRepository repo = new(databasePath, logger);
         repo.Initialize();
         _scope = repo;
     }
@@ -732,7 +737,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         return MANIFEST_BLOB_PREFIX + sha256;
     }
 
-    private static string? ResolveManifestJson(
+    private string? ResolveManifestJson(
         SqliteConnection conn,
         SqliteTransaction? tx,
         string? raw,
@@ -780,6 +785,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
+            _logger.LogWarning(ex, "解压 FileManifestBlobs 快照失败（Sha256={Sha}），已跳过该损坏快照。", sha);
             return null;
         }
     }
@@ -795,7 +801,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         return cmd;
     }
 
-    private static TaskPlanVersion ReadPlanVersion(SqliteDataReader reader) => new()
+    private TaskPlanVersion ReadPlanVersion(SqliteDataReader reader) => new()
     {
         Id = reader.GetInt64(0),
         TaskId = reader.GetInt64(1),
@@ -808,7 +814,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(8))
     };
 
-    private static TaskScopeRevision ReadScopeRevision(SqliteDataReader reader) => new()
+    private TaskScopeRevision ReadScopeRevision(SqliteDataReader reader) => new()
     {
         Id = reader.GetInt64(0),
         TaskId = reader.GetInt64(1),
@@ -825,7 +831,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         IsExcludedOverride = reader.FieldCount > 12 && !reader.IsDBNull(12) && reader.GetInt32(12) != 0
     };
 
-    private static (TaskReviewRecord Record, string? RawCandidateFiles) ReadReviewRaw(SqliteDataReader reader) =>
+    private (TaskReviewRecord Record, string? RawCandidateFiles) ReadReviewRaw(SqliteDataReader reader) =>
     (
         new TaskReviewRecord
         {
@@ -865,7 +871,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         reader.IsDBNull(8) ? null : reader.GetString(8)
     );
 
-    private static (TaskRoundRecord Record, string? RawSubmittedFiles) ReadRoundRaw(SqliteDataReader reader) =>
+    private (TaskRoundRecord Record, string? RawSubmittedFiles) ReadRoundRaw(SqliteDataReader reader) =>
     (
         new TaskRoundRecord
         {
@@ -889,7 +895,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         reader.IsDBNull(8) ? null : reader.GetString(8)
     );
 
-    private static TaskParentAuditRound ReadParentAuditRound(SqliteDataReader reader) => new()
+    private TaskParentAuditRound ReadParentAuditRound(SqliteDataReader reader) => new()
     {
         Id = reader.GetInt64(0),
         TaskId = reader.GetInt64(1),
@@ -922,12 +928,12 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         AllowUnbounded = reader.FieldCount > 9 && !reader.IsDBNull(9) && reader.GetInt32(9) != 0
     };
 
-    private static List<string> ReadStringList(SqliteDataReader reader, int ordinal)
+    private List<string> ReadStringList(SqliteDataReader reader, int ordinal)
     {
         return reader.IsDBNull(ordinal) ? [] : ParseStringList(reader.GetString(ordinal));
     }
 
-    private static List<string> ParseStringList(string? json)
+    private List<string> ParseStringList(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -938,13 +944,14 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         {
             return JsonSerializer.Deserialize<List<string>>(json, BoardJsonOptions.McpCompact) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "解析治理表字符串列表 JSON 失败，已回退为空列表。");
             return [];
         }
     }
 
-    private static Dictionary<string, VcsFileEntry> ParseFileMap(string? json)
+    private Dictionary<string, VcsFileEntry> ParseFileMap(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -960,8 +967,9 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
                 ? new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, VcsFileEntry>(parsed, StringComparer.OrdinalIgnoreCase);
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "解析治理表文件清单 JSON 失败，已回退为空字典。");
             return new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase);
         }
     }

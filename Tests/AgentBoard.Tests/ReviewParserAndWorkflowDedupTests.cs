@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
+using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Configuration;
@@ -13,6 +16,7 @@ using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -778,5 +782,182 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             Coordinator.Dispose();
             WorkflowCoordinator.Dispose();
         }
+    }
+
+    // 行为: IndependentDiffReviewService 对 Codex 独立审查经档位解析不再硬编码传 -m flash，接入瞬时重试且 WorkflowCoordinator.StepUsageQueryTimeout 为 10s
+    [Fact]
+    public async Task IndependentDiffReviewService_CodexNeverPassesFlashFlag_RetriesTransientFailure_AndStepUsageTimeoutIs10s()
+    {
+        // 1) 校验 WorkflowCoordinator.StepUsageQueryTimeout 已提升为 10 秒
+        FieldInfo? timeoutField = typeof(WorkflowCoordinator).GetField(
+            "StepUsageQueryTimeout",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(timeoutField);
+        Assert.Equal(TimeSpan.FromSeconds(10), Assert.IsType<TimeSpan>(timeoutField!.GetValue(null)));
+
+        // 2) 真实 CliHarnessAdapter(Codex) 下使用默认 IndependentDiffReview(Model="flash", 未配 UserModelTiers) 绝不透传 -m flash
+        string repoRoot = Path.Combine(_tempRoot, "codex-diff-repo");
+        Directory.CreateDirectory(repoRoot);
+        await File.WriteAllTextAsync(Path.Combine(repoRoot, "Demo.cs"), "public class Demo { public int V => 1; }\n", Encoding.UTF8);
+
+        string capturedArgsFile = Path.Combine(_tempRoot, "codex-diff-args.txt");
+        string codexStubExe = CreateCodexVerdictArgsCaptureStub(_tempRoot, "codex-diff-stub", capturedArgsFile);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "codex-diff-repo",
+            RepositoryName = "CodexDiffRepo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = Path.Combine(_tempRoot, "codex-diff-data"),
+            WorktreeRoot = Path.Combine(_tempRoot, "codex-diff-wt"),
+            VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
+            DefaultAdapter = AdapterConsts.ADAPTER_CODEX,
+            DefaultModel = "pro",
+            ReviewPolicy = Enum_ReviewPolicy.Agent,
+            DispatchLaunchTimeoutSeconds = 15,
+            DispatchLaunchMaxRetries = 2,
+            DispatchLaunchRetryBaseDelayMs = 1,
+            IndependentDiffReview = new IndependentDiffReviewConfig
+            {
+                Enabled = true,
+                AdapterName = AdapterConsts.ADAPTER_CODEX,
+                // 默认 Model="flash" 且未配置 UserModelTiers.Flash
+                PollIntervalMs = 20,
+                TimeoutSeconds = 15,
+                MaxDiffBytes = 16 * 1024,
+                RequirePassedVerdict = true
+            }
+        };
+
+        string dbPath = cfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, cfg, notifier);
+        TaskStorageService storage = new(taskRepo, cfg, notifier, att);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, attachmentService: att, storageService: storage, governanceService: gov);
+        DirectorySnapshotWorkspaceProvider dirVcs = new(cfg);
+
+        using CliHarnessAdapter codexAdapter = new(
+            CliHarnessProfile.CreateCodexProfile(executable: codexStubExe),
+            repoRoot);
+        FlakyReviewAdapter flakyAdapter = new("flaky-codex", failCount: 1);
+        HarnessAdapterRegistry registry = new([codexAdapter, flakyAdapter]);
+
+        IndependentDiffReviewService reviewSvc = new(
+            board,
+            registry,
+            dirVcs,
+            new StubProcessRunner((_, _, _) => new CommandExecutionResult { ExitCode = 1 }),
+            gov)
+        {
+            DispatchRetryDelayAsync = static (_, _) => Task.CompletedTask
+        };
+
+        TaskItem task = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Codex 独立审查禁止 -m flash 测试",
+            AdapterName = AdapterConsts.ADAPTER_CODEX,
+            Model = "flash",
+            AutoMerge = true,
+            AllowedScopes = ["Demo.cs"],
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(t => t.Id == task.Id);
+        VcsWorkspaceLease lease = await dirVcs.IsolateAsync(task, CancellationToken.None);
+        board.BindExecutionContext(task.Id, "dev-codex-1", task.Title, branchName: null, worktreePath: lease.WorkspacePath);
+        await File.WriteAllTextAsync(Path.Combine(lease.WorkspacePath, "Demo.cs"), "public class Demo { public int V => 2; }\n", Encoding.UTF8);
+
+        TaskItem runningTask = board.GetTaskDetail(task.Id)!.Task;
+        VcsCandidateSnapshot snap = await dirVcs.CaptureCandidateAsync(runningTask, CancellationToken.None);
+
+        IndependentDiffReviewResult codexRes = await reviewSvc.ReviewCandidateAsync(runningTask, snap, CancellationToken.None);
+        Assert.True(codexRes.Passed, codexRes.Summary);
+        Assert.Equal(Enum_ReviewVerdict.Passed, codexRes.Verdict);
+
+        string capturedArgs = await TestCliStubHelper.WaitForCaptureFileAsync(
+            capturedArgsFile,
+            requiredMarker: null);
+        Assert.DoesNotContain("-m flash", capturedArgs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(" flash ", $" {capturedArgs} ", StringComparison.OrdinalIgnoreCase);
+
+        // 3) 瞬时启动失败接入 LaunchWithRetryAsync 自动重试并成功
+        cfg.IndependentDiffReview.AdapterName = "flaky-codex";
+        IndependentDiffReviewResult retryRes = await reviewSvc.ReviewCandidateAsync(runningTask, snap, CancellationToken.None);
+        Assert.True(retryRes.Passed, retryRes.Summary);
+        Assert.Equal(2, flakyAdapter.LaunchAttempts);
+        Assert.NotEqual("flash", flakyAdapter.LastModelOverride);
+
+        await dirVcs.ReleaseIsolationAsync(runningTask, deleteBranch: false, CancellationToken.None);
+    }
+
+    private static string CreateCodexVerdictArgsCaptureStub(string directory, string baseName, string captureFile)
+    {
+        Directory.CreateDirectory(directory);
+        string tmpFile = $"{captureFile}.tmp";
+        if (OperatingSystem.IsWindows())
+        {
+            string path = Path.Combine(directory, $"{baseName}.cmd");
+            StringBuilder sb = new();
+            sb.Append("@echo off\r\n");
+            sb.Append($"> \"{tmpFile}\" echo %*\r\n");
+            sb.Append($"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n");
+            sb.Append("echo {\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}\r\n");
+            sb.Append("exit /b 0\r\n");
+            File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
+            return path;
+        }
+        else
+        {
+            string path = Path.Combine(directory, $"{baseName}.sh");
+            StringBuilder sb = new();
+            sb.Append("#!/bin/sh\n");
+            sb.Append($"printf '%s\\n' \"$*\" > \"{tmpFile}\"\n");
+            sb.Append($"mv -f \"{tmpFile}\" \"{captureFile}\"\n");
+            sb.Append("printf '%s\\n' '{\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}'\n");
+            sb.Append("exit 0\n");
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return path;
+        }
+    }
+
+    private sealed class FlakyReviewAdapter(string name, int failCount) : IHarnessAdapter
+    {
+        private int _attempts;
+        public int LaunchAttempts => Volatile.Read(ref _attempts);
+        public string? LastModelOverride { get; private set; }
+        public string Name => name;
+        public bool IsAvailable => true;
+        public string StatusSummary => "ok";
+
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+        {
+            int attempt = Interlocked.Increment(ref _attempts);
+            LastModelOverride = request.ModelOverride;
+            if (attempt <= failCount)
+            {
+                throw new TimeoutException("模拟瞬时拉起超时");
+            }
+
+            return Task.FromResult(new AdapterLaunchResult
+            {
+                SessionId = $"{name}-sess-{attempt}",
+                SessionTitle = request.SessionTitle
+            });
+        }
+
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.Exited,
+                Summary = """{"verdict":"Passed","summary":"retried ok","findings":[]}"""
+            });
+
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
     }
 }

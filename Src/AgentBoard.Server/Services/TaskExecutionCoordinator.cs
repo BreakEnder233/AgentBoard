@@ -166,6 +166,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     public bool CanDispatchTask(TaskItem task)
     {
+        if (task.ScopeConfigCorrupted)
+        {
+            return false;
+        }
+
         if (task.ExecutionMode == Enum_ExecutionMode.Manual)
         {
             return false;
@@ -228,6 +233,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(task);
+        EnsureTaskScopeConfigNotCorrupted(task, "准备工作流步骤工作区");
         SyncIsolationStateToRuntime();
 
         if (!_vcsProvider.Capabilities.UsesInPlaceWorkspace)
@@ -396,6 +402,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         try
         {
+            EnsureTaskScopeConfigNotCorrupted(task, "派发执行");
+
             if (task.ExecutionMode == Enum_ExecutionMode.Manual)
             {
                 _logger.LogInformation("工单 #{TaskId} 为【人工参与】模式，跳过 AI 自动派发。", task.Id);
@@ -849,12 +857,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
             throw new InvalidOperationException($"工单 #{taskId} 已处于终态 {task.Status}，不能再拉起协助会话。");
         }
 
+        EnsureTaskScopeConfigNotCorrupted(task, "拉起人工协助会话");
+
         (string resolvedAdapterName, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
             requestedAdapter: !string.IsNullOrWhiteSpace(adapterNameOverride) ? adapterNameOverride.Trim() : task.AdapterName,
             requestedModel: !string.IsNullOrWhiteSpace(modelOverride) ? modelOverride.Trim() : task.Model,
             inheritedTagModel: null,
             _boardService.Config.DefaultAdapter,
-            _boardService.Config.DefaultModel);
+            _boardService.Config.DefaultModel,
+            unconfiguredTierFallback: ResolveUnconfiguredTierFallbackForAdapter);
 
         IHarnessAdapter adapter = _adapterRegistry.Resolve(resolvedAdapterName);
         if (!adapter.IsAvailable)
@@ -1183,6 +1194,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        EnsureTaskScopeConfigNotCorrupted(detail.Task, "启动开发");
 
         if (detail.Task.Status == Enum_TaskStatus.Waiting && detail.Task.WaitKind == Enum_WaitKind.WorkflowApproval)
         {
@@ -1539,6 +1552,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _mergeProgressObserver?.BeginMerge(task.Id, task.Title);
         try
         {
+            EnsureTaskScopeConfigNotCorrupted(task, "合入交付");
+            TaskDetailSnapshot? preMergeDetail = _boardService.GetTaskDetail(task.Id);
+            if (preMergeDetail is not null)
+            {
+                EnsureTaskScopeConfigNotCorrupted(preMergeDetail.Task, "合入交付");
+            }
+
             IReadOnlySet<string>? preMergeChangedPaths = null;
             try
             {
@@ -1922,6 +1942,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        EnsureTaskScopeConfigNotCorrupted(detail.Task, "提交交付物");
 
         // 入口优先校验 Walkthrough（若附带 walkthroughContent 则先行落盘），未填写时立即拦截。
         string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(
@@ -2395,6 +2417,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
     /// </summary>
     public TaskItem ManualStartQueuedTask(long taskId)
     {
+        TaskDetailSnapshot? preDetail = _boardService.GetTaskDetail(taskId);
+        if (preDetail is not null)
+        {
+            EnsureTaskScopeConfigNotCorrupted(preDetail.Task, "手动启动工单");
+        }
+
         TaskItem claimed = _boardService.ClaimSpecificQueuedTask(
             taskId,
             CanDispatchTask,
@@ -2582,10 +2610,45 @@ public sealed class TaskExecutionCoordinator : IDisposable
             ContextRefs = [.. source.ContextRefs],
             ExcludedScopes = [.. source.ExcludedScopes],
             AllowedScopes = overrideAllowedScopes is not null ? [.. overrideAllowedScopes] : [.. source.AllowedScopes],
+            ScopeConfigCorrupted = source.ScopeConfigCorrupted,
+            ScopeCorruptionError = source.ScopeCorruptionError,
             CurrentPlanVersion = source.CurrentPlanVersion,
             CurrentPlanSha256 = source.CurrentPlanSha256,
             CurrentScopeRevision = source.CurrentScopeRevision
         };
+    }
+
+    private static void EnsureTaskScopeConfigNotCorrupted(TaskItem task, string operationName)
+    {
+        if (!task.ScopeConfigCorrupted)
+        {
+            return;
+        }
+
+        string detail = string.IsNullOrWhiteSpace(task.ScopeCorruptionError)
+            ? "AllowedScopesJson 或 ExcludedScopesJson 损坏"
+            : task.ScopeCorruptionError;
+        throw new GovernanceGateException(
+            "SCOPE_CONFIG_CORRUPTED",
+            task.Id,
+            $"工单 #{task.Id} 的范围配置损坏（{detail}），已触发 Fail-Closed 安全拦截，禁止执行「{operationName}」。请修复工单范围配置后再继续。",
+            suggestedActions:
+            [
+                "检查数据库或工单配置中的 AllowedScopesJson / ExcludedScopesJson 字段并修复为合法 JSON 数组"
+            ]);
+    }
+
+    private string ResolveUnconfiguredTierFallbackForAdapter(string adapterName, string tierKey, string fallbackModel)
+    {
+        try
+        {
+            IHarnessAdapter resolved = _adapterRegistry.Resolve(adapterName);
+            return resolved.ResolveUnconfiguredTierFallback(tierKey, fallbackModel);
+        }
+        catch
+        {
+            return fallbackModel;
+        }
     }
 
     private string? ResolveEffectiveLaunchModel(TaskItem task, IHarnessAdapter adapter)
@@ -2829,6 +2892,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
     public bool CanResumeUserPausedTask(TaskItem task, out string? deferReason)
     {
         ArgumentNullException.ThrowIfNull(task);
+        if (task.ScopeConfigCorrupted)
+        {
+            deferReason = $"工单 #{task.Id} 的范围配置损坏（{task.ScopeCorruptionError ?? "AllowedScopesJson/ExcludedScopesJson 无效"}），Fail-Closed 阻断自动恢复。";
+            return false;
+        }
+
         SyncIsolationStateToRuntime();
 
         IReadOnlyList<TaskItem> activeTasks = _boardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
@@ -2950,6 +3019,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         {
             throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         }
+
+        EnsureTaskScopeConfigNotCorrupted(initialDetail.Task, "续跑休眠工单");
 
         string initialAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(initialDetail.Task);
         if (!_resumingUserPausedTaskIds.TryAdd(taskId, 0))
@@ -3472,7 +3543,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         {
             string livePrompt = TaskSteeringService.FormatLiveSteeringPrompt(enqueued.Note);
             bool sent = await adapter
-                .SendPromptToSessionAsync(task.SessionId, livePrompt, cancellationToken)
+                .SendLiveSteeringPromptAsync(task.SessionId, livePrompt, cancellationToken)
                 .ConfigureAwait(false);
             if (sent)
             {

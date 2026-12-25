@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Core.Services;
 
@@ -26,6 +28,7 @@ public sealed class PerformancePlanService : IDisposable
     private readonly ISystemNotificationSender _notificationSender;
     private readonly Func<DateTimeOffset> _localNowProvider;
     private readonly Action? _onTestConcurrencyChanged;
+    private readonly ILogger _logger;
     private readonly Lock _lock = new();
     private readonly RefCountedAsyncLock _applyGate = new();
     private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
@@ -42,7 +45,8 @@ public sealed class PerformancePlanService : IDisposable
         Func<DateTimeOffset>? localNowProvider = null,
         Action? onTestConcurrencyChanged = null,
         Func<IEnumerable<BoardRuntimeController>>? runtimeControllersProvider = null,
-        ISessionHibernateCoordinator? hibernateCoordinator = null)
+        ISessionHibernateCoordinator? hibernateCoordinator = null,
+        ILogger? logger = null)
     {
         _storePath = storePath;
         _runtime = runtime;
@@ -53,6 +57,7 @@ public sealed class PerformancePlanService : IDisposable
         _localNowProvider = localNowProvider ?? (() => DateTimeOffset.Now);
         _onTestConcurrencyChanged = onTestConcurrencyChanged;
         _hibernateCoordinator = hibernateCoordinator;
+        _logger = logger ?? NullLogger<PerformancePlanService>.Instance;
         _data = LoadFromDisk(storePath);
 
         if (_runtime is not null)
@@ -791,8 +796,13 @@ public sealed class PerformancePlanService : IDisposable
                         errors.AddRange(suspendReport.Errors);
                     }
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
+                    _logger.LogWarning(ex, "性能计划预设「{PresetName}」触发连带休眠运行中会话失败。", preset.Name);
                     errors.Add($"连带休眠运行中会话失败：{ex.Message}");
                 }
             }
@@ -853,8 +863,13 @@ public sealed class PerformancePlanService : IDisposable
                             errors.AddRange(resumeReport.Errors);
                         }
                     }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
+                        _logger.LogWarning(ex, "性能计划预设「{PresetName}」触发恢复休眠会话失败。", preset.Name);
                         errors.Add($"恢复休眠会话失败：{ex.Message}");
                     }
                 }
@@ -976,9 +991,13 @@ public sealed class PerformancePlanService : IDisposable
             {
                 await _notificationSender.SendAsync(title, body, cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // 系统通知失败不影响主流程。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "发送性能计划系统通知失败（Preset={PresetName}）。", preset.Name);
             }
         }
 
@@ -1148,7 +1167,7 @@ public sealed class PerformancePlanService : IDisposable
         return normalized;
     }
 
-    private static PerformancePlanStoreData LoadFromDisk(string path)
+    private PerformancePlanStoreData LoadFromDisk(string path)
     {
         if (!File.Exists(path))
         {
@@ -1161,8 +1180,9 @@ public sealed class PerformancePlanService : IDisposable
             return JsonSerializer.Deserialize<PerformancePlanStoreData>(json, JsonOptions)
                 ?? new PerformancePlanStoreData();
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "读取性能计划持久化文件失败：{Path}，已回退为空默认配置。", path);
             return new PerformancePlanStoreData();
         }
     }

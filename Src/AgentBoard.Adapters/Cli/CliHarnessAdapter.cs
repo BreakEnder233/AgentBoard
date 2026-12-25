@@ -12,16 +12,18 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Adapters.Cli;
 
-public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter
+public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter, IDisposable
 {
     public const string CODEX_SESSION_MAP_FILE_NAME = "codex-session-map.json";
     public const string CLAUDE_SESSION_MAP_FILE_NAME = "claude-session-map.json";
     private const int MAX_CLI_STDOUT_CAPTURE_BYTES = 32 * 1024;
     private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
-    private const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
+    internal const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
     private const int MAX_CAPTURED_LINE_CHARS = 512 * 1024;
     private const int MAX_CLI_LAST_OUTPUT_CHARS = 16384;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -36,15 +38,22 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         @"(?:^|[\s|\[\(\{,])(?:session\s*id|thread[_\s]*id)\s*[:=]\s*[""']?([A-Za-z0-9._-]{6,128})[""']?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private readonly record struct SessionMcpBinding(long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl);
+
     private readonly CliHarnessProfile _profile;
+    private readonly ILogger _logger;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl)> _sessionMcpBindings = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _resumingSessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string WorkingDir, long AccessSeq)> _sessionWorkingDirs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (SessionMcpBinding Binding, long AccessSeq)> _sessionMcpBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionLastOutput = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PersistedNativeSessionEntry> _nativeSessionEntries = new(StringComparer.Ordinal);
     private readonly Lock _sessionStoreLock = new();
+    private readonly Lock _sessionStateTrimLock = new();
+    private long _sessionStateAccessSeq;
+    private int _disposed;
     private readonly string _fallbackWorkingDir;
     private static readonly TimeSpan FailedDiscoveryRetryInterval = TimeSpan.FromSeconds(30);
     private readonly Lock _modelsLock = new();
@@ -58,13 +67,52 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     /// </summary>
     public event Action<string, AdapterSessionUsage?>? SessionProcessExited;
 
-    public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
+    public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "", ILogger? logger = null)
     {
         _profile = profile;
         _fallbackWorkingDir = fallbackWorkingDir;
+        _logger = logger ?? NullLogger<CliHarnessAdapter>.Instance;
         if (!string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
         {
             LoadNativeSessionStore();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        foreach (KeyValuePair<string, Process> pair in _runningProcesses.ToArray())
+        {
+            if (_runningProcesses.TryRemove(pair.Key, out Process? process))
+            {
+                int? pid = null;
+                try
+                {
+                    pid = process.Id;
+                }
+                catch
+                {
+                    // 忽略已退出进程的 Id 读取异常。
+                }
+
+                TryKillProcess(process);
+                string persistedEntryKey = TryFindSessionEntry(pair.Key, null, out string resolvedKey, out _)
+                    ? resolvedKey
+                    : pair.Key;
+                ClearPersistedProcessInfo(persistedEntryKey, pid);
+                try
+                {
+                    process.Dispose();
+                }
+                catch
+                {
+                    // 忽略已释放进程句柄异常。
+                }
+            }
         }
     }
 
@@ -77,7 +125,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         string trimmedId = sessionId.Trim();
         string trimmedDir = workingDirectory.Trim();
-        _sessionWorkingDirs[trimmedId] = trimmedDir;
+        SetTrackedWorkingDirectory(trimmedId, trimmedDir);
 
         lock (_sessionStoreLock)
         {
@@ -104,6 +152,112 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 PersistNativeSessionStoreCore();
             }
         }
+    }
+
+    private void SetTrackedWorkingDirectory(string sessionId, string workingDir)
+    {
+        long seq = Interlocked.Increment(ref _sessionStateAccessSeq);
+        _sessionWorkingDirs[sessionId] = (workingDir, seq);
+        if (_sessionWorkingDirs.Count > MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+        {
+            TrimSessionWorkingDirs(excludeKey: sessionId);
+        }
+    }
+
+    private void TrimSessionWorkingDirs(string excludeKey)
+    {
+        lock (_sessionStateTrimLock)
+        {
+            int excess = _sessionWorkingDirs.Count - MAX_PERSISTED_NATIVE_SESSION_ENTRIES;
+            if (excess <= 0)
+            {
+                return;
+            }
+
+            List<string> candidates = _sessionWorkingDirs
+                .Where(pair => !string.Equals(pair.Key, excludeKey, StringComparison.Ordinal) &&
+                               !_runningProcesses.ContainsKey(pair.Key))
+                .OrderBy(pair => pair.Value.AccessSeq)
+                .Take(excess)
+                .Select(pair => pair.Key)
+                .ToList();
+
+            foreach (string staleKey in candidates)
+            {
+                _sessionWorkingDirs.TryRemove(staleKey, out _);
+            }
+        }
+    }
+
+    private void SetTrackedMcpBinding(string sessionId, SessionMcpBinding binding)
+    {
+        long seq = Interlocked.Increment(ref _sessionStateAccessSeq);
+        _sessionMcpBindings[sessionId] = (binding, seq);
+        if (_sessionMcpBindings.Count > MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+        {
+            TrimSessionMcpBindings(excludeKey: sessionId);
+        }
+    }
+
+    private void TrimSessionMcpBindings(string excludeKey)
+    {
+        lock (_sessionStateTrimLock)
+        {
+            int excess = _sessionMcpBindings.Count - MAX_PERSISTED_NATIVE_SESSION_ENTRIES;
+            if (excess <= 0)
+            {
+                return;
+            }
+
+            List<string> candidates = _sessionMcpBindings
+                .Where(pair => !string.Equals(pair.Key, excludeKey, StringComparison.Ordinal) &&
+                               !_runningProcesses.ContainsKey(pair.Key))
+                .OrderBy(pair => pair.Value.AccessSeq)
+                .Take(excess)
+                .Select(pair => pair.Key)
+                .ToList();
+
+            foreach (string staleKey in candidates)
+            {
+                _sessionMcpBindings.TryRemove(staleKey, out _);
+            }
+        }
+    }
+
+    private bool TryGetTrackedWorkingDirectory(string sessionId, out string? workingDir)
+    {
+        if (_sessionWorkingDirs.TryGetValue(sessionId, out (string WorkingDir, long AccessSeq) entry))
+        {
+            long seq = Interlocked.Increment(ref _sessionStateAccessSeq);
+            _sessionWorkingDirs[sessionId] = (entry.WorkingDir, seq);
+            workingDir = entry.WorkingDir;
+            return true;
+        }
+
+        if (TryFindSessionEntry(sessionId, null, out string matchedKey, out PersistedNativeSessionEntry? persisted) &&
+            !string.IsNullOrWhiteSpace(persisted?.WorkingDirectory))
+        {
+            SetTrackedWorkingDirectory(matchedKey, persisted.WorkingDirectory);
+            workingDir = persisted.WorkingDirectory;
+            return true;
+        }
+
+        workingDir = null;
+        return false;
+    }
+
+    private bool TryGetTrackedMcpBinding(string sessionId, out SessionMcpBinding binding)
+    {
+        if (_sessionMcpBindings.TryGetValue(sessionId, out (SessionMcpBinding Binding, long AccessSeq) entry))
+        {
+            long seq = Interlocked.Increment(ref _sessionStateAccessSeq);
+            _sessionMcpBindings[sessionId] = (entry.Binding, seq);
+            binding = entry.Binding;
+            return true;
+        }
+
+        binding = default;
+        return false;
     }
 
     internal int TrackedWorkingDirCount => _sessionWorkingDirs.Count;
@@ -194,8 +348,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     _lastFailedDiscoveryUtc = null;
                 }
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "刷新 CLI 适配器 {Adapter} 模型列表失败，继续使用已有缓存与内置预设。", _profile.Name);
                 lock (_modelsLock)
                 {
                     _lastFailedDiscoveryUtc = DateTimeOffset.UtcNow;
@@ -214,6 +373,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     public async Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         string? resolvedExe = ResolveExecutablePath(_profile.Executable);
         if (string.IsNullOrWhiteSpace(resolvedExe))
         {
@@ -275,8 +435,8 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         process.Start();
         (int? startedPid, DateTimeOffset? processStartTimeUtc) = TryCaptureProcessIdentity(process);
         _runningProcesses[sessionId] = process;
-        _sessionWorkingDirs[sessionId] = workingDir;
-        _sessionMcpBindings[sessionId] = (request.Task.Id, request.RepositoryId, request.ToolProfile, request.ServerUrl);
+        SetTrackedWorkingDirectory(sessionId, workingDir);
+        SetTrackedMcpBinding(sessionId, new SessionMcpBinding(request.Task.Id, request.RepositoryId, request.ToolProfile, request.ServerUrl));
         RecordSessionLaunchMetadata(
             sessionId,
             nativeSessionId: _profile.CaptureNativeSessionIdFromOutput ? null : sessionId,
@@ -333,6 +493,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!_profile.SupportsSessionResume ||
             string.IsNullOrWhiteSpace(sessionId) ||
             string.IsNullOrWhiteSpace(prompt))
@@ -347,46 +508,77 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         string trimmedId = sessionId.Trim();
-        string effectiveResumeSessionId = trimmedId;
-        if (_profile.CaptureNativeSessionIdFromOutput && !_profile.UseGuidSessionId)
+        if (!_resumingSessions.TryAdd(trimmedId, 0))
         {
-            string? resolvedNativeId = await TryResolveNativeSessionIdAsync(trimmedId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(resolvedNativeId))
-            {
-                return false;
-            }
-
-            effectiveResumeSessionId = resolvedNativeId;
+            _logger.LogWarning(
+                "CLI 适配器 {Adapter} 会话 {SessionId} 正在并发续跑中，已拒绝重入调用以防覆盖托管子进程句柄。",
+                _profile.Name,
+                trimmedId);
+            return false;
         }
-
-        TryFindSessionEntry(trimmedId, effectiveResumeSessionId, out string entryKey, out PersistedNativeSessionEntry? persistedEntry);
-        string workingDir = ResolveResumeWorkingDirectory(trimmedId, persistedEntry);
-        string? resolvedModel = persistedEntry?.ResolvedModel;
-        Enum_ReadOnlyModeKind readOnlyModeKind = persistedEntry?.EffectiveReadOnlyModeKind ?? Enum_ReadOnlyModeKind.None;
-
-        IReadOnlyList<string> effectiveDirectResumeTemplates = BuildEffectiveLaunchTemplates(
-            _profile.ResumeArgumentTemplates,
-            resolvedModel,
-            readOnlyModeKind);
-        IReadOnlyList<string> effectiveStdinResumeTemplates = BuildEffectiveLaunchTemplates(
-            _profile.StdinResumeArgumentTemplates,
-            resolvedModel,
-            readOnlyModeKind);
-
-        bool useStdin = ShouldUseStdin(
-            prompt,
-            effectiveDirectResumeTemplates,
-            effectiveStdinResumeTemplates,
-            resolvedExe,
-            resolvedModel,
-            workingDir,
-            effectiveResumeSessionId);
-        IReadOnlyList<string> templates = useStdin ? effectiveStdinResumeTemplates : effectiveDirectResumeTemplates;
 
         Process? process = null;
         int? startedPid = null;
+        string entryKey = trimmedId;
         try
         {
+            if (await IsTrackedSessionStillRunningAfterGraceAsync(trimmedId, cancellationToken).ConfigureAwait(false))
+            {
+                _logger.LogWarning(
+                    "CLI 适配器 {Adapter} 会话 {SessionId} 当前仍有运行中子进程，拒绝并发续跑以防覆盖托管句柄。",
+                    _profile.Name,
+                    trimmedId);
+                return false;
+            }
+
+            string effectiveResumeSessionId = trimmedId;
+            if (_profile.CaptureNativeSessionIdFromOutput && !_profile.UseGuidSessionId)
+            {
+                string? resolvedNativeId = await TryResolveNativeSessionIdAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(resolvedNativeId))
+                {
+                    return false;
+                }
+
+                effectiveResumeSessionId = resolvedNativeId;
+            }
+
+            TryFindSessionEntry(trimmedId, effectiveResumeSessionId, out entryKey, out PersistedNativeSessionEntry? persistedEntry);
+            if (persistedEntry?.Pid is int livePid && livePid > 0 &&
+                persistedEntry.ProcessStartTimeUtc is DateTimeOffset liveStartUtc &&
+                await IsPersistedProcessStillAliveAfterGraceAsync(livePid, liveStartUtc, cancellationToken).ConfigureAwait(false))
+            {
+                _logger.LogWarning(
+                    "CLI 适配器 {Adapter} 会话 {SessionId} 的持久化进程（PID={Pid}）仍在运行中，拒绝并发续跑。",
+                    _profile.Name,
+                    trimmedId,
+                    livePid);
+                return false;
+            }
+
+            string workingDir = ResolveResumeWorkingDirectory(trimmedId, persistedEntry);
+            string? resolvedModel = persistedEntry?.ResolvedModel;
+            Enum_ReadOnlyModeKind readOnlyModeKind = persistedEntry?.EffectiveReadOnlyModeKind ?? Enum_ReadOnlyModeKind.None;
+
+            IReadOnlyList<string> effectiveDirectResumeTemplates = BuildEffectiveLaunchTemplates(
+                _profile.ResumeArgumentTemplates,
+                resolvedModel,
+                readOnlyModeKind);
+            IReadOnlyList<string> effectiveStdinResumeTemplates = BuildEffectiveLaunchTemplates(
+                _profile.StdinResumeArgumentTemplates,
+                resolvedModel,
+                readOnlyModeKind);
+
+            bool useStdin = ShouldUseStdin(
+                prompt,
+                effectiveDirectResumeTemplates,
+                effectiveStdinResumeTemplates,
+                resolvedExe,
+                resolvedModel,
+                workingDir,
+                effectiveResumeSessionId);
+            IReadOnlyList<string> templates = useStdin ? effectiveStdinResumeTemplates : effectiveDirectResumeTemplates;
+
             ProcessStartInfo startInfo = new()
             {
                 FileName = resolvedExe,
@@ -398,14 +590,15 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 RedirectStandardError = true
             };
             string bindingSessionId = !string.IsNullOrWhiteSpace(entryKey) ? entryKey : trimmedId;
-            if (_sessionMcpBindings.TryGetValue(bindingSessionId, out (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl) binding) ||
-                _sessionMcpBindings.TryGetValue(trimmedId, out binding))
+            if (TryGetTrackedMcpBinding(bindingSessionId, out SessionMcpBinding binding) ||
+                TryGetTrackedMcpBinding(trimmedId, out binding))
             {
                 ApplyAgentBoardEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile, bindingSessionId, binding.ServerUrl);
             }
             else if (persistedEntry?.TaskId is long persistedTaskId)
             {
-                _sessionMcpBindings[bindingSessionId] = (persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, persistedEntry.ServerUrl);
+                SessionMcpBinding restoredBinding = new(persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, persistedEntry.ServerUrl);
+                SetTrackedMcpBinding(bindingSessionId, restoredBinding);
                 ApplyAgentBoardEnvironment(startInfo, persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, bindingSessionId, persistedEntry.ServerUrl);
             }
             else
@@ -424,15 +617,33 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 startInfo.ArgumentList.Add(ExpandTemplate(template, prompt, resolvedModel, workingDir, effectiveResumeSessionId));
             }
 
+            if (IsTrackedSessionRunning(trimmedId))
+            {
+                return false;
+            }
+
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = false };
             if (!process.Start())
             {
+                process.Dispose();
+                process = null;
+                return false;
+            }
+
+            if (!_runningProcesses.TryAdd(trimmedId, process))
+            {
+                _logger.LogWarning(
+                    "CLI 适配器 {Adapter} 会话 {SessionId} 在拉起续跑子进程时检测到并发活跃句柄，已中止重复子进程。",
+                    _profile.Name,
+                    trimmedId);
+                TryKillProcess(process);
+                process.Dispose();
+                process = null;
                 return false;
             }
 
             DateTimeOffset? processStartTimeUtc;
             (startedPid, processStartTimeUtc) = TryCaptureProcessIdentity(process);
-            _runningProcesses[trimmedId] = process;
             RecordSessionProcessIdentity(entryKey, effectiveResumeSessionId, workingDir, startedPid, processStartTimeUtc);
 
             process.Exited += (_, _) => HandleTrackedProcessExited(trimmedId, process, startedPid, entryKey);
@@ -458,8 +669,19 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
             return true;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            if (process is not null)
+            {
+                _runningProcesses.TryRemove(new KeyValuePair<string, Process>(trimmedId, process));
+                TryKillProcess(process);
+                ClearPersistedProcessInfo(entryKey, startedPid);
+            }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "CLI 适配器 {Adapter} 续跑会话 {SessionId} 失败。", _profile.Name, trimmedId);
             if (process is not null)
             {
                 _runningProcesses.TryRemove(new KeyValuePair<string, Process>(trimmedId, process));
@@ -468,17 +690,129 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             }
             return false;
         }
+        finally
+        {
+            _resumingSessions.TryRemove(trimmedId, out _);
+        }
+    }
+
+    private static readonly TimeSpan ResumeRunningProcessGraceWindow = TimeSpan.FromMilliseconds(400);
+
+    private async Task<bool> IsTrackedSessionStillRunningAfterGraceAsync(string key, CancellationToken cancellationToken)
+    {
+        if (!_runningProcesses.TryGetValue(key, out Process? existing))
+        {
+            return false;
+        }
+
+        if (IsProcessExitedSafe(existing))
+        {
+            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            return false;
+        }
+
+        using CancellationTokenSource graceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        graceCts.CancelAfter(ResumeRunningProcessGraceWindow);
+        try
+        {
+            await existing.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
+            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return !IsProcessExitedSafe(existing);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsPersistedProcessStillAliveAfterGraceAsync(
+        int pid,
+        DateTimeOffset expectedStartTimeUtc,
+        CancellationToken cancellationToken)
+    {
+        if (!IsPersistedProcessAlive(pid, expectedStartTimeUtc))
+        {
+            return false;
+        }
+
+        try
+        {
+            using Process candidate = Process.GetProcessById(pid);
+            if (candidate.HasExited)
+            {
+                return false;
+            }
+
+            DateTimeOffset actualStartUtc = new(candidate.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            if ((actualStartUtc - expectedStartTimeUtc).Duration() > TimeSpan.FromSeconds(2))
+            {
+                return false;
+            }
+
+            using CancellationTokenSource graceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            graceCts.CancelAfter(ResumeRunningProcessGraceWindow);
+            await candidate.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
+            return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return IsPersistedProcessAlive(pid, expectedStartTimeUtc);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool IsTrackedSessionRunning(string key)
+    {
+        if (_runningProcesses.TryGetValue(key, out Process? existing))
+        {
+            if (!IsProcessExitedSafe(existing))
+            {
+                return true;
+            }
+
+            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+        }
+
+        return false;
     }
 
     public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
     {
         string key = sessionId?.Trim() ?? string.Empty;
-        Enum_SessionRunState state = Enum_SessionRunState.Exited;
-        bool trackedInMemory = false;
+        if (string.IsNullOrEmpty(key))
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.NotFound,
+                OpenHint = BuildSessionOpenHint(key)
+            };
+        }
 
-        if (!string.IsNullOrEmpty(key) && _runningProcesses.TryGetValue(key, out Process? process))
+        Enum_SessionRunState state = Enum_SessionRunState.NotFound;
+        bool trackedInMemory = false;
+        bool knownSession = false;
+        string? matchedEntryKey = null;
+
+        if (_runningProcesses.TryGetValue(key, out Process? process))
         {
             trackedInMemory = true;
+            knownSession = true;
             try
             {
                 if (process.HasExited)
@@ -498,23 +832,39 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             }
         }
 
-        if (!trackedInMemory && !string.IsNullOrEmpty(key) &&
-            TryFindSessionEntry(key, null, out string entryKey, out PersistedNativeSessionEntry? persisted) &&
-            persisted?.Pid is int persistedPid && persistedPid > 0 &&
-            persisted.ProcessStartTimeUtc is DateTimeOffset expectedStartUtc)
+        if (!trackedInMemory &&
+            TryFindSessionEntry(key, null, out string entryKey, out PersistedNativeSessionEntry? persisted))
         {
-            if (IsPersistedProcessAlive(persistedPid, expectedStartUtc))
+            knownSession = true;
+            matchedEntryKey = entryKey;
+            if (persisted?.Pid is int persistedPid && persistedPid > 0 &&
+                persisted.ProcessStartTimeUtc is DateTimeOffset expectedStartUtc)
             {
-                state = Enum_SessionRunState.Running;
+                if (IsPersistedProcessAlive(persistedPid, expectedStartUtc))
+                {
+                    state = Enum_SessionRunState.Running;
+                }
+                else
+                {
+                    ClearPersistedProcessInfo(entryKey, persistedPid);
+                    state = Enum_SessionRunState.Exited;
+                }
             }
             else
             {
-                ClearPersistedProcessInfo(entryKey, persistedPid);
+                state = Enum_SessionRunState.Exited;
             }
         }
 
+        if (!knownSession &&
+            (_sessionLastOutput.ContainsKey(key) || _sessionWorkingDirs.ContainsKey(key)))
+        {
+            knownSession = true;
+            state = Enum_SessionRunState.Exited;
+        }
+
         string? summary = null;
-        if (state == Enum_SessionRunState.Exited && !string.IsNullOrEmpty(key))
+        if (state == Enum_SessionRunState.Exited)
         {
             if (_stdoutDrainTasks.TryGetValue(key, out Task? drainTask) && !drainTask.IsCompleted)
             {
@@ -526,13 +876,18 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 {
                     throw;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // stdout 尚未完全排空时降级读取当前缓存。
+                    _logger.LogDebug(ex, "等待 CLI 会话 {SessionId} stdout 排空超时或中断，降级读取已有输出缓存。", key);
                 }
             }
 
-            _sessionLastOutput.TryGetValue(key, out summary);
+            if (!_sessionLastOutput.TryGetValue(key, out summary) &&
+                !string.IsNullOrWhiteSpace(matchedEntryKey) &&
+                !string.Equals(matchedEntryKey, key, StringComparison.Ordinal))
+            {
+                _sessionLastOutput.TryGetValue(matchedEntryKey, out summary);
+            }
         }
 
         return new AdapterSessionStatus
@@ -576,8 +931,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 ClearPersistedProcessInfo(persistedEntryKey, pid);
                 return Task.FromResult(true);
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.LogWarning(ex, "取消 CLI 会话 {SessionId} 时终止进程失败。", key);
                 ClearPersistedProcessInfo(persistedEntryKey, pid);
                 return Task.FromResult(false);
             }
@@ -619,9 +975,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
-                // 进程尚未完全关闭 stdout 时降级读取已有实时用量或返回 null。
+                _logger.LogDebug(ex, "查询 CLI 会话 {SessionId} 用量时等待 stdout 排空未完成，降级返回实时快照。", key);
             }
         }
 
@@ -838,7 +1194,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     private string ResolveResumeWorkingDirectory(string sessionId, PersistedNativeSessionEntry? persistedEntry = null)
     {
-        if (_sessionWorkingDirs.TryGetValue(sessionId, out string? knownDir) && Directory.Exists(knownDir))
+        if (TryGetTrackedWorkingDirectory(sessionId, out string? knownDir) &&
+            !string.IsNullOrWhiteSpace(knownDir) &&
+            Directory.Exists(knownDir))
         {
             return knownDir;
         }
@@ -847,6 +1205,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             !string.IsNullOrWhiteSpace(persistedEntry.WorkingDirectory) &&
             Directory.Exists(persistedEntry.WorkingDirectory))
         {
+            SetTrackedWorkingDirectory(sessionId, persistedEntry.WorkingDirectory);
             return persistedEntry.WorkingDirectory;
         }
 
@@ -854,6 +1213,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             !string.IsNullOrWhiteSpace(entry.WorkingDirectory) &&
             Directory.Exists(entry.WorkingDirectory))
         {
+            SetTrackedWorkingDirectory(sessionId, entry.WorkingDirectory);
             return entry.WorkingDirectory;
         }
 
@@ -878,9 +1238,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             {
                 await drainTask.WaitAsync(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // 流尚未闭合或等待超时，继续读取已捕获映射。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "等待 CLI 会话 {SessionId} 捕获原生会话 ID 超时或中断，继续读取已有映射。", sessionId);
             }
         }
 
@@ -1162,7 +1526,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         string trimmedKey = sessionId.Trim();
         string trimmedNative = nativeSessionId.Trim();
-        _sessionWorkingDirs.TryGetValue(trimmedKey, out string? workingDir);
+        string? workingDir = _sessionWorkingDirs.TryGetValue(trimmedKey, out (string WorkingDir, long AccessSeq) wdEntry)
+            ? wdEntry.WorkingDir
+            : null;
 
         lock (_sessionStoreLock)
         {
@@ -1274,11 +1640,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     };
                     if (!string.IsNullOrWhiteSpace(normalizedWorkingDir))
                     {
-                        _sessionWorkingDirs.TryAdd(normalizedKey, normalizedWorkingDir);
+                        SetTrackedWorkingDirectory(normalizedKey, normalizedWorkingDir);
                     }
                     if (entry.TaskId is long persistedTaskId)
                     {
-                        _sessionMcpBindings.TryAdd(normalizedKey, (persistedTaskId, normalizedRepoId, normalizedToolProfile, normalizedServerUrl));
+                        SetTrackedMcpBinding(normalizedKey, new SessionMcpBinding(persistedTaskId, normalizedRepoId, normalizedToolProfile, normalizedServerUrl));
                     }
                 }
 
@@ -1302,14 +1668,32 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 忽略损坏或不可读的持久化映射文件，防止影响服务启动。
+            _logger.LogWarning(ex, "读取 CLI 适配器 {Adapter} 会话映射文件失败：{Path}，已忽略损坏数据。", _profile.Name, storePath);
         }
     }
 
     private void PersistNativeSessionStoreCore()
     {
+        List<KeyValuePair<string, PersistedNativeSessionEntry>> ordered = _nativeSessionEntries
+            .OrderByDescending(pair => _runningProcesses.ContainsKey(pair.Key) ? 1 : 0)
+            .ThenByDescending(pair => pair.Value.UpdatedAtUtc)
+            .Take(MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+            .ToList();
+
+        if (_nativeSessionEntries.Count > MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+        {
+            HashSet<string> keepKeys = ordered.Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+            foreach (string staleKey in _nativeSessionEntries.Keys)
+            {
+                if (!keepKeys.Contains(staleKey))
+                {
+                    _nativeSessionEntries.TryRemove(staleKey, out _);
+                }
+            }
+        }
+
         string? storePath = _profile.SessionIdStorePath;
         if (string.IsNullOrWhiteSpace(storePath))
         {
@@ -1322,23 +1706,6 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             if (!string.IsNullOrWhiteSpace(dir))
             {
                 Directory.CreateDirectory(dir);
-            }
-
-            List<KeyValuePair<string, PersistedNativeSessionEntry>> ordered = _nativeSessionEntries
-                .OrderByDescending(pair => pair.Value.UpdatedAtUtc)
-                .Take(MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
-                .ToList();
-
-            if (_nativeSessionEntries.Count > MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
-            {
-                HashSet<string> keepKeys = ordered.Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
-                foreach (string staleKey in _nativeSessionEntries.Keys)
-                {
-                    if (!keepKeys.Contains(staleKey))
-                    {
-                        _nativeSessionEntries.TryRemove(staleKey, out _);
-                    }
-                }
             }
 
             PersistedNativeSessionStore payload = new()
@@ -1360,16 +1727,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     {
                         File.Delete(tmpPath);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // 忽略临时文件清理失败。
+                        _logger.LogDebug(ex, "清理 CLI 会话映射临时文件失败：{TmpPath}", tmpPath);
                     }
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 忽略磁盘写入异常，避免中断运行中输出管道读取。
+            _logger.LogWarning(ex, "持久化 CLI 适配器 {Adapter} 会话映射文件失败：{Path}", _profile.Name, storePath);
         }
     }
 
@@ -1465,9 +1832,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 忽略子进程强杀或流关闭异常，绝不向外抛错。
+            _logger.LogDebug(ex, "读取 CLI 会话 {SessionId} stdout/stderr 流发生异常（可能因进程被取消或提前关闭）。", sessionId);
         }
         finally
         {
@@ -1485,9 +1852,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     process.Dispose();
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 进程可能仍被子句柄占用或已被异步释放，留待后续自然回收。
+                _logger.LogDebug(ex, "回收 CLI 会话 {SessionId} 进程句柄时发生异常。", sessionId);
             }
 
             try
@@ -1497,9 +1864,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     : null;
                 SessionProcessExited?.Invoke(sessionId, finalUsage);
             }
-            catch
+            catch (Exception ex)
             {
-                // 忽略外部订阅回调异常，防止影响后台排空任务收尾。
+                _logger.LogWarning(ex, "执行 CLI 会话 {SessionId} 退出订阅回调时发生未捕获异常。", sessionId);
             }
         }
     }
@@ -1735,8 +2102,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 _lastFailedDiscoveryUtc = null;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogDebug(ex, "后台刷新 CLI 适配器 {Adapter} 模型列表失败。", _profile.Name);
             lock (_modelsLock)
             {
                 _lastFailedDiscoveryUtc = DateTimeOffset.UtcNow;
@@ -1871,8 +2239,21 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         string? repositoryId,
         string? toolProfile,
         string? sessionId = null,
-        string? serverUrl = null)
+        string? serverUrl = null,
+        IReadOnlyDictionary<string, string?>? sourceEnv = null)
     {
+        if (sourceEnv is not null)
+        {
+            startInfo.Environment.Clear();
+            foreach ((string key, string? value) in sourceEnv)
+            {
+                if (!string.IsNullOrWhiteSpace(key) && value is not null)
+                {
+                    startInfo.Environment[key] = value;
+                }
+            }
+        }
+
         startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TASK_ID] = taskId.ToString(CultureInfo.InvariantCulture);
 
         if (!string.IsNullOrWhiteSpace(repositoryId))
@@ -1905,20 +2286,24 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_SESSION_ID);
         }
 
-        string effectiveServerUrl = ResolveAgentBoardServerUrl(serverUrl);
+        string effectiveServerUrl = ResolveAgentBoardServerUrl(serverUrl, sourceEnv);
         startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_SERVER_URL] = effectiveServerUrl;
 
-        PrependAgentBoardBinToPath(startInfo);
+        PrependAgentBoardBinToPath(startInfo, userHomeOverride: null, sourceEnv: sourceEnv);
     }
 
-    internal static string ResolveAgentBoardServerUrl(string? explicitServerUrl = null)
+    internal static string ResolveAgentBoardServerUrl(
+        string? explicitServerUrl = null,
+        IReadOnlyDictionary<string, string?>? sourceEnv = null)
     {
         if (!string.IsNullOrWhiteSpace(explicitServerUrl))
         {
             return explicitServerUrl.Trim().TrimEnd('/');
         }
 
-        string? envUrl = Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_SERVER_URL);
+        string? envUrl = sourceEnv is not null
+            ? TryGetEnvValue(sourceEnv, AdapterConsts.ENV_AGENTBOARD_SERVER_URL)
+            : Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_SERVER_URL);
         if (!string.IsNullOrWhiteSpace(envUrl))
         {
             return envUrl.Trim().TrimEnd('/');
@@ -1927,9 +2312,18 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         return $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
     }
 
-    internal static void PrependAgentBoardBinToPath(ProcessStartInfo startInfo, string? userHomeOverride = null)
+    internal static void PrependAgentBoardBinToPath(
+        ProcessStartInfo startInfo,
+        string? userHomeOverride = null,
+        IReadOnlyDictionary<string, string?>? sourceEnv = null)
     {
-        string userHome = UserBoardConfigStore.ResolveUserHomeDirectory(userHomeOverride);
+        string? effectiveHomeOverride = userHomeOverride;
+        if (string.IsNullOrWhiteSpace(effectiveHomeOverride) && sourceEnv is not null)
+        {
+            effectiveHomeOverride = TryGetEnvValue(sourceEnv, UserConfigConsts.USER_HOME_ENV_VAR);
+        }
+
+        string userHome = UserBoardConfigStore.ResolveUserHomeDirectory(effectiveHomeOverride);
         string binDir = Path.Combine(userHome, "bin");
         string pathKey = "PATH";
         string? existingPath = null;
@@ -1958,6 +2352,24 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         startInfo.Environment[pathKey] = $"{binDir}{Path.PathSeparator}{existingPath}";
+    }
+
+    private static string? TryGetEnvValue(IReadOnlyDictionary<string, string?> env, string name)
+    {
+        if (env.TryGetValue(name, out string? exact))
+        {
+            return exact;
+        }
+
+        foreach ((string key, string? value) in env)
+        {
+            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return value;
+            }
+        }
+
+        return null;
     }
 
     private static void TryKillProcess(Process process)

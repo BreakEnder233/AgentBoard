@@ -716,4 +716,193 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
     {
         public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
     }
+
+    // 行为: LaunchManualAssistSessionAsync 与 FastScopeArbiter 补传 unconfiguredTierFallback，且 SteerTaskAsync 调用 SendLiveSteeringPromptAsync
+    [Fact]
+    public async Task ManualAssist_FastScopeArbiter_ResolveTierFallback_AndSteerUsesLiveSteeringMethod()
+    {
+        string dataDir = Path.Combine(_tempRoot, $"steer-tier-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dataDir);
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = "test-repo",
+            RepositoryRoot = _tempRoot,
+            BaseBranch = "main",
+            DataDirectory = dataDir,
+            ScopeEnforcement = Enum_ScopeEnforcementMode.EnforceWhenDeclared,
+            AllowAgentSelfExpandScope = false,
+            DefaultAdapter = "codex-like",
+            DefaultModel = "pro",
+            EnableFastScopeArbiter = true,
+            FastScopeArbiterTimeoutSeconds = 5,
+            // Flash 档位仅配置 AdapterName="codex-like" 而未配置 Model，验证 unconfiguredTierFallback 避免回退字面量 "flash"
+            UserModelTiers = new UserModelTiersConfig
+            {
+                Flash = new UserModelTierConfig { AdapterName = "codex-like", Model = string.Empty }
+            }
+        };
+
+        string dbPath = config.ResolveDatabasePath();
+        BoardChangeNotifier notifier = new();
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskMessageRepository messageRepo = new(dbPath);
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        SqliteSteeringNoteRepository steeringRepo = new(dbPath, taskRepo);
+
+        TaskStorageService storage = new(taskRepo, config, notifier);
+        TaskMessageService messageService = new(taskRepo, messageRepo, notifier);
+        TaskGovernanceService gov = new(taskRepo, govRepo, config, storage, notifier, messageService);
+        BoardRuntimeController runtime = new(config, notifier);
+        TaskBoardService board = new(taskRepo, config, notifier, runtimeController: runtime, governanceService: gov);
+        CollaborationWaitHub collabHub = new(board, messageService, notifier);
+        SessionWakeHub wakeHub = new(notifier);
+        TaskSteeringService steeringService = new(taskRepo, steeringRepo, notifier, config.RepositoryId);
+
+        LiveSteeringAwareAdapter adapter = new("codex-like");
+        HarnessAdapterRegistry registry = new([adapter]);
+        using TaskExecutionCoordinator coordinator = new(
+            board,
+            gitManager: null,
+            registry,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            collaborationWaitHub: collabHub,
+            messageService: messageService,
+            governanceService: gov,
+            steeringService: steeringService);
+        coordinator.DispatchRetryDelayAsync = static (_, _) => Task.CompletedTask;
+
+        // 1) LaunchManualAssistSessionAsync 透传 unconfiguredTierFallback，不再把 "flash" 原样传给 codex-like
+        TaskItem manualTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "人工协助档位回退校验",
+            ExecutionMode = Enum_ExecutionMode.Manual,
+            AdapterName = "codex-like",
+            Model = "flash",
+            PublishImmediately = false
+        });
+        ManualAssistSessionLaunchResult assistRes = await coordinator.LaunchManualAssistSessionAsync(
+            manualTask.Id,
+            "请协助排查",
+            adapterNameOverride: null,
+            modelOverride: null,
+            CancellationToken.None);
+        Assert.NotEmpty(assistRes.SessionId);
+        Assert.Single(adapter.LaunchedRequests);
+        Assert.Equal("codex-fallback-flash", adapter.LaunchedRequests[0].ModelOverride);
+
+        // 2) TryRunFastScopeArbiterAsync 透传 unconfiguredTierFallback，同样避免字面量 "flash"
+        TaskItem parent = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "父单仲裁档位回退",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "codex-like",
+            Model = "pro",
+            PublishImmediately = false
+        });
+        TaskItem child = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单扩范围",
+            ParentTaskId = parent.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "codex-like",
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = true
+        });
+        ParentEscalationEvent? captured = null;
+        gov.ParentEscalationRaised += ev => captured = ev;
+        gov.RequestExpandScope(child.Id, ["Src/B.cs"], "需要扩展 B");
+        Assert.NotNull(captured);
+
+        ParentEscalationCoordinator escalationCoordinator = new(
+            board,
+            registry,
+            collabHub,
+            wakeHub,
+            NullLogger.Instance,
+            governanceService: gov);
+        escalationCoordinator.DispatchRetryDelayAsync = static (_, _) => Task.CompletedTask;
+
+        await escalationCoordinator.TryWakeParentDesignerAsync(captured!, CancellationToken.None);
+        Assert.True(adapter.LaunchedRequests.Count >= 2);
+        Assert.Equal("codex-fallback-flash", adapter.LaunchedRequests[1].ModelOverride);
+
+        // 3) SteerTaskAsync 改调 SendLiveSteeringPromptAsync，而非直接调普通 SendPromptToSessionAsync
+        TaskItem runningTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "在线插话语义隔离",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "codex-like",
+            Model = "gpt-5.4",
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(t => t.Id == runningTask.Id);
+        board.BindExecutionContext(runningTask.Id, "live-sess-1", runningTask.Title, branchName: null, worktreePath: null);
+
+        SteeringEnqueueResult steerRes = await coordinator.SteerTaskAsync(
+            runningTask.Id,
+            new EnqueueSteeringNoteRequest
+            {
+                Content = "请优先处理边界条件",
+                Author = "user",
+                DeliveryMode = Enum_SteeringDeliveryMode.LiveIfSupported
+            },
+            CancellationToken.None);
+        Assert.True(steerRes.LiveDelivered);
+        Assert.Single(adapter.LiveSteeringPrompts);
+        Assert.Empty(adapter.OrdinaryPrompts);
+    }
+
+    private sealed class LiveSteeringAwareAdapter(string name) : IHarnessAdapter
+    {
+        private int _seq;
+        public string Name => name;
+        public HarnessCapabilities Capabilities => new()
+        {
+            DisplayName = name,
+            SupportsLiveSteering = true,
+            SupportsSessionResume = true
+        };
+        public bool IsAvailable => true;
+        public string StatusSummary => "ok";
+        public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
+        public List<(string SessionId, string Prompt)> OrdinaryPrompts { get; } = [];
+        public List<(string SessionId, string Prompt)> LiveSteeringPrompts { get; } = [];
+
+        public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel) =>
+            $"codex-fallback-{tierKey}";
+
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+        {
+            LaunchedRequests.Add(request);
+            return Task.FromResult(new AdapterLaunchResult
+            {
+                SessionId = $"{name}-sess-{++_seq}",
+                SessionTitle = request.SessionTitle
+            });
+        }
+
+        public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+        {
+            OrdinaryPrompts.Add((sessionId, prompt));
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+        {
+            LiveSteeringPrompts.Add((sessionId, prompt));
+            return Task.FromResult(true);
+        }
+
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterSessionStatus
+            {
+                RunState = sessionId == "live-sess-1" ? Enum_SessionRunState.Running : Enum_SessionRunState.Exited,
+                Summary = """{"decision":"approve","reason":"ok","approvedPaths":["Src/B.cs"]}"""
+            });
+
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
 }

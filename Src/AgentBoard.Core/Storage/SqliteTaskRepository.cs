@@ -2,6 +2,8 @@ using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Core.Storage;
 
@@ -22,15 +24,17 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         """;
 
     private readonly string _connectionString;
+    private readonly ILogger _logger;
     private readonly Lock _syncRoot = new();
     private SqliteConnection? _activeTransactionConnection;
     private SqliteTransaction? _activeTransaction;
 
     public bool IsFts5Supported { get; private set; }
 
-    public SqliteTaskRepository(string databasePath)
+    public SqliteTaskRepository(string databasePath, ILogger? logger = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _logger = logger ?? NullLogger<SqliteTaskRepository>.Instance;
     }
 
     public void Initialize()
@@ -449,9 +453,10 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                 ftsCmd.ExecuteNonQuery();
                 IsFts5Supported = true;
             }
-            catch
+            catch (Exception ex)
             {
                 IsFts5Supported = false;
+                _logger.LogWarning(ex, "初始化 TaskKnowledgeFts FTS5 虚拟表失败，已自动降级为 LIKE 检索。");
             }
 
             using (SqliteCommand closeOrphanTestSpans = connection.CreateCommand())
@@ -1308,8 +1313,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$sessionLaunchedReadOnly", item.SessionLaunchedReadOnly ? 1 : 0);
     }
 
-    private static TaskItem ReadTaskItem(SqliteDataReader reader)
+    private TaskItem ReadTaskItem(SqliteDataReader reader)
     {
+        long taskId = reader.GetInt64(0);
         List<long> waitingForIds = [];
         if (!reader.IsDBNull(27))
         {
@@ -1317,8 +1323,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             {
                 waitingForIds = JsonSerializer.Deserialize<List<long>>(reader.GetString(27)) ?? [];
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.LogWarning(ex, "工单 #{TaskId} 的 WaitingForTaskIdsJson 解析失败，已回退为空列表。", taskId);
                 waitingForIds = [];
             }
         }
@@ -1343,8 +1350,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.LogWarning(ex, "工单 #{TaskId} 的 SessionIdsJson 解析失败，已回退为空列表。", taskId);
                 sessionIds = [];
             }
         }
@@ -1355,9 +1363,14 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             sessionIds.Add(sessionId.Trim());
         }
 
+        bool scopeCorrupted = false;
+        List<string>? scopeCorruptionErrors = null;
+        List<string> excludedScopes = ReadScopeListJson(reader, 44, taskId, "ExcludedScopesJson", ref scopeCorrupted, ref scopeCorruptionErrors);
+        List<string> allowedScopes = ReadScopeListJson(reader, 46, taskId, "AllowedScopesJson", ref scopeCorrupted, ref scopeCorruptionErrors);
+
         return new TaskItem
         {
-            Id = reader.GetInt64(0),
+            Id = taskId,
             ParentTaskId = reader.IsDBNull(1) ? null : reader.GetInt64(1),
             Title = reader.GetString(2),
             Description = reader.GetString(3),
@@ -1400,10 +1413,12 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             ScheduledIssueKey = reader.IsDBNull(40) ? null : reader.GetString(40),
             RequireWalkthrough = reader.GetInt32(41) != 0,
             WalkthroughDocPath = reader.IsDBNull(42) ? null : reader.GetString(42),
-            ContextRefs = ReadStringListJson(reader, 43),
-            ExcludedScopes = ReadStringListJson(reader, 44),
-            ChangedFiles = ReadStringListJson(reader, 45),
-            AllowedScopes = ReadStringListJson(reader, 46),
+            ContextRefs = ReadStringListJson(reader, 43, taskId, "ContextRefsJson"),
+            ExcludedScopes = excludedScopes,
+            ChangedFiles = ReadStringListJson(reader, 45, taskId, "ChangedFilesJson"),
+            AllowedScopes = allowedScopes,
+            ScopeConfigCorrupted = scopeCorrupted,
+            ScopeCorruptionError = scopeCorruptionErrors is { Count: > 0 } ? string.Join("；", scopeCorruptionErrors) : null,
             CurrentPlanVersion = reader.GetInt32(47),
             CurrentPlanSha256 = reader.IsDBNull(48) ? null : reader.GetString(48),
             CurrentScopeRevision = reader.GetInt32(49),
@@ -1413,15 +1428,19 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             WorkflowId = reader.IsDBNull(53) ? null : reader.GetString(53),
             WorkflowRunId = reader.IsDBNull(54) ? null : reader.GetString(54),
             WaitKind = reader.IsDBNull(55) ? Enum_WaitKind.None : (Enum_WaitKind)reader.GetInt32(55),
-            SessionRecords = ReadSessionRecordsJson(reader, 56),
-            WorkflowInputs = ReadStringDictionaryJson(reader, 57),
+            SessionRecords = ReadSessionRecordsJson(reader, 56, taskId),
+            WorkflowInputs = ReadStringDictionaryJson(reader, 57, taskId, _logger),
             BaseBranchOverride = reader.IsDBNull(58) ? null : reader.GetString(58),
             SessionLaunchedReadOnly = !reader.IsDBNull(59) && reader.GetInt32(59) != 0,
             Revision = reader.IsDBNull(60) ? 1L : Math.Max(1L, reader.GetInt64(60))
         };
     }
 
-    internal static Dictionary<string, string>? ReadStringDictionaryJson(SqliteDataReader reader, int ordinal)
+    internal static Dictionary<string, string>? ReadStringDictionaryJson(
+        SqliteDataReader reader,
+        int ordinal,
+        long taskId = 0,
+        ILogger? logger = null)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -1433,13 +1452,14 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             Dictionary<string, string>? parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(ordinal));
             return parsed is { Count: > 0 } ? new Dictionary<string, string>(parsed, StringComparer.Ordinal) : null;
         }
-        catch
+        catch (Exception ex)
         {
+            logger?.LogWarning(ex, "工单 #{TaskId} 的 WorkflowInputsJson 解析失败，已回退为空字典。", taskId);
             return null;
         }
     }
 
-    private static List<TaskSessionRecord> ReadSessionRecordsJson(SqliteDataReader reader, int ordinal)
+    private List<TaskSessionRecord> ReadSessionRecordsJson(SqliteDataReader reader, int ordinal, long taskId)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -1464,13 +1484,20 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             }
             return result;
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(ex, "工单 #{TaskId} 的 SessionRecordsJson 解析失败，已回退为空列表。", taskId);
             return [];
         }
     }
 
-    private static List<string> ReadStringListJson(SqliteDataReader reader, int ordinal)
+    private List<string> ReadScopeListJson(
+        SqliteDataReader reader,
+        int ordinal,
+        long taskId,
+        string fieldName,
+        ref bool scopeCorrupted,
+        ref List<string>? corruptionErrors)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -1488,6 +1515,11 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             List<string> result = new(parsed.Count);
             foreach (string raw in parsed)
             {
+                if (raw is null)
+                {
+                    continue;
+                }
+
                 string trimmed = raw.Trim();
                 if (!string.IsNullOrWhiteSpace(trimmed))
                 {
@@ -1496,8 +1528,54 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             }
             return result;
         }
-        catch
+        catch (Exception ex)
         {
+            scopeCorrupted = true;
+            corruptionErrors ??= [];
+            corruptionErrors.Add($"{fieldName} JSON 损坏：{ex.Message}");
+            _logger.LogError(
+                ex,
+                "工单 #{TaskId} 的安全范围字段 {FieldName} JSON 损坏，已标记 ScopeConfigCorrupted=true 以在派发/续跑/交付门禁 Fail-Closed 阻断。",
+                taskId,
+                fieldName);
+            return [];
+        }
+    }
+
+    private List<string> ReadStringListJson(SqliteDataReader reader, int ordinal, long taskId, string fieldName)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return [];
+        }
+
+        try
+        {
+            List<string>? parsed = JsonSerializer.Deserialize<List<string>>(reader.GetString(ordinal));
+            if (parsed is null || parsed.Count == 0)
+            {
+                return [];
+            }
+
+            List<string> result = new(parsed.Count);
+            foreach (string raw in parsed)
+            {
+                if (raw is null)
+                {
+                    continue;
+                }
+
+                string trimmed = raw.Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed))
+                {
+                    result.Add(trimmed);
+                }
+            }
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "工单 #{TaskId} 的 {FieldName} JSON 解析失败，已回退为空列表。", taskId, fieldName);
             return [];
         }
     }

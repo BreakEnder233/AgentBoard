@@ -50,6 +50,8 @@ public sealed class TaskItem
     public List<string> ContextRefs { get; set; } = [];
     public List<string> ExcludedScopes { get; set; } = [];
     public List<string> AllowedScopes { get; set; } = [];
+    public bool ScopeConfigCorrupted { get; set; }
+    public string? ScopeCorruptionError { get; set; }
     public List<string> ChangedFiles { get; set; } = [];
     public int CurrentPlanVersion { get; set; }
     public string? CurrentPlanSha256 { get; set; }
