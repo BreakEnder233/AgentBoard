@@ -648,27 +648,57 @@ public static class CliCapabilitiesCatalog
             "agentboard gov approve-expand 61 --pending-revision-id 2 --approval-text \"Approved\" --if-revision 4"),
 
         // checkpoint
-        Cmd("checkpoint", "checkpoint save|list|diff|rollback [taskId]", "board_manage_checkpoints", RolesWorkerAll, true, true, "none", false,
-            "Manage out-of-repo VCS checkpoints across all 6 VCS/isolation modes",
+        Cmd("checkpoint", "checkpoint save|list|diff|rollback [taskId]", "board_manage_checkpoints", RolesWorkerAll, true, true, "optional", false,
+            "Manage out-of-repo VCS checkpoints across all 6 VCS/isolation modes with honest rollback divergence protection",
             Schema(["action"], new()
             {
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
                 ["action"] = Prop("string", "positional[1]", enumVals: ["save", "list", "diff", "rollback"]),
-                ["checkpointId"] = Prop("string", "--id|--from"),
-                ["label"] = Prop("string", "--label")
+                ["checkpointId"] = Prop("string", "--id|--from|positional[3]"),
+                ["label"] = Prop("string", "--label"),
+                ["force"] = Prop("boolean", "--force", defaultVal: "false"),
+                ["expectedWorkspaceFingerprint"] = Prop("string", "--expected-fingerprint|--expected-workspace-fingerprint"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),
-            "agentboard checkpoint list 61"),
+            "agentboard checkpoint rollback 61 cp_1 --if-revision 4"),
 
         // msg
-        Cmd("msg", "msg send <targetTaskId>", "board_send_message", RolesWorkerAll, true, true, "none", false,
-            "Send a message/instruction to another task mailbox",
+        Cmd("msg", "msg send <targetTaskId>", "board_send_message", RolesWorkerAll, true, true, "optional", false,
+            "Send a message/instruction/steering note to another task mailbox",
             Schema(["targetTaskId", "content"], new()
             {
-                ["targetTaskId"] = Prop("integer", "positional[2]"),
+                ["targetTaskId"] = Prop("integer", "positional[2]|--target-task-id|--to"),
                 ["content"] = Prop("string", "-m|--content"),
-                ["kind"] = Prop("string", "--kind", enumVals: ["Note", "Question", "Reply", "Instruction"])
+                ["kind"] = Prop("string", "--kind", enumVals: ["Notice", "Question", "Reply", "Instruction", "Steering"]),
+                ["live"] = Prop("boolean", "--live", defaultVal: "false"),
+                ["deliveryMode"] = Prop("string", "--delivery-mode", enumVals: ["NextStepBoundary", "LiveIfSupported"]),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),
             "agentboard msg send 60 -m \"Status update\" --key msg-61-1"),
+
+        Cmd("msg", "msg steer [taskId] -m <text|@file> [--live]", "board_send_message", RolesWorkerAll, true, true, "optional", false,
+            "Queue a mid-flight steering note for next step boundary or live session delivery",
+            Schema(["content"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|--target-task-id|positional[2]"),
+                ["content"] = Prop("string", "-m|--content"),
+                ["live"] = Prop("boolean", "--live", defaultVal: "false"),
+                ["deliveryMode"] = Prop("string", "--delivery-mode", enumVals: ["NextStepBoundary", "LiveIfSupported"]),
+                ["author"] = Prop("string", "--author", defaultVal: "human"),
+                ["workflowRunId"] = Prop("string", "--workflow-run-id|--run-id"),
+                ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
+            }),
+            "agentboard msg steer 61 -m \"Keep StablePrefix unchanged\" --live --if-revision 4"),
+
+        Cmd("msg", "msg steering [taskId] [--pending]", "board_list_messages", RolesWorkerAll, false, true, "none", true,
+            "List mid-flight steering notes queued or consumed for a task",
+            Schema([], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]"),
+                ["pendingOnly"] = Prop("boolean", "--pending|--pending-only", defaultVal: "false"),
+                ["workflowRunId"] = Prop("string", "--workflow-run-id|--run-id")
+            }),
+            "agentboard msg steering 61 --pending --brief"),
 
         Cmd("msg", "msg list [taskId]", "board_list_messages", RolesWorkerAll, false, true, "none", true,
             "Read mailbox messages for a task",

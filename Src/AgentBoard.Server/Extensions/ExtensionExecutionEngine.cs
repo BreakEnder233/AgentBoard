@@ -492,7 +492,18 @@ public sealed class ExtensionExecutionEngine
 
             job.CompletedAtUtc = _utcNowProvider();
             _store.SaveJob(job);
-            _notifier.NotifyChanged($"extension_job:{job.JobId}");
+            _notifier.PublishActivity(
+                new BoardActivityEvent
+                {
+                    RepoId = _config.RepositoryId,
+                    TaskId = job.TaskId,
+                    ActorKind = BoardActivityActorKinds.SYSTEM,
+                    EventKind = $"extension_job_{job.Status}",
+                    TargetType = job.TaskId.HasValue ? BoardActivityTargetTypes.TASK : BoardActivityTargetTypes.FILE,
+                    TargetId = job.JobId,
+                    Summary = $"扩展 {job.ExtensionRef}/{job.Command} 执行结束（{job.Status}）"
+                },
+                $"extension_job:{job.JobId}");
             return job;
         }
         finally
@@ -699,6 +710,13 @@ public sealed class ExtensionExecutionEngine
         ExecuteDeliveryManifest(DiscoveredExtension ext, ExtensionCommandSpec cmd, ExtensionPlanRecord plan)
     {
         HashSet<string> perms = new(ext.Manifest.Permissions, StringComparer.Ordinal);
+        if (!perms.Contains(ExtensionProtocolConsts.PERM_TASKS_READ))
+        {
+            throw ExtensionException.Forbidden(
+                $"扩展 '{ext.Ref}' 未声明所需权限 '{ExtensionProtocolConsts.PERM_TASKS_READ}'。",
+                new { extensionRef = ext.Ref, requiredPermission = ExtensionProtocolConsts.PERM_TASKS_READ });
+        }
+
         string statusFilter = GetStringProp(plan.NormalizedInput, "statusFilter") ?? "all";
         bool includeGovernance = GetBoolProp(plan.NormalizedInput, "includeGovernance") ?? true;
         bool includeSubtasks = GetBoolProp(plan.NormalizedInput, "includeSubtasks") ?? true;
@@ -785,6 +803,14 @@ public sealed class ExtensionExecutionEngine
     private (object Output, string ArtifactContent, string ArtifactExt, string ContentType, bool Succeeded, string Summary, string? ErrorCode, string? ErrorMessage)
         ExecuteTaskDeliverySummary(DiscoveredExtension ext, ExtensionCommandSpec cmd, ExtensionPlanRecord plan)
     {
+        HashSet<string> perms = new(ext.Manifest.Permissions, StringComparer.Ordinal);
+        if (!perms.Contains(ExtensionProtocolConsts.PERM_TASKS_READ))
+        {
+            throw ExtensionException.Forbidden(
+                $"扩展 '{ext.Ref}' 未声明所需权限 '{ExtensionProtocolConsts.PERM_TASKS_READ}'。",
+                new { extensionRef = ext.Ref, requiredPermission = ExtensionProtocolConsts.PERM_TASKS_READ });
+        }
+
         if (plan.TaskId is null || plan.TaskId.Value <= 0)
         {
             throw ExtensionException.InvalidInput("task-summary 命令需要有效 taskId。");
@@ -799,7 +825,9 @@ public sealed class ExtensionExecutionEngine
         TaskItem task = detail.Task;
         bool includeGovernance = GetBoolProp(plan.NormalizedInput, "includeGovernance") ?? true;
         string format = (GetStringProp(plan.NormalizedInput, "format") ?? cmd.ReportFormat ?? "markdown").ToLowerInvariant();
-        TaskGovernanceDetail? gov = includeGovernance ? _governanceService.GetGovernanceDetail(task.Id) : null;
+        TaskGovernanceDetail? gov = includeGovernance && perms.Contains(ExtensionProtocolConsts.PERM_GOVERNANCE_READ)
+            ? _governanceService.GetGovernanceDetail(task.Id)
+            : null;
 
         object output = new
         {

@@ -836,7 +836,7 @@ public sealed partial class TaskGovernanceService
             pendingScopeRevisionId: pending.Id,
             requestedPaths: normalizedNew,
             reason: reason.Trim());
-        _notifier.NotifyChanged($"task_scope_pending:{taskId}");
+        _notifier.NotifyChanged($"task_scope_pending:{taskId}", _config.RepositoryId);
         return (pending, false, []);
     }
 
@@ -1056,7 +1056,7 @@ public sealed partial class TaskGovernanceService
                 eventDetail);
         });
 
-        _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+        _notifier.NotifyChanged($"task_scope_updated:{taskId}", _config.RepositoryId);
         string decisionContent = rejectedRemainder is not null
             ? $"扩范围申请已部分批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：已批准允许范围 {string.Join("、", resultRevision.AddedPaths)}；未批准（已驳回，请勿修改）{string.Join("、", rejectedRemainder.AddedPaths)}。审批意见：{resultRevision.ApprovalText}"
             : $"扩范围申请已批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：新增允许范围 {string.Join("、", resultRevision.AddedPaths)}。审批意见：{resultRevision.ApprovalText}";
@@ -1206,7 +1206,7 @@ public sealed partial class TaskGovernanceService
                 string.Join(", ", targetPending.AddedPaths));
         });
 
-        _notifier.NotifyChanged($"task_scope_rejected:{taskId}");
+        _notifier.NotifyChanged($"task_scope_rejected:{taskId}", _config.RepositoryId);
         NotifyChildScopeDecision(
             taskId,
             callerFromTaskId,
@@ -1294,7 +1294,7 @@ public sealed partial class TaskGovernanceService
                 normalizedReportPath);
         });
 
-        _notifier.NotifyChanged($"task_review_recorded:{taskId}");
+        _notifier.NotifyChanged($"task_review_recorded:{taskId}", _config.RepositoryId);
         return record;
     }
 
@@ -1918,7 +1918,7 @@ public sealed partial class TaskGovernanceService
         }
 
         _knowledgeService?.TryIndexParentAuditQuietly(round, persistedTaskTitle);
-        _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}");
+        _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}", _config.RepositoryId);
         return round;
     }
 
@@ -2585,7 +2585,7 @@ public sealed partial class TaskGovernanceService
                 $"已登记测试规模阈值豁免 #{waiver.Id}（方法上限={(maxAddedTestMethods?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，行数上限={(maxAddedTestLines?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，文件上限={(maxTotalAddedTestFiles?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}）：{waiver.Reason}",
                 $"WaiverId={waiver.Id}; GrantedBy={waiver.GrantedBy}; Source={effectiveApprovalSource}");
         });
-        _notifier.NotifyChanged($"task_governance:{taskId}");
+        _notifier.NotifyChanged($"task_governance:{taskId}", _config.RepositoryId);
         return waiver;
     }
 
@@ -2676,7 +2676,7 @@ public sealed partial class TaskGovernanceService
                 string.Join(", ", approved.AddedPaths));
         });
 
-        _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+        _notifier.NotifyChanged($"task_scope_updated:{taskId}", _config.RepositoryId);
         return (approved, true, addedPaths);
     }
 

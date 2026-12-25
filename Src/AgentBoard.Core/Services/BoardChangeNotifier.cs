@@ -161,10 +161,11 @@ public sealed class BoardChangeNotifier
     /// <summary>
     /// 保留原有轻量变更广播兼容性；对关键领域原因（文件写入/测试完成/范围变更/评审等）自动合成结构化活动事件。
     /// </summary>
-    public void NotifyChanged(string reason)
+    public void NotifyChanged(string reason, string? repoId = null)
     {
         string safeReason = string.IsNullOrWhiteSpace(reason) ? "board_changed" : reason.Trim();
-        BoardActivityEvent? synthesized = TrySynthesizeActivityFromLegacyReason(safeReason);
+        string? normalizedRepoId = NormalizeOptionalRepoId(repoId);
+        BoardActivityEvent? synthesized = TrySynthesizeActivityFromLegacyReason(safeReason, normalizedRepoId);
         if (synthesized is not null)
         {
             PublishActivity(synthesized, safeReason);
@@ -175,7 +176,7 @@ public sealed class BoardChangeNotifier
         {
             BroadcastLegacyUnderLock(safeReason);
             BoardSseMessage sseMsg = new(null, safeReason, DateTimeOffset.UtcNow);
-            BroadcastSseUnderLock(sseMsg, repoId: null);
+            BroadcastSseUnderLock(sseMsg, normalizedRepoId);
         }
     }
 
@@ -297,7 +298,7 @@ public sealed class BoardChangeNotifier
         return string.IsNullOrWhiteSpace(repoId) ? null : repoId.Trim();
     }
 
-    private static BoardActivityEvent? TrySynthesizeActivityFromLegacyReason(string reason)
+    private static BoardActivityEvent? TrySynthesizeActivityFromLegacyReason(string reason, string? repoId = null)
     {
         int sepIdx = reason.IndexOf(':');
         if (sepIdx <= 0)
@@ -308,8 +309,9 @@ public sealed class BoardChangeNotifier
         string prefix = reason[..sepIdx].Trim().ToLowerInvariant();
         string suffix = reason[(sepIdx + 1)..].Trim();
         long? taskId = TryParseLeadingTaskId(suffix);
+        string resolvedRepoId = repoId ?? string.Empty;
 
-        return prefix switch
+        BoardActivityEvent? evt = prefix switch
         {
             "task_storage" => new BoardActivityEvent
             {
@@ -394,6 +396,13 @@ public sealed class BoardChangeNotifier
             },
             _ => null
         };
+
+        if (evt is not null && !string.IsNullOrEmpty(resolvedRepoId))
+        {
+            evt.RepoId = resolvedRepoId;
+        }
+
+        return evt;
     }
 
     private static long? TryParseLeadingTaskId(string suffix)

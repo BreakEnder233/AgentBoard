@@ -275,6 +275,7 @@ internal sealed class ParsedCommandArgs
                 or "include-child-tags" or "include-archived" or "archived-only" or "publish"
                 or "publish-immediately" or "publish-drafts" or "auto-merge" or "no-auto-merge"
                 or "require-walkthrough" or "require-parent-audit-round" or "unread" or "unread-only"
+                or "live" or "pending" or "pending-only"
                 or "mark-read" or "no-mark-read" or "ack-all" or "overwrite" or "replace-all"
                 or "mark-as-plan" or "mark-plan" or "mark-as-walkthrough" or "mark-walkthrough"
                 or "include-messages" or "raw" or "example" or "brief"

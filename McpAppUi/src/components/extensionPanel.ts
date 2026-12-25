@@ -317,7 +317,7 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
       ).join('');
 
       const planPreviewHtml = currentPlan
-        ? `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--surface-1);display:flex;flex-direction:column;gap:6px;">
+        ? `<div id="extPlanPreviewCard" style="border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--surface-1);display:flex;flex-direction:column;gap:6px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <strong style="font-size:12.5px;">Step 1 预检计划已签发（15 分钟有效）</strong>
               <button type="button" class="btn btn-xs" id="extCopyPlanIdBtn">复制 planId</button>
@@ -452,6 +452,19 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
       };
     }
 
+    const invalidateCurrentPlan = () => {
+      if (!currentPlan) return;
+      currentPlan = null;
+      const previewCard = document.getElementById('extPlanPreviewCard');
+      if (previewCard) {
+        previewCard.remove();
+      }
+      const staleRunBtn = document.getElementById('extExecuteRunBtn') as HTMLButtonElement | null;
+      if (staleRunBtn) {
+        staleRunBtn.disabled = true;
+      }
+    };
+
     const taskSel = document.getElementById('extTaskSelect') as HTMLSelectElement | null;
     const revInput = document.getElementById('extIfRevisionInput') as HTMLInputElement | null;
     if (taskSel) {
@@ -465,13 +478,13 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
           ifRevisionInput = '';
           if (revInput) revInput.value = '';
         }
-        currentPlan = null;
+        invalidateCurrentPlan();
       };
     }
     if (revInput) {
       revInput.oninput = () => {
         ifRevisionInput = revInput.value.trim();
-        currentPlan = null;
+        invalidateCurrentPlan();
       };
     }
 
@@ -504,7 +517,7 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
           const raw = (el as HTMLInputElement | HTMLSelectElement).value;
           setByPath(formValues, path, raw === '' ? undefined : raw);
         }
-        currentPlan = null;
+        invalidateCurrentPlan();
       };
       el.onchange = updateValue;
       if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
@@ -556,6 +569,12 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
     const runBtn = document.getElementById('extExecuteRunBtn');
     if (runBtn && currentPlan) {
       runBtn.onclick = () => {
+        const activePlan = currentPlan;
+        if (!activePlan) {
+          errorBanner = '输入参数已变更，请先重新执行 Step 1 预检生成计划。';
+          render();
+          return;
+        }
         void (async () => {
           const key = idempotencyKeyInput.trim();
           if (!key) {
@@ -567,7 +586,7 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
           errorBanner = null;
           render();
           try {
-            currentJob = await transport.runExtension({ planId: currentPlan!.planId, key });
+            currentJob = await transport.runExtension({ planId: activePlan.planId, key });
             currentVerify = null;
             const jobsRes = await transport.listExtensionJobs({ limit: 30 }).catch(() => null);
             if (jobsRes) jobs = jobsRes.jobs || [];

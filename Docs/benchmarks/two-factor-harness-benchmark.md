@@ -54,7 +54,7 @@ $$\text{TimeToShipSeconds} = T_{\text{agent\_exec}} + T_{\text{queue\_and\_wait}
 ### 2.5 技术返工率（SET 因果拆账口径）
 依据 `WorkflowAnalyticsAggregator` 与 `Enum_ReworkCauseKind`：
 $$\text{TechnicalReworkRate} = \frac{\text{TechnicalReworkCount}}{\text{TotalStepExecutions}}$$
-其中 `TechnicalReworkCount` 仅计入 `ToolOrEnvError`、`StaleConflict`、`PolicyOrScopeViolation` 与 `CodeOrTestDefect`（以及未归类的 `Unknown` 返工边），**严格剔除 `HumanIntentOrAestheticChange`**（人类主动更改需求或审美微调），防止失真惩罚高质量执行环境。
+其中 `TechnicalReworkCount` 仅计入 `ToolOrEnvError`、`StaleConflict`、`PolicyOrScopeViolation` 与 `CodeOrTestDefect`（未归类 `Unknown` 边独立计入 `UnknownCauseCount`），**严格剔除 `HumanIntentOrAestheticChange`**（人类主动更改需求或审美微调），防止失真惩罚高质量执行环境。
 
 ---
 

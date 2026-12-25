@@ -1674,7 +1674,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         entry.DisposeCancellation();
         TryRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
         entry.SignalCompleted();
-        _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
+        _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}", _boardService.Config.RepositoryId);
     }
 
     private bool PumpQueueUnderLock()
@@ -2403,7 +2403,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             entry.DisposeCancellation();
             TryRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
             entry.SignalCompleted();
-            _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
+            _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}", _boardService.Config.RepositoryId);
             finalized = true;
         }
         catch (OperationCanceledException)
@@ -2439,7 +2439,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 entry.DisposeCancellation();
                 TryRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Failed, endedAtUtc);
                 entry.SignalCompleted();
-                _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
+                _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}", _boardService.Config.RepositoryId);
                 finalized = true;
             }
         }

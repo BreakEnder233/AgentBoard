@@ -246,7 +246,7 @@ public sealed class TaskStorageService
             _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"write_text:{normalized}");
         }
 
-        _notifier.NotifyChanged($"task_storage:{taskId}");
+        _notifier.NotifyChanged($"task_storage:{taskId}", _config.RepositoryId);
         return BuildWrittenFileInfo(taskId, task, normalized, fullPath, bytes.LongLength, savedAttachment);
     }
 
@@ -309,7 +309,7 @@ public sealed class TaskStorageService
             File.Move(tempFullPath, fullPath, overwrite: true);
         }
 
-        _notifier.NotifyChanged($"task_storage:{taskId}");
+        _notifier.NotifyChanged($"task_storage:{taskId}", _config.RepositoryId);
         return BuildWrittenFileInfo(taskId, task, normalized, fullPath, bytes.LongLength, savedAttachment);
     }
 
@@ -452,7 +452,7 @@ public sealed class TaskStorageService
             _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"write_binary:{normalized}");
         }
 
-        _notifier.NotifyChanged($"task_storage:{taskId}");
+        _notifier.NotifyChanged($"task_storage:{taskId}", _config.RepositoryId);
         return BuildWrittenFileInfo(taskId, task, normalized, fullPath, data.LongLength, savedAttachment);
     }
 
@@ -490,7 +490,7 @@ public sealed class TaskStorageService
                 _taskRepository.BumpTaskRevision(taskId, expectedRevision, $"delete_file:{normalized}");
             }
 
-            _notifier.NotifyChanged($"task_storage_deleted:{taskId}");
+            _notifier.NotifyChanged($"task_storage_deleted:{taskId}", _config.RepositoryId);
             return true;
         }
 

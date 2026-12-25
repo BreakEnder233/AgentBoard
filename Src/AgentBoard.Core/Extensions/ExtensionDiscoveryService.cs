@@ -165,6 +165,20 @@ public sealed class ExtensionDiscoveryService
         foreach (string subdir in subdirs)
         {
             string dirName = Path.GetFileName(subdir);
+            // 拒绝目录级符号链接/Windows Junction 逃逸出受信任扩展根目录
+            DirectoryInfo subdirInfo = new(subdir);
+            if (!string.IsNullOrWhiteSpace(subdirInfo.LinkTarget))
+            {
+                issues.Add(new ExtensionDiscoveryIssue
+                {
+                    Layer = layer,
+                    SourcePath = subdir,
+                    Code = ExtensionProtocolConsts.ERR_FORBIDDEN,
+                    Message = $"拒绝加载符号链接扩展目录：{subdir}"
+                });
+                continue;
+            }
+
             string manifestPath = Path.GetFullPath(Path.Combine(subdir, EXTENSION_MANIFEST_FILE_NAME));
             if (!IsPathInsideRoot(manifestPath, fullRoot))
             {

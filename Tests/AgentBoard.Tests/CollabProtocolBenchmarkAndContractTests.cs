@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
@@ -818,6 +819,54 @@ public sealed class CollabProtocolBenchmarkAndContractTests : IDisposable
             Timeout = TimeSpan.FromSeconds(30)
         };
         return new ContractTestHost(app, manager, client);
+    }
+
+    [Fact]
+    public void ParentAuditIntegrationContract_McpTransport_Wwwroot_Schema_And_NotifierRepoId_Aligned()
+    {
+        string repoRoot = LocateRepoRoot();
+
+        // 1) McpAppUi/src/mcpTransport.ts 所有 callTool 工具名必须全部命中 McpToolCatalog.UiAllowedToolNames，且不含错误动作名
+        string mcpTransport = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "mcpTransport.ts"), Encoding.UTF8);
+        MatchCollection toolMatches = Regex.Matches(mcpTransport, @"callTool(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'");
+        Assert.NotEmpty(toolMatches);
+        foreach (Match match in toolMatches)
+        {
+            string toolName = match.Groups[1].Value;
+            Assert.Contains(toolName, McpToolCatalog.UiAllowedToolNames);
+        }
+        Assert.DoesNotContain("'approve_expand_scope'", mcpTransport, StringComparison.Ordinal);
+
+        // 2) wwwroot 编译产物必须同步包含 #65 Steering 与 #66 Extensions UI
+        string wwwAppJs = File.ReadAllText(Path.Combine(repoRoot, "Src", "AgentBoard.Server", "wwwroot", "app.js"), Encoding.UTF8);
+        string wwwMcpHtml = File.ReadAllText(Path.Combine(repoRoot, "Src", "AgentBoard.Server", "wwwroot", "mcp-app.html"), Encoding.UTF8);
+        string wwwIndexHtml = File.ReadAllText(Path.Combine(repoRoot, "Src", "AgentBoard.Server", "wwwroot", "index.html"), Encoding.UTF8);
+        Assert.Contains("detailSteeringSection", wwwAppJs, StringComparison.Ordinal);
+        Assert.Contains("extensionModal", wwwAppJs, StringComparison.Ordinal);
+        Assert.Contains("extensionModal", wwwIndexHtml, StringComparison.Ordinal);
+        Assert.Contains("detailSteeringSection", wwwMcpHtml, StringComparison.Ordinal);
+        Assert.Contains("extensionModal", wwwMcpHtml, StringComparison.Ordinal);
+
+        // 3) 离线 CliCapabilitiesCatalog 必须包含 msg steer / msg steering、正确 msg send kind 与 checkpoint 诚实回滚参数
+        CliCapabilitiesSchemaResponse schema = CliCapabilitiesCatalog.BuildSchema();
+        CliCommandSchemaDescriptor msgSteer = Assert.Single(schema.Commands, c => c.Command.StartsWith("msg steer ", StringComparison.Ordinal));
+        Assert.Equal("board_send_message", msgSteer.Tool);
+        Assert.True(msgSteer.Parameters.Properties.ContainsKey("live"));
+        CliCommandSchemaDescriptor msgSteering = Assert.Single(schema.Commands, c => c.Command.StartsWith("msg steering", StringComparison.Ordinal));
+        Assert.Equal("board_list_messages", msgSteering.Tool);
+        CliCommandSchemaDescriptor msgSend = Assert.Single(schema.Commands, c => c.Command.StartsWith("msg send", StringComparison.Ordinal));
+        Assert.Contains("Notice", msgSend.Parameters.Properties["kind"].Enum!);
+        Assert.Contains("Steering", msgSend.Parameters.Properties["kind"].Enum!);
+        CliCommandSchemaDescriptor checkpoint = Assert.Single(schema.Commands, c => c.Topic == "checkpoint");
+        Assert.True(checkpoint.Parameters.Properties.ContainsKey("force"));
+        Assert.True(checkpoint.Parameters.Properties.ContainsKey("expectedWorkspaceFingerprint"));
+        Assert.True(checkpoint.Parameters.Properties.ContainsKey("expectedRevision"));
+
+        // 4) BoardChangeNotifier 遗留领域合成事件携带 repoId 后必须进入分仓 recentActivities 环形缓存
+        BoardChangeNotifier notifier = new();
+        notifier.NotifyChanged("task_storage:42", "repo-alpha");
+        IReadOnlyList<BoardActivityEvent> repoActivities = notifier.GetRecentActivities("repo-alpha", 10);
+        Assert.Contains(repoActivities, a => a.TaskId == 42 && a.EventKind == "file_written" && a.RepoId == "repo-alpha");
     }
 
     private static string LocateRepoRoot()

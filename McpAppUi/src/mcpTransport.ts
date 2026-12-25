@@ -458,14 +458,14 @@ export class McpBoardTransport implements BoardTransport {
   }
 
   listCheckpoints(taskId: number): Promise<{ taskId: number; checkpoints: VcsCheckpointInfo[] }> {
-    return this.callTool<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>('board_checkpoint', {
+    return this.callTool<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>('board_manage_checkpoints', {
       action: 'list',
       taskId
     });
   }
 
   saveCheckpoint(taskId: number, label?: string): Promise<unknown> {
-    return this.callTool('board_checkpoint', {
+    return this.callTool('board_manage_checkpoints', {
       action: 'save',
       taskId,
       ...(label ? { label } : {})
@@ -473,7 +473,7 @@ export class McpBoardTransport implements BoardTransport {
   }
 
   rollbackCheckpoint(taskId: number, checkpointId: string, force = false): Promise<unknown> {
-    return this.callTool('board_checkpoint', {
+    return this.callTool('board_manage_checkpoints', {
       action: 'rollback',
       taskId,
       checkpointId,
