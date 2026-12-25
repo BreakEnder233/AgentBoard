@@ -491,7 +491,7 @@ public sealed class NonGitIncrementalDiffAndMergeRetryTests : IDisposable
                 events.Add($"exit:{id}");
             });
 
-        // 1) 直接拉起 Fix 会话（PreferFreshFixSessionOnMergeFailure = true）：先 enter -> cancel 旧会话 -> launch 新会话 -> exit
+        // 1) 直接拉起 Fix 会话（PreferFreshFixSessionOnMergeFailure = true）：先 enter -> launch 新会话（瞬时失败保护原会话）-> cancel 旧会话 -> exit
         TaskItem task = board.CreateTask(new CreateTaskRequest
         {
             Title = "合并重试清理旧会话",
@@ -515,8 +515,8 @@ public sealed class NonGitIncrementalDiffAndMergeRetryTests : IDisposable
         Assert.Empty(inFlightTasks);
         Assert.Equal(4, events.Count);
         Assert.Equal($"enter:{task.Id}", events[0]);
-        Assert.Equal("cancel:old-live-session-1", events[1]);
-        Assert.StartsWith("launch:[#", events[2]);
+        Assert.StartsWith("launch:[#", events[1]);
+        Assert.Equal("cancel:old-live-session-1", events[2]);
         Assert.Equal($"exit:{task.Id}", events[3]);
         Assert.NotNull(adapter.LastLaunchRequest);
         Assert.Equal(
@@ -541,8 +541,8 @@ public sealed class NonGitIncrementalDiffAndMergeRetryTests : IDisposable
 
         Assert.Empty(inFlightTasks);
         Assert.Equal($"enter:{task.Id}", events[0]);
-        Assert.Equal("cancel:fix-session-1", events[1]);
-        Assert.StartsWith("launch:[#", events[2]);
+        Assert.StartsWith("launch:[#", events[1]);
+        Assert.Equal("cancel:fix-session-1", events[2]);
         Assert.Equal($"exit:{task.Id}", events[3]);
         Assert.Equal("fix-session-2", board.GetTaskDetail(task.Id)!.Task.SessionId);
 

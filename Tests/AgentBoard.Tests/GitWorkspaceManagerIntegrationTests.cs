@@ -386,7 +386,7 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         MergeExecutionResult result = await mergeManager.RebaseVerifyAndMergeAsync(BuildTask(51, lease), CancellationToken.None);
 
         Assert.False(result.Succeeded);
-        Assert.Equal(Enum_MergeFailureKind.InternalError, result.FailureKind);
+        Assert.Equal(Enum_MergeFailureKind.TransientNetworkFailed, result.FailureKind);
         Assert.Contains("拒绝静默降级到本地 main", result.FailureReason);
         Assert.Equal(3, faultRunner.FailedFetchCount);
 

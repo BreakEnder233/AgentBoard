@@ -17,7 +17,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 {
     private const int DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED = 4;
     private const int DEFAULT_MAX_TRANSIENT_PUSH_RETRIES = 3;
+    private const int MAX_REMOTE_FETCH_ATTEMPTS = 3;
     private static readonly int[] PushRejectedBackoffBaseMs = [200, 500, 1200, 2500];
+    private static readonly TimeSpan[] RemoteFetchRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromSeconds(1)
+    ];
 
     internal Func<TimeSpan, CancellationToken, Task> PushRejectedDelayAsync { get; set; } =
         static (delay, ct) => Task.Delay(delay, ct);
@@ -2129,7 +2135,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
             if (remoteCheck.Succeeded)
             {
-                int maxTransientRetries = ResolveMaxTransientPushRetries();
+                int maxFetchRetries = Math.Min(ResolveMaxTransientPushRetries(), MAX_REMOTE_FETCH_ATTEMPTS - 1);
                 CommandExecutionResult? lastFetchResult = null;
                 bool isTransientFetchFailure = false;
                 int attemptsExecuted = 0;
@@ -2150,12 +2156,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     }
 
                     isTransientFetchFailure = TransientGitNetworkClassifier.IsTransientNetworkFailure(lastFetchResult);
-                    if (!isTransientFetchFailure || attempt >= maxTransientRetries)
+                    if (!isTransientFetchFailure || attempt >= maxFetchRetries)
                     {
                         break;
                     }
 
-                    TimeSpan delay = TransientGitNetworkClassifier.ComputeBackoffDelay(attempt + 1);
+                    TimeSpan delay = RemoteFetchRetryDelays[Math.Min(attempt, RemoteFetchRetryDelays.Length - 1)];
                     await TransientNetworkRetryDelayAsync(delay, cancellationToken).ConfigureAwait(false);
                 }
 

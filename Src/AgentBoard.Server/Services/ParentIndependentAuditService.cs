@@ -595,7 +595,7 @@ public sealed class ParentIndependentAuditService
         sb.AppendLine("## 输出严格 JSON 裁决（StrictNoNetwork 只读兜底优先）");
         sb.AppendLine($"请通过以下任一只读安全通道输出严格 JSON 裁决（严禁修改代码仓库文件，不要调用审批/合入/治理写入命令；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `agentboard test run --wait` 托管队列而非终端裸跑）：");
         sb.AppendLine($"1. **首选兜底（StrictNoNetwork 零写入/零联网环境直接生效）**：直接在最终回复正文输出下方严格 ```json 代码块，无需依赖写盘权限或联网 CLI，会话结束后服务端将自动从你的最终回复中解析裁决；");
-        sb.AppendLine($"2. 若当前环境具备工单存储区写权限，也可同时写入 `{verdictFilePath}`（或执行 `agentboard file write {parent.Id} --relative-path \"{verdictRelativePath}\" --content \"<下方JSON>\"`）。");
+        sb.AppendLine($"2. 若当前环境具备工单存储区写权限，可直接写入工单存储路径 `{verdictFilePath}`（或执行 `agentboard file write {parent.Id} --relative-path \"{verdictRelativePath}\" --content \"<下方JSON>\"`）。");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges" | "Blocked", "summary": "一句话总结本轮审查结论", "findings": ["[P1] 文件路径:行号 具体缺陷说明", "[Nit] 可选改进建议"]}""");
         sb.AppendLine("```");
