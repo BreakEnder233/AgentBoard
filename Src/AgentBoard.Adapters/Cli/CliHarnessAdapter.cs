@@ -231,11 +231,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         string? resolvedModel = ResolveLaunchModel(request.EffectiveModel);
         Enum_ReadOnlyModeKind readOnlyModeKind = request.ReadOnlyModeKind;
-        string effectivePrompt = readOnlyModeKind == Enum_ReadOnlyModeKind.InteractiveCli &&
-            _profile.PrependInteractiveReadOnlyPromptNotice &&
-            !request.Prompt.StartsWith("[只读", StringComparison.Ordinal)
-            ? $"[只读模式（InteractiveCli）] 严禁修改、新建或删除代码仓库内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}"
-            : request.Prompt;
+        string effectivePrompt = readOnlyModeKind switch
+        {
+            Enum_ReadOnlyModeKind.InteractiveCli when _profile.PrependInteractiveReadOnlyPromptNotice &&
+                !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
+                $"[只读模式（InteractiveCli）] 严禁修改、新建或删除代码仓库内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}",
+            Enum_ReadOnlyModeKind.StrictNoNetwork when _profile.PrependStrictReadOnlyPromptNotice &&
+                !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
+                $"[只读审查模式] 严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令；服务端将在会话结束后校验工作区树指纹。\n\n{request.Prompt}",
+            _ => request.Prompt
+        };
         IReadOnlyList<string> effectiveDirectTemplates = BuildEffectiveLaunchTemplates(_profile.ArgumentTemplates, resolvedModel, readOnlyModeKind);
         IReadOnlyList<string> effectiveStdinTemplates = BuildEffectiveLaunchTemplates(_profile.StdinArgumentTemplates, resolvedModel, readOnlyModeKind);
 

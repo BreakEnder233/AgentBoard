@@ -61,31 +61,31 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         catch { }
     }
 
-    // 行为: AgentBoard/5大Harness SupportsReadOnlyLaunchMode 能力矩阵、Paseo label/URL、McpStdioBridge X-AgentBoard-Task 头与 McpHttpEndpoints Query/Header 解析全对齐
+    // 行为: AgentBoard/5大内置Harness统一full-access(SupportsReadOnlyLaunchMode=false)、Paseo工作区与label/URL、McpStdioBridge X-AgentBoard-Task 头与 McpHttpEndpoints Query/Header 解析全对齐
     [Fact]
     public async Task AllFiveHarnesses_ReadOnlyCapabilityMatrix_AndTaskIdTransportBinding()
     {
-        // 1) SupportsReadOnlyLaunchMode 能力矩阵
-        Assert.True(HarnessPromptProfile.Paseo.SupportsReadOnlyLaunchMode);
-        Assert.True(HarnessPromptProfile.ClaudeCode.SupportsReadOnlyLaunchMode);
-        Assert.True(HarnessPromptProfile.Codex.SupportsReadOnlyLaunchMode);
+        // 1) SupportsReadOnlyLaunchMode 能力矩阵：全 5 大内置 Harness 统一走 full-access + 提示词约束 + 服务端树指纹强校验
+        Assert.False(HarnessPromptProfile.Paseo.SupportsReadOnlyLaunchMode);
+        Assert.False(HarnessPromptProfile.ClaudeCode.SupportsReadOnlyLaunchMode);
+        Assert.False(HarnessPromptProfile.Codex.SupportsReadOnlyLaunchMode);
         Assert.False(HarnessPromptProfile.Antigravity.SupportsReadOnlyLaunchMode);
         Assert.False(HarnessPromptProfile.RemoteBridge.SupportsReadOnlyLaunchMode);
         Assert.False(HarnessPromptProfile.Generic.SupportsReadOnlyLaunchMode);
 
-        Assert.True(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.Paseo }.SupportsReadOnlyLaunchMode);
-        Assert.True(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.ClaudeCode }.SupportsReadOnlyLaunchMode);
-        Assert.True(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.Codex }.SupportsReadOnlyLaunchMode);
+        Assert.False(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.Paseo }.SupportsReadOnlyLaunchMode);
+        Assert.False(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.ClaudeCode }.SupportsReadOnlyLaunchMode);
+        Assert.False(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.Codex }.SupportsReadOnlyLaunchMode);
         Assert.False(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.Antigravity }.SupportsReadOnlyLaunchMode);
         Assert.False(new HarnessCapabilities { PromptProfile = HarnessPromptProfile.RemoteBridge }.SupportsReadOnlyLaunchMode);
         Assert.False(HarnessCapabilities.CreateDefault("custom").SupportsReadOnlyLaunchMode);
 
-        // 2) PaseoHarnessAdapter 附加 --label agentboard_task=<id> 与 tag=task-<id>
+        // 2) PaseoHarnessAdapter 附加 --label agentboard_task=<id> 与 tag=task-<id>，使用 --mode full-access + --workspace + [只读审查模式]
         string repoRoot = Path.Combine(_rootDir, "paseo-task-bind");
         Directory.CreateDirectory(repoRoot);
         RecordingPaseoRunner paseoRunner = new();
         PaseoHarnessAdapter paseo = new(paseoRunner, repoRoot);
-        Assert.True(paseo.Capabilities.SupportsReadOnlyLaunchMode);
+        Assert.False(paseo.Capabilities.SupportsReadOnlyLaunchMode);
         await paseo.LaunchSessionAsync(new AdapterLaunchRequest
         {
             Task = new TaskItem { Id = 77, Title = "Plan", Model = "flash" },
@@ -97,11 +97,16 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             ReadOnlyMode = true,
             Tags = [AdapterConsts.TAG_AGENT_BOARD, "task-77", AdapterConsts.TAG_PLAN_ONLY]
         }, CancellationToken.None);
-        Assert.Single(paseoRunner.Invocations);
-        Assert.Contains($"{AdapterConsts.PASEO_TASK_LABEL_KEY}=77", paseoRunner.Invocations[0]);
-        Assert.Contains("tag=task-77", paseoRunner.Invocations[0]);
-        Assert.Contains("--mode", paseoRunner.Invocations[0]);
-        Assert.Contains(AdapterConsts.PASEO_READ_ONLY_MODE, paseoRunner.Invocations[0]);
+        IReadOnlyList<string> runArgs = Assert.Single(paseoRunner.Invocations, inv => inv.Count > 0 && inv[0] == "run");
+        Assert.Contains($"{AdapterConsts.PASEO_TASK_LABEL_KEY}=77", runArgs);
+        Assert.Contains("tag=task-77", runArgs);
+        Assert.Contains("--workspace", runArgs);
+        Assert.Contains("wks_ro_77", runArgs);
+        int modeIdx = runArgs.ToList().IndexOf("--mode");
+        Assert.True(modeIdx >= 0 && runArgs[modeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, runArgs);
+        Assert.Contains("read_only=true", runArgs);
+        Assert.Contains("[只读审查模式]", runArgs[^1]);
 
         // 3) McpHttpEndpoints 解析 ?taskId= 与 X-AgentBoard-Task（非法 query 自动回退合法 header）
         DefaultHttpContext ctxQuery = new();
@@ -474,9 +479,16 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         TaskBoardService board = new(taskRepo, config, notifier, attachmentService: attSvc, storageService: storage, governanceService: gov);
         DirectorySnapshotWorkspaceProvider vcs = new(config);
 
+        RecordingStubAdapter customReadOnlyAdapter = new("custom-ro", new HarnessPromptProfile
+        {
+            SupportsReadOnlyLaunchMode = true,
+            SupportsPerSessionContextBinding = true,
+            SupportsInterruptWithoutArchive = true,
+            SupportsSessionResume = true
+        });
         RecordingStubAdapter paseoAdapter = new(AdapterConsts.ADAPTER_PASEO, HarnessPromptProfile.Paseo);
         RecordingStubAdapter agAdapter = new(AdapterConsts.ADAPTER_ANTIGRAVITY, HarnessPromptProfile.Antigravity);
-        HarnessAdapterRegistry registry = new([paseoAdapter, agAdapter]);
+        HarnessAdapterRegistry registry = new([customReadOnlyAdapter, paseoAdapter, agAdapter]);
         TaskExecutionCoordinator coordinator = new(
             board,
             gitManager: null,
@@ -493,18 +505,18 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             vcsProvider: vcs,
             governanceService: gov);
 
-        // 1) 纯方案 PlanOnly（无子单 + Paseo 支持 ReadOnly）-> ReadOnlyMode=true，记录 SessionLaunchedReadOnly=true
+        // 1) 自定义声明 SupportsReadOnlyLaunchMode=true 的适配器 -> ReadOnlyMode=true，记录 SessionLaunchedReadOnly=true 并保留自动切写会话防御逻辑
         TaskItem planTask = board.CreateTask(new CreateTaskRequest
         {
             Title = "纯方案只读工单",
             ExecutionMode = Enum_ExecutionMode.PlanOnly,
-            AdapterName = AdapterConsts.ADAPTER_PASEO,
+            AdapterName = "custom-ro",
             PublishImmediately = true
         });
         TaskItem claimedPlan = board.TryClaimNextQueuedTask(x => x.Id == planTask.Id)!;
         await coordinator.DispatchClaimedTaskAsync(claimedPlan, CancellationToken.None);
-        Assert.Single(paseoAdapter.Launches);
-        Assert.True(paseoAdapter.Launches[0].ReadOnlyMode);
+        Assert.Single(customReadOnlyAdapter.Launches);
+        Assert.True(customReadOnlyAdapter.Launches[0].ReadOnlyMode);
         TaskItem dispatchedPlan = board.GetTaskDetail(planTask.Id)!.Task;
         Assert.True(dispatchedPlan.SessionLaunchedReadOnly);
         string? readOnlySessionId = dispatchedPlan.SessionId;
@@ -539,9 +551,9 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             Assert.Contains("结束本轮", structured.GetProperty("instruction").GetString()!);
         }
 
-        Assert.Equal(2, paseoAdapter.Launches.Count);
-        Assert.False(paseoAdapter.Launches[1].ReadOnlyMode);
-        Assert.Contains("[Dev]", paseoAdapter.Launches[1].SessionTitle);
+        Assert.Equal(2, customReadOnlyAdapter.Launches.Count);
+        Assert.False(customReadOnlyAdapter.Launches[1].ReadOnlyMode);
+        Assert.Contains("[Dev]", customReadOnlyAdapter.Launches[1].SessionTitle);
         Assert.False(board.GetTaskDetail(planTask.Id)!.Task.SessionLaunchedReadOnly);
 
         // 3) 存在子单的父单 PlanOnly（[收尾] 会话）必须保持 ReadOnlyMode=false 可写
@@ -549,7 +561,7 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         {
             Title = "统筹父单收尾",
             ExecutionMode = Enum_ExecutionMode.PlanOnly,
-            AdapterName = AdapterConsts.ADAPTER_PASEO,
+            AdapterName = "custom-ro",
             PublishImmediately = false
         });
         TaskItem child = board.CreateTask(new CreateTaskRequest
@@ -565,11 +577,44 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
 
         TaskItem claimedParent = board.TryClaimNextQueuedTask(x => x.Id == parentTask.Id)!;
         await coordinator.DispatchClaimedTaskAsync(claimedParent, CancellationToken.None);
-        Assert.Equal(3, paseoAdapter.Launches.Count);
-        Assert.False(paseoAdapter.Launches[2].ReadOnlyMode);
+        Assert.Equal(3, customReadOnlyAdapter.Launches.Count);
+        Assert.False(customReadOnlyAdapter.Launches[2].ReadOnlyMode);
         Assert.False(board.GetTaskDetail(parentTask.Id)!.Task.SessionLaunchedReadOnly);
 
-        // 4) 不支持原生只读沙箱的适配器（Antigravity）-> 下发 InteractiveCli 激活降级只读提示，但 SessionLaunchedReadOnly=false 开工不强制切新会话
+        // 4) 内置 Paseo 与 Antigravity 统一以 full-access 启动：EnforceReadOnlyInPlanOnly=true 下发 InteractiveCli 激活只读提示词，但 SessionLaunchedReadOnly=false 开工不强制切新会话
+        TaskItem paseoPlan = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Paseo方案单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = AdapterConsts.ADAPTER_PASEO,
+            PublishImmediately = true
+        });
+        TaskItem claimedPaseo = board.TryClaimNextQueuedTask(x => x.Id == paseoPlan.Id)!;
+        await coordinator.DispatchClaimedTaskAsync(claimedPaseo, CancellationToken.None);
+        Assert.Single(paseoAdapter.Launches);
+        Assert.Equal(Enum_ReadOnlyModeKind.InteractiveCli, paseoAdapter.Launches[0].ReadOnlyModeKind);
+        Assert.False(board.GetTaskDetail(paseoPlan.Id)!.Task.SessionLaunchedReadOnly);
+
+        board.MarkPlanSubmitted(paseoPlan.Id, "Paseo方案", null, "# Paseo Plan", ["Docs/**"]);
+        string paseoStartRpc = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_start_implementation",
+                arguments = new { taskId = paseoPlan.Id }
+            }
+        });
+        string? paseoStartResp = await mcp.HandleJsonRpcAsync(paseoStartRpc, CancellationToken.None);
+        using (JsonDocument doc = JsonDocument.Parse(paseoStartResp!))
+        {
+            JsonElement structured = doc.RootElement.GetProperty("result").GetProperty("structuredContent");
+            Assert.False(structured.GetProperty("switchedToWritableSession").GetBoolean());
+        }
+        Assert.Single(paseoAdapter.Launches);
+
         TaskItem agPlan = board.CreateTask(new CreateTaskRequest
         {
             Title = "Antigravity方案单",
@@ -587,7 +632,7 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         string agStartRpc = JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
-            id = 2,
+            id = 3,
             method = "tools/call",
             @params = new
             {
@@ -956,7 +1001,17 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             CancellationToken cancellationToken)
         {
             Invocations.Add([.. arguments]);
-            return Task.FromResult(new PaseoCliResult(0, """{"agentId":"paseo_ro_77"}""", string.Empty));
+            string cmd = arguments.Count > 0 ? arguments[0] : string.Empty;
+            string sub = arguments.Count > 1 ? arguments[1] : string.Empty;
+            PaseoCliResult result = cmd switch
+            {
+                "workspace" when sub == "ls" => new PaseoCliResult(0, "[]", string.Empty),
+                "project" when sub == "ls" => new PaseoCliResult(0, "[]", string.Empty),
+                "workspace" when sub == "create" => new PaseoCliResult(0, """{"workspaceId":"wks_ro_77"}""", string.Empty),
+                "run" => new PaseoCliResult(0, """{"agentId":"paseo_ro_77"}""", string.Empty),
+                _ => new PaseoCliResult(0, "{}", string.Empty)
+            };
+            return Task.FromResult(result);
         }
     }
 

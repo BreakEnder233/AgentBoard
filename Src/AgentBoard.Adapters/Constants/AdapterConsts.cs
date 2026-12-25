@@ -12,6 +12,10 @@ public static class AdapterConsts
     public const string PASEO_DEFAULT_MODEL_FLASH = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODEL_FLASH_LITE = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODE = "full-access";
+    /// <summary>
+    /// 保留的历史只读模式常量（仅用于向后兼容与负向断言）；当前 Paseo 全量会话统一使用
+    /// <see cref="PASEO_DEFAULT_MODE"/>（<c>full-access</c>）启动，配合只读提示词约束与服务端 6-VCS 工作区树指纹强校验。
+    /// </summary>
     public const string PASEO_READ_ONLY_MODE = "plan";
     public const string PASEO_TASK_LABEL_KEY = "agentboard_task";
     public const string PASEO_SOURCE_LABEL_KEY = "agentboard_source";

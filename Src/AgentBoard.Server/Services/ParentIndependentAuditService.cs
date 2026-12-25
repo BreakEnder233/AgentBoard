@@ -506,6 +506,10 @@ public sealed class ParentIndependentAuditService
         StringBuilder sb = new();
         sb.AppendLine($"你是独立代码审计专家，请对父工单 **#{parent.Id}：{parent.Title}** 执行第 **{roundNumber} / {maxRounds}** 轮只读独立审计。");
         sb.AppendLine("- **只读硬约束**：严禁修改、新建或删除工作区内的任何源码、测试或配置文件；严禁执行提交、变基、合并或推送命令。");
+        if (!string.IsNullOrWhiteSpace(parent.WorktreePath))
+        {
+            sb.AppendLine($"- 父单工作区目录（只读参考，严禁修改）：`{parent.WorktreePath}`");
+        }
         sb.AppendLine($"- **当前 VCS 模式**：`{vcs.VcsKind}`（{(vcs.SupportsLocalCommit ? "Git" : "非 Git 模式，严禁假设存在 git 仓库或执行 git diff")}）");
         sb.AppendLine();
 

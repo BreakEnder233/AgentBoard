@@ -630,10 +630,17 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Events = []
         };
 
-        foreach (HarnessPromptProfile roBound in new[] { HarnessPromptProfile.Paseo, HarnessPromptProfile.ClaudeCode, HarnessPromptProfile.Codex })
+        foreach (HarnessPromptProfile bound in new[]
         {
-            string p = TaskPromptBuilder.BuildInitialPrompt(planDetail, cfg, null, null, promptProfile: roBound);
-            Assert.Contains("已启用只读保护与服务端树指纹强校验", p);
+            HarnessPromptProfile.Paseo,
+            HarnessPromptProfile.ClaudeCode,
+            HarnessPromptProfile.Codex,
+            HarnessPromptProfile.Antigravity
+        })
+        {
+            string p = TaskPromptBuilder.BuildInitialPrompt(planDetail, cfg, null, null, promptProfile: bound);
+            Assert.DoesNotContain("已启用只读保护", p);
+            Assert.Contains("服务端树指纹强校验", p);
             Assert.DoesNotContain("单文件精确路径", p);
             Assert.DoesNotContain("目录带 `/**`", p);
             Assert.DoesNotContain("--repo", p);
@@ -641,12 +648,6 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.DoesNotContain("board_", p);
             Assert.Contains("agentboard plan submit -m \"...\"", p);
         }
-
-        string agPlan = TaskPromptBuilder.BuildInitialPrompt(planDetail, cfg, null, null, promptProfile: HarnessPromptProfile.Antigravity);
-        Assert.Contains("服务端树指纹强校验", agPlan);
-        Assert.DoesNotContain("--repo", agPlan);
-        Assert.DoesNotContain("--task", agPlan);
-        Assert.Contains("agentboard plan submit -m \"...\"", agPlan);
 
         foreach (HarnessPromptProfile unbound in new[] { HarnessPromptProfile.RemoteBridge, HarnessPromptProfile.Generic })
         {

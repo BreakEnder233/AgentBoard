@@ -21,6 +21,7 @@ public sealed class CliHarnessProfile
     public IReadOnlyList<string> ReadOnlyExtraArguments { get; init; } = [];
     public int ReadOnlyFlagInsertIndex { get; init; }
     public bool PrependInteractiveReadOnlyPromptNotice { get; init; }
+    public bool PrependStrictReadOnlyPromptNotice { get; init; }
     public IReadOnlyDictionary<string, string>? ModelAliasMap { get; init; }
     public IReadOnlyList<AdapterModelOption> BuiltInModels { get; init; } = [];
     public Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? DynamicModelDiscoverer { get; init; }
@@ -56,29 +57,12 @@ public sealed class CliHarnessProfile
         ModelFlagInsertIndex = 0,
         WriteModeExtraArguments = ["--allowedTools", "Bash(agentboard *)"],
         WriteModeFlagInsertIndex = 0,
-        StrictReadOnlyExtraArguments =
-        [
-            "--permission-mode", "dontAsk",
-            "--disallowedTools", "Edit", "Write", "NotebookEdit",
-            "--allowedTools", "Read", "Glob", "Grep", "LS",
-            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)"
-        ],
-        InteractiveReadOnlyExtraArguments =
-        [
-            "--permission-mode", "dontAsk",
-            "--disallowedTools", "Edit", "Write", "NotebookEdit",
-            "--allowedTools", "Read", "Glob", "Grep", "LS",
-            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
-            "Bash(agentboard *)"
-        ],
-        ReadOnlyExtraArguments =
-        [
-            "--permission-mode", "dontAsk",
-            "--disallowedTools", "Edit", "Write", "NotebookEdit",
-            "--allowedTools", "Read", "Glob", "Grep", "LS",
-            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)"
-        ],
+        StrictReadOnlyExtraArguments = ["--allowedTools", "Bash(agentboard *)"],
+        InteractiveReadOnlyExtraArguments = ["--allowedTools", "Bash(agentboard *)"],
+        ReadOnlyExtraArguments = ["--allowedTools", "Bash(agentboard *)"],
         ReadOnlyFlagInsertIndex = 0,
+        PrependInteractiveReadOnlyPromptNotice = true,
+        PrependStrictReadOnlyPromptNotice = true,
         ModelAliasMap = CliModelDiscovery.BuildClaudeCodeAliasMap(),
         BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
@@ -104,11 +88,12 @@ public sealed class CliHarnessProfile
         ModelFlagInsertIndex = 1,
         WriteModeExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
         WriteModeFlagInsertIndex = 1,
-        StrictReadOnlyExtraArguments = ["-s", "read-only"],
+        StrictReadOnlyExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
         InteractiveReadOnlyExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
-        ReadOnlyExtraArguments = ["-s", "read-only"],
+        ReadOnlyExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
         ReadOnlyFlagInsertIndex = 1,
         PrependInteractiveReadOnlyPromptNotice = true,
+        PrependStrictReadOnlyPromptNotice = true,
         BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
         CaptureNativeSessionIdFromOutput = true,

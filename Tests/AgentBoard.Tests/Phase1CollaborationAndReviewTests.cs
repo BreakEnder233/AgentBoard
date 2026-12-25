@@ -66,7 +66,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Directory.CreateDirectory(repoRoot);
         Directory.CreateDirectory(wtDir);
 
-        // 1) Paseo: 跳过共享工单工作区创建，传 --mode plan + --cwd + read_only=true
+        // 1) Paseo: 统一复用或创建 [#taskId] 工单工作区，传 --mode full-access + --workspace + read_only=true + [只读审查模式] 提示词约束
         RecordingPaseoRunner paseoRunner = new();
         PaseoHarnessAdapter paseo = new(paseoRunner, repoRoot);
         AdapterLaunchResult paseoRes = await paseo.LaunchSessionAsync(new AdapterLaunchRequest
@@ -80,14 +80,15 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
             ReadOnlyMode = true
         }, CancellationToken.None);
         Assert.Equal("ag_ro_11", paseoRes.SessionId);
-        Assert.Single(paseoRunner.Invocations);
-        IReadOnlyList<string> pArgs = paseoRunner.Invocations[0];
-        Assert.Contains("--mode", pArgs);
-        Assert.Contains("plan", pArgs);
-        Assert.Contains("--cwd", pArgs);
-        Assert.Contains(wtDir, pArgs);
-        Assert.DoesNotContain("--workspace", pArgs);
+        IReadOnlyList<string> pArgs = Assert.Single(paseoRunner.Invocations, inv => inv.Count > 0 && inv[0] == "run");
+        int pModeIdx = pArgs.ToList().IndexOf("--mode");
+        Assert.True(pModeIdx >= 0 && pArgs[pModeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, pArgs);
+        Assert.Contains("--workspace", pArgs);
+        Assert.Contains("wks_ro_11", pArgs);
+        Assert.DoesNotContain("--cwd", pArgs);
         Assert.Contains("read_only=true", pArgs);
+        Assert.Contains("[只读审查模式]", pArgs[^1]);
 
         // 2) Claude Code & 3) Codex CLI（通过轻量级原子 .cmd 捕获参数，避免 Windows 冷启动 powershell.exe 与文件共享锁竞争）
         if (OperatingSystem.IsWindows())
@@ -1304,7 +1305,17 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         public Task<PaseoCliResult> RunAsync(IReadOnlyList<string> arguments, string? workingDirectory, CancellationToken cancellationToken)
         {
             Invocations.Add(arguments.ToList());
-            return Task.FromResult(new PaseoCliResult(0, """{"agent":{"id":"ag_ro_11"}}""", string.Empty));
+            string cmd = arguments.Count > 0 ? arguments[0] : string.Empty;
+            string sub = arguments.Count > 1 ? arguments[1] : string.Empty;
+            PaseoCliResult result = cmd switch
+            {
+                "workspace" when sub == "ls" => new PaseoCliResult(0, "[]", string.Empty),
+                "project" when sub == "ls" => new PaseoCliResult(0, "[]", string.Empty),
+                "workspace" when sub == "create" => new PaseoCliResult(0, """{"workspaceId":"wks_ro_11"}""", string.Empty),
+                "run" => new PaseoCliResult(0, """{"agent":{"id":"ag_ro_11"}}""", string.Empty),
+                _ => new PaseoCliResult(0, "{}", string.Empty)
+            };
+            return Task.FromResult(result);
         }
     }
 

@@ -36,7 +36,11 @@ internal sealed class PaseoWorkspaceCoordinator
             }
         }
 
-        string? createdWorkspaceId = await CreateTaskWorkspaceAsync(repoWorkingDir, workspaceTitle, cancellationToken)
+        string effectiveWorkspaceTitle = taskId > 0 && !IsTaskWorkspaceTitle(workspaceTitle)
+            ? (string.IsNullOrWhiteSpace(workspaceTitle) ? $"[#{taskId}]" : $"[#{taskId}] {workspaceTitle.Trim()}")
+            : workspaceTitle;
+
+        string? createdWorkspaceId = await CreateTaskWorkspaceAsync(repoWorkingDir, effectiveWorkspaceTitle, cancellationToken)
             .ConfigureAwait(false);
         return string.IsNullOrWhiteSpace(createdWorkspaceId)
             ? (null, false)
@@ -423,7 +427,8 @@ internal sealed class PaseoWorkspaceCoordinator
                 }
 
                 string? wsId = TryGetString(item, "workspaceId") ?? TryGetString(item, "id");
-                string? wsName = TryGetString(item, "title") ?? TryGetString(item, "name");
+                string? title = TryGetString(item, "title");
+                string? wsName = !string.IsNullOrWhiteSpace(title) ? title : TryGetString(item, "name");
                 if (string.IsNullOrWhiteSpace(wsId) || string.IsNullOrWhiteSpace(wsName))
                 {
                     continue;
@@ -547,7 +552,8 @@ internal sealed class PaseoWorkspaceCoordinator
                 string? id = TryGetString(item, "workspaceId") ?? TryGetString(item, "id");
                 if (string.Equals(id, workspaceId, StringComparison.OrdinalIgnoreCase))
                 {
-                    return TryGetString(item, "title") ?? TryGetString(item, "name");
+                    string? title = TryGetString(item, "title");
+                    return !string.IsNullOrWhiteSpace(title) ? title : TryGetString(item, "name");
                 }
             }
         }

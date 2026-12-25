@@ -383,6 +383,10 @@ public sealed class IndependentDiffReviewService
         StringBuilder sb = new();
         sb.AppendLine($"你是独立代码 Diff 审查员，请只读审查工单 **#{task.Id}：{task.Title}** 的候选交付变更。");
         sb.AppendLine("- **只读硬约束**：严禁修改、新建或删除工作区内的任何代码或配置文件；严禁执行提交、变基或推送命令。");
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath))
+        {
+            sb.AppendLine($"- 候选工作区目录（只读参考，严禁修改）：`{task.WorktreePath}`");
+        }
         if (!string.IsNullOrWhiteSpace(candidate.Fingerprint))
         {
             sb.AppendLine($"- 候选指纹：`{candidate.Fingerprint}`");

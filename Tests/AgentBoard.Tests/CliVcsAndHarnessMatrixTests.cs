@@ -61,11 +61,11 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         }
     }
 
-    // 行为: AgentBoard/Codex与ClaudeCode两级只读沙箱参数与写模式/Resume参数及环境变量PATH注入精确生效
+    // 行为: AgentBoard/Codex与ClaudeCode全模式统一FullAccess并按两级只读前置提示词及注入环境变量PATH
     [Fact]
     public async Task CliHarnesses_CodexAndClaudeCode_TwoTierReadOnlySandboxAndEnvironmentInjection()
     {
-        // 1) Codex：写模式 + Resume 显式传 workspace-write + network_access=true；StrictNoNetwork 传 -s read-only；InteractiveCli 走 workspace-write+network_access
+        // 1) Codex：None / StrictNoNetwork / InteractiveCli 均统一使用 workspace-write + network_access=true，并通过提示词约束只读
         CliHarnessProfile codexProfile = CliHarnessProfile.CreateCodexProfile();
         CliHarnessAdapter codexAdapter = new(codexProfile);
 
@@ -81,14 +81,16 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Contains("sandbox_workspace_write.network_access=true", codexResume);
 
         Assert.Contains("-s", codexStrict);
-        Assert.Contains("read-only", codexStrict);
-        Assert.DoesNotContain("workspace-write", codexStrict);
+        Assert.Contains("workspace-write", codexStrict);
+        Assert.Contains("sandbox_workspace_write.network_access=true", codexStrict);
+        Assert.DoesNotContain("read-only", codexStrict);
 
         Assert.Contains("workspace-write", codexInteractive);
         Assert.Contains("sandbox_workspace_write.network_access=true", codexInteractive);
         Assert.True(codexProfile.PrependInteractiveReadOnlyPromptNotice);
+        Assert.True(codexProfile.PrependStrictReadOnlyPromptNotice);
 
-        // 2) Claude Code：写模式追加 --allowedTools "Bash(agentboard *)"；StrictNoNetwork 禁写且仅放只读工具与 git 只读；InteractiveCli 另加 Bash(agentboard *)
+        // 2) Claude Code：None / StrictNoNetwork / InteractiveCli 均统一使用 --allowedTools "Bash(agentboard *)"，并通过提示词约束只读
         CliHarnessProfile claudeProfile = CliHarnessProfile.CreateClaudeCodeProfile();
         CliHarnessAdapter claudeAdapter = new(claudeProfile);
 
@@ -99,19 +101,19 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Contains("--allowedTools", claudeWrite);
         Assert.Contains("Bash(agentboard *)", claudeWrite);
 
-        Assert.Contains("--permission-mode", claudeStrict);
-        Assert.Contains("dontAsk", claudeStrict);
-        Assert.Contains("--disallowedTools", claudeStrict);
-        Assert.Contains("Edit", claudeStrict);
-        Assert.Contains("Write", claudeStrict);
-        Assert.Contains("NotebookEdit", claudeStrict);
-        Assert.Contains("Bash(git diff*)", claudeStrict);
-        Assert.DoesNotContain("Bash(agentboard *)", claudeStrict);
+        Assert.Contains("--allowedTools", claudeStrict);
+        Assert.Contains("Bash(agentboard *)", claudeStrict);
+        Assert.DoesNotContain("dontAsk", claudeStrict);
+        Assert.DoesNotContain("--disallowedTools", claudeStrict);
+        Assert.DoesNotContain("plan", claudeStrict);
 
-        Assert.Contains("--permission-mode", claudeInteractive);
-        Assert.Contains("dontAsk", claudeInteractive);
-        Assert.Contains("Bash(git show*)", claudeInteractive);
+        Assert.Contains("--allowedTools", claudeInteractive);
         Assert.Contains("Bash(agentboard *)", claudeInteractive);
+        Assert.DoesNotContain("dontAsk", claudeInteractive);
+        Assert.DoesNotContain("--disallowedTools", claudeInteractive);
+        Assert.DoesNotContain("plan", claudeInteractive);
+        Assert.True(claudeProfile.PrependInteractiveReadOnlyPromptNotice);
+        Assert.True(claudeProfile.PrependStrictReadOnlyPromptNotice);
 
         // 3) ApplyAgentBoardEnvironment 注入 AGENTBOARD_ROLE / TOOL_PROFILE / SESSION_ID / SERVER_URL 并在 PATH 前置 ~/.agentboard/bin
         ProcessStartInfo psi = new();
@@ -167,9 +169,35 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Contains("URL=http://127.0.0.1:49999", captured, StringComparison.Ordinal);
         Assert.Contains("workspace-write", captured, StringComparison.Ordinal);
         Assert.Contains("InteractiveCli", captured, StringComparison.Ordinal);
+
+        // 4b) StrictNoNetwork 真实子进程拉起同样保持 workspace-write 并前置 [只读审查模式]
+        string strictCaptureFile = Path.Combine(_tempRoot, "codex-strict-capture.txt");
+        string strictStubExe = CreateLightweightCaptureScript("stub-codex-strict", strictCaptureFile);
+        CliHarnessAdapter strictStubAdapter = new(CliHarnessProfile.CreateCodexProfile(executable: strictStubExe), _tempRoot);
+        AdapterLaunchResult strictLaunched = await strictStubAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = sampleTask,
+            SessionTitle = "[#49][Audit] MatrixTask",
+            Prompt = "audit body",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = _tempRoot,
+            WorktreePath = _tempRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+            RepositoryId = "repo-s4",
+            ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+            ServerUrl = "http://127.0.0.1:49999"
+        }, CancellationToken.None);
+        string strictCaptured = await WaitForFileTextAsync(
+            strictCaptureFile,
+            TimeSpan.FromSeconds(25),
+            strictStubAdapter,
+            strictLaunched.SessionId);
+        Assert.Contains("workspace-write", strictCaptured, StringComparison.Ordinal);
+        Assert.DoesNotContain("read-only", strictCaptured, StringComparison.Ordinal);
+        Assert.Contains("[只读审查模式]", strictCaptured, StringComparison.Ordinal);
     }
 
-    // 行为: AgentBoard/Paseo透传AGENTBOARD环境变量、Codex交互只读跳过--mode plan、awaiting_permission映射Running且终态经paseo logs提取assistant摘要
+    // 行为: AgentBoard/Paseo透传AGENTBOARD环境变量、只读两级统一使用full-access+工单工作区+提示词约束、awaiting_permission映射Running且终态经paseo logs提取assistant摘要
     [Fact]
     public async Task PaseoHarness_EnvPassthrough_CodexInteractiveReadOnly_AwaitingPermissionAndLogsSummary()
     {
@@ -177,7 +205,10 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         PaseoHarnessAdapter adapter = new(runner, _tempRoot);
         TaskItem task = new() { Id = 55, Title = "Paseo两级只读", Model = "codex/gpt-5.4" };
 
-        // 1) provider == codex + InteractiveCli -> 跳过 --mode plan，追加只读 Prompt 前缀并透传 --env AGENTBOARD_*
+        // 1) provider == codex + InteractiveCli -> 使用 --mode full-access + --workspace，追加 [只读模式（InteractiveCli）] 并透传 --env AGENTBOARD_*
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_55"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_codex_plan"}""", string.Empty));
         AdapterLaunchResult resCodexInteractive = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
         {
@@ -194,8 +225,12 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         }, CancellationToken.None);
 
         Assert.Equal("ag_codex_plan", resCodexInteractive.SessionId);
-        IReadOnlyList<string> interactiveArgs = runner.Invocations[^1];
-        Assert.DoesNotContain("--mode", interactiveArgs);
+        IReadOnlyList<string> interactiveArgs = runner.Invocations.Last(inv => inv[0] == "run");
+        int interactiveModeIdx = interactiveArgs.ToList().IndexOf("--mode");
+        Assert.True(interactiveModeIdx >= 0 && interactiveArgs[interactiveModeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, interactiveArgs);
+        Assert.Contains("--workspace", interactiveArgs);
+        Assert.Contains("wks_task_55", interactiveArgs);
         Assert.Contains("AGENTBOARD_TASK_ID=55", interactiveArgs);
         Assert.Contains("AGENTBOARD_REPO_ID=repo-paseo", interactiveArgs);
         Assert.Contains("AGENTBOARD_ROLE=worker", interactiveArgs);
@@ -204,7 +239,10 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Contains("read_only_kind=interactive_cli", interactiveArgs);
         Assert.Contains("[只读模式（InteractiveCli）]", interactiveArgs[^1]);
 
-        // 2) provider == codex + StrictNoNetwork -> 保留 --mode plan
+        // 2) provider == codex + StrictNoNetwork -> 同样使用 --mode full-access + --workspace，并前置 [只读审查模式]
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_55_strict"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_codex_strict"}""", string.Empty));
         await adapter.LaunchSessionAsync(new AdapterLaunchRequest
         {
@@ -218,9 +256,15 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
             RepositoryId = "repo-paseo"
         }, CancellationToken.None);
 
-        IReadOnlyList<string> strictArgs = runner.Invocations[^1];
+        IReadOnlyList<string> strictArgs = runner.Invocations.Last(inv => inv[0] == "run");
         int modeIdx = strictArgs.ToList().IndexOf("--mode");
-        Assert.True(modeIdx >= 0 && strictArgs[modeIdx + 1] == AdapterConsts.PASEO_READ_ONLY_MODE);
+        Assert.True(modeIdx >= 0 && strictArgs[modeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, strictArgs);
+        Assert.Contains("--workspace", strictArgs);
+        Assert.Contains("wks_task_55_strict", strictArgs);
+        Assert.Contains("read_only=true", strictArgs);
+        Assert.Contains("read_only_kind=strict_no_network", strictArgs);
+        Assert.Contains("[只读审查模式]", strictArgs[^1]);
 
         // 3) awaiting_permission / permission 映射为 Running，不再误判为已完成 Idle
         Assert.Equal(Enum_SessionRunState.Running, PaseoHarnessAdapter.MapAgentStatus("awaiting_permission"));

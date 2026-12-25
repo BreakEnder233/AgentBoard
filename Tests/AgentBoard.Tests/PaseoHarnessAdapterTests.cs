@@ -249,6 +249,106 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains(models, m => m.ModelId == "gemini-4-neon" && m.Source == "paseo");
     }
 
+    // 行为: AgentBoard/Paseo只读审计与交互只读会话统一使用full-access与只读提示词且复用或创建[#taskId]工单工作区
+    [Fact]
+    public async Task LaunchSessionAsync_ReadOnlyModes_UseFullAccessPromptGuardAndTaskWorkspace()
+    {
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+
+        // 1) StrictNoNetwork + 已有 [#68] 工作区 -> 直接复用、full-access、前置 [只读审查模式] 与只读标签
+        List<IReadOnlyList<string>> reuseInvocations = [];
+        PaseoHarnessAdapter reuseTrackingAdapter = new(new DelegatingPaseoCliRunner((args, _) =>
+        {
+            reuseInvocations.Add(args.ToList());
+            if (args.SequenceEqual(["workspace", "ls", "--json"]))
+            {
+                return Task.FromResult(new PaseoCliResult(0, $$"""[{"workspaceId":"wks_task_68","title":"[#68][收尾] 统筹父单","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""", string.Empty));
+            }
+            if (args[0] == "run")
+            {
+                return Task.FromResult(new PaseoCliResult(0, """{"agentId":"ag_audit_68"}""", string.Empty));
+            }
+            return Task.FromResult(new PaseoCliResult(0, "{}", string.Empty));
+        }), repoRoot);
+
+        AdapterLaunchResult strictRes = await reuseTrackingAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 68, Title = "统筹父单", Model = "flash" },
+            SessionTitle = "[#68][ParentAudit-R1]",
+            Prompt = "执行独立审计",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = repoRoot,
+            WorktreePath = Path.Combine(repoRoot, "wt-68"),
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+            Tags = ["agentboard", "task-68", "parent-audit-r1"]
+        }, CancellationToken.None);
+
+        Assert.Equal("ag_audit_68", strictRes.SessionId);
+        Assert.DoesNotContain(reuseInvocations, inv => inv.Count >= 2 && inv[0] == "workspace" && inv[1] == "create");
+        IReadOnlyList<string> strictArgs = reuseInvocations.Single(inv => inv[0] == "run");
+        Assert.Contains("--workspace", strictArgs);
+        Assert.Contains("wks_task_68", strictArgs);
+        Assert.DoesNotContain("--cwd", strictArgs);
+        int strictModeIdx = strictArgs.ToList().IndexOf("--mode");
+        Assert.True(strictModeIdx >= 0 && strictArgs[strictModeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, strictArgs);
+        Assert.Contains("read_only=true", strictArgs);
+        Assert.Contains("read_only_kind=strict_no_network", strictArgs);
+        Assert.Contains("[只读审查模式]", strictArgs[^1]);
+
+        // 2) 无已有工作区 + SessionTitle 缺少 [# -> 自动补 [#99] 前缀创建工作区；InteractiveCli 使用 full-access + [只读模式（InteractiveCli）]
+        FakePaseoCliRunner createRunner = new(supportsDirectMultiLine: true);
+        createRunner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        createRunner.Enqueue(new PaseoCliResult(
+            0,
+            $$"""[{"projectId":"prj_ab","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
+            string.Empty));
+        createRunner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_99"}""", string.Empty));
+        createRunner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_ro_99"}""", string.Empty));
+        PaseoHarnessAdapter createAdapter = new(createRunner, repoRoot);
+
+        AdapterLaunchResult interactiveRes = await createAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 99, Title = "只读步骤", Model = "flash" },
+            SessionTitle = "无编号标题",
+            Prompt = "检查代码",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = repoRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli
+        }, CancellationToken.None);
+
+        Assert.Equal("ag_ro_99", interactiveRes.SessionId);
+        IReadOnlyList<string> createArgs = createRunner.Invocations.Single(inv => inv.Count >= 2 && inv[0] == "workspace" && inv[1] == "create");
+        Assert.Contains("[#99] 无编号标题", createArgs);
+        IReadOnlyList<string> interactiveRunArgs = createRunner.Invocations.Single(inv => inv[0] == "run");
+        Assert.Contains("--workspace", interactiveRunArgs);
+        Assert.Contains("wks_task_99", interactiveRunArgs);
+        Assert.DoesNotContain("--cwd", interactiveRunArgs);
+        int interModeIdx = interactiveRunArgs.ToList().IndexOf("--mode");
+        Assert.True(interModeIdx >= 0 && interactiveRunArgs[interModeIdx + 1] == AdapterConsts.PASEO_DEFAULT_MODE);
+        Assert.DoesNotContain(AdapterConsts.PASEO_READ_ONLY_MODE, interactiveRunArgs);
+        Assert.Contains("read_only=true", interactiveRunArgs);
+        Assert.Contains("read_only_kind=interactive_cli", interactiveRunArgs);
+        Assert.Contains("[只读模式（InteractiveCli）]", interactiveRunArgs[^1]);
+
+        // 3) 归档：当工作区仍有另一活跃会话时保留工作区；最后一个会话归档时联动归档工作区
+        FakePaseoCliRunner sharedArchiveRunner = new(supportsDirectMultiLine: true);
+        sharedArchiveRunner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_parent_68","workspaceId":"wks_task_68"},{"id":"ag_audit_68","workspaceId":"wks_task_68"}]""", string.Empty));
+        sharedArchiveRunner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        PaseoHarnessAdapter sharedArchiveAdapter = new(sharedArchiveRunner, repoRoot);
+        Assert.True(await sharedArchiveAdapter.ArchiveSessionAsync("ag_audit_68", archived: true, CancellationToken.None));
+        Assert.DoesNotContain(sharedArchiveRunner.Invocations, inv => inv.Count >= 2 && inv[0] == "workspace" && inv[1] == "archive");
+
+        FakePaseoCliRunner lastArchiveRunner = new(supportsDirectMultiLine: true);
+        lastArchiveRunner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_ro_99","workspaceId":"wks_task_99"}]""", string.Empty));
+        lastArchiveRunner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        lastArchiveRunner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_99","title":"","name":"[#99] 无编号标题"}]""", string.Empty));
+        lastArchiveRunner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        PaseoHarnessAdapter lastArchiveAdapter = new(lastArchiveRunner, repoRoot);
+        Assert.True(await lastArchiveAdapter.ArchiveSessionAsync("ag_ro_99", archived: true, CancellationToken.None));
+        Assert.Contains(lastArchiveRunner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_99", "--json"]));
+    }
+
     // 行为: AgentBoard/Paseo直连模式下超长提示词落盘并通过单轮直接指令读取，消除两轮握手开销
     [Fact]
     public async Task LaunchSessionAsync_DirectMode_LongPrompt_UsesSingleTurnPromptFile()

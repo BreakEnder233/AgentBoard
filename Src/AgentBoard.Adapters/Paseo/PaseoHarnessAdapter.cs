@@ -126,15 +126,14 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir)
                 ? _fallbackWorkingDir
                 : (request.WorktreePath ?? Directory.GetCurrentDirectory()));
-        // 只读模式（如独立 Diff 审查）跳过共享工单工作区创建，直接使用只读 --cwd 与 --mode plan 避免冲突与写入。
+        // 全量会话（含只读审查/审计/工作流只读步骤）统一复用或创建带 [#taskId] 标题的工单工作区，
+        // 避免仅传 --cwd 时被 Paseo 隐式归入无标题的 "main" 工作区并导致归档泄漏。
         string effectiveWorkingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
             ? request.WorktreePath
             : repoWorkingDir;
-        (string? taskWorkspaceId, bool workspaceNewlyCreated) = request.ReadOnlyMode
-            ? (null, false)
-            : await _workspaceCoordinator
-                .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
-                .ConfigureAwait(false);
+        (string? taskWorkspaceId, bool workspaceNewlyCreated) = await _workspaceCoordinator
+            .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
+            .ConfigureAwait(false);
 
         string? createdAgentId = null;
         string? writtenPromptFile = null;
@@ -142,27 +141,17 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         {
             (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.EffectiveModel);
             Enum_ReadOnlyModeKind readOnlyKind = request.ReadOnlyModeKind;
-            bool isCodexInteractiveReadOnly =
-                readOnlyKind == Enum_ReadOnlyModeKind.InteractiveCli &&
-                string.Equals(provider, AdapterConsts.ADAPTER_CODEX, StringComparison.OrdinalIgnoreCase);
 
+            // 全量会话统一使用 full-access 模式避免只读/规划模式卡权限弹窗，只读约束由提示词前置声明 + 服务端 6-VCS 指纹强校验保障。
             List<string> args =
             [
                 "run",
                 "--no-wait",
                 "--json",
                 "--provider", provider,
-                "--model", model
+                "--model", model,
+                "--mode", AdapterConsts.PASEO_DEFAULT_MODE
             ];
-
-            if (!isCodexInteractiveReadOnly)
-            {
-                string paseoMode = readOnlyKind != Enum_ReadOnlyModeKind.None
-                    ? AdapterConsts.PASEO_READ_ONLY_MODE
-                    : AdapterConsts.PASEO_DEFAULT_MODE;
-                args.Add("--mode");
-                args.Add(paseoMode);
-            }
 
             args.Add("--title");
             args.Add(request.SessionTitle);
@@ -224,10 +213,14 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add($"tag={tag.Trim()}");
             }
 
-            string effectivePrompt = isCodexInteractiveReadOnly &&
-                !request.Prompt.StartsWith("[只读", StringComparison.Ordinal)
-                ? $"[只读模式（InteractiveCli）] 严禁修改、新建或删除工作区内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}"
-                : request.Prompt;
+            string effectivePrompt = readOnlyKind switch
+            {
+                Enum_ReadOnlyModeKind.InteractiveCli when !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
+                    $"[只读模式（InteractiveCli）] 严禁修改、新建或删除工作区内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}",
+                Enum_ReadOnlyModeKind.StrictNoNetwork when !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
+                    $"[只读审查模式] 严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令；服务端将在会话结束后校验工作区树指纹。\n\n{request.Prompt}",
+                _ => request.Prompt
+            };
 
             bool usePromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
                 effectivePrompt,
