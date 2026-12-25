@@ -4,7 +4,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
-using AgentBoard.Adapters.Registry;
+using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.Services;
 using AgentBoard.Cli;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
@@ -13,10 +16,12 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Protocol;
 using AgentBoard.Server.Endpoints;
+using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Tests.TestHelpers;
@@ -749,9 +754,11 @@ public sealed class CoreGovernanceStorageFoundationTests : IDisposable
                 new McpToolCallContext(standalone.Id),
                 CancellationToken.None);
             Assert.False(reqRes.IsError, reqRes.TextContent);
-            Assert.Contains("本工单无父单", reqRes.TextContent, StringComparison.Ordinal);
-            Assert.Contains("看板 UI 审批", reqRes.TextContent, StringComparison.Ordinal);
-            Assert.Contains("请勿重复提交", reqRes.TextContent, StringComparison.Ordinal);
+            using JsonDocument reqRespDoc = JsonDocument.Parse(reqRes.TextContent);
+            string nextStepHint = reqRespDoc.RootElement.GetProperty("nextStepHint").GetString() ?? string.Empty;
+            Assert.Contains("本工单无父单", nextStepHint, StringComparison.Ordinal);
+            Assert.Contains("看板 UI 审批", nextStepHint, StringComparison.Ordinal);
+            Assert.Contains("请勿重复提交", nextStepHint, StringComparison.Ordinal);
         }
 
         // 2) MCP approve_expand 透传 allowExcludedOverride=true
@@ -782,8 +789,8 @@ public sealed class CoreGovernanceStorageFoundationTests : IDisposable
             Assert.Contains("Src/Locked.cs", gov.GetApprovedExcludedScopeExemptions(child.Id));
         }
 
-        // 3) CliArgParser 将 --allow-excluded-override 识别为布尔旗标，不吞掉后续参数
-        ParsedCommandArgs parsed = CliArgParser.Parse([
+        // 3) ParsedCommandArgs 将 --allow-excluded-override 识别为布尔旗标，不吞掉后续参数
+        ParsedCommandArgs parsed = ParsedCommandArgs.Parse([
             "gov", "approve-expand", "69",
             "--allow-excluded-override",
             "--paths", "Src/Locked.cs",
@@ -794,7 +801,7 @@ public sealed class CoreGovernanceStorageFoundationTests : IDisposable
         Assert.Equal("ok", parsed.GetText("approval-text"));
 
         // 4) CliCapabilitiesCatalog 暴露 allowExcludedOverride 参数
-        CliCapabilitiesDocument caps = CliCapabilitiesCatalog.Build();
+        CliCapabilitiesSchemaResponse caps = CliCapabilitiesCatalog.BuildSchema(topic: "gov");
         CliCommandSchemaDescriptor govAdminCmd = caps.Commands.Single(c =>
             c.Command.Contains("approve-expand", StringComparison.Ordinal));
         Assert.True(govAdminCmd.Parameters.Properties.ContainsKey("allowExcludedOverride"));
