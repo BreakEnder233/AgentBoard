@@ -124,6 +124,12 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
                 Assert.True(
                     byteCount <= 1400,
                     $"[{profileName}/{vcsName}] 标准 AutoImplement 子单固定样板体积超限：{byteCount} bytes > 1400 bytes");
+                if (profile == HarnessPromptProfile.RemoteBridge)
+                {
+                    Assert.True(
+                        byteCount <= 1200,
+                        $"[{profileName}/{vcsName}] RemoteBridge 基准 Prompt 超出 1200 B 预算（需保留 >=200 B 余量）：{byteCount} bytes");
+                }
 
                 // 精简边界校验：移除旧 board_* 工具名与已由工程层兜底的说教
                 Assert.DoesNotContain("## 上下文与 Token 开销控制建议", prompt);
@@ -307,10 +313,11 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.True(File.Exists(pluginJsonPath), $"缺少 plugin.json：{pluginJsonPath}");
         Assert.True(File.Exists(hooksJsonPath), $"缺少 hooks.json：{hooksJsonPath}");
 
-        // 1. AGENTS.md <= 1,200 B 且全部切为 agentboard CLI 语法
+        // 1. AGENTS.md <= 1,200 B（T4b 后保持 <= 1,140 B，留足 >=60 B 缓冲）且全部切为 agentboard CLI 语法
         byte[] agentsBytes = File.ReadAllBytes(agentsPath);
         string agentsText = Encoding.UTF8.GetString(agentsBytes);
         Assert.True(agentsBytes.Length <= 1200, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 1200 bytes");
+        Assert.True(agentsBytes.Length <= 1140, $"plugin/rules/AGENTS.md 缓冲不足（须 <= 1140 bytes，留足 >=60 B）：{agentsBytes.Length} bytes");
         Assert.Contains("agentboard", agentsText);
         Assert.Contains("agent-board-orchestrator", agentsText);
         Assert.Contains("agent-board-ops", agentsText);
@@ -552,6 +559,8 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.Contains("agentboard test run", wrapUpPrompt);
         Assert.DoesNotContain("board_", wrapUpPrompt);
         Assert.DoesNotContain("直到全部问题清零", wrapUpPrompt);
+        Assert.DoesNotContain("父单独立审计：【必填】", wrapUpPrompt);
+        Assert.DoesNotContain("Walkthrough：【必填】", wrapUpPrompt);
 
         // Git 模式下父单审计同样零 git diff 硬编码且审计章节 <= 6 行
         BoardProjectConfig gitCfg = new()
@@ -600,6 +609,33 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             promptProfile: HarnessPromptProfile.Paseo,
             vcsCapabilities: VcsCapabilities.DirectoryDefault);
         Assert.DoesNotContain("ReviewPolicy=Agent", devPrompt);
+
+        TaskDetailSnapshot devWithWalkthrough = new()
+        {
+            Task = new TaskItem
+            {
+                Id = 53,
+                ParentTaskId = 50,
+                Title = "带Walkthrough子单",
+                Description = "施工",
+                ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                AutoMerge = true,
+                RequireWalkthrough = true
+            },
+            StorageDirPath = "C:/data/task-53",
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+        string walkthroughPrompt = TaskPromptBuilder.BuildInitialPrompt(
+            devWithWalkthrough,
+            nonGitCfg,
+            worktreePath: "D:/wt/53",
+            branchName: null,
+            promptProfile: HarnessPromptProfile.RemoteBridge,
+            vcsCapabilities: VcsCapabilities.DirectoryDefault);
+        Assert.Contains("Walkthrough 交付硬性要求", walkthroughPrompt);
+        Assert.DoesNotContain("Walkthrough：【必填】", walkthroughPrompt);
     }
 
     // 行为: AgentBoard/PlanOnly与Governance移除路径格式语法教程且按5大Harness区分只读保护与task/repo省略

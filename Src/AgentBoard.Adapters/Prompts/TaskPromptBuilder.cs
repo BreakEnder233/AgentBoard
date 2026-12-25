@@ -82,13 +82,13 @@ public static class TaskPromptBuilder
 
         string modeLabel = task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "PlanOnly" : "AutoImplement";
         string deliveryModeText = FormatDeliveryMode(task.AutoMerge, vcs);
-        sb.AppendLine($"你正在执行看板工单 **#{task.Id}：{task.Title}**（优先级：{task.Priority}，模式：{modeLabel}，交付：{deliveryModeText}）。");
+        sb.AppendLine($"你正在执行工单 **#{task.Id}：{task.Title}**（P{task.Priority}，{modeLabel}，{deliveryModeText}）。");
         if (!hasSharedParentPrefix)
         {
             AppendRepositoryHeaderLine(sb, config, profile);
         }
 
-        AppendOptionalMetaLine(sb, detail, config, vcs, shouldPromptWalkthrough, requiresParentAudit);
+        AppendOptionalMetaLine(sb, detail, vcs);
 
         AppendCommonContextSections(
             sb,
@@ -169,7 +169,7 @@ public static class TaskPromptBuilder
             AppendRepositoryHeaderLine(sb, config, profile);
         }
 
-        AppendOptionalMetaLine(sb, detail, config, vcs, shouldPromptWalkthrough: false, requiresParentAudit: false);
+        AppendOptionalMetaLine(sb, detail, vcs);
 
         AppendWorkflowStableContextSections(
             sb,
@@ -364,15 +364,12 @@ public static class TaskPromptBuilder
     private static void AppendOptionalMetaLine(
         StringBuilder sb,
         TaskDetailSnapshot detail,
-        BoardProjectConfig config,
-        VcsCapabilities vcs,
-        bool shouldPromptWalkthrough,
-        bool requiresParentAudit)
+        VcsCapabilities vcs)
     {
         List<string> parts = [];
         if (detail.ParentTask is not null)
         {
-            parts.Add($"父工单：**#{detail.ParentTask.Id}：{detail.ParentTask.Title}**（{detail.ParentTask.Status}）");
+            parts.Add($"父单：**#{detail.ParentTask.Id}：{detail.ParentTask.Title}**（{detail.ParentTask.Status}）");
         }
 
         if (detail.Tags.Count > 0)
@@ -383,22 +380,12 @@ public static class TaskPromptBuilder
         if (vcs.UsesInPlaceWorkspace)
         {
             string reason = string.IsNullOrWhiteSpace(vcs.IsolationModeReason) ? string.Empty : $"（{vcs.IsolationModeReason}）";
-            parts.Add($"隔离：**原地备份**{reason}");
+            parts.Add($"原地备份{reason}");
         }
 
         if (parts.Count > 0)
         {
             sb.AppendLine($"- {string.Join("｜", parts)}");
-        }
-
-        if (shouldPromptWalkthrough)
-        {
-            sb.AppendLine("- Walkthrough：【必填】关闭前须写入工单存储空间");
-        }
-
-        if (requiresParentAudit)
-        {
-            sb.AppendLine($"- 父单独立审计：【必填】收尾前须经 `agentboard audit run` 分轮收敛至 `Passed`（上限 {config.MaxParentAuditRounds} 轮）");
         }
     }
 
@@ -416,6 +403,63 @@ public static class TaskPromptBuilder
         bool includeMessageAttachments)
     {
         TaskItem task = detail.Task;
+
+        AppendTaskOverviewAndParentRefs(sb, detail, profile, hasSharedParentPrefix);
+
+        if (hydratedContext is not null && hydratedContext.HasContent)
+        {
+            AppendHydratedContextSection(sb, hydratedContext, profile);
+        }
+
+        AppendGovernanceScopesAndAttachments(sb, detail, config, profile, includeLegacySubmitHints);
+
+        if (showStorageSection && !string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            AppendStorageAndWorkspaceFilesSection(sb, detail);
+        }
+
+        if (shouldPromptWalkthrough)
+        {
+            string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+            sb.AppendLine();
+            sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
+            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-as-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
+        }
+
+        AppendUnreadMessagesSection(sb, detail, profile, includeMessageAttachments);
+        AppendTagHintsAndPrerequisites(sb, detail, profile, tagPromptHints);
+    }
+
+    /// <summary>
+    /// 写入工作流步骤顶部稳定前缀上下文：任务目标 + 父单参考 + 治理/范围 + 排除区 + 附件 + 标签指引 + 前置交付 + 预水合上下文。
+    /// 严禁包含 WorkspaceFiles、未读消息或 stepId 等易变内容，确保跨步骤字节级稳定以命中 Prompt Prefix Cache。
+    /// </summary>
+    private static void AppendWorkflowStableContextSections(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        HarnessPromptProfile profile,
+        bool hasSharedParentPrefix,
+        HydratedContextPack? hydratedContext,
+        IReadOnlyList<string>? tagPromptHints)
+    {
+        AppendTaskOverviewAndParentRefs(sb, detail, profile, hasSharedParentPrefix);
+        AppendGovernanceScopesAndAttachments(sb, detail, config, profile, includeLegacySubmitHints: false);
+        AppendTagHintsAndPrerequisites(sb, detail, profile, tagPromptHints);
+
+        if (hydratedContext is not null && hydratedContext.HasContent)
+        {
+            AppendHydratedContextSection(sb, hydratedContext, profile);
+        }
+    }
+
+    private static void AppendTaskOverviewAndParentRefs(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        HarnessPromptProfile profile,
+        bool hasSharedParentPrefix)
+    {
+        TaskItem task = detail.Task;
         ParentContextSnapshot? parentCtx = detail.ParentContext;
 
         sb.AppendLine();
@@ -428,11 +472,16 @@ public static class TaskPromptBuilder
             sb.AppendLine($"## 父单参考文档与资源（父单 #{parentCtx.ParentTaskId}）");
             AppendParentReferenceFiles(sb, parentCtx, profile);
         }
+    }
 
-        if (hydratedContext is not null && hydratedContext.HasContent)
-        {
-            AppendHydratedContextSection(sb, hydratedContext, profile);
-        }
+    private static void AppendGovernanceScopesAndAttachments(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        HarnessPromptProfile profile,
+        bool includeLegacySubmitHints)
+    {
+        TaskItem task = detail.Task;
 
         AppendGovernanceSection(sb, task, config, profile, includeLegacySubmitHints);
 
@@ -459,91 +508,14 @@ public static class TaskPromptBuilder
                 sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}，{att.MimeType}{relPart}）{captionPart} — `{att.StoragePath}`");
             }
         }
-
-        if (showStorageSection && !string.IsNullOrWhiteSpace(detail.StorageDirPath))
-        {
-            AppendStorageAndWorkspaceFilesSection(sb, detail);
-        }
-
-        if (shouldPromptWalkthrough)
-        {
-            string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
-            sb.AppendLine();
-            sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
-            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-as-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
-        }
-
-        AppendUnreadMessagesSection(sb, detail, profile, includeMessageAttachments);
-
-        if (tagPromptHints is not null && tagPromptHints.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("## 工单类型附加指引");
-            foreach (string hint in tagPromptHints)
-            {
-                sb.AppendLine($"- {hint}");
-            }
-        }
-
-        if (detail.Prerequisites.Count > 0)
-        {
-            AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
-        }
     }
 
-    /// <summary>
-    /// 写入工作流步骤顶部稳定前缀上下文：任务目标 + 父单参考 + 治理/范围 + 排除区 + 附件 + 标签指引 + 前置交付 + 预水合上下文。
-    /// 严禁包含 WorkspaceFiles、未读消息或 stepId 等易变内容，确保跨步骤字节级稳定以命中 Prompt Prefix Cache。
-    /// </summary>
-    private static void AppendWorkflowStableContextSections(
+    private static void AppendTagHintsAndPrerequisites(
         StringBuilder sb,
         TaskDetailSnapshot detail,
-        BoardProjectConfig config,
         HarnessPromptProfile profile,
-        bool hasSharedParentPrefix,
-        HydratedContextPack? hydratedContext,
         IReadOnlyList<string>? tagPromptHints)
     {
-        TaskItem task = detail.Task;
-        ParentContextSnapshot? parentCtx = detail.ParentContext;
-
-        sb.AppendLine();
-        sb.AppendLine("## 任务需求");
-        sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
-
-        if (!hasSharedParentPrefix && parentCtx is not null && parentCtx.ReferenceFiles.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine($"## 父单参考文档与资源（父单 #{parentCtx.ParentTaskId}）");
-            AppendParentReferenceFiles(sb, parentCtx, profile);
-        }
-
-        AppendGovernanceSection(sb, task, config, profile, includeLegacySubmitHints: false);
-
-        if (task.ExcludedScopes.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("## 已排除区域（禁止翻查或改动）");
-            foreach (string scope in task.ExcludedScopes)
-            {
-                sb.AppendLine($"- `{scope}`");
-            }
-        }
-
-        if (detail.Attachments.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("## 工单附件与参考图");
-            sb.AppendLine($"- 请使用{FormatFileReadToolDescription(profile)}读取对应绝对路径：");
-            foreach (TaskAttachment att in detail.Attachments)
-            {
-                string kindTag = att.IsImage ? "图片" : "文件";
-                string relPart = string.IsNullOrWhiteSpace(att.RelativePath) ? string.Empty : $"，相对路径：`{att.RelativePath}`";
-                string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（{att.Caption}）";
-                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}，{att.MimeType}{relPart}）{captionPart} — `{att.StoragePath}`");
-            }
-        }
-
         if (tagPromptHints is not null && tagPromptHints.Count > 0)
         {
             sb.AppendLine();
@@ -557,11 +529,6 @@ public static class TaskPromptBuilder
         if (detail.Prerequisites.Count > 0)
         {
             AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
-        }
-
-        if (hydratedContext is not null && hydratedContext.HasContent)
-        {
-            AppendHydratedContextSection(sb, hydratedContext, profile);
         }
     }
 
@@ -704,8 +671,8 @@ public static class TaskPromptBuilder
         VcsCapabilities vcs,
         bool hasPreloadedContext = false)
     {
-        string presetHint = config.VerifyPresets.Count > 0
-            ? $"（预设：{string.Join("/", config.VerifyPresets.Keys)}）"
+        string presetPart = config.VerifyPresets.Count > 0
+            ? $"预设 {string.Join("/", config.VerifyPresets.Keys)}，"
             : string.Empty;
         bool asyncSubmitEligible = config.EnableAsyncSubmitVerification &&
             task.AutoMerge &&
@@ -714,54 +681,47 @@ public static class TaskPromptBuilder
         string runTestsCmd = $"agentboard test run{ctxFlags} --wait";
         string submitCmd = $"agentboard submit{ctxFlags} -m \"...\"";
 
-        sb.AppendLine("## 执行要求（自动开发模式）");
+        sb.AppendLine("## 执行要求");
 
         if (vcs.SupportsLocalCommit)
         {
-            if (vcs.UsesInPlaceWorkspace)
-            {
-                sb.AppendLine($"1. **工作区（原地局部备份模式）**：在 `{worktreePath}`（分支 `{branchName}`）内修改批准范围文件，勿切分支（范围提交由服务端托管）。");
-            }
-            else
-            {
-                sb.AppendLine($"1. **工作区**：仅在 `{worktreePath}`（分支 `{branchName}`）内开发，严禁改动主目录 `{config.RepositoryRoot}`（范围提交由服务端托管）。");
-            }
-        }
-        else if (vcs.UsesInPlaceWorkspace)
-        {
-            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：在 `{worktreePath}` 内修改批准范围文件（无需 `git` 命令；扩范围先获批）。");
+            sb.AppendLine(vcs.UsesInPlaceWorkspace
+                ? $"1. **工作区（原地局部备份模式）**：改 `{worktreePath}`（`{branchName}`）批准文件，勿切分支（范围提交由服务端托管）。"
+                : $"1. **工作区**：仅在 `{worktreePath}`（`{branchName}`）开发，严禁改动主目录 `{config.RepositoryRoot}`（范围提交由服务端托管）。");
         }
         else
         {
-            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 隔离目录）**：仅在 `{worktreePath}` 内开发，严禁改动主目录 `{config.RepositoryRoot}`（无需 `git` 命令）。");
+            sb.AppendLine(vcs.UsesInPlaceWorkspace
+                ? $"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：改 `{worktreePath}` 批准文件（无需 `git` 命令；扩范围先获批）。"
+                : $"1. **工作区（{vcs.VcsKind} 隔离目录）**：仅在 `{worktreePath}` 开发，严禁改动主目录 `{config.RepositoryRoot}`（无需 `git` 命令）。");
         }
 
-        sb.AppendLine("2. **旧测试**：改既有行为/接口须**同步定位并更新受影响的旧测试**（勿删测试或放宽断言）。");
+        sb.AppendLine("2. **旧测试**：改既有行为/接口须同步定位并更新受影响的旧测试（禁删或放宽断言）。");
 
         if (asyncSubmitEligible)
         {
-            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：改完直接执行 `{submitCmd}`（服务端自动按范围提交并后台验证交付），提交成功即结束本轮。");
+            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：改完直接 `{submitCmd}`（服务端自动按范围提交并后台验证交付），成功即结束。");
         }
         else if (task.AutoMerge)
         {
             string mergeTail = config.RequireWaitMergeAfterSubmit
                 ? "（加 `--wait` 等合入）。"
                 : config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
-                    ? "（`ReviewPolicy=Agent` 自动内联自审）即可结束本轮。"
-                    : "即可结束本轮。";
-            sb.AppendLine($"3. **测试与交卷**：改完执行 `{runTestsCmd}`{presetHint}（自动按范围提交并短路纯文档测试，勿终端裸跑全量测试）；通过后执行 `{submitCmd}`{mergeTail}");
+                    ? "（Agent 自审）即结束。"
+                    : "即结束。";
+            sb.AppendLine($"3. **测试与交卷**：先 `{runTestsCmd}`（{presetPart}自动按范围提交并短路纯文档测试，禁全量）；通过后 `{submitCmd}`{mergeTail}");
         }
         else
         {
-            sb.AppendLine($"3. **测试与交卷（AutoMerge=false）**：改完执行 `{runTestsCmd}`{presetHint}（自动按范围提交并短路纯文档测试）；通过后执行 `{submitCmd}` 校验并保留隔离目录。");
+            sb.AppendLine($"3. **测试与交卷（AutoMerge=false）**：先 `{runTestsCmd}`（{presetPart}自动按范围提交并短路纯文档测试）；通过后 `{submitCmd}` 校验并保留隔离目录。");
         }
 
         if (task.ParentTaskId.HasValue)
         {
-            string expandCmd = $"agentboard scope expand{ctxFlags} --paths \"...\" --reason \"...\"";
+            string expandCmd = $"agentboard scope expand{ctxFlags} --paths ... --reason ...";
             string waitCmd = $"agentboard collab wait{ctxFlags}";
-            string blockCmd = $"agentboard block{ctxFlags} --reason \"...\"";
-            sb.AppendLine($"4. **扩范围**：严禁跳过父单找人工；先 `{expandCmd}` 或问父单 `#{task.ParentTaskId.Value}`，再 `{waitCmd}`；无解时 `{blockCmd}`。");
+            string blockCmd = $"agentboard block{ctxFlags}";
+            sb.AppendLine($"4. **扩范围**：严禁跳过父单找人工；先 `{expandCmd}` 或问父单 `#{task.ParentTaskId.Value}` 并 `{waitCmd}`，无解 `{blockCmd}`。");
         }
         else
         {
