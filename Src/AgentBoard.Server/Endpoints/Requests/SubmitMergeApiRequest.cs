@@ -11,4 +11,5 @@ public sealed class SubmitMergeApiRequest
     public string? SelfReviewSummary { get; set; }
     public List<string>? ReviewFindings { get; set; }
     public List<string>? Unresolved { get; set; }
+    public bool? AutoMerge { get; set; }
 }

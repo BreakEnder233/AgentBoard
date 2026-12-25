@@ -352,7 +352,7 @@ public sealed class MergeRetryCoordinator
 
             await oldAdapter.CancelSessionAsync(oldSessionId, cancellationToken).ConfigureAwait(false);
             _logger.LogInformation(
-                "工单 #{TaskId} 拉起新修复会话前已中止原活跃会话 {SessionId}（适配器 {AdapterName}）",
+                "工单 #{TaskId} 拉起并绑定新修复会话后已中止原活跃会话 {SessionId}（适配器 {AdapterName}）",
                 task.Id,
                 oldSessionId,
                 oldAdapter.Name);
@@ -365,7 +365,7 @@ public sealed class MergeRetryCoordinator
         {
             _logger.LogDebug(
                 ex,
-                "工单 #{TaskId} 拉起新修复会话前尝试中止原会话 {SessionId} 时忽略非致命异常",
+                "工单 #{TaskId} 拉起并绑定新修复会话后尝试中止原会话 {SessionId} 时忽略非致命异常",
                 task.Id,
                 oldSessionId);
         }

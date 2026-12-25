@@ -529,7 +529,7 @@ export class WebBoardTransport implements BoardTransport {
 
   approveExpandScope(
     taskId: number,
-    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; allowExcludedOverride?: boolean; expectedRevision?: number }
   ): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/governance/expand-scope`, {
       method: 'POST',

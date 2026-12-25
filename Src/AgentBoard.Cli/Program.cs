@@ -25,9 +25,19 @@ public static class Program
             textOutput = parsed.Global.TextOutput;
             return await CommandRouter.ExecuteAsync(parsed, cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
             return CliExitCodes.Interrupted;
+        }
+        catch (CliTimeoutException ex)
+        {
+            WriteCliError("TIMEOUT", ex.Message, textOutput, pretty);
+            return CliExitCodes.ServerOrUnknownError;
+        }
+        catch (OperationCanceledException ex)
+        {
+            WriteCliError("TIMEOUT", $"请求被取消或超时：{ex.Message}", textOutput, pretty);
+            return CliExitCodes.ServerOrUnknownError;
         }
         catch (CliUsageException ex)
         {

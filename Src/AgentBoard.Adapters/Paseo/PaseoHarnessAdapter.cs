@@ -398,6 +398,10 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
             return TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             return null;

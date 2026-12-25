@@ -247,7 +247,9 @@ public static class BoardConfigHotReloader
             config.EnableTestProfiling,
             config.EnableAsyncSubmitVerification,
             config.MaxParentAuditRounds,
+            config.MaxParentArbitrationRetries,
             config.MaxTransientDispatchRetries,
+            config.DispatchLaunchMaxRetries,
             config.MaxTransientPushRetries,
             config.MaxArbitrationTurnsPerSession,
             config.ArbitrationBurstCooldownSeconds,
@@ -413,9 +415,16 @@ public static class BoardConfigHotReloader
         target.EnableTestProfiling = source.EnableTestProfiling;
         target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
         target.MaxParentAuditRounds = source.MaxParentAuditRounds;
+        target.MaxParentArbitrationRetries = Math.Clamp(
+            source.MaxParentArbitrationRetries,
+            0,
+            BoardCoreConsts.MAX_PARENT_ARBITRATION_RETRIES);
         target.MaxTransientDispatchRetries = source.MaxTransientDispatchRetries >= 0
             ? source.MaxTransientDispatchRetries
             : 2;
+        target.DispatchLaunchMaxRetries = source.DispatchLaunchMaxRetries >= 0
+            ? source.DispatchLaunchMaxRetries
+            : target.DispatchLaunchMaxRetries;
         target.MaxTransientPushRetries = source.MaxTransientPushRetries >= 0
             ? source.MaxTransientPushRetries
             : 3;
@@ -472,6 +481,7 @@ public static class BoardConfigHotReloader
             AdapterName = source.AdapterName,
             Model = source.Model,
             TimeoutSeconds = source.TimeoutSeconds,
+            AuditTimeoutSeconds = source.AuditTimeoutSeconds,
             PollIntervalMs = source.PollIntervalMs,
             MaxDiffBytes = source.MaxDiffBytes,
             RequirePassedVerdict = source.RequirePassedVerdict

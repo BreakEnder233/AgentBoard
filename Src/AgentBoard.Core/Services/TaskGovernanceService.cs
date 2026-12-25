@@ -127,11 +127,14 @@ public sealed partial class TaskGovernanceService
         }
     }
 
-    [GeneratedRegex(@"^\[(?:P2|P3|Nit|Info|Minor)(?:[-:\s#\d][^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:(?:[-*•]\s+|\d+\.\s+)?)\[(?:P2|P3|Nit|Info|Minor)(?:[-:\s#\d][^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NonBlockingFindingPrefixRegex();
 
-    [GeneratedRegex(@"^\[P0(?:[-:\s#\d][^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:(?:[-*•]\s+|\d+\.\s+)?)\[P0(?:[-:\s#\d][^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TrueP0FindingPrefixRegex();
+
+    [GeneratedRegex(@"[;；\r\n]+\s*(?=(?:[-*•]\s+|\d+\.\s+)?\[(?:P0|P1|P2|P3|Nit|Info|Minor|Blocker|Critical|High|Medium|Low)(?:[-:\s#\d][^\]]*)?\])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CompositeFindingBoundaryRegex();
 
     private readonly ITaskRepository _taskRepository;
     private readonly ITaskGovernanceRepository _govRepository;
@@ -1946,7 +1949,8 @@ public sealed partial class TaskGovernanceService
     }
 
     /// <summary>
-    /// 按分号（; / ；）与换行（\r / \n）拆分可能被单条拼接的复合审计意见，确保每条独立发现单独分类计数。
+    /// 仅在分号（; / ；）或换行（\r / \n）后紧跟明确严重度标签（如 [P0]/[P1]/[P2]/[Nit] 等）的边界拆分复合审计意见，
+    /// 既防止单条拼接的 "[Nit]...; [P0]..." 吞掉阻塞项，又避免将单条意见正文中的普通分号/代码分号误拆成无前缀阻塞残片。
     /// </summary>
     public static IReadOnlyList<string> SplitCompositeFindingSegments(string? finding)
     {
@@ -1955,8 +1959,19 @@ public sealed partial class TaskGovernanceService
             return [];
         }
 
-        string[] parts = finding.Split([';', '；', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return parts.Length == 0 ? [] : parts;
+        string trimmed = finding.Trim();
+        string[] rawParts = CompositeFindingBoundaryRegex().Split(trimmed);
+        List<string> segments = new(rawParts.Length);
+        foreach (string part in rawParts)
+        {
+            string cleaned = part.Trim();
+            if (cleaned.Length > 0)
+            {
+                segments.Add(cleaned);
+            }
+        }
+
+        return segments;
     }
 
     /// <summary>

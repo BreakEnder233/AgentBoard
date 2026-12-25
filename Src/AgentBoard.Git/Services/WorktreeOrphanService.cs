@@ -341,7 +341,7 @@ internal sealed class WorktreeOrphanService
     {
         if (!branchName.StartsWith(BoardCoreConsts.TASK_BRANCH_PREFIX, StringComparison.Ordinal))
         {
-            return true;
+            return false;
         }
 
         if (TryParseTaskIdFromBranch(branchName, out long parsedTaskId) &&

@@ -441,7 +441,8 @@ public static class BoardApiEndpoints
                     request?.Unresolved,
                     skipTestCheck: request?.SkipTestCheck ?? false,
                     selfReviewSummary: request?.SelfReviewSummary,
-                    reviewFindings: request?.ReviewFindings).ConfigureAwait(false));
+                    reviewFindings: request?.ReviewFindings,
+                    autoMergeOverride: request?.AutoMerge).ConfigureAwait(false));
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", async (

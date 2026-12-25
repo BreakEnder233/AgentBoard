@@ -82,6 +82,7 @@ public sealed class ParentIndependentAuditService
         long parentTaskId,
         CancellationToken cancellationToken = default)
     {
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(parentTaskId)
             ?? throw new KeyNotFoundException($"找不到父工单 #{parentTaskId}。");
         TaskItem parent = detail.Task;

@@ -13,6 +13,11 @@ internal sealed class CliUnreachableException : Exception
     public CliUnreachableException(string message, Exception? inner = null) : base(message, inner) { }
 }
 
+internal sealed class CliTimeoutException : Exception
+{
+    public CliTimeoutException(string message, Exception? inner = null) : base(message, inner) { }
+}
+
 internal sealed class CliRuntimeOptions
 {
     public string? Repo { get; set; }

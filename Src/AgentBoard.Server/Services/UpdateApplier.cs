@@ -1699,7 +1699,11 @@ public static class UpdateApplier
 
         foreach (string file in Directory.GetFiles(path, "*", SearchOption.TopDirectoryOnly))
         {
-            File.SetAttributes(file, FileAttributes.Normal);
+            FileInfo entryInfo = new(file);
+            if (entryInfo.LinkTarget is null && !entryInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
             File.Delete(file);
         }
 

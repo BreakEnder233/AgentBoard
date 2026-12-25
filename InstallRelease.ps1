@@ -189,15 +189,20 @@ function Stop-RunningServiceGracefully {
 
 function Remove-JunctionSafely {
     param([string]$JunctionPath)
-    if (-not (Test-Path -LiteralPath $JunctionPath))
-    {
-        return
-    }
-    $item = Get-Item -LiteralPath $JunctionPath -Force
+    if ([string]::IsNullOrWhiteSpace($JunctionPath)) { return }
+    $item = Get-Item -LiteralPath $JunctionPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
     {
-        # 直接删除重解析点本身（绝不递归删目标内容），兼容 PS 5.1/7 及含空格路径
-        [System.IO.Directory]::Delete($JunctionPath, $false)
+        # 直接删除重解析点本身（绝不递归删目标内容），兼容 PS 5.1/7、悬空联接及含空格路径
+        if ($item.PSIsContainer)
+        {
+            [System.IO.Directory]::Delete($JunctionPath, $false)
+        }
+        else
+        {
+            [System.IO.File]::Delete($JunctionPath)
+        }
     }
     else
     {

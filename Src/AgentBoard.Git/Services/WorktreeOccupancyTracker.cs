@@ -37,7 +37,7 @@ internal sealed class WorktreeOccupancyTracker
         }
 
         return task.Status == Enum_TaskStatus.Done
-               && !task.AutoMerge
+               && string.IsNullOrWhiteSpace(task.MergedCommitHash)
                && !string.IsNullOrWhiteSpace(task.DeliveredBranchHash)
                && !task.IsArchived;
     }

@@ -307,7 +307,9 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 
 builder.Services.AddSingleton<IPaseoCliRunner>(_ => new PaseoCliRunner());
 builder.Services.AddSingleton<IHarnessAdapter>(sp =>
-    new PaseoHarnessAdapter(sp.GetRequiredService<IPaseoCliRunner>()));
+    new PaseoHarnessAdapter(
+        sp.GetRequiredService<IPaseoCliRunner>(),
+        logger: sp.GetRequiredService<ILogger<PaseoHarnessAdapter>>()));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     CliHarnessProfile.CreateClaudeCodeProfile(sessionIdStorePath: claudeSessionMapPath)));

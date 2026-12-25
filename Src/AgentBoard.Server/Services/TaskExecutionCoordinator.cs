@@ -1350,19 +1350,38 @@ public sealed class TaskExecutionCoordinator : IDisposable
         Enum_WorkflowRetryMode retryMode = Enum_WorkflowRetryMode.ResumeFailedStep,
         CancellationToken cancellationToken = default,
         string? eventMessageOverride = null,
-        string? eventDetail = null)
+        string? eventDetail = null,
+        bool requireFailedOnly = false,
+        long? expectedRevision = null,
+        string? revisionOperationName = null,
+        bool switchToNewSessionIfNonWorkflow = false)
     {
         TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
         if (detail is not null
             && detail.Task.ExecutionMode == Enum_ExecutionMode.Workflow
             && _workflowCoordinator is not null)
         {
+            if (requireFailedOnly && detail.Task.Status != Enum_TaskStatus.Failed)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {detail.Task.Status}，受控父单重试仅允许 Failed 状态子单（严禁复活 Cancelled 或干扰其他状态工单）。");
+            }
+            if (expectedRevision.HasValue)
+            {
+                _boardService.EnsureExpectedRevision(taskId, expectedRevision, revisionOperationName ?? "retry_task");
+            }
             return await _workflowCoordinator
                 .RetryWorkflowTaskAsync(taskId, retryMode, cancellationToken, eventMessageOverride, eventDetail)
                 .ConfigureAwait(false);
         }
 
-        return _boardService.RetryTask(taskId, eventMessageOverride, eventDetail);
+        return _boardService.RetryTask(
+            taskId,
+            eventMessageOverride,
+            eventDetail,
+            requireFailedOnly: requireFailedOnly,
+            expectedRevision: expectedRevision,
+            revisionOperationName: revisionOperationName,
+            switchToNewSessionIfNonWorkflow: switchToNewSessionIfNonWorkflow);
     }
 
     public async Task<TaskItem> RequeueTaskAsync(
@@ -1949,6 +1968,48 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
         }
 
+        VcsCandidateSnapshot? candidate = null;
+        IReadOnlySet<string>? preChangedPaths = null;
+
+        // 防父单 [收尾] 审计修复静默遗落在未合入分支/隔离目录（全 6 VCS 统一提前拦截，避免被前置门禁遮蔽或写入 SubmittedCandidate 副作用）：
+        // 仅当顶层父单存在实际代码改动、当前 AutoMerge=false、仓库默认合入主干、且调用方未显式传 autoMergeOverride=false 时阻断。
+        bool isTopLevelParent = detail.Subtasks.Count > 0 && !detail.Task.ParentTaskId.HasValue;
+        if (isTopLevelParent &&
+            applyCodeGates &&
+            !effectiveAutoMerge &&
+            _boardService.Config.AutoMergeByDefault &&
+            autoMergeOverride != false)
+        {
+            try
+            {
+                preChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 无法探测时按工作区存在潜在改动保守检查
+            }
+
+            bool hasActualCodeChanges = preChangedPaths is null
+                ? !string.IsNullOrWhiteSpace(detail.Task.WorktreePath)
+                : preChangedPaths.Count > 0;
+            if (hasActualCodeChanges)
+            {
+                string changedPreview = preChangedPaths is { Count: > 0 }
+                    ? string.Join("、", preChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(6).Select(p => $"`{p}`")) +
+                      (preChangedPaths.Count > 6 ? $" 等共 {preChangedPaths.Count} 个文件" : string.Empty)
+                    : "收尾工作区存在代码改动";
+                throw new GovernanceGateException(
+                    "PARENT_CODE_FIX_UNMERGED",
+                    detail.Task.Id,
+                    $"顶层父单 #{detail.Task.Id} 在收尾工作区存在实际代码改动（{changedPreview}），但当前 AutoMerge=false 且仓库默认合入主干（AutoMergeByDefault=true），直接分支交付会导致修复静默遗落在未合入分支/隔离目录。请显式二选一确认交付方式。",
+                    suggestedActions:
+                    [
+                        $"agentboard submit {detail.Task.Id} --auto-merge true -m \"...\"（合入主干）",
+                        $"agentboard submit {detail.Task.Id} --auto-merge false -m \"...\"（确认仅留分支/隔离交付）"
+                    ]);
+            }
+        }
+
         if (applyCodeGates && _deliveryGateService is not null && !asyncSubmitEligible)
         {
             await _deliveryGateService
@@ -1956,12 +2017,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 .ConfigureAwait(false);
         }
 
-        VcsCandidateSnapshot? candidate = null;
-        IReadOnlySet<string>? preChangedPaths = null;
-
         if (applyCodeGates && (_governanceService is not null || !_vcsProvider.Capabilities.SupportsLocalCommit))
         {
-            preChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            preChangedPaths ??= await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
             if (_governanceService is not null && preChangedPaths is not null)
             {
                 _governanceService.EnsureScopeAllowedForDelivery(detail.Task, preChangedPaths, notifyParentOnBlock: true);
@@ -2083,52 +2141,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
         else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
         {
             _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint: null);
-        }
-
-        // 防父单 [收尾] 审计修复静默遗落在未合入分支/隔离目录（全 6 VCS 统一拦截）：
-        // 仅当顶层父单存在实际代码改动、当前 AutoMerge=false、仓库默认合入主干、且调用方未显式传 autoMergeOverride=false 时阻断。
-        bool isTopLevelParent = detail.Subtasks.Count > 0 && !detail.Task.ParentTaskId.HasValue;
-        if (isTopLevelParent &&
-            applyCodeGates &&
-            !effectiveAutoMerge &&
-            _boardService.Config.AutoMergeByDefault &&
-            autoMergeOverride != false)
-        {
-            IReadOnlySet<string>? parentChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
-                ? candidate.ChangedPaths
-                : preChangedPaths;
-            if (parentChangedPaths is null)
-            {
-                try
-                {
-                    parentChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // 无法探测时按工作区存在潜在改动保守检查
-                }
-            }
-
-            bool hasActualCodeChanges = parentChangedPaths is null
-                ? (candidate?.Files.Count > 0 || !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
-                : parentChangedPaths.Count > 0;
-            if (hasActualCodeChanges)
-            {
-                string changedPreview = parentChangedPaths is { Count: > 0 }
-                    ? string.Join("、", parentChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(6).Select(p => $"`{p}`")) +
-                      (parentChangedPaths.Count > 6 ? $" 等共 {parentChangedPaths.Count} 个文件" : string.Empty)
-                    : "收尾工作区存在代码改动";
-                throw new GovernanceGateException(
-                    "PARENT_CODE_FIX_UNMERGED",
-                    detail.Task.Id,
-                    $"顶层父单 #{detail.Task.Id} 在收尾工作区存在实际代码改动（{changedPreview}），但当前 AutoMerge=false 且仓库默认合入主干（AutoMergeByDefault=true），直接分支交付会导致修复静默遗落在未合入分支/隔离目录。请显式二选一确认交付方式。",
-                    candidateFingerprint: candidate?.Fingerprint,
-                    suggestedActions:
-                    [
-                        $"agentboard submit {detail.Task.Id} --auto-merge true -m \"...\"（合入主干）",
-                        $"agentboard submit {detail.Task.Id} --auto-merge false -m \"...\"（确认仅留分支/隔离交付）"
-                    ]);
-            }
         }
 
         if (!effectiveAutoMerge)

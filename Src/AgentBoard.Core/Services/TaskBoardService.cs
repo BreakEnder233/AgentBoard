@@ -1798,7 +1798,14 @@ public sealed class TaskBoardService
         return cancelledTasks;
     }
 
-    public TaskItem RetryTask(long taskId, string? eventMessageOverride = null, string? eventDetail = null)
+    public TaskItem RetryTask(
+        long taskId,
+        string? eventMessageOverride = null,
+        string? eventDetail = null,
+        bool requireFailedOnly = false,
+        long? expectedRevision = null,
+        string? revisionOperationName = null,
+        bool switchToNewSessionIfNonWorkflow = false)
     {
         TaskItem updated;
         List<TaskItem> readyManualTasks;
@@ -1811,12 +1818,30 @@ public sealed class TaskBoardService
                 Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
                 TaskItem task = RequireTask(taskById, taskId);
 
-                if (!TaskStateMachine.CanRetry(task.Status))
+                if (expectedRevision.HasValue && task.Revision != expectedRevision.Value)
+                {
+                    throw new StaleRevisionException(task.Id, expectedRevision.Value, task.Revision, revisionOperationName ?? "retry_task");
+                }
+
+                if (requireFailedOnly)
+                {
+                    if (task.Status != Enum_TaskStatus.Failed)
+                    {
+                        throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，受控父单重试仅允许 Failed 状态子单（严禁复活 Cancelled 或干扰其他状态工单）。");
+                    }
+                }
+                else if (!TaskStateMachine.CanRetry(task.Status))
                 {
                     throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能重试。");
                 }
 
                 DateTimeOffset now = DateTimeOffset.UtcNow;
+                if (switchToNewSessionIfNonWorkflow &&
+                    task.ExecutionMode != Enum_ExecutionMode.Workflow &&
+                    task.DispatchMode != Enum_SessionDispatchMode.CreateNewSession)
+                {
+                    task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
+                }
                 task.LastError = null;
                 task.RetryCount = 0;
                 task.LastMergeConflictBaseHash = null;
@@ -3909,7 +3934,7 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem BindWaitingSession(long taskId, string sessionId, string? sessionTitle)
+    public TaskItem BindWaitingSession(long taskId, string sessionId, string? sessionTitle, string? adapterName = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -3930,15 +3955,21 @@ public sealed class TaskBoardService
                 throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不能切换为等待唤醒模式。");
             }
 
+            string trimmedId = sessionId.Trim();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             task.DispatchMode = Enum_SessionDispatchMode.WakeBoundSession;
             RecordAssociatedSession(task, task.SessionId);
-            task.SessionId = sessionId.Trim();
+            task.SessionId = trimmedId;
             task.SessionLaunchedReadOnly = false;
             RecordAssociatedSession(task, task.SessionId);
+            if (!string.IsNullOrWhiteSpace(adapterName))
+            {
+                UpsertSessionRecord(task, trimmedId, adapterName.Trim(), task.Model, stepId: null, now);
+            }
             task.SessionTitle = string.IsNullOrWhiteSpace(sessionTitle)
                 ? $"[#{task.Id}][等待唤醒] {task.Title}"
                 : sessionTitle.Trim();
-            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            task.UpdatedAtUtc = now;
 
             _repository.ExecuteInTransaction(() =>
             {

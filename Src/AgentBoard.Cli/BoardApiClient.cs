@@ -17,6 +17,10 @@ internal sealed record CliInvokeCallResult(
 
 internal sealed class BoardApiClient : IDisposable
 {
+    internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(120);
+    internal static readonly TimeSpan ParentAuditRequestTimeout = TimeSpan.FromMinutes(30);
+    internal static readonly TimeSpan SubmitRequestTimeout = TimeSpan.FromMinutes(15);
+
     private readonly HttpClient _httpClient;
     private readonly ResolvedCliContext _context;
 
@@ -25,18 +29,40 @@ internal sealed class BoardApiClient : IDisposable
         _context = context;
         _httpClient = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(120)
+            Timeout = Timeout.InfiniteTimeSpan
         };
     }
 
     public HttpClient HttpClient => _httpClient;
+
+    internal static TimeSpan ResolveToolRequestTimeout(string toolName, JsonObject? args)
+    {
+        if (string.Equals(toolName, "board_manage_governance", StringComparison.OrdinalIgnoreCase) &&
+            args is not null &&
+            args.TryGetPropertyValue("action", out JsonNode? actionNode))
+        {
+            string? action = actionNode?.GetValue<string>()?.Trim();
+            if (string.Equals(action, "run_parent_audit", StringComparison.OrdinalIgnoreCase))
+            {
+                return ParentAuditRequestTimeout;
+            }
+        }
+
+        if (string.Equals(toolName, "board_submit_for_merge", StringComparison.OrdinalIgnoreCase))
+        {
+            return SubmitRequestTimeout;
+        }
+
+        return DefaultRequestTimeout;
+    }
 
     public async Task<CliInvokeCallResult> InvokeToolAsync(
         string toolName,
         JsonObject? args,
         CancellationToken cancellationToken,
         string? repoOverride = null,
-        long? taskIdOverride = null)
+        long? taskIdOverride = null,
+        TimeSpan? timeoutOverride = null)
     {
         CliInvokeRequest payload = new()
         {
@@ -49,6 +75,7 @@ internal sealed class BoardApiClient : IDisposable
             Brief = _context.Brief ? true : null
         };
         string requestBody = CliJson.Serialize(payload, CliProtocolJsonContext.Default.CliInvokeRequest, pretty: false);
+        TimeSpan effectiveTimeout = timeoutOverride ?? ResolveToolRequestTimeout(toolName, args);
 
         using HttpResponseMessage response = await SendWithAutoStartAsync(
             () =>
@@ -61,7 +88,8 @@ internal sealed class BoardApiClient : IDisposable
                 req.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
                 return req;
             },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            effectiveTimeout).ConfigureAwait(false);
 
         string rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         string? bootId = AntigravityEnvSync.TryReadBootIdHeader(response);
@@ -316,13 +344,31 @@ internal sealed class BoardApiClient : IDisposable
 
     private async Task<HttpResponseMessage> SendWithAutoStartAsync(
         Func<HttpRequestMessage> requestFactory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? requestTimeout = null)
     {
+        TimeSpan effectiveTimeout = requestTimeout ?? DefaultRequestTimeout;
+        using CancellationTokenSource? timeoutCts = effectiveTimeout == Timeout.InfiniteTimeSpan
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(effectiveTimeout);
+        }
+
+        CancellationToken effectiveCt = timeoutCts?.Token ?? cancellationToken;
+
         // 乐观直连优先：仅在连接拒绝/网络不可达时触发 --auto-start
         try
         {
             using HttpRequestMessage firstReq = requestFactory();
-            return await _httpClient.SendAsync(firstReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            return await _httpClient.SendAsync(firstReq, HttpCompletionOption.ResponseHeadersRead, effectiveCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new CliTimeoutException(
+                $"等待 AgentBoard 服务端响应超时（>{(int)effectiveTimeout.TotalSeconds}s，URL={_context.ServerBaseUrl}）。",
+                ex);
         }
         catch (HttpRequestException ex) when (IsConnectionFailure(ex))
         {
@@ -332,7 +378,7 @@ internal sealed class BoardApiClient : IDisposable
             }
 
             bool started = await ServerAutoStarter
-                .EnsureServerRunningAsync(_httpClient, _context.ServerBaseUrl, _context.UserHomeDirectory, cancellationToken)
+                .EnsureServerRunningAsync(_httpClient, _context.ServerBaseUrl, _context.UserHomeDirectory, effectiveCt)
                 .ConfigureAwait(false);
             if (!started)
             {
@@ -342,7 +388,13 @@ internal sealed class BoardApiClient : IDisposable
             try
             {
                 using HttpRequestMessage retryReq = requestFactory();
-                return await _httpClient.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                return await _httpClient.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, effectiveCt).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException retryCancelEx) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new CliTimeoutException(
+                    $"等待 AgentBoard 服务端响应超时（>{(int)effectiveTimeout.TotalSeconds}s，URL={_context.ServerBaseUrl}）。",
+                    retryCancelEx);
             }
             catch (HttpRequestException retryEx)
             {

@@ -6809,11 +6809,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         AdapterLaunchRequest launchRequest,
         CancellationToken cancellationToken)
     {
-        return HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+        return TransientHarnessFailureClassifier.LaunchWithRetryAsync(
             adapter,
             launchRequest,
             _boardService.Config.DispatchLaunchTimeoutSeconds,
-            _boardService.Config.DispatchLaunchMaxRetries,
+            _boardService.Config.ResolveTransientDispatchMaxRetries(),
             _boardService.Config.DispatchLaunchRetryBaseDelayMs,
             timeoutMessagePrefix: $"调用 {adapter.Name} 拉起工作流会话超时",
             onRetrying: (retryAttempt, maxRetries, delay, ex) =>

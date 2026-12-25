@@ -35,12 +35,17 @@ public static class TransientGitNetworkClassifier
         "http 401",
         "http 403",
         "http 404",
+        "http status 401",
+        "http status 403",
+        "http status 404",
         "pre-receive hook declined",
         "protected branch hook declined",
         "gh006",
         "e170001", // SVN authentication failed
+        "e175013", // SVN access forbidden
         "authorization failed",
-        "access forbidden"
+        "access forbidden",
+        "forbidden"
     ];
 
     private static readonly string[] TransientNetworkMarkers =

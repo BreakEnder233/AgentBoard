@@ -521,12 +521,6 @@ public static class CliApiEndpoints
                     });
             }
 
-            if (detail.Task.ExecutionMode != Enum_ExecutionMode.Workflow
-                && detail.Task.DispatchMode != Enum_SessionDispatchMode.CreateNewSession)
-            {
-                ctx.BoardService.SwitchDispatchToNewSession(taskId);
-            }
-
             string trimmedReason = request.Reason.Trim();
             string eventDetail = $"{BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER}|from_task={request.FromTaskId}|channel={ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI}|reason={trimmedReason}";
             string eventMsg = $"父单 #{request.FromTaskId} 受控重试失败子单（第 {usedParentRetries + 1}/{maxParentRetries} 次）：{trimmedReason}";
@@ -539,7 +533,26 @@ public static class CliApiEndpoints
                     retryMode,
                     cancellationToken,
                     eventMessageOverride: eventMsg,
-                    eventDetail: eventDetail).ConfigureAwait(false);
+                    eventDetail: eventDetail,
+                    requireFailedOnly: true,
+                    expectedRevision: effectiveIfRevision,
+                    revisionOperationName: toolLabel,
+                    switchToNewSessionIfNonWorkflow: true).ConfigureAwait(false);
+            }
+            catch (StaleRevisionException staleEx)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status409Conflict,
+                    tool: toolLabel,
+                    code: CliErrorCodes.STALE_REVISION,
+                    message: staleEx.Message,
+                    details: new
+                    {
+                        code = CliErrorCodes.STALE_REVISION,
+                        taskId = staleEx.TaskId,
+                        expectedRevision = staleEx.ExpectedRevision,
+                        currentRevision = staleEx.CurrentRevision
+                    });
             }
             catch (Exception ex)
             {

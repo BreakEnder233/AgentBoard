@@ -776,7 +776,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             };
         }
 
-        TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
+        TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle, adapterName);
         string waitCommand = ServerHostCommandResolver.FormatWaitCommand(
             "task",
             [updated.Id.ToString(CultureInfo.InvariantCulture)],
@@ -1453,8 +1453,17 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 bool allowExcludedOverride = McpJsonArgReader.GetBool(args, "allowExcludedOverride") ?? false;
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
-                string approvedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
+                string approvalSource = fromTaskId.HasValue
+                    ? $"agent:parent_task:{fromTaskId.Value}"
+                    : isHumanUiChannel
+                        ? TaskGovernanceService.USER_UI_APPROVAL_SOURCE
+                        : agentChannelSource;
+                string approvedBy = fromTaskId.HasValue
+                    ? $"task:#{fromTaskId.Value}"
+                    : isHumanUiChannel
+                        ? "user"
+                        : "agent";
                 long? expectedRevision = ResolveExpectedRevision(args);
                 var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
                     taskId,
@@ -1490,8 +1499,17 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ?? string.Empty;
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
-                string rejectedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
+                string rejectionSource = fromTaskId.HasValue
+                    ? $"agent:parent_task:{fromTaskId.Value}"
+                    : isHumanUiChannel
+                        ? TaskGovernanceService.USER_UI_APPROVAL_SOURCE
+                        : agentChannelSource;
+                string rejectedBy = fromTaskId.HasValue
+                    ? $"task:#{fromTaskId.Value}"
+                    : isHumanUiChannel
+                        ? "user"
+                        : "agent";
                 long? expectedRevision = ResolveExpectedRevision(args);
                 TaskScopeRevision revision = _governanceService.RejectExpandScope(
                     taskId,
@@ -1822,12 +1840,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     });
                 }
 
-                if (detail.Task.ExecutionMode != Enum_ExecutionMode.Workflow
-                    && detail.Task.DispatchMode != Enum_SessionDispatchMode.CreateNewSession)
-                {
-                    _boardService.SwitchDispatchToNewSession(taskId);
-                }
-
                 string eventDetail = $"{BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER}|from_task={fromTaskId ?? 0}|channel={agentChannelSource}";
                 string eventMsg = $"父单 #{fromTaskId} 仲裁重新激活失败子单（第 {usedParentRetries + 1}/{maxParentRetries} 次）：{reason.Trim()}";
                 TaskItem updated = await _coordinator.RetryTaskAsync(
@@ -1835,7 +1847,11 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     Enum_WorkflowRetryMode.ResumeFailedStep,
                     cancellationToken,
                     eventMessageOverride: eventMsg,
-                    eventDetail: eventDetail).ConfigureAwait(false);
+                    eventDetail: eventDetail,
+                    requireFailedOnly: true,
+                    expectedRevision: expectedRevision,
+                    revisionOperationName: "retry_child",
+                    switchToNewSessionIfNonWorkflow: true).ConfigureAwait(false);
 
                 return new
                 {
