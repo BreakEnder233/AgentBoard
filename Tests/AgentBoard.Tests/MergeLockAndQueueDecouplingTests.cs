@@ -156,6 +156,134 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
         Assert.True(mergeResult.Succeeded, mergeResult.FailureReason + "\n" + mergeResult.OutputLog);
     }
 
+    // 行为: 入队秒取消在单调版本戳 + 串行持久化 Channel 下永不复活，且 SQLite 写盘延迟绝不阻塞 _syncRoot 入队/取消/快照
+    [Fact]
+    public async Task RapidEnqueueAndImmediateCancel_NeverResurrectsQueuedRunInSqlite_AndDoesNotBlockSyncRoot()
+    {
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "RapidCancelRepo",
+            RepositoryRoot = _rootDir,
+            DataDirectory = _rootDir,
+            MaxConcurrentTestRuns = 1,
+            VerifyCommands = ["echo verify"]
+        };
+        SqliteTaskRepository taskRepo = new(_dbPath);
+        taskRepo.Initialize();
+        SqliteTestQueueStateRepository sqliteStateRepo = new(_dbPath, taskRepo);
+        sqliteStateRepo.Initialize();
+        GatedStateRepositoryDecorator gatedRepo = new(sqliteStateRepo);
+        BoardChangeNotifier notifier = new();
+        TaskBoardService board = new(taskRepo, config, notifier);
+        board.Runtime.UpdateRuntimeSettings(null, null, queuesPaused: true);
+
+        ControlledShellRunner runner = new();
+        await using TestExecutionQueueService queue = new(
+            board,
+            runner,
+            notifier,
+            NullLogger<TestExecutionQueueService>.Instance,
+            stateRepository: gatedRepo);
+
+        TaskItem task = CreateRunningTask(board, "秒取消压测单", priority: 50);
+
+        // 1) 阻塞后台 UpsertQueuedRun 写盘，验证入队/取消/快照均不被 SQLite I/O 阻塞，且旧 Upsert 不会复活已取消项。
+        gatedRepo.BlockNextUpsert();
+        TestRunRecord run1 = queue.EnqueueTaskTestRun(task.Id);
+        Assert.Equal(Enum_TestRunStatus.Queued, run1.Status);
+
+        // 立即在同一微秒级窗口内取消并查询快照，验证 _syncRoot 完全不被后台 DB 写盘卡住。
+        Assert.True(queue.CancelQueuedRun(run1.RunId, "入队秒取消"));
+        TestQueueSnapshot midSnap = queue.GetSnapshot();
+        Assert.Equal(0, midSnap.QueuedCount);
+
+        // 连续 40 轮“入队 -> 秒取消”及“入队 -> 新入队顶替 -> 秒取消”高压交错。
+        for (int i = 0; i < 40; i++)
+        {
+            TestRunRecord a = queue.EnqueueTaskTestRun(task.Id);
+            TestRunRecord b = queue.EnqueueTaskTestRun(task.Id);
+            Assert.True(queue.CancelQueuedRun(b.RunId, $"burst-cancel-{i}"));
+            Assert.Equal(Enum_TestRunStatus.Cancelled, queue.GetRun(a.RunId)!.Status);
+            Assert.Equal(Enum_TestRunStatus.Cancelled, queue.GetRun(b.RunId)!.Status);
+        }
+
+        gatedRepo.ReleaseBlockedUpsert();
+        await queue.DisposeAsync();
+
+        // 排空后 SQLite QueuedTestRuns 必须为空，绝不复活任何已取消项。
+        Assert.Empty(sqliteStateRepo.LoadQueuedRuns());
+
+        // 模拟重启恢复：新队列实例不应恢复任何已取消排队项。
+        await using TestExecutionQueueService restoredQueue = new(
+            board,
+            runner,
+            notifier,
+            NullLogger<TestExecutionQueueService>.Instance,
+            stateRepository: sqliteStateRepo);
+        Assert.Equal(0, restoredQueue.GetSnapshot().QueuedCount);
+    }
+
+    // 行为: 同工单双测试并发完成时，旧测试滞后完成绝不覆盖新测试的已验证代码树（内存与 SQLite 一致）
+    [Fact]
+    public async Task ConcurrentTestCompletions_NeverOverwriteNewerVerifiedTreeWithOlder()
+    {
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "ConcurrentTreeRepo",
+            RepositoryRoot = _rootDir,
+            DataDirectory = _rootDir,
+            MaxConcurrentTestRuns = 2,
+            VerifyCommands = ["echo verify"]
+        };
+        SqliteTaskRepository taskRepo = new(_dbPath);
+        taskRepo.Initialize();
+        SqliteTestQueueStateRepository sqliteStateRepo = new(_dbPath, taskRepo);
+        sqliteStateRepo.Initialize();
+        BoardChangeNotifier notifier = new();
+        TaskBoardService board = new(taskRepo, config, notifier);
+
+        PerRunTreeHashRunner runner = new();
+        await using TestExecutionQueueService queue = new(
+            board,
+            runner,
+            notifier,
+            NullLogger<TestExecutionQueueService>.Instance,
+            stateRepository: sqliteStateRepo);
+
+        TaskItem task = CreateRunningTask(board, "双测并发完成单", priority: 50);
+
+        // 先启动旧测试 runOld（树哈希 tree-old-v1），停在执行门控处。
+        runner.SetNextTreeHash("tree-old-v1");
+        TestRunRecord runOld = queue.EnqueueTaskTestRun(task.Id);
+        await runner.WaitRunEnteredAsync(1, TimeSpan.FromSeconds(5));
+
+        // 再启动新测试 runNew（树哈希 tree-new-v2），利用第二槽位并发运行并率先完成。
+        runner.SetNextTreeHash("tree-new-v2");
+        TestRunRecord runNew = queue.EnqueueTaskTestRun(task.Id);
+        await runner.WaitRunEnteredAsync(2, TimeSpan.FromSeconds(5));
+
+        runner.ReleaseRun(2);
+        TestRunRecord doneNew = (await queue.WaitForCompletionAsync(runNew.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, doneNew.Status);
+        Assert.True(doneNew.ReusableForMerge);
+
+        // 旧测试滞后完成，绝对禁止覆盖新测试的 tree-new-v2。
+        runner.ReleaseRun(1);
+        TestRunRecord doneOld = (await queue.WaitForCompletionAsync(runOld.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, doneOld.Status);
+
+        await queue.DisposeAsync();
+
+        Assert.True(queue.TryFindReusableVerifiedTree(task.Id, "default", "tree-new-v2", out string? memRunId));
+        Assert.Equal(runNew.RunId, memRunId);
+        Assert.False(queue.TryFindReusableVerifiedTree(task.Id, "default", "tree-old-v1", out _));
+
+        PersistedVerifiedTree persisted = Assert.Single(sqliteStateRepo.LoadVerifiedTrees());
+        Assert.Equal(task.Id, persisted.TaskId);
+        Assert.Equal("tree-new-v2", persisted.TreeHash);
+        Assert.Equal(runNew.RunId, persisted.RunId);
+    }
+
     private (TaskBoardService Board, TestExecutionQueueService Queue, ControlledShellRunner Runner) CreateQueueHarness(
         IReadOnlyList<string> verifyCommands,
         int maxTestRuns)
@@ -288,6 +416,112 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
                 await _setupGate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            return new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" };
+        }
+    }
+
+    private sealed class GatedStateRepositoryDecorator(ITestQueueStateRepository inner) : ITestQueueStateRepository
+    {
+        private readonly ManualResetEventSlim _upsertGate = new(initialState: true);
+        private int _blockNext;
+
+        public void BlockNextUpsert()
+        {
+            _upsertGate.Reset();
+            Volatile.Write(ref _blockNext, 1);
+        }
+
+        public void ReleaseBlockedUpsert()
+        {
+            Volatile.Write(ref _blockNext, 0);
+            _upsertGate.Set();
+        }
+
+        public void Initialize() => inner.Initialize();
+
+        public void UpsertQueuedRun(PersistedQueuedTestRun entry)
+        {
+            if (Interlocked.CompareExchange(ref _blockNext, 0, 1) == 1)
+            {
+                _upsertGate.Wait(TimeSpan.FromSeconds(10));
+            }
+
+            inner.UpsertQueuedRun(entry);
+        }
+
+        public void DeleteQueuedRun(string runId) => inner.DeleteQueuedRun(runId);
+        public IReadOnlyList<PersistedQueuedTestRun> LoadQueuedRuns() => inner.LoadQueuedRuns();
+        public void UpsertVerifiedTree(PersistedVerifiedTree record) => inner.UpsertVerifiedTree(record);
+        public IReadOnlyList<PersistedVerifiedTree> LoadVerifiedTrees() => inner.LoadVerifiedTrees();
+    }
+
+    private sealed class PerRunTreeHashRunner : IProcessRunner
+    {
+        private readonly Lock _lock = new();
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<bool>> _entered = new();
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<bool>> _release = new();
+        private readonly ConcurrentDictionary<int, string> _hashByRun = new();
+        private readonly AsyncLocal<int> _currentRunSeq = new();
+        private string _nextHash = "tree-default";
+        private int _seq;
+        private int _preCaptureSeq;
+
+        public void SetNextTreeHash(string hash)
+        {
+            lock (_lock)
+            {
+                _nextHash = hash;
+            }
+        }
+
+        public Task WaitRunEnteredAsync(int runSeq, TimeSpan timeout) =>
+            _entered.GetOrAdd(runSeq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .Task.WaitAsync(timeout);
+
+        public void ReleaseRun(int runSeq) =>
+            _release.GetOrAdd(runSeq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult(true);
+
+        public Task<CommandExecutionResult> RunAsync(string fileName, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            if (arguments.Count > 0 && arguments[0] == "status")
+            {
+                return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = string.Empty });
+            }
+
+            if (arguments.Count >= 2 && arguments[0] == "rev-parse")
+            {
+                int seq = _currentRunSeq.Value;
+                if (seq == 0 && arguments[1] == "HEAD")
+                {
+                    lock (_lock)
+                    {
+                        seq = ++_preCaptureSeq;
+                        _hashByRun[seq] = _nextHash;
+                        _currentRunSeq.Value = seq;
+                    }
+                }
+
+                string hash = _hashByRun.GetValueOrDefault(seq, _nextHash);
+                return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = hash });
+            }
+
+            return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" });
+        }
+
+        public async Task<CommandExecutionResult> RunShellCommandAsync(string shellCommand, string workingDirectory, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            int seq = _currentRunSeq.Value;
+            if (seq == 0)
+            {
+                lock (_lock)
+                {
+                    seq = ++_seq;
+                }
+            }
+
+            _entered.GetOrAdd(seq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult(true);
+            await _release.GetOrAdd(seq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             return new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" };
         }
     }

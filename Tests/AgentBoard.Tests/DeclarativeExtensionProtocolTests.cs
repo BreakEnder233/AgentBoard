@@ -22,6 +22,7 @@ using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -58,6 +59,80 @@ public sealed class DeclarativeExtensionProtocolTests : IDisposable
         {
             // 忽略临时目录清理竞争
         }
+    }
+
+    // 行为: 声明式扩展引擎延迟建表 — 构造与只读发现不触发 ExtensionPlans/ExtensionJobs DDL，首次存储访问时自动幂等建表
+    [Fact]
+    public async Task ExtensionExecutionEngine_DefersSqliteExtensionDdlUntilFirstStoreAccess()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "lazy-ext-repo");
+        string dataDir = Path.Combine(_tempRoot, "lazy-ext-data");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "lazy-ext-repo",
+            RepositoryName = "LazyExtRepo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            VcsKind = Enum_VcsKind.Directory
+        };
+        RegisteredRepositoryEntry reg = new()
+        {
+            Id = cfg.RepositoryId,
+            Name = cfg.RepositoryName,
+            Path = repoRoot,
+            VcsKind = Enum_VcsKind.Directory
+        };
+
+        await using BoardRepositoryContext ctx = new(
+            reg,
+            cfg,
+            new BoardChangeNotifier(),
+            new HarnessAdapterRegistry([]),
+            new ProcessRunner(),
+            performancePlanService: null,
+            NullLoggerFactory.Instance,
+            userHomeDirectory: Path.Combine(_tempRoot, "lazy-ext-home"));
+
+        string dbPath = cfg.ResolveDatabasePath();
+        Assert.Equal(0, CountExtensionTables(dbPath));
+
+        // 仅执行只读清单发现/描述/Schema 投影不应触发 SQLite 扩展建表 DDL。
+        _ = ctx.ExtensionEngine.ListExtensions();
+        _ = ctx.ExtensionEngine.DescribeExtension("builtin:repo-health-audit");
+        _ = ctx.ExtensionEngine.GetExtensionSchema("builtin:repo-health-audit");
+        Assert.Equal(0, CountExtensionTables(dbPath));
+
+        // 首次访问扩展持久化存储（ListJobs / Plan）时按需延迟建表并完整工作。
+        Assert.Empty(ctx.ExtensionEngine.ListJobs());
+        Assert.Equal(2, CountExtensionTables(dbPath));
+
+        ExtensionPlanRecord plan = ctx.ExtensionEngine.Plan(new ExtensionPlanRequest
+        {
+            ExtensionRef = "builtin:repo-health-audit",
+            Command = "audit"
+        });
+        ExtensionJobRecord job = await ctx.ExtensionEngine.RunAsync(
+            new ExtensionRunRequest { PlanId = plan.PlanId, Key = "lazy-ddl-smoke-1" },
+            CancellationToken.None);
+        Assert.True(job.Passed);
+        Assert.Single(ctx.ExtensionEngine.ListJobs());
+    }
+
+    private static int CountExtensionTables(string dbPath)
+    {
+        using SqliteConnection conn = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        conn.Open();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ExtensionPlans', 'ExtensionJobs');";
+        return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
     // 行为: 封闭 JSON Schema 校验器严格拒绝缺 additionalProperties:false、超深嵌套(>5)、$ref/pattern、超限参数(>48)与未知字段，并正确执行默认值归一化与压缩投影

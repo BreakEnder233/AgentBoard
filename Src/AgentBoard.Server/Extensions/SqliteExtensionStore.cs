@@ -17,17 +17,15 @@ public sealed class SqliteExtensionStore
         Converters = { new JsonStringEnumConverter() }
     };
 
+    private readonly string _databaseDirectory;
     private readonly string _connectionString;
     private readonly Lock _syncRoot = new();
+    private volatile bool _initialized;
 
     public SqliteExtensionStore(string databasePath)
     {
         string fullPath = Path.GetFullPath(databasePath);
-        string? dir = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrWhiteSpace(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
+        _databaseDirectory = Path.GetDirectoryName(fullPath) ?? string.Empty;
 
         _connectionString = new SqliteConnectionStringBuilder
         {
@@ -37,6 +35,8 @@ public sealed class SqliteExtensionStore
             Pooling = false
         }.ToString();
     }
+
+    internal bool IsInitialized => _initialized;
 
     private SqliteConnection OpenConnection()
     {
@@ -50,68 +50,89 @@ public sealed class SqliteExtensionStore
 
     public void Initialize()
     {
+        if (_initialized)
+        {
+            return;
+        }
+
         lock (_syncRoot)
         {
-            using SqliteConnection conn = OpenConnection();
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                PRAGMA journal_mode = WAL;
-                PRAGMA busy_timeout = 5000;
-
-                CREATE TABLE IF NOT EXISTS ExtensionPlans (
-                    PlanId TEXT NOT NULL PRIMARY KEY,
-                    Signature TEXT NOT NULL,
-                    RepoId TEXT NOT NULL,
-                    ExtensionRef TEXT NOT NULL,
-                    ExtensionId TEXT NOT NULL,
-                    ExtensionVersion TEXT NOT NULL,
-                    ExtensionKind TEXT NOT NULL,
-                    ManifestSha256 TEXT NOT NULL,
-                    Command TEXT NOT NULL,
-                    PermissionsJson TEXT NOT NULL,
-                    NormalizedInputJson TEXT NOT NULL,
-                    TaskId INTEGER NULL,
-                    IfRevision INTEGER NULL,
-                    TaskRevisionAtPlan INTEGER NULL,
-                    PreviewSummary TEXT NOT NULL,
-                    CreatedAtUtc TEXT NOT NULL,
-                    ExpiresAtUtc TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS IX_ExtensionPlans_ExpiresAt
-                    ON ExtensionPlans(ExpiresAtUtc);
-
-                CREATE TABLE IF NOT EXISTS ExtensionJobs (
-                    JobId TEXT NOT NULL PRIMARY KEY,
-                    PlanId TEXT NOT NULL,
-                    PlanSignature TEXT NOT NULL,
-                    IdempotencyKey TEXT NOT NULL,
-                    RepoId TEXT NOT NULL,
-                    ExtensionRef TEXT NOT NULL,
-                    ExtensionId TEXT NOT NULL,
-                    Command TEXT NOT NULL,
-                    TaskId INTEGER NULL,
-                    Status TEXT NOT NULL,
-                    StatusHistoryJson TEXT NOT NULL,
-                    Terminal INTEGER NOT NULL,
-                    Passed INTEGER NOT NULL,
-                    StateChanged INTEGER NULL,
-                    Verified INTEGER NULL,
-                    Summary TEXT NOT NULL,
-                    OutputJson TEXT NULL,
-                    ArtifactsJson TEXT NOT NULL,
-                    ErrorCode TEXT NULL,
-                    ErrorMessage TEXT NULL,
-                    CreatedAtUtc TEXT NOT NULL,
-                    CompletedAtUtc TEXT NULL,
-                    UNIQUE (RepoId, IdempotencyKey)
-                );
-
-                CREATE INDEX IF NOT EXISTS IX_ExtensionJobs_RepoCreated
-                    ON ExtensionJobs(RepoId, CreatedAtUtc DESC);
-                """;
-            cmd.ExecuteNonQuery();
+            EnsureInitializedLocked();
         }
+    }
+
+    private void EnsureInitializedLocked()
+    {
+        if (_initialized)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_databaseDirectory))
+        {
+            Directory.CreateDirectory(_databaseDirectory);
+        }
+
+        using SqliteConnection conn = OpenConnection();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS ExtensionPlans (
+                PlanId TEXT NOT NULL PRIMARY KEY,
+                Signature TEXT NOT NULL,
+                RepoId TEXT NOT NULL,
+                ExtensionRef TEXT NOT NULL,
+                ExtensionId TEXT NOT NULL,
+                ExtensionVersion TEXT NOT NULL,
+                ExtensionKind TEXT NOT NULL,
+                ManifestSha256 TEXT NOT NULL,
+                Command TEXT NOT NULL,
+                PermissionsJson TEXT NOT NULL,
+                NormalizedInputJson TEXT NOT NULL,
+                TaskId INTEGER NULL,
+                IfRevision INTEGER NULL,
+                TaskRevisionAtPlan INTEGER NULL,
+                PreviewSummary TEXT NOT NULL,
+                CreatedAtUtc TEXT NOT NULL,
+                ExpiresAtUtc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS IX_ExtensionPlans_ExpiresAt
+                ON ExtensionPlans(ExpiresAtUtc);
+
+            CREATE TABLE IF NOT EXISTS ExtensionJobs (
+                JobId TEXT NOT NULL PRIMARY KEY,
+                PlanId TEXT NOT NULL,
+                PlanSignature TEXT NOT NULL,
+                IdempotencyKey TEXT NOT NULL,
+                RepoId TEXT NOT NULL,
+                ExtensionRef TEXT NOT NULL,
+                ExtensionId TEXT NOT NULL,
+                Command TEXT NOT NULL,
+                TaskId INTEGER NULL,
+                Status TEXT NOT NULL,
+                StatusHistoryJson TEXT NOT NULL,
+                Terminal INTEGER NOT NULL,
+                Passed INTEGER NOT NULL,
+                StateChanged INTEGER NULL,
+                Verified INTEGER NULL,
+                Summary TEXT NOT NULL,
+                OutputJson TEXT NULL,
+                ArtifactsJson TEXT NOT NULL,
+                ErrorCode TEXT NULL,
+                ErrorMessage TEXT NULL,
+                CreatedAtUtc TEXT NOT NULL,
+                CompletedAtUtc TEXT NULL,
+                UNIQUE (RepoId, IdempotencyKey)
+            );
+
+            CREATE INDEX IF NOT EXISTS IX_ExtensionJobs_RepoCreated
+                ON ExtensionJobs(RepoId, CreatedAtUtc DESC);
+            """;
+        cmd.ExecuteNonQuery();
+        _initialized = true;
     }
 
     public void SavePlan(ExtensionPlanRecord plan)
@@ -119,6 +140,7 @@ public sealed class SqliteExtensionStore
         ArgumentNullException.ThrowIfNull(plan);
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -178,6 +200,7 @@ public sealed class SqliteExtensionStore
 
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -203,6 +226,7 @@ public sealed class SqliteExtensionStore
         ArgumentNullException.ThrowIfNull(job);
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -268,6 +292,7 @@ public sealed class SqliteExtensionStore
 
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = SelectJobSql + " WHERE JobId = $jobId;";
@@ -286,6 +311,7 @@ public sealed class SqliteExtensionStore
 
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = SelectJobSql + " WHERE RepoId = $repoId AND IdempotencyKey = $key;";
@@ -301,6 +327,7 @@ public sealed class SqliteExtensionStore
         int clampedLimit = Math.Clamp(limit, 1, 200);
         lock (_syncRoot)
         {
+            EnsureInitializedLocked();
             using SqliteConnection conn = OpenConnection();
             using SqliteCommand cmd = conn.CreateCommand();
             List<string> where = ["RepoId = $repoId"];

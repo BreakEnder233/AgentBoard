@@ -419,7 +419,47 @@ public sealed class TestExecutionQueueTests : IDisposable
         TestRunRecord? done2 = await queue2.WaitForCompletionAsync(r2.RunId, CancellationToken.None);
         Assert.NotNull(done2);
         Assert.Equal(Enum_TestRunStatus.Succeeded, done2!.Status);
+        await queue1.DisposeAsync();
+        await queue2.DisposeAsync();
         Assert.Empty(stateRepo.LoadQueuedRuns());
+    }
+
+    // 行为: SmartTestAdvisorService 零调度锁依赖，可独立执行配置健康检查、预览展开与草案生成
+    [Fact]
+    public async Task SmartTestAdvisorService_WorksIndependentlyWithoutQueueLock()
+    {
+        _config.SmartTest = new SmartTestConfig
+        {
+            FallbackCommand = "echo full-suite",
+            Shards =
+            [
+                new DeclarativeTestShardConfig
+                {
+                    Label = "Core",
+                    ShellCommand = "echo core-suite",
+                    MatchPatterns = ["Src/**"]
+                }
+            ]
+        };
+
+        SmartTestAdvisorService advisor = new(_boardService, _runner, _notifier);
+        SmartTestConfigHealthSnapshot health = advisor.GetConfigHealthSnapshot();
+        Assert.NotNull(health);
+
+        SmartTestPreviewResult preview = await advisor.PreviewSmartTestAsync(
+            preset: null,
+            changedPaths: ["Src/Demo.cs"],
+            forceFull: false,
+            cancellationToken: CancellationToken.None);
+        Assert.NotNull(preview);
+        Assert.NotNull(preview.ConfigHealth);
+        Assert.Single(preview.ChangedPaths);
+        Assert.NotEmpty(preview.PreviewSteps);
+
+        SmartTestAutoDraftResult draft = advisor.GenerateSmartTestDraft(preset: null, writeFile: false);
+        Assert.NotNull(draft);
+        Assert.Equal(_testQueue.SmartTestAdvisor.GetConfigHealthSnapshot().Status, _testQueue.GetConfigHealthSnapshot().Status);
+        Assert.Equal(_testQueue.SmartTestAdvisor.GetConfigHealthSnapshot().Preset, _testQueue.GetConfigHealthSnapshot().Preset);
     }
 
     // 行为: AgentBoard/合并冲突独占锁定合并队列阻止其他工单插队，直至合入成功或失败超限转需介入后自动解锁

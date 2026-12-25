@@ -10,6 +10,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Logging;
 
 namespace AgentBoard.Server.Services;
@@ -39,6 +40,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
     private readonly Lock _syncRoot = new();
     private readonly ConcurrentDictionary<string, Lock> _repoLoadLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _repoMutationGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Guid, Task> _pendingDuplicateDisposals = new();
     private readonly HashSet<string> _reloadingRepoIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
@@ -268,6 +270,19 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "停机释放仓库上下文 {RepoId} 失败。", context.RepoId);
+            }
+        }
+
+        Task[] pendingDisposals = _pendingDuplicateDisposals.Values.ToArray();
+        if (pendingDisposals.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(pendingDisposals).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "等待并发淘汰的重复仓库上下文异步释放完成时出现异常。");
             }
         }
 
@@ -1591,18 +1606,56 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         string? explicitConfigPath)
     {
         // 按 repoId 串行门控（不持有 _syncRoot 跨越重构造，不同仓库之间可并行加载，同仓库并发加载不发生双构造与 SQLite 初始化争用）。
+        // 淘汰的重复上下文必须在 repoLoadLock 之外异步释放，严禁持锁同步阻塞等待 DisposeAsync。
         Lock repoLoadLock = _repoLoadLocks.GetOrAdd(entry.Id, static _ => new Lock());
+        BoardRepositoryContext? duplicateToDispose = null;
+        BoardRepositoryContext? winner;
         lock (repoLoadLock)
         {
-            return TryLoadRepositoryUnderRepoGate(entry, userConfig, explicitConfigPath);
+            winner = TryLoadRepositoryUnderRepoGate(entry, userConfig, explicitConfigPath, out duplicateToDispose);
+        }
+
+        if (duplicateToDispose is not null)
+        {
+            ScheduleDuplicateContextDisposal(entry.Id, duplicateToDispose);
+        }
+
+        return winner;
+    }
+
+    private void ScheduleDuplicateContextDisposal(string repoId, BoardRepositoryContext duplicateToDispose)
+    {
+        _logger.LogDebug("检测到仓库 {RepoId} 并发重复加载，正在锁外异步释放多余的上下文实例。", repoId);
+        Guid disposalId = Guid.NewGuid();
+        Task disposalTask = Task.Run(async () =>
+        {
+            try
+            {
+                await duplicateToDispose.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception disposeEx)
+            {
+                _logger.LogWarning(disposeEx, "锁外异步释放并发重复加载的仓库上下文 {RepoId} 失败。", repoId);
+            }
+            finally
+            {
+                _pendingDuplicateDisposals.TryRemove(disposalId, out _);
+            }
+        });
+        _pendingDuplicateDisposals[disposalId] = disposalTask;
+        if (disposalTask.IsCompleted)
+        {
+            _pendingDuplicateDisposals.TryRemove(disposalId, out _);
         }
     }
 
     private BoardRepositoryContext? TryLoadRepositoryUnderRepoGate(
         RegisteredRepositoryEntry entry,
         UserBoardConfig userConfig,
-        string? explicitConfigPath)
+        string? explicitConfigPath,
+        out BoardRepositoryContext? duplicateToDispose)
     {
+        duplicateToDispose = null;
         lock (_syncRoot)
         {
             if (_disposed || _reloadingRepoIds.Contains(entry.Id))
@@ -1737,7 +1790,6 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 _userConfigStore.UserHomeDirectory);
             context.BoardService.HumanActionReady += task => HandleHumanActionTaskReady(context.Registration.Name, task);
 
-            BoardRepositoryContext? duplicateToDispose = null;
             BoardRepositoryContext? winner = null;
             bool stillRegistered = _userConfigStore.Load().Repositories.Any(r =>
                 string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
@@ -1759,19 +1811,6 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                     _contexts[entry.Id] = context;
                     _loadErrors.Remove(entry.Id);
                     winner = context;
-                }
-            }
-
-            if (duplicateToDispose is not null)
-            {
-                _logger.LogDebug("检测到仓库 {RepoId} 并发重复加载，正在释放多余的上下文实例。", entry.Id);
-                try
-                {
-                    Task.Run(() => duplicateToDispose.DisposeAsync().AsTask()).GetAwaiter().GetResult();
-                }
-                catch (Exception disposeEx)
-                {
-                    _logger.LogWarning(disposeEx, "释放并发重复加载的仓库上下文 {RepoId} 失败。", entry.Id);
                 }
             }
 
@@ -1885,30 +1924,11 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         return null;
     }
 
-    public static bool IsGitRepositoryDirectory(string path)
-    {
-        return Directory.Exists(Path.Combine(path, ".git")) || File.Exists(Path.Combine(path, ".git"));
-    }
+    public static bool IsGitRepositoryDirectory(string path) =>
+        VcsDetectionHelper.IsGitDirectory(path);
 
-    public static Enum_VcsKind DetectVcsKind(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            return Enum_VcsKind.Directory;
-        }
-
-        if (IsGitRepositoryDirectory(path))
-        {
-            return Enum_VcsKind.Git;
-        }
-
-        if (Directory.Exists(Path.Combine(path, ".svn")))
-        {
-            return Enum_VcsKind.Svn;
-        }
-
-        return Enum_VcsKind.Directory;
-    }
+    public static Enum_VcsKind DetectVcsKind(string path) =>
+        VcsDetectionHelper.DetectVcsKind(path);
 
     private static string? TryNormalizePath(string raw)
     {

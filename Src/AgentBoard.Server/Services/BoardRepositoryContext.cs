@@ -23,6 +23,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 {
     private readonly List<BackgroundService> _workers;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly string _databasePath;
     private bool _workersStarted;
     private bool _disposed;
 
@@ -44,6 +45,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         ResourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager(notifier);
 
         string databasePath = config.ResolveDatabasePath();
+        _databasePath = databasePath;
         LogStore = new BoardLogStore(
             config.ResolveLogsRootPath(),
             config.ResolveTestLogsRootPath(),
@@ -64,7 +66,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             RuntimeController.SetManualRuntimeSettingsReconciler(r => performancePlanService.ReconcileActivePresetWithRuntime(r));
         }
 
-        SqliteTaskRepository taskRepo = new(databasePath);
+        SqliteTaskRepository taskRepo = new(
+            databasePath,
+            scopedLoggerFactory.CreateLogger<SqliteTaskRepository>());
         taskRepo.Initialize();
         TaskRepository = taskRepo;
         CliIdempotencyStore idempotencyStore = new(databasePath);
@@ -92,17 +96,26 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         SteeringService = new TaskSteeringService(TaskRepository, SteeringNoteRepository, notifier, RepoId);
         TimelineService = new TimelineAnalyticsService(TaskRepository, TimelineRepository, TagService, RuntimeController);
 
-        GovernanceRepository = new SqliteTaskGovernanceRepository(taskRepo);
+        GovernanceRepository = new SqliteTaskGovernanceRepository(
+            taskRepo,
+            scopedLoggerFactory.CreateLogger<SqliteTaskGovernanceRepository>());
         GovernanceService = new TaskGovernanceService(
             TaskRepository,
             GovernanceRepository,
             config,
             StorageService,
             notifier,
-            MessageService);
+            MessageService,
+            logger: scopedLoggerFactory.CreateLogger<TaskGovernanceService>());
         ProgressSummaryService = new ProgressSummaryService(TaskRepository, GovernanceRepository, GovernanceService);
         ReportExportService = new TaskReportExportService(TaskRepository, GovernanceService, StorageService);
-        KnowledgeService = new RepoKnowledgeService(taskRepo, TaskRepository, GovernanceRepository, StorageService, notifier);
+        KnowledgeService = new RepoKnowledgeService(
+            taskRepo,
+            TaskRepository,
+            GovernanceRepository,
+            StorageService,
+            notifier,
+            scopedLoggerFactory.CreateLogger<RepoKnowledgeService>());
         TaskLedgerRepository = new SqliteTaskLedgerRepository(taskRepo);
         TaskLedgerService = new TaskLedgerService(TaskLedgerRepository, TaskRepository, notifier);
 
@@ -135,6 +148,12 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         MergeProgressTracker = new MergeProgressTracker(notifier);
         TestDurationStats = new TestDurationStatsService(TestQueueStateRepository);
         TestProfiler = new TestProfilerService(TestQueueStateRepository);
+        SmartTestAdvisor = new SmartTestAdvisorService(
+            BoardService,
+            processRunner,
+            notifier,
+            TestDurationStats,
+            TestProfiler);
         TestQueueService = new TestExecutionQueueService(
             BoardService,
             processRunner,
@@ -143,21 +162,22 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TimelineRepository,
             TestQueueStateRepository,
             TestDurationStats,
-            testProfiler: TestProfiler);
+            testProfiler: TestProfiler,
+            smartTestAdvisor: SmartTestAdvisor);
         GovernanceService.AttachTestFailureEvidenceProvider(
             TestQueueService,
             SmartTestPresetResolver.DiscoverTestProjectRoots,
             SmartTestPresetResolver.DiscoverNonTestProjectRoots);
 
         Enum_VcsKind effectiveVcsKind = config.VcsKind == Enum_VcsKind.Auto
-            ? BoardRepositoryManager.DetectVcsKind(config.RepositoryRoot)
+            ? VcsDetectionHelper.DetectVcsKind(config.RepositoryRoot)
             : config.VcsKind;
         config.VcsKind = effectiveVcsKind;
         EffectiveVcsKind = effectiveVcsKind;
 
         if (effectiveVcsKind == Enum_VcsKind.Git)
         {
-            GitWorkspaceManager = new GitWorkspaceManager(
+            GitWorkspaceManager gitWorkspaceManager = new(
                 config,
                 processRunner,
                 TestQueueService,
@@ -165,11 +185,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 MergeProgressTracker,
                 BoardService,
                 testProfiler: TestProfiler);
-            VcsProvider = new GitVcsWorkspaceProvider(GitWorkspaceManager, config, processRunner);
+            VcsProvider = new GitVcsWorkspaceProvider(gitWorkspaceManager, config, processRunner);
         }
         else if (effectiveVcsKind == Enum_VcsKind.Svn)
         {
-            GitWorkspaceManager = null;
             VcsProvider = new SvnWorkspaceProvider(
                 config,
                 processRunner,
@@ -177,7 +196,6 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         }
         else
         {
-            GitWorkspaceManager = null;
             VcsProvider = new DirectorySnapshotWorkspaceProvider(config);
         }
 
@@ -290,7 +308,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
-            GitWorkspaceManager,
+            gitManager: null,
             adapterRegistry,
             WakeHub,
             scopedLoggerFactory.CreateLogger<TaskExecutionCoordinator>(),
@@ -357,12 +375,12 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 notifier,
                 scopedLoggerFactory.CreateLogger<MergeQueueBackgroundService>(),
                 TestQueueService,
-                GitWorkspaceManager,
+                gitWorkspaceManager: null,
                 VcsProvider),
             new ExternalSessionMonitorBackgroundService(
                 BoardService,
                 Coordinator,
-                GitWorkspaceManager,
+                gitManager: null,
                 CollaborationWaitHub,
                 MergeWaitHub,
                 TestQueueService,
@@ -409,8 +427,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public MergeProgressTracker MergeProgressTracker { get; }
     public TestDurationStatsService TestDurationStats { get; }
     public TestProfilerService TestProfiler { get; }
+    public SmartTestAdvisorService SmartTestAdvisor { get; }
     public TestExecutionQueueService TestQueueService { get; }
-    public IGitWorkspaceManager? GitWorkspaceManager { get; }
     public IVcsWorkspaceProvider VcsProvider { get; }
     public ITaskGovernanceRepository GovernanceRepository { get; }
     public TaskGovernanceService GovernanceService { get; }
@@ -715,6 +733,12 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             RuntimeController.SetManualRuntimeSettingsReconciler(null);
             GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
             MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
+            // 严格停机顺序：
+            // 1) 停止全部后台 Worker
+            // 2) 释放 Coordinator 与 WorkflowCoordinator
+            // 3) 排空 TestQueueService 后台持久化 Channel
+            // 4) 释放 VcsProvider
+            // 5) 仅清理当前仓库 SQLite 连接池（严禁 ClearAllPools 误伤其他活跃仓库）
             using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
             await StopWorkersLockedAsync(stopCts.Token).ConfigureAwait(false);
 
@@ -727,23 +751,60 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             WorkflowCoordinator.Dispose();
             ResourceLockManager.ReleaseAllForRepo(RepoId);
 
+            try
+            {
+                await TestQueueService.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // 排空测试队列持久化 Channel 失败时不阻断后续卸载步骤。
+            }
+
             if (VcsProvider is IDisposable disposableVcs)
             {
                 disposableVcs.Dispose();
             }
 
-            try
-            {
-                SqliteConnection.ClearAllPools();
-            }
-            catch
-            {
-                // 清理连接池失败时不阻断卸载。
-            }
+            ClearRepositoryConnectionPool(_databasePath);
         }
         finally
         {
             _lifecycleGate.Release();
+        }
+    }
+
+    private static void ClearRepositoryConnectionPool(string databasePath)
+    {
+        if (string.IsNullOrWhiteSpace(databasePath))
+        {
+            return;
+        }
+
+        static void ClearSinglePool(string dataSource)
+        {
+            try
+            {
+                string connStr = new SqliteConnectionStringBuilder
+                {
+                    DataSource = dataSource,
+                    Mode = SqliteOpenMode.ReadWriteCreate,
+                    Cache = SqliteCacheMode.Shared
+                }.ToString();
+                using SqliteConnection poolHandle = new(connStr);
+                SqliteConnection.ClearPool(poolHandle);
+            }
+            catch
+            {
+                // 清理单仓连接池失败时不阻断卸载。
+            }
+        }
+
+        ClearSinglePool(databasePath);
+
+        string fullPath = Path.GetFullPath(databasePath);
+        if (!string.Equals(fullPath, databasePath, StringComparison.Ordinal))
+        {
+            ClearSinglePool(fullPath);
         }
     }
 }

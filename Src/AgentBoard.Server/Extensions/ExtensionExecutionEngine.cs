@@ -72,7 +72,6 @@ public sealed class ExtensionExecutionEngine
         _userHomeDirectory = userHomeDirectory;
         _utcNowProvider = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
         _store = new SqliteExtensionStore(config.ResolveDatabasePath());
-        _store.Initialize();
     }
 
     public string RepoId => _config.RepositoryId;

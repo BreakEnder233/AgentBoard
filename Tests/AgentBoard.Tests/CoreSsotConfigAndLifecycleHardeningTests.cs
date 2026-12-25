@@ -1172,6 +1172,207 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
             () => agAdapter.GetSessionUsageAsync("conv-1", cts.Token));
     }
 
+    // 行为: 单仓卸载按严格顺序停机并排空测试队列持久化 Channel，仅清理自身 SQLite 连接池，绝不误清另一活跃仓库连接池
+    [Fact]
+    public async Task SingleRepoUnload_ClearsOnlyTargetPool_DrainsTestQueue_AndPreservesOtherActiveRepoPool()
+    {
+        string userHome = Path.Combine(_tempRoot, "pool-isolation-home");
+        string repoA = Path.Combine(_tempRoot, "repo-a");
+        string repoB = Path.Combine(_tempRoot, "repo-b");
+        Directory.CreateDirectory(userHome);
+        Directory.CreateDirectory(repoA);
+        Directory.CreateDirectory(repoB);
+        File.WriteAllText(Path.Combine(repoA, "README.md"), "# Repo A\n");
+        File.WriteAllText(Path.Combine(repoB, "README.md"), "# Repo B\n");
+
+        UserBoardConfigStore userStore = new(userHome);
+        BoardChangeNotifier notifier = new();
+        HarnessAdapterRegistry registry = new([new MinimalStubAdapter("paseo", isAvailable: true)]);
+        BoardLogStore logStore = new(Path.Combine(userHome, "logs"), Path.Combine(userHome, "test-logs"));
+        await using BoardRepositoryManager manager = new(
+            userStore,
+            notifier,
+            registry,
+            new ProcessRunner(),
+            logStore,
+            NullLoggerFactory.Instance);
+
+        BoardRepositorySummary sumA = await manager.AddOrCreateRepositoryAsync(
+            repoA, name: "RepoA", vcsKind: Enum_VcsKind.Directory, cancellationToken: CancellationToken.None);
+        BoardRepositorySummary sumB = await manager.AddOrCreateRepositoryAsync(
+            repoB, name: "RepoB", vcsKind: Enum_VcsKind.Directory, cancellationToken: CancellationToken.None);
+
+        BoardRepositoryContext ctxA = manager.ResolveRequiredContext(sumA.Id);
+        BoardRepositoryContext ctxB = manager.ResolveRequiredContext(sumB.Id);
+
+        string dbPathA = ctxA.Config.ResolveDatabasePath();
+        string dbPathB = ctxB.Config.ResolveDatabasePath();
+        string connStrA = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPathA,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared
+        }.ToString();
+        string connStrB = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPathB,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared
+        }.ToString();
+
+        // 在 RepoA 的测试队列入队一条暂停排队项，验证 DisposeAsync 会先排空 Channel 落盘再清理本仓连接池。
+        ctxA.Config.VerifyCommands = ["echo verify-a"];
+        ctxA.RuntimeController.UpdateRuntimeSettings(null, null, queuesPaused: true);
+        TaskItem taskA = ctxA.BoardService.CreateTask(new CreateTaskRequest { Title = "RepoA Drain Task", PublishImmediately = true });
+        ctxA.BoardService.TryClaimNextQueuedTask(t => t.Id == taskA.Id);
+        ctxA.BoardService.BindExecutionContext(taskA.Id, "sess-a", "RepoA Drain", null, repoA);
+        TestRunRecord queuedRunA = ctxA.TestQueueService.EnqueueTaskTestRun(taskA.Id);
+        Assert.Equal(Enum_TestRunStatus.Queued, queuedRunA.Status);
+
+        // 在 RepoB 连接池中放入一条带连接级 TEMP 表标记的池化连接。
+        nint handleB1;
+        using (SqliteConnection connB1 = new(connStrB))
+        {
+            connB1.Open();
+            handleB1 = connB1.Handle!.DangerousGetHandle();
+            using SqliteCommand cmd = connB1.CreateCommand();
+            cmd.CommandText = "CREATE TEMP TABLE __pool_probe_b(v INTEGER); INSERT INTO __pool_probe_b VALUES (42);";
+            cmd.ExecuteNonQuery();
+        }
+
+        // 在 RepoA 连接池中也放入一条带 TEMP 表标记的池化连接。
+        using (SqliteConnection connA1 = new(connStrA))
+        {
+            connA1.Open();
+            using SqliteCommand cmd = connA1.CreateCommand();
+            cmd.CommandText = "CREATE TEMP TABLE __pool_probe_a(v INTEGER); INSERT INTO __pool_probe_a VALUES (99);";
+            cmd.ExecuteNonQuery();
+        }
+
+        // 卸载并释放 RepoA。
+        await ctxA.DisposeAsync();
+
+        // 1) RepoB 的池化连接必须完好保留（原 native handle 与 TEMP 表仍在），证明未调用 ClearAllPools()。
+        using (SqliteConnection connB2 = new(connStrB))
+        {
+            connB2.Open();
+            Assert.Equal(handleB1, connB2.Handle!.DangerousGetHandle());
+            using SqliteCommand cmd = connB2.CreateCommand();
+            cmd.CommandText = "SELECT v FROM __pool_probe_b;";
+            Assert.Equal(42L, Convert.ToInt64(cmd.ExecuteScalar()));
+        }
+
+        // RepoB 业务读写完全正常。
+        TaskItem createdInB = ctxB.BoardService.CreateTask(new CreateTaskRequest { Title = "RepoB Still Active", PublishImmediately = true });
+        Assert.True(createdInB.Id > 0);
+
+        // 2) RepoA 的连接池已被精确清理（旧 TEMP 表不存在），且 TestQueueService Channel 已在清池前排空落盘。
+        using (SqliteConnection connA2 = new(connStrA))
+        {
+            connA2.Open();
+            using SqliteCommand tempCheck = connA2.CreateCommand();
+            tempCheck.CommandText = "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = '__pool_probe_a';";
+            Assert.Equal(0L, Convert.ToInt64(tempCheck.ExecuteScalar()));
+
+            using SqliteCommand queuedCheck = connA2.CreateCommand();
+            queuedCheck.CommandText = "SELECT COUNT(*) FROM QueuedTestRuns WHERE RunId = $runId;";
+            queuedCheck.Parameters.AddWithValue("$runId", queuedRunA.RunId);
+            Assert.Equal(1L, Convert.ToInt64(queuedCheck.ExecuteScalar()));
+        }
+    }
+
+    // 行为: BoardRepositoryContext 为核心存储/治理/知识服务接入真实 scopedLoggerFactory Logger（非 NullLogger）
+    [Fact]
+    public async Task BoardRepositoryContext_WiresRealScopedLoggers_ToCoreStorageGovernanceAndKnowledgeServices()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "real-logger-repo");
+        string dataDir = Path.Combine(_tempRoot, "real-logger-data");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "real-logger-repo",
+            RepositoryName = "RealLoggerRepo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            VcsKind = Enum_VcsKind.Directory
+        };
+        RegisteredRepositoryEntry reg = new()
+        {
+            Id = cfg.RepositoryId,
+            Name = cfg.RepositoryName,
+            Path = repoRoot,
+            VcsKind = Enum_VcsKind.Directory
+        };
+        CapturingLoggerFactory loggerFactory = new();
+        await using BoardRepositoryContext ctx = new(
+            reg,
+            cfg,
+            new BoardChangeNotifier(),
+            new HarnessAdapterRegistry([new MinimalStubAdapter("paseo", isAvailable: true)]),
+            new ProcessRunner(),
+            performancePlanService: null,
+            loggerFactory);
+
+        Assert.Contains(typeof(SqliteTaskRepository).FullName!, loggerFactory.CreatedCategories);
+        Assert.Contains(typeof(SqliteTaskGovernanceRepository).FullName!, loggerFactory.CreatedCategories);
+        Assert.Contains(typeof(TaskGovernanceService).FullName!, loggerFactory.CreatedCategories);
+        Assert.Contains(typeof(RepoKnowledgeService).FullName!, loggerFactory.CreatedCategories);
+
+        // 触发 SqliteTaskRepository 真实日志输出，验证可抵达真实 Logger 与仓库日志存储。
+        TaskItem created = ctx.BoardService.CreateTask(new CreateTaskRequest { Title = "Logger Smoke", PublishImmediately = true });
+        using (SqliteConnection conn = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = cfg.ResolveDatabasePath(),
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString()))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE Tasks SET ContextRefsJson = '{broken-json' WHERE Id = $id;";
+            cmd.Parameters.AddWithValue("$id", created.Id);
+            cmd.ExecuteNonQuery();
+        }
+
+        _ = ctx.BoardService.GetTask(created.Id);
+        Assert.Contains(loggerFactory.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("ContextRefsJson", StringComparison.Ordinal));
+    }
+
+    private sealed class CapturingLoggerFactory : ILoggerFactory
+    {
+        public ConcurrentBag<string> CreatedCategories { get; } = [];
+        public ConcurrentQueue<(string Category, LogLevel Level, string Message)> Entries { get; } = new();
+
+        public void AddProvider(ILoggerProvider provider) { }
+        public void Dispose() { }
+
+        public ILogger CreateLogger(string categoryName)
+        {
+            CreatedCategories.Add(categoryName);
+            return new ScopedCapturingLogger(categoryName, Entries);
+        }
+
+        private sealed class ScopedCapturingLogger(
+            string category,
+            ConcurrentQueue<(string Category, LogLevel Level, string Message)> entries) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                entries.Enqueue((category, logLevel, formatter(state, exception)));
+            }
+        }
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         public ConcurrentQueue<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
