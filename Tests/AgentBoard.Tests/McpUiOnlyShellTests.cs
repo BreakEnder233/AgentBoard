@@ -128,7 +128,7 @@ public sealed class McpUiOnlyShellTests : IDisposable
         Assert.Contains("board_list_tasks", fullViaQuery);
     }
 
-    // 行为: AgentBoard/board_ui_call强制执行4层安全门禁（40工具静态白名单、SupportsMcpAppUi校验、内层审批nonce与审计、repoId透传）
+    // 行为: AgentBoard/board_ui_call强制执行4层安全门禁（42工具静态白名单、SupportsMcpAppUi校验、内层审批nonce与审计、repoId透传）
     [Fact]
     public async Task BoardUiCall_EnforcesFourLayerSecurityGates_AndForwardsRepoIdAndApprovalNonce()
     {
@@ -230,7 +230,7 @@ steps:
             sessionId: null);
         string uiSessionId = Assert.Single(uiInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
 
-        // 2a) 递归调用 board_ui_call 与不在 40 白名单内的工具一律被拒 [UI_TOOL_FORBIDDEN]
+        // 2a) 递归调用 board_ui_call 与不在 42 白名单内的工具一律被拒 [UI_TOOL_FORBIDDEN]
         foreach (string blockedInner in new[] { McpToolCatalog.UI_CALL_TOOL_NAME, McpToolCatalog.OPEN_BOARD_TOOL_NAME, "board_run_tests", "board_unknown_xyz" })
         {
             JsonElement forbiddenRes = await CallToolRawResultAsync(

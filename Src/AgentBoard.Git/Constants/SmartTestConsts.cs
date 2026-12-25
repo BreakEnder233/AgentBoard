@@ -5,7 +5,6 @@ namespace AgentBoard.Git.Constants;
 /// </summary>
 public static class SmartTestConsts
 {
-    public const string DOTNET_BUILD_PREFIX = "dotnet build";
     public const string DOTNET_TEST_SUBCOMMAND = "test";
     public const string DOTNET_BUILD_SUBCOMMAND = "build";
 

@@ -191,7 +191,6 @@ public sealed class DynamicShardBucketRule
 public sealed class TestProfilingConfig
 {
     public bool Enabled { get; set; } = true;
-    public bool AutoInjectReportArgs { get; set; } = true;
     public List<string> ExtraReportGlobs { get; set; } = [];
     public double RegressionThresholdPercent { get; set; } = 25.0;
     public long RegressionMinDeltaMs { get; set; } = 15_000;

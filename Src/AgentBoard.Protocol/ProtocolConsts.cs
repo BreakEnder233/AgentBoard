@@ -7,7 +7,6 @@ public static class ProtocolConsts
 {
     // 协作协议版本标识
     public const string COLLAB_PROTOCOL_VERSION = "agentboard.collab/1";
-    public const string EXTENSIONS_PROTOCOL_VERSION = "agentboard.extensions/1";
     public const string IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$";
 
     // HTTP 请求/响应头
@@ -44,7 +43,6 @@ public static class ProtocolConsts
     public const string ROUTE_CLI_TASKS_PREFIX = "/api/cli/tasks";
     public const string ROUTE_CLI_TASK_RETRY_TEMPLATE = "/api/cli/tasks/{taskId:long}/retry";
     public const string ROUTE_MCP = "/mcp";
-    public const string ROUTE_BOARD = "/api/board";
     public const string ROUTE_SYSTEM_STATUS = "/api/system/status";
     public const string ROUTE_ATTACHMENTS = "/api/attachments";
     public const string ROUTE_ANTIGRAVITY_HANDSHAKE = "/api/adapters/antigravity/handshake";

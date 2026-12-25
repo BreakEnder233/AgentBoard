@@ -319,8 +319,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_wait_tasks" => _collabHandler.HandleWaitTasks(args, defaultTaskId),
                 "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_send_message" => await _collabHandler.HandleSendMessageAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
-                "board_steer_task" => await _collabHandler.HandleSteerTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
-                "board_list_steering" => _collabHandler.HandleListSteering(args, defaultTaskId),
                 "board_list_messages" => HandleListMessagesWithRevision(args, defaultTaskId),
                 "board_manage_attachments" => HandleManageAttachmentsWithRevision(args, defaultTaskId),
                 "board_force_wake" => await _collabHandler.HandleForceWakeAsync(args, cancellationToken).ConfigureAwait(false),
@@ -348,86 +346,48 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
             return new McpToolExecutionResult(textContent, payload, IsError: false);
         }
-        catch (StaleRevisionException srex)
-        {
-            sw.Stop();
-            _logger.LogWarning("MCP 工具 {ToolName} 命中乐观并发冲突：Task #{TaskId} expected=r{Expected} current=r{Current}",
-                toolName, srex.TaskId, srex.ExpectedRevision, srex.CurrentRevision);
-            object errorPayload = srex.ToPayload();
-            return new McpToolExecutionResult(
-                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
-                errorPayload,
-                IsError: true,
-                ErrorCode: CliErrorCodes.STALE_REVISION,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
-        catch (SteeringRejectedException steex)
-        {
-            sw.Stop();
-            _logger.LogWarning(
-                "MCP 工具 {ToolName} 拒绝运行中补充指令：Task #{TaskId} ({Reason})",
-                toolName,
-                steex.TaskId,
-                steex.Reason);
-            object errorPayload = steex.ToPayload();
-            return new McpToolExecutionResult(
-                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
-                errorPayload,
-                IsError: true,
-                ErrorCode: CliErrorCodes.STEERING_REJECTED,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
-        catch (WorkspaceDivergedException wdex)
-        {
-            sw.Stop();
-            _logger.LogWarning(
-                "MCP 工具 {ToolName} 命中工作区人工分叉拦截：Task #{TaskId} checkpoint={CheckpointId} diverged={Count}",
-                toolName,
-                wdex.TaskId,
-                wdex.CheckpointId,
-                wdex.DivergedFiles.Count);
-            object errorPayload = wdex.ToPayload();
-            return new McpToolExecutionResult(
-                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
-                errorPayload,
-                IsError: true,
-                ErrorCode: CliErrorCodes.WORKSPACE_DIVERGED,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
-        catch (GovernanceGateException gex)
-        {
-            sw.Stop();
-            _logger.LogWarning("MCP 工具 {ToolName} 被治理门禁拦截：{Code} - {Message}", toolName, gex.Code, gex.Message);
-            object errorPayload = gex.ToPayload();
-            return new McpToolExecutionResult(
-                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
-                errorPayload,
-                IsError: true,
-                ErrorCode: gex.Code,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
         catch (Exception ex)
         {
             sw.Stop();
-            _logger.LogWarning(ex, "MCP 工具 {ToolName} 调用失败（耗时 {ElapsedMs}ms）：{Message}", toolName, sw.ElapsedMilliseconds, ex.Message);
-            (string errCode, int httpStatus) = ex switch
+            BoardClassifiedException classified = BoardExceptionClassifier.Classify(ex, BoardExceptionSurface.McpOrCli);
+            switch (ex)
             {
-                KeyNotFoundException => (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound),
-                ArgumentException or FormatException or JsonException => (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest),
-                UnauthorizedAccessException => (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden),
-                InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.HUMAN_ACTION_REQUIRED}]", StringComparison.Ordinal)
-                    => (CliErrorCodes.HUMAN_ACTION_REQUIRED, StatusCodes.Status403Forbidden),
-                InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.UI_CAPABILITY_REQUIRED}]", StringComparison.Ordinal)
-                    => (CliErrorCodes.UI_CAPABILITY_REQUIRED, StatusCodes.Status403Forbidden),
-                InvalidOperationException => (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict),
-                _ => (CliErrorCodes.INTERNAL_ERROR, StatusCodes.Status500InternalServerError)
-            };
+                case StaleRevisionException srex:
+                    _logger.LogWarning("MCP 工具 {ToolName} 命中乐观并发冲突：Task #{TaskId} expected=r{Expected} current=r{Current}",
+                        toolName, srex.TaskId, srex.ExpectedRevision, srex.CurrentRevision);
+                    break;
+                case SteeringRejectedException steex:
+                    _logger.LogWarning(
+                        "MCP 工具 {ToolName} 拒绝运行中补充指令：Task #{TaskId} ({Reason})",
+                        toolName,
+                        steex.TaskId,
+                        steex.Reason);
+                    break;
+                case WorkspaceDivergedException wdex:
+                    _logger.LogWarning(
+                        "MCP 工具 {ToolName} 命中工作区人工分叉拦截：Task #{TaskId} checkpoint={CheckpointId} diverged={Count}",
+                        toolName,
+                        wdex.TaskId,
+                        wdex.CheckpointId,
+                        wdex.DivergedFiles.Count);
+                    break;
+                case GovernanceGateException gex:
+                    _logger.LogWarning("MCP 工具 {ToolName} 被治理门禁拦截：{Code} - {Message}", toolName, gex.Code, gex.Message);
+                    break;
+                default:
+                    _logger.LogWarning(ex, "MCP 工具 {ToolName} 调用失败（耗时 {ElapsedMs}ms）：{Message}", toolName, sw.ElapsedMilliseconds, ex.Message);
+                    break;
+            }
+
+            string errText = classified.Payload is not null
+                ? JsonSerializer.Serialize(classified.Payload, BoardJsonOptions.McpCompact)
+                : $"调用 {toolName} 失败：{ex.Message}";
             return new McpToolExecutionResult(
-                $"调用 {toolName} 失败：{ex.Message}",
-                StructuredContent: null,
+                errText,
+                StructuredContent: classified.Payload,
                 IsError: true,
-                ErrorCode: errCode,
-                SuggestedHttpStatusCode: httpStatus);
+                ErrorCode: classified.Code,
+                SuggestedHttpStatusCode: classified.HttpStatusCode);
         }
     }
 

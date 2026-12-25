@@ -639,7 +639,7 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
             Assert.Equal(Enum_TaskStatus.Cancelled, ctx.BoardService.GetTaskDetail(cancelledChild.Id)!.Task.Status);
         }
 
-        // 5) 乐观锁冲突返回 409 STALE_REVISION
+        // 5) 乐观锁冲突返回 409 STALE_REVISION（保留全字段 retryable=false）
         long childRev = ctx.BoardService.GetTaskRevision(child.Id);
         using (HttpResponseMessage staleResp = await PostJsonAsync(
             host.Client,
@@ -647,7 +647,19 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
             new { fromTaskId = parent.Id, reason = "stale", repoId = repo.Id, ifRevision = childRev + 10 }))
         {
             Assert.Equal(HttpStatusCode.Conflict, staleResp.StatusCode);
-            Assert.Contains(CliErrorCodes.STALE_REVISION, await staleResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            string staleBody = await staleResp.Content.ReadAsStringAsync();
+            Assert.Contains(CliErrorCodes.STALE_REVISION, staleBody, StringComparison.Ordinal);
+            Assert.Contains("\"retryable\":false", staleBody, StringComparison.Ordinal);
+        }
+
+        // 5b) 不存在的目标子单返回 404 NOT_FOUND（绝不被吞成 409）
+        using (HttpResponseMessage notFoundResp = await PostJsonAsync(
+            host.Client,
+            $"{ProtocolConsts.ROUTE_CLI_TASKS_PREFIX}/999999/retry",
+            new { fromTaskId = parent.Id, reason = "missing child", repoId = repo.Id }))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, notFoundResp.StatusCode);
+            Assert.Contains(CliErrorCodes.NOT_FOUND, await notFoundResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
         }
 
         // 6) 默认上限 3 次：第 1、2 次通过 HTTP 端点、第 3 次通过真实 CLI `agentboard task retry` 成功；第 4 次触发熔断升级人工

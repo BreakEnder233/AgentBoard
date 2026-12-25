@@ -435,10 +435,12 @@ public static class CliApiEndpoints
             if (ctx is null)
             {
                 return BuildErrorResult(
-                    StatusCodes.Status404NotFound,
+                    StatusCodes.Status409Conflict,
                     tool: toolLabel,
-                    code: CliErrorCodes.NOT_FOUND,
-                    message: $"找不到目标仓库 '{routing.RepoSelector ?? "<active>"}'。");
+                    code: CliErrorCodes.NO_ACTIVE_REPOSITORY,
+                    message: string.IsNullOrWhiteSpace(routing.RepoSelector)
+                        ? "当前未选择任何 Git 仓库，请先在看板中添加已有仓库或新建一个仓库。"
+                        : $"找不到目标仓库 '{routing.RepoSelector}'（或该仓库目录不可用）。");
             }
 
             TaskDetailSnapshot? detail = ctx.BoardService.GetTaskDetail(taskId);
@@ -483,18 +485,13 @@ public static class CliApiEndpoints
             }
             catch (StaleRevisionException staleEx)
             {
+                BoardClassifiedException classified = BoardExceptionClassifier.Classify(staleEx, BoardExceptionSurface.McpOrCli);
                 return BuildErrorResult(
-                    StatusCodes.Status409Conflict,
+                    classified.HttpStatusCode,
                     tool: toolLabel,
-                    code: CliErrorCodes.STALE_REVISION,
-                    message: staleEx.Message,
-                    details: new
-                    {
-                        code = CliErrorCodes.STALE_REVISION,
-                        taskId = staleEx.TaskId,
-                        expectedRevision = staleEx.ExpectedRevision,
-                        currentRevision = staleEx.CurrentRevision
-                    });
+                    code: classified.Code,
+                    message: classified.Message,
+                    details: classified.Payload);
             }
 
             BoardConfigHotReloader.TryRefreshMainConfigInPlace(ctx.BoardService.Config);
@@ -539,28 +536,15 @@ public static class CliApiEndpoints
                     revisionOperationName: toolLabel,
                     switchToNewSessionIfNonWorkflow: true).ConfigureAwait(false);
             }
-            catch (StaleRevisionException staleEx)
-            {
-                return BuildErrorResult(
-                    StatusCodes.Status409Conflict,
-                    tool: toolLabel,
-                    code: CliErrorCodes.STALE_REVISION,
-                    message: staleEx.Message,
-                    details: new
-                    {
-                        code = CliErrorCodes.STALE_REVISION,
-                        taskId = staleEx.TaskId,
-                        expectedRevision = staleEx.ExpectedRevision,
-                        currentRevision = staleEx.CurrentRevision
-                    });
-            }
             catch (Exception ex)
             {
+                BoardClassifiedException classified = BoardExceptionClassifier.Classify(ex, BoardExceptionSurface.McpOrCli);
                 return BuildErrorResult(
-                    StatusCodes.Status409Conflict,
+                    classified.HttpStatusCode,
                     tool: toolLabel,
-                    code: CliErrorCodes.CONFLICT,
-                    message: ex.Message);
+                    code: classified.Code,
+                    message: classified.Message,
+                    details: classified.Payload);
             }
 
             sw.Stop();

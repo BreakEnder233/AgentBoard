@@ -180,33 +180,9 @@ public static class CheckpointApiEndpoints
         {
             return await action().ConfigureAwait(false);
         }
-        catch (WorkspaceDivergedException ex)
+        catch (Exception ex) when (BoardExceptionClassifier.TryToRestResult(ex, BoardExceptionSurface.RestApi, out IResult result))
         {
-            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-        }
-        catch (StaleRevisionException ex)
-        {
-            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-        }
-        catch (GovernanceGateException ex)
-        {
-            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-        }
-        catch (NoActiveRepositoryException ex)
-        {
-            return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
-        }
-        catch (DirectoryNotFoundException ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
-        }
-        catch (KeyNotFoundException ex)
-        {
-            return Results.NotFound(new { error = ex.Message });
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            return Results.BadRequest(new { error = ex.Message });
+            return result;
         }
     }
 }

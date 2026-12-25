@@ -393,6 +393,13 @@ public static class CliCapabilitiesCatalog
             ExitCode = CliExitCodes.NotFound,
             Retryable = false,
             Description = "Requested task, file, or resource not found."
+        },
+        [CliErrorCodes.NO_ACTIVE_REPOSITORY] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "No active repository selected or requested repository unavailable."
         }
     };
 
@@ -571,17 +578,29 @@ public static class CliCapabilitiesCatalog
             Schema([], new()
             {
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
-                ["verifyPreset"] = Prop("string", "--preset|-p"),
+                ["verifyPreset"] = Prop("string", "--preset|-p|--verify-preset"),
                 ["filter"] = Prop("string", "--filter"),
+                ["testTarget"] = Prop("string", "--target|--test-target"),
+                ["fastSlot"] = Prop("boolean", "--fast-slot", defaultVal: "false"),
+                ["skipConflictPrecheck"] = Prop("boolean", "--skip-conflict-precheck", defaultVal: "false"),
+                ["forceRun"] = Prop("boolean", "--force|--force-run", defaultVal: "false"),
                 ["wait"] = Prop("boolean", "--wait", defaultVal: "false")
             }),
             "agentboard test --wait --brief"),
 
-        Cmd("test", "test queue [runId]", "board_get_test_queue", RolesOpsOnly, false, true, "none", false,
-            "Inspect test queue status or a specific test run",
+        Cmd("test", "test queue|profiler|smart-preview|smart-generate [runId]", "board_get_test_queue", RolesOpsOnly, false, true, "none", false,
+            "Inspect test queue status, profiler radar, or smart-test preview/draft",
             Schema([], new()
             {
-                ["runId"] = Prop("string", "--run-id|positional[2]")
+                ["action"] = Prop("string", "positional[1]", enumVals: ["queue", "profiler", "preview_smart_test", "generate_smart_test"], defaultVal: "queue"),
+                ["runId"] = Prop("string", "--run-id|positional[2]"),
+                ["top"] = Prop("integer", "--top"),
+                ["recentRuns"] = Prop("integer", "--recent-runs"),
+                ["changedPaths"] = Prop("array", "--changed-paths|--paths"),
+                ["preset"] = Prop("string", "--preset"),
+                ["forceFull"] = Prop("boolean", "--force-full", defaultVal: "false"),
+                ["writeFile"] = Prop("boolean", "--write-file", defaultVal: "false"),
+                ["outputPath"] = Prop("string", "--output-path|--out")
             }),
             "agentboard test queue"),
 
@@ -594,7 +613,11 @@ public static class CliCapabilitiesCatalog
                 ["summary"] = Prop("string", "-m|--summary"),
                 ["autoMerge"] = Prop("boolean", "--auto-merge", description: "Explicitly override autoMerge (true=merge to main, false=branch/isolated delivery)"),
                 ["acknowledgeMessages"] = Prop("boolean", "--ack", defaultVal: "false"),
+                ["skipTestCheck"] = Prop("boolean", "--skip-test-check", defaultVal: "false"),
                 ["walkthroughDocPath"] = Prop("string", "--walkthrough-path"),
+                ["selfReviewSummary"] = Prop("string", "--self-review"),
+                ["reviewFindings"] = Prop("array", "--findings"),
+                ["unresolved"] = Prop("array", "--unresolved"),
                 ["wait"] = Prop("boolean", "--wait", defaultVal: "false")
             }),
             "agentboard submit 61 -m \"Implemented collab/1\" --brief --key submit-61"),
@@ -627,11 +650,14 @@ public static class CliCapabilitiesCatalog
                 ["paths"] = Prop("array", "--paths"),
                 ["reason"] = Prop("string", "--reason|-r"),
                 ["verdict"] = Prop("string", "--verdict", enumVals: ["Passed", "NeedsChanges", "Blocked"]),
+                ["summary"] = Prop("string", "--summary|-m"),
+                ["findings"] = Prop("array", "--findings"),
+                ["reviewer"] = Prop("string", "--reviewer"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),
             "agentboard gov get 61 --brief"),
 
-        Cmd("gov", "gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|retry-child [taskId]", "board_manage_governance", RolesOrchOps, true, true, "recommended", true,
+        Cmd("gov", "gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver|retry-child [taskId]", "board_manage_governance", RolesOrchOps, true, true, "recommended", true,
             "Orchestrator/Ops governance decisions with revision anti-staleness protection",
             Schema(["action"], new()
             {
@@ -639,10 +665,20 @@ public static class CliCapabilitiesCatalog
                 ["action"] = Prop("string", "positional[1]", enumVals: ["approve_expand", "reject_expand", "run_parent_audit", "record_parent_audit", "export_report", "grant_scale_waiver", "retry_child"]),
                 ["fromTaskId"] = Prop("integer", "--from-task-id"),
                 ["pendingRevisionId"] = Prop("integer", "--pending-revision-id"),
+                ["paths"] = Prop("array", "--paths"),
                 ["approvalText"] = Prop("string", "--approval-text"),
                 ["allowExcludedOverride"] = Prop("boolean", "--allow-excluded-override", defaultVal: "false"),
+                ["verdict"] = Prop("string", "--verdict", enumVals: ["Passed", "NeedsChanges", "Blocked"]),
+                ["auditorId"] = Prop("string", "--auditor-id|--auditor"),
+                ["findings"] = Prop("array", "--findings"),
                 ["summary"] = Prop("string", "--summary|-m"),
                 ["reason"] = Prop("string", "--reason|-r"),
+                ["maxAddedTestMethods"] = Prop("integer", "--max-added-test-methods"),
+                ["maxAddedTestLines"] = Prop("integer", "--max-added-test-lines"),
+                ["maxTotalAddedTestFiles"] = Prop("integer", "--max-total-added-test-files"),
+                ["allowUnbounded"] = Prop("boolean", "--allow-unbounded", defaultVal: "false"),
+                ["outputPath"] = Prop("string", "--output-path|--out"),
+                ["writeWalkthroughSkeleton"] = Prop("boolean", "--write-walkthrough-skeleton", defaultVal: "false"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),
             "agentboard gov approve-expand 61 --pending-revision-id 2 --approval-text \"Approved\" --if-revision 4"),
@@ -655,7 +691,9 @@ public static class CliCapabilitiesCatalog
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
                 ["action"] = Prop("string", "positional[1]", enumVals: ["save", "list", "diff", "rollback"]),
                 ["checkpointId"] = Prop("string", "--id|--from|positional[3]"),
+                ["fromCheckpointId"] = Prop("string", "--from|--from-checkpoint-id"),
                 ["label"] = Prop("string", "--label"),
+                ["maxBytes"] = Prop("integer", "--max-bytes"),
                 ["force"] = Prop("boolean", "--force", defaultVal: "false"),
                 ["expectedWorkspaceFingerprint"] = Prop("string", "--expected-fingerprint|--expected-workspace-fingerprint"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
@@ -851,7 +889,10 @@ public static class CliCapabilitiesCatalog
             {
                 ["action"] = Prop("string", "positional[1]", enumVals: ["attach", "bind-wait", "switch-new"]),
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
-                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for attach or bind-wait source session")
+                ["sessionId"] = Prop("string", "--session-id|positional[2]|positional[3]"),
+                ["sessionTitle"] = Prop("string", "--session-title|--title"),
+                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for attach or bind-wait source session"),
+                ["wakeExistingSession"] = Prop("boolean", "--wake-existing|--wake-existing-session", defaultVal: "false")
             }),
             "agentboard session bind-wait 61"),
 
@@ -871,6 +912,19 @@ public static class CliCapabilitiesCatalog
                 ["action"] = Prop("string", "positional[1]", enumVals: ["get", "set"])
             }),
             "agentboard config get"),
+
+        Cmd("fs", "fs browse|mkdir", "board_manage_repositories", RolesOpsOnly, true, true, "none", false,
+            "Browse local directories or create folders via repository service",
+            Schema(["action"], new()
+            {
+                ["action"] = Prop("string", "positional[1]", enumVals: ["browse_fs", "create_dir"]),
+                ["path"] = Prop("string", "--path|positional[2]"),
+                ["mode"] = Prop("string", "--mode"),
+                ["includeHidden"] = Prop("boolean", "--include-hidden", defaultVal: "false"),
+                ["parentPath"] = Prop("string", "--parent-path|positional[2]"),
+                ["folderName"] = Prop("string", "--folder-name|--name|positional[3]")
+            }),
+            "agentboard fs browse"),
 
         Cmd("adapter", "adapter list|probe|connect|refresh-models", "board_manage_adapter", RolesOpsOnly, true, true, "none", false,
             "Inspect or connect harness adapters",
@@ -896,7 +950,7 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard tag list"),
 
-        Cmd("schedule", "schedule list|create|update|delete|toggle|trigger-now", "board_manage_schedules", RolesOpsOnly, true, true, "none", false,
+        Cmd("schedule", "schedule list|create|update|delete|toggle|trigger-now|clear-warning", "board_manage_schedules", RolesOpsOnly, true, true, "none", false,
             "Manage recurring scheduled tasks",
             Schema(["action"], new()
             {
@@ -916,7 +970,11 @@ public static class CliCapabilitiesCatalog
             "Query task timeline and concurrency analytics",
             Schema([], new()
             {
-                ["days"] = Prop("integer", "--days")
+                ["fromUtc"] = Prop("string", "--from-utc"),
+                ["toUtc"] = Prop("string", "--to-utc"),
+                ["tagIds"] = Prop("array", "--tag-ids|--tags"),
+                ["includeChildTags"] = Prop("boolean", "--include-child-tags"),
+                ["includeArchived"] = Prop("boolean", "--include-archived")
             }),
             "agentboard analytics timeline"),
 
@@ -927,6 +985,34 @@ public static class CliCapabilitiesCatalog
                 ["kind"] = Prop("string", "positional[1]", enumVals: ["test", "collab", "merge", "task", "wf-step"])
             }),
             "agentboard wait merge 61"),
+
+        Cmd("open", "open", "open_agent_board", RolesWorkerAll, false, true, "none", false,
+            "Open AgentBoard web UI or return board snapshot URL",
+            Schema([], new()
+            {
+                ["noBrowser"] = Prop("boolean", "--no-browser", defaultVal: "false")
+            }),
+            "agentboard open --no-browser"),
+
+        Cmd("sync-env", "sync-env", null, RolesWorkerAll, false, true, "none", false,
+            "Synchronize Antigravity language-server environment credentials to AgentBoard server",
+            Schema([], new()
+            {
+                ["quiet"] = Prop("boolean", "--quiet", defaultVal: "false"),
+                ["force"] = Prop("boolean", "--force", defaultVal: "false"),
+                ["hookMode"] = Prop("boolean", "--hook-mode", defaultVal: "false"),
+                ["autoStart"] = Prop("boolean", "--auto-start", defaultVal: "false")
+            }),
+            "agentboard sync-env --quiet"),
+
+        Cmd("raw", "raw <toolName>", null, RolesWorkerAll, true, false, "optional", true,
+            "Invoke an allowed model-visible board tool directly with raw JSON arguments",
+            Schema(["toolName"], new()
+            {
+                ["toolName"] = Prop("string", "positional[1]"),
+                ["args"] = Prop("object", "--args|positional[2]")
+            }),
+            "agentboard raw board_get_task --args '{\"taskId\":61}'"),
 
         Cmd("status", "status", null, RolesOpsOnly, false, true, "none", false,
             "Query server health, version, and bootId",

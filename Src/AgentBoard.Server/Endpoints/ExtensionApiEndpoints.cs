@@ -247,25 +247,9 @@ public static class ExtensionApiEndpoints
         {
             return action();
         }
-        catch (ExtensionException ex)
+        catch (Exception ex) when (BoardExceptionClassifier.TryToRestResult(ex, BoardExceptionSurface.ExtensionApi, out IResult result))
         {
-            return Results.Json(ex.ToPayload(), statusCode: ex.HttpStatusCode);
-        }
-        catch (StaleRevisionException ex)
-        {
-            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-        }
-        catch (NoActiveRepositoryException ex)
-        {
-            return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
-        }
-        catch (KeyNotFoundException ex)
-        {
-            return Results.NotFound(new { error = ex.Message, code = CliErrorCodes.NOT_FOUND });
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            return Results.BadRequest(new { error = ex.Message, code = CliErrorCodes.EXTENSION_INVALID_INPUT });
+            return result;
         }
     }
 
@@ -276,25 +260,9 @@ public static class ExtensionApiEndpoints
         {
             return await action().ConfigureAwait(false);
         }
-        catch (ExtensionException ex)
+        catch (Exception ex) when (BoardExceptionClassifier.TryToRestResult(ex, BoardExceptionSurface.ExtensionApi, out IResult result))
         {
-            return Results.Json(ex.ToPayload(), statusCode: ex.HttpStatusCode);
-        }
-        catch (StaleRevisionException ex)
-        {
-            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-        }
-        catch (NoActiveRepositoryException ex)
-        {
-            return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
-        }
-        catch (KeyNotFoundException ex)
-        {
-            return Results.NotFound(new { error = ex.Message, code = CliErrorCodes.NOT_FOUND });
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            return Results.BadRequest(new { error = ex.Message, code = CliErrorCodes.EXTENSION_INVALID_INPUT });
+            return result;
         }
     }
 }

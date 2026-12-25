@@ -1801,9 +1801,6 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
         ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowInputs", args.GetBool("clear-workflow-inputs"));
         ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
-        ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
-        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-doc-path"));
-        ParsedCommandArgs.SetIfNotNull(payload, "clearWalkthroughDocPath", args.GetBool("clear-walkthrough-doc-path"));
         ParsedCommandArgs.SetIfNotNull(payload, "planDocPath", args.GetRawString("plan-doc-path"));
         ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
         ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));

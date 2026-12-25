@@ -59,7 +59,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
         }
     }
 
-    // 行为: HarnessLaunchRetryHelper 对跨 Harness 瞬时错误自动退避重试，对永久/权限/治理错误立即快速失败
+    // 行为: TransientHarnessFailureClassifier 对跨 Harness 瞬时错误自动退避重试，对永久/权限/治理错误立即快速失败
     [Theory]
     [InlineData("通过 Paseo 拉起会话失败：{\"error\":{\"code\":\"AGENT_CREATE_FAILED\",\"message\":\"Failed to create agent: ACP session does not expose model configuration\"}}")]
     [InlineData("调用 Antigravity 接口失败（HTTP 503）：Service Unavailable")]
@@ -83,7 +83,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
             return Task.FromResult(new AdapterLaunchResult { SessionId = $"ok-{calls}", SessionTitle = "t" });
         });
 
-        AdapterLaunchResult result = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+        AdapterLaunchResult result = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
             adapter,
             CreateDummyLaunchRequest(),
             launchTimeoutSeconds: 0,
@@ -102,29 +102,35 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
         Assert.Equal([TimeSpan.FromMilliseconds(50)], recordedDelays);
     }
 
-    // 行为: HarnessLaunchRetryHelper 对 HttpRequestException(5xx/429/network)、TimeoutException、SocketException、IOException 重试，对 4xx 与确定性异常快速失败
+    // 行为: TransientHarnessFailureClassifier 对 HttpRequestException(5xx/429/network)、TimeoutException、SocketException、IOException 重试，对 4xx 与确定性异常快速失败
     [Fact]
     public async Task IsTransientLaunchException_ClassifiesTypedAndPermanentErrorsAccurately()
     {
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new TimeoutException("timeout")));
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new SocketException((int)SocketError.ConnectionReset)));
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new IOException("pipe broken")));
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new HttpRequestException("net down", null)));
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable)));
-        Assert.True(HarnessLaunchRetryHelper.IsTransientLaunchException(new HttpRequestException("429", null, HttpStatusCode.TooManyRequests)));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new TimeoutException("timeout")));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new SocketException((int)SocketError.ConnectionReset), AdapterConsts.ADAPTER_PASEO));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new SocketException((int)SocketError.ConnectionReset), AdapterConsts.ADAPTER_ANTIGRAVITY));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new SocketException((int)SocketError.ConnectionRefused), "remote-bridge"));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new IOException("pipe broken")));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("net down", null)));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable)));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("429", null, HttpStatusCode.TooManyRequests)));
 
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new HttpRequestException("401", null, HttpStatusCode.Unauthorized)));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new HttpRequestException("400", null, HttpStatusCode.BadRequest)));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new OperationCanceledException()));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new ArgumentException("bad arg")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new KeyNotFoundException("missing")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new UnauthorizedAccessException("denied")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new NotSupportedException("unsupported")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new GovernanceGateException("GATE", 1, "blocked")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new InvalidOperationException("未找到 paseo CLI，无法拉起")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new InvalidOperationException("HTTP 401 unauthorized invalid_api_key")));
-        Assert.False(HarnessLaunchRetryHelper.IsTransientLaunchException(new InvalidOperationException("boom deterministic")));
+        // RemoteBridge 仅重试连接建立失败与 502/503/504，不盲目重放读超时防远端双开会话
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new TimeoutException("timeout"), "remote-bridge"));
+        Assert.True(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable), "remote-bridge"));
+
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("401", null, HttpStatusCode.Unauthorized)));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new HttpRequestException("400", null, HttpStatusCode.BadRequest)));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new OperationCanceledException()));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new ArgumentException("bad arg")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new KeyNotFoundException("missing")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new UnauthorizedAccessException("denied")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new NotSupportedException("unsupported")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new GovernanceGateException("GATE", 1, "blocked")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new InvalidOperationException("未找到 paseo CLI，无法拉起")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new InvalidOperationException("HTTP 401 unauthorized invalid_api_key")));
+        Assert.False(TransientHarnessFailureClassifier.IsTransient(new InvalidOperationException("boom deterministic")));
 
         // 永久错误不得重试
         int permanentCalls = 0;
@@ -134,7 +140,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
             throw new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。");
         });
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                 permanentAdapter,
                 CreateDummyLaunchRequest(),
                 launchTimeoutSeconds: 0,
@@ -153,7 +159,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
             return Task.FromResult(new AdapterLaunchResult { SessionId = "never", SessionTitle = "t" });
         });
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+            TransientHarnessFailureClassifier.LaunchWithRetryAsync(
                 cancelAdapter,
                 CreateDummyLaunchRequest(),
                 launchTimeoutSeconds: 0,
@@ -163,12 +169,12 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
         Assert.Equal(1, cancelCalls);
     }
 
-    // 行为: 单次拉起超时转为 TimeoutException 并在 maxRetries 内自动重试
+    // 行为: 单次拉起超时转为 TimeoutException 并在 Paseo/Antigravity 适配器上自动重试，而在 RemoteBridge 上快速失败防远端双开
     [Fact]
     public async Task LaunchWithRetryAsync_ConvertsPerAttemptTimeoutAndRetries()
     {
         int calls = 0;
-        ScriptedHarnessAdapter adapter = new("remote-bridge", async (_, ct) =>
+        ScriptedHarnessAdapter adapter = new("paseo", async (_, ct) =>
         {
             calls++;
             if (calls == 1)
@@ -179,7 +185,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
             return new AdapterLaunchResult { SessionId = "after-timeout", SessionTitle = "t" };
         });
 
-        AdapterLaunchResult result = await HarnessLaunchRetryHelper.LaunchWithRetryAsync(
+        AdapterLaunchResult result = await TransientHarnessFailureClassifier.LaunchWithRetryAsync(
             adapter,
             CreateDummyLaunchRequest(),
             launchTimeoutSeconds: 1,
@@ -188,6 +194,23 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
 
         Assert.Equal("after-timeout", result.SessionId);
         Assert.Equal(2, calls);
+
+        int remoteCalls = 0;
+        ScriptedHarnessAdapter remoteBridgeAdapter = new("remote-bridge", async (_, ct) =>
+        {
+            remoteCalls++;
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return new AdapterLaunchResult { SessionId = "never", SessionTitle = "t" };
+        });
+
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            TransientHarnessFailureClassifier.LaunchWithRetryAsync(
+                remoteBridgeAdapter,
+                CreateDummyLaunchRequest(),
+                launchTimeoutSeconds: 1,
+                maxRetries: 2,
+                baseDelayMs: 0));
+        Assert.Equal(1, remoteCalls);
     }
 
     // 行为: 非 Git（Directory）Isolated 与 InPlaceBackup 模式下瞬时 Paseo ACP 失败自动重试成功并保持租约；耗尽重试时安全释锁进入 Failed

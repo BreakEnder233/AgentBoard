@@ -357,7 +357,7 @@ public sealed class MultiRepoMcpDispatcher
                     new { code = CliErrorCodes.INVALID_ARGUMENTS, error = missingMsg });
             }
 
-            // 安全门禁 ①：40 工具静态白名单（拒绝递归 board_ui_call、拒绝未知/非 UI 工具）。
+            // 安全门禁 ①：42 工具静态白名单（拒绝递归 board_ui_call、拒绝未知/非 UI 工具）。
             if (!McpToolCatalog.IsUiAllowedTool(innerTool))
             {
                 _logger.LogWarning(
@@ -698,7 +698,7 @@ public sealed class MultiRepoMcpDispatcher
                 explicitRepoOverride: explicitRepoId);
             string? softRepoSelector = softRouting.RepoSelector;
             // Cli 与直连 Mcp 通道必须严格拦截未登记工作区 cwd 防止跨仓误操作；
-            // McpAppUi（board_ui_call，已受 SupportsMcpAppUi 与 40 工具静态白名单门禁保护）操作当前 UI 展示的激活仓（与 open_agent_board / board_get_snapshot / Web UI 一致）。
+            // McpAppUi（board_ui_call，已受 SupportsMcpAppUi 与 42 工具静态白名单门禁保护）操作当前 UI 展示的激活仓（与 open_agent_board / board_get_snapshot / Web UI 一致）。
             bool enforceRegisteredWorkspaceCwd = context.Channel != ToolInvocationChannel.McpAppUi;
 
             // 2. 看板入口与快照（无仓库模式也必须正常返回；若显式指定了不存在的 repoId 则明确报错）。
@@ -1005,97 +1005,25 @@ public sealed class MultiRepoMcpDispatcher
                 ErrorDetails: execResult.StructuredContent,
                 SuggestedHttpStatusCode: httpStatus);
         }
-        catch (ExtensionException eex)
-        {
-            sw.Stop();
-            object payload = eex.ToPayload();
-            return new ToolInvocationResult(
-                Ok: false,
-                ToolName: toolName,
-                Data: null,
-                Text: JsonSerializer.Serialize(payload, JsonOptions),
-                ResolvedRepoId: null,
-                BoundTaskId: null,
-                ElapsedMs: sw.ElapsedMilliseconds,
-                ErrorCode: eex.Code,
-                ErrorMessage: eex.Message,
-                ErrorDetails: payload,
-                SuggestedHttpStatusCode: eex.HttpStatusCode);
-        }
-        catch (StaleRevisionException srex)
-        {
-            sw.Stop();
-            object payload = srex.ToPayload();
-            return new ToolInvocationResult(
-                Ok: false,
-                ToolName: toolName,
-                Data: null,
-                Text: JsonSerializer.Serialize(payload, JsonOptions),
-                ResolvedRepoId: null,
-                BoundTaskId: srex.TaskId,
-                ElapsedMs: sw.ElapsedMilliseconds,
-                ErrorCode: CliErrorCodes.STALE_REVISION,
-                ErrorMessage: srex.Message,
-                ErrorDetails: payload,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
-        catch (WorkflowConflictException wex)
-        {
-            sw.Stop();
-            object conflictDetails = new
-            {
-                code = CliErrorCodes.WORKFLOW_CONFLICT,
-                error = wex.Message,
-                expectedSourceSha256 = wex.ExpectedSourceSha256,
-                actualSourceSha256 = wex.ActualSourceSha256
-            };
-            return new ToolInvocationResult(
-                Ok: false,
-                ToolName: toolName,
-                Data: null,
-                Text: wex.Message,
-                ResolvedRepoId: null,
-                BoundTaskId: null,
-                ElapsedMs: sw.ElapsedMilliseconds,
-                ErrorCode: CliErrorCodes.WORKFLOW_CONFLICT,
-                ErrorMessage: wex.Message,
-                ErrorDetails: conflictDetails,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
-        catch (GovernanceGateException gex)
-        {
-            sw.Stop();
-            string code = string.IsNullOrWhiteSpace(gex.Code) ? CliErrorCodes.GOVERNANCE_GATE : gex.Code;
-            object payload = gex.ToPayload();
-            return new ToolInvocationResult(
-                Ok: false,
-                ToolName: toolName,
-                Data: null,
-                Text: JsonSerializer.Serialize(payload, JsonOptions),
-                ResolvedRepoId: null,
-                BoundTaskId: null,
-                ElapsedMs: sw.ElapsedMilliseconds,
-                ErrorCode: code,
-                ErrorMessage: gex.Message,
-                ErrorDetails: payload,
-                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
-        }
         catch (Exception ex)
         {
             sw.Stop();
-            (string errCode, int httpStatus) = ClassifyException(ex);
+            BoardClassifiedException classified = BoardExceptionClassifier.Classify(ex, BoardExceptionSurface.McpOrCli);
+            string errText = ex is WorkflowConflictException || classified.Payload is null
+                ? classified.Message
+                : JsonSerializer.Serialize(classified.Payload, JsonOptions);
             return new ToolInvocationResult(
                 Ok: false,
                 ToolName: toolName,
                 Data: null,
-                Text: ex.Message,
+                Text: errText,
                 ResolvedRepoId: null,
-                BoundTaskId: null,
+                BoundTaskId: classified.BoundTaskId,
                 ElapsedMs: sw.ElapsedMilliseconds,
-                ErrorCode: errCode,
-                ErrorMessage: ex.Message,
-                ErrorDetails: null,
-                SuggestedHttpStatusCode: httpStatus);
+                ErrorCode: classified.Code,
+                ErrorMessage: classified.Message,
+                ErrorDetails: classified.Payload,
+                SuggestedHttpStatusCode: classified.HttpStatusCode);
         }
     }
 
@@ -1595,16 +1523,10 @@ public sealed class MultiRepoMcpDispatcher
             SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
     }
 
-    private static (string Code, int HttpStatus) ClassifyException(Exception ex)
+    public static (string Code, int HttpStatus) ClassifyException(Exception ex)
     {
-        return ex switch
-        {
-            KeyNotFoundException or NoActiveRepositoryException => (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound),
-            ArgumentException or FormatException or JsonException => (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest),
-            UnauthorizedAccessException => (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden),
-            InvalidOperationException => (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict),
-            _ => (CliErrorCodes.INTERNAL_ERROR, StatusCodes.Status500InternalServerError)
-        };
+        BoardClassifiedException classified = BoardExceptionClassifier.Classify(ex, BoardExceptionSurface.McpOrCli);
+        return (classified.Code, classified.HttpStatusCode);
     }
 
     private static (string Code, int HttpStatus) ClassifyToolExecutionError(McpToolExecutionResult execResult)

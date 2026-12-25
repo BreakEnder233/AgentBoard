@@ -31,10 +31,7 @@ public static class AdapterConsts
     public const string ENV_AGENTBOARD_ROLE = "AGENTBOARD_ROLE";
     public const string ENV_AGENTBOARD_TOOL_PROFILE = "AGENTBOARD_TOOL_PROFILE";
     public const string ENV_AGENTBOARD_SERVER_URL = "AGENTBOARD_SERVER_URL";
-    public const string ENV_AGENTBOARD_MCP_MODE = "AGENTBOARD_MCP_MODE";
     public const string TOOL_PROFILE_WORKER = "worker";
-    public const string TOOL_PROFILE_ORCHESTRATOR = "orchestrator";
-    public const string TOOL_PROFILE_OPS = "ops";
     public const string ENV_ANTIGRAVITY_CONVERSATION_ID = "ANTIGRAVITY_CONVERSATION_ID";
     public const string ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID = "ANTIGRAVITY_ROOT_CONVERSATION_ID";
     public const int PASEO_COMMAND_TIMEOUT_SECONDS = 30;

@@ -40,6 +40,7 @@ public static class CliExitCodes
             }
 
             if (code is CliErrorCodes.UNREGISTERED_WORKSPACE_REPO
+                or CliErrorCodes.NO_ACTIVE_REPOSITORY
                 or CliErrorCodes.GOVERNANCE_GATE
                 or CliErrorCodes.WORKFLOW_CONFLICT
                 or CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN
@@ -87,6 +88,7 @@ public static class CliErrorCodes
     public const string INVALID_ARGUMENTS = "INVALID_ARGUMENTS";
     public const string NOT_FOUND = "NOT_FOUND";
     public const string CONFLICT = "CONFLICT";
+    public const string NO_ACTIVE_REPOSITORY = "NO_ACTIVE_REPOSITORY";
     public const string UNREGISTERED_WORKSPACE_REPO = "UNREGISTERED_WORKSPACE_REPO";
     public const string GOVERNANCE_GATE = "GOVERNANCE_GATE";
     public const string WORKFLOW_CONFLICT = "WORKFLOW_CONFLICT";
