@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
@@ -43,6 +44,7 @@ public sealed class WorkflowTraceResult
     public List<WorkflowTraceStepExecution> WorkflowStepExecutions { get; set; } = [];
     public List<WorkflowTraceTestRunSpan> TestRunSpans { get; set; } = [];
     public List<WorkflowTraceArtifact> Artifacts { get; set; } = [];
+    public WorkflowReworkBreakdown? ReworkBreakdown { get; set; }
     public List<string> DistillationHints { get; set; } = [];
 }
 
@@ -126,6 +128,9 @@ public sealed class WorkflowTraceStepExecution
     public decimal EstimatedCostUsd { get; set; }
     public List<string> SkillsUsed { get; set; } = [];
     public int AdvanceRejectionCount { get; set; }
+    public Enum_ReworkCauseKind ReworkCauseKind { get; set; } = Enum_ReworkCauseKind.Unknown;
+    public Enum_CauseConfidence ReworkCauseConfidence { get; set; } = Enum_CauseConfidence.Unknown;
+    public string? ReworkCauseNote { get; set; }
     public string? Verdict { get; set; }
     public string? NextStepId { get; set; }
     public string? TransitionEdgeKind { get; set; }
@@ -195,7 +200,8 @@ public static class WorkflowTraceExporter
         List<WorkflowTraceStepExecution> stepExecutions = BuildStepExecutions(input.StepExecutions, TryDeserializeCompiledGraph(run));
         List<WorkflowTraceTestRunSpan> testSpans = BuildTestRunSpans(input.TestRunSpans);
         List<WorkflowTraceArtifact> artifacts = BuildArtifacts(input.TaskDetail, input.Governance, run, input.StepExecutions);
-        List<string> hints = BuildDistillationHints(input.TaskDetail, input.Governance, run, stepExecutions, testSpans, artifacts);
+        WorkflowReworkBreakdown reworkBreakdown = WorkflowAnalyticsAggregator.ComputeReworkBreakdown(input.StepExecutions);
+        List<string> hints = BuildDistillationHints(input.TaskDetail, input.Governance, run, stepExecutions, testSpans, artifacts, reworkBreakdown);
 
         WorkflowTraceResult trace = new()
         {
@@ -219,6 +225,7 @@ public static class WorkflowTraceExporter
             WorkflowStepExecutions = stepExecutions,
             TestRunSpans = testSpans,
             Artifacts = artifacts,
+            ReworkBreakdown = reworkBreakdown,
             DistillationHints = hints
         };
 
@@ -374,36 +381,50 @@ public static class WorkflowTraceExporter
 
         return executions
             .OrderBy(e => e.Sequence)
-            .Select(e => new WorkflowTraceStepExecution
+            .Select(e =>
             {
-                Sequence = e.Sequence,
-                ExecutionId = e.ExecutionId,
-                StepId = e.StepId,
-                StepKind = e.StepKind,
-                SubflowInstanceId = e.SubflowInstanceId,
-                SubflowDomainId = e.SubflowDomainId,
-                GlobalAttempt = e.GlobalAttempt,
-                LoopIteration = e.LoopIteration,
-                Status = e.Status,
-                AdapterName = e.AdapterName,
-                Model = e.Model,
-                DurationSeconds = e.EndedAtUtc.HasValue
-                    ? Math.Round(Math.Max(0, (e.EndedAtUtc.Value - e.StartedAtUtc).TotalSeconds), 2)
-                    : null,
-                InputTokens = e.InputTokens,
-                OutputTokens = e.OutputTokens,
-                CachedTokens = e.CachedTokens,
-                EstimatedCostUsd = e.EstimatedCostUsd,
-                SkillsUsed = graph?.FindStep(e.StepId)?.SkillRefs.ToList() ?? [],
-                AdvanceRejectionCount = e.AdvanceRejectionCount,
-                Verdict = e.Verdict,
-                NextStepId = e.NextStepId,
-                TransitionEdgeKind = e.TransitionEdgeKind,
-                Summary = TruncateNullable(e.Output?.Summary, 160),
-                ArtifactPath = e.Output?.ArtifactPath,
-                Error = TruncateNullable(e.Error, 160),
-                StartedAtUtc = e.StartedAtUtc,
-                EndedAtUtc = e.EndedAtUtc
+                bool hasCause = WorkflowAnalyticsAggregator.TryResolveEffectiveReworkCause(
+                    e,
+                    out Enum_ReworkCauseKind causeKind,
+                    out Enum_CauseConfidence causeConfidence);
+                string? causeNote = !string.IsNullOrWhiteSpace(e.ReworkCauseNote)
+                    ? e.ReworkCauseNote
+                    : (hasCause ? (e.Error ?? e.Output?.Summary) : null);
+
+                return new WorkflowTraceStepExecution
+                {
+                    Sequence = e.Sequence,
+                    ExecutionId = e.ExecutionId,
+                    StepId = e.StepId,
+                    StepKind = e.StepKind,
+                    SubflowInstanceId = e.SubflowInstanceId,
+                    SubflowDomainId = e.SubflowDomainId,
+                    GlobalAttempt = e.GlobalAttempt,
+                    LoopIteration = e.LoopIteration,
+                    Status = e.Status,
+                    AdapterName = e.AdapterName,
+                    Model = e.Model,
+                    DurationSeconds = e.EndedAtUtc.HasValue
+                        ? Math.Round(Math.Max(0, (e.EndedAtUtc.Value - e.StartedAtUtc).TotalSeconds), 2)
+                        : null,
+                    InputTokens = e.InputTokens,
+                    OutputTokens = e.OutputTokens,
+                    CachedTokens = e.CachedTokens,
+                    EstimatedCostUsd = e.EstimatedCostUsd,
+                    SkillsUsed = graph?.FindStep(e.StepId)?.SkillRefs.ToList() ?? [],
+                    AdvanceRejectionCount = e.AdvanceRejectionCount,
+                    ReworkCauseKind = hasCause ? causeKind : Enum_ReworkCauseKind.Unknown,
+                    ReworkCauseConfidence = hasCause ? causeConfidence : Enum_CauseConfidence.Unknown,
+                    ReworkCauseNote = TruncateNullable(causeNote, 160),
+                    Verdict = e.Verdict,
+                    NextStepId = e.NextStepId,
+                    TransitionEdgeKind = e.TransitionEdgeKind,
+                    Summary = TruncateNullable(e.Output?.Summary, 160),
+                    ArtifactPath = e.Output?.ArtifactPath,
+                    Error = TruncateNullable(e.Error, 160),
+                    StartedAtUtc = e.StartedAtUtc,
+                    EndedAtUtc = e.EndedAtUtc
+                };
             })
             .ToList();
     }
@@ -539,7 +560,8 @@ public static class WorkflowTraceExporter
         WorkflowRunRecord? run,
         List<WorkflowTraceStepExecution> stepExecutions,
         List<WorkflowTraceTestRunSpan> testSpans,
-        List<WorkflowTraceArtifact> artifacts)
+        List<WorkflowTraceArtifact> artifacts,
+        WorkflowReworkBreakdown reworkBreakdown)
     {
         List<string> hints = [];
 
@@ -586,6 +608,14 @@ public static class WorkflowTraceExporter
             hints.Add($"共采集 {artifacts.Count} 项产物，可用于定义工作流 steps[].outputs 与 check.artifactPath。");
         }
 
+        if (reworkBreakdown.TotalReworkCount > 0)
+        {
+            string topCauses = string.Join(
+                ", ",
+                reworkBreakdown.ByCause.Take(3).Select(c => $"{c.CauseKind}={c.Count}"));
+            hints.Add($"SET 返工归因：总返工 {reworkBreakdown.TotalReworkCount} 次（技术返工 {reworkBreakdown.TechnicalReworkCount}，人工意图/审美微调 {reworkBreakdown.HumanIntentChangeCount}；分布：{topCauses}）。");
+        }
+
         hints.Add("沉淀流程标准闭环：编写 YAML → `agentboard wf validate` → `agentboard wf preview` → `agentboard wf save --scope global|repo|task_worktree`。");
         return hints;
     }
@@ -618,6 +648,7 @@ public static class WorkflowTraceExporter
             {
                 step.Summary = TruncateNullable(step.Summary, 64);
                 step.Error = TruncateNullable(step.Error, 64);
+                step.ReworkCauseNote = TruncateNullable(step.ReworkCauseNote, 64);
             }
             foreach (WorkflowTraceArtifact art in trace.Artifacts)
             {
@@ -692,6 +723,7 @@ public static class WorkflowTraceExporter
 
         if (MeasureBytes(trace) > budgetBytes)
         {
+            trace.ReworkBreakdown = null;
             trace.TaskTitle = TruncateNullable(trace.TaskTitle, 32);
             trace.WorkflowName = TruncateNullable(trace.WorkflowName, 32);
         }

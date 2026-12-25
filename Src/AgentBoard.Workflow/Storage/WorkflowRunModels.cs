@@ -1,3 +1,4 @@
+using AgentBoard.Core.Enums;
 using AgentBoard.Workflow.Dsl;
 
 namespace AgentBoard.Workflow.Storage;
@@ -135,6 +136,9 @@ public sealed class WorkflowStepExecutionRecord
     public decimal EstimatedCostUsd { get; set; }
     public string? UsageSource { get; set; }
     public int AdvanceRejectionCount { get; set; }
+    public Enum_ReworkCauseKind ReworkCauseKind { get; set; } = Enum_ReworkCauseKind.Unknown;
+    public Enum_CauseConfidence ReworkCauseConfidence { get; set; } = Enum_CauseConfidence.Unknown;
+    public string? ReworkCauseNote { get; set; }
     public DateTimeOffset StartedAtUtc { get; set; }
     public DateTimeOffset? EndedAtUtc { get; set; }
 }

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 
@@ -91,7 +92,15 @@ public sealed class WorkflowAdvanceRequest
     public string? MetricsJson { get; init; }
     public string? BeforeCheckpointId { get; init; }
     public string? AfterCheckpointId { get; init; }
+    public Enum_ReworkCauseKind? ReworkCauseKind { get; init; }
+    public Enum_CauseConfidence? ReworkCauseConfidence { get; init; }
+    public string? ReworkCauseNote { get; init; }
 }
+
+public readonly record struct WorkflowReworkCauseAttribution(
+    Enum_ReworkCauseKind Kind,
+    Enum_CauseConfidence Confidence,
+    string? Note);
 
 public sealed record WorkflowAdvanceResult(
     bool Succeeded,
@@ -481,6 +490,14 @@ public sealed class WorkflowRuntimeEngine
         {
             currentExecution.Status = WorkflowStepExecutionStatus.Failed;
             currentExecution.TransitionEdgeKind = "DeliverFailed";
+            ApplyReworkCause(
+                currentExecution,
+                currentStep.Kind,
+                isLoopEdge: false,
+                explicitCauseKind: request.ReworkCauseKind,
+                explicitConfidence: request.ReworkCauseConfidence,
+                explicitNote: request.ReworkCauseNote,
+                summary: request.Summary);
             run.Status = WorkflowRunStatus.Failed;
             run.LastError = request.Error ?? request.Summary ?? "交付步骤执行失败。";
             run.CompletedAtUtc = now;
@@ -533,7 +550,10 @@ public sealed class WorkflowRuntimeEngine
             loopLimitTriggered,
             cancelledBranchExecs: null,
             nextSequence: currentExecution.Sequence + 1,
-            now);
+            now,
+            explicitCauseKind: request.ReworkCauseKind,
+            explicitCauseConfidence: request.ReworkCauseConfidence,
+            explicitCauseNote: request.ReworkCauseNote);
     }
 
     private WorkflowAdvanceResult AdvanceParallelBranch(
@@ -612,6 +632,14 @@ public sealed class WorkflowRuntimeEngine
         branchExecution.Output = branchOutput;
         branchExecution.Error = request.Error;
         branchExecution.EndedAtUtc = now;
+        ApplyReworkCause(
+            branchExecution,
+            WorkflowStepKind.Agent,
+            isLoopEdge: false,
+            explicitCauseKind: request.ReworkCauseKind,
+            explicitConfidence: request.ReworkCauseConfidence,
+            explicitNote: request.ReworkCauseNote,
+            summary: request.Summary);
 
         activeBranch.Status = branchStatus;
         activeBranch.Verdict = branchVerdict;
@@ -732,7 +760,10 @@ public sealed class WorkflowRuntimeEngine
             loopLimitTriggered: false,
             cancelledBranchExecs: cancelledExecs,
             nextSequence: maxSeq + 1,
-            now);
+            now,
+            explicitCauseKind: request.ReworkCauseKind,
+            explicitCauseConfidence: request.ReworkCauseConfidence,
+            explicitCauseNote: request.ReworkCauseNote);
     }
 
     private WorkflowAdvanceResult CompleteEdgeTransition(
@@ -747,7 +778,10 @@ public sealed class WorkflowRuntimeEngine
         bool loopLimitTriggered,
         IReadOnlyList<WorkflowStepExecutionRecord>? cancelledBranchExecs,
         int nextSequence,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        Enum_ReworkCauseKind? explicitCauseKind = null,
+        Enum_CauseConfidence? explicitCauseConfidence = null,
+        string? explicitCauseNote = null)
     {
         // Single-latch budget check: ONLY when transitioning to a non-terminal next step!
         bool budgetTriggered = false;
@@ -777,10 +811,31 @@ public sealed class WorkflowRuntimeEngine
 
         completedExecution.NextStepId = effectiveEdge.ToStepId;
         completedExecution.TransitionEdgeKind = effectiveEdge.Kind.ToString();
-        if (parentExecution is not null)
+        if (parentExecution is null)
+        {
+            ApplyReworkCause(
+                completedExecution,
+                currentStep.Kind,
+                isLoopEdge: effectiveEdge.IsLoopEdge || loopLimitTriggered,
+                explicitCauseKind: explicitCauseKind,
+                explicitConfidence: explicitCauseConfidence,
+                explicitNote: explicitCauseNote,
+                summary: summary,
+                errorOverride: error);
+        }
+        else
         {
             parentExecution.NextStepId = effectiveEdge.ToStepId;
             parentExecution.TransitionEdgeKind = effectiveEdge.Kind.ToString();
+            ApplyReworkCause(
+                parentExecution,
+                currentStep.Kind,
+                isLoopEdge: effectiveEdge.IsLoopEdge || loopLimitTriggered,
+                explicitCauseKind: explicitCauseKind,
+                explicitConfidence: explicitCauseConfidence,
+                explicitNote: explicitCauseNote,
+                summary: summary,
+                errorOverride: error);
         }
 
         // Handle built-in terminals ($escalate / $fail) or standalone subflow exit
@@ -1463,7 +1518,10 @@ public sealed class WorkflowRuntimeEngine
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord? currentExecution,
         string error,
-        DateTimeOffset? nowUtc = null)
+        DateTimeOffset? nowUtc = null,
+        Enum_ReworkCauseKind? reworkCauseKind = null,
+        Enum_CauseConfidence? reworkCauseConfidence = null,
+        string? reworkCauseNote = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
@@ -1473,6 +1531,15 @@ public sealed class WorkflowRuntimeEngine
             currentExecution.Status = WorkflowStepExecutionStatus.Failed;
             currentExecution.Error = error;
             currentExecution.EndedAtUtc = now;
+            ApplyReworkCause(
+                currentExecution,
+                currentExecution.StepKind,
+                isLoopEdge: false,
+                explicitCauseKind: reworkCauseKind,
+                explicitConfidence: reworkCauseConfidence,
+                explicitNote: reworkCauseNote,
+                summary: null,
+                errorOverride: error);
         }
 
         run.Status = WorkflowRunStatus.Failed;
@@ -1822,5 +1889,261 @@ public sealed class WorkflowRuntimeEngine
             NextExecution: null,
             new WorkflowStepDirective(WorkflowDirectiveKind.Failed, run.RunId, run.Status, run.CurrentStepId, run.CurrentExecutionId, run.CurrentStepToken, run.ApprovalNonce, message),
             Error: new WorkflowDiagnostic(code, message, run.CurrentStepId));
+    }
+
+    public static bool TryParseReworkCauseKind(string? raw, out Enum_ReworkCauseKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            kind = Enum_ReworkCauseKind.Unknown;
+            return false;
+        }
+
+        string compact = raw.Trim()
+            .Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal);
+
+        if (Enum.TryParse(compact, ignoreCase: true, out Enum_ReworkCauseKind parsed)
+            && Enum.IsDefined(parsed))
+        {
+            kind = parsed;
+            return true;
+        }
+
+        kind = compact.ToLowerInvariant() switch
+        {
+            "tool" or "env" or "enverror" or "toolerror" or "timeout" => Enum_ReworkCauseKind.ToolOrEnvError,
+            "stale" or "conflict" or "stalerevision" or "mergeconflict" => Enum_ReworkCauseKind.StaleConflict,
+            "policy" or "scope" or "scopeviolation" or "policyviolation" or "gate" => Enum_ReworkCauseKind.PolicyOrScopeViolation,
+            "code" or "test" or "defect" or "codedefect" or "testdefect" => Enum_ReworkCauseKind.CodeOrTestDefect,
+            "human" or "intent" or "aesthetic" or "humanintent" or "humanchange" => Enum_ReworkCauseKind.HumanIntentOrAestheticChange,
+            _ => Enum_ReworkCauseKind.Unknown
+        };
+
+        return kind != Enum_ReworkCauseKind.Unknown;
+    }
+
+    public static bool IsReworkExecution(WorkflowStepExecutionRecord execution, bool isLoopEdge = false)
+    {
+        ArgumentNullException.ThrowIfNull(execution);
+        if (execution.ReworkCauseKind != Enum_ReworkCauseKind.Unknown)
+        {
+            return true;
+        }
+
+        return IsReworkEvent(
+            execution.Status,
+            execution.TransitionEdgeKind,
+            execution.NextStepId,
+            execution.Verdict,
+            execution.AdvanceRejectionCount,
+            isLoopEdge);
+    }
+
+    public static WorkflowReworkCauseAttribution ResolveReworkCause(
+        WorkflowStepKind stepKind,
+        WorkflowStepExecutionStatus executionStatus,
+        string? transitionEdgeKind,
+        string? nextStepId,
+        string? verdict,
+        string? error,
+        string? summary,
+        int advanceRejectionCount,
+        Enum_ReworkCauseKind? explicitCauseKind = null,
+        Enum_CauseConfidence? explicitConfidence = null,
+        string? explicitNote = null,
+        bool isLoopEdge = false)
+    {
+        if (explicitCauseKind.HasValue && explicitCauseKind.Value != Enum_ReworkCauseKind.Unknown)
+        {
+            Enum_CauseConfidence resolvedConfidence = explicitConfidence is null or Enum_CauseConfidence.Unknown
+                ? Enum_CauseConfidence.Explicit
+                : explicitConfidence.Value;
+            return new WorkflowReworkCauseAttribution(
+                explicitCauseKind.Value,
+                resolvedConfidence,
+                NormalizeCauseNote(explicitNote ?? summary ?? error));
+        }
+
+        if (!IsReworkEvent(executionStatus, transitionEdgeKind, nextStepId, verdict, advanceRejectionCount, isLoopEdge))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.Unknown, Enum_CauseConfidence.Unknown, null);
+        }
+
+        string combined = string.Join(
+            " | ",
+            new[] { error, summary, verdict, transitionEdgeKind }
+                .Where(s => !string.IsNullOrWhiteSpace(s)));
+        string? defaultNote = NormalizeCauseNote(explicitNote ?? error ?? summary ?? verdict);
+
+        // 1. Stale / concurrency / merge conflict signals
+        if (string.Equals(transitionEdgeKind, WorkflowEdgeKind.OnMergeFail.ToString(), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(verdict?.Trim(), "merge_failed", StringComparison.OrdinalIgnoreCase)
+            || ContainsAnyToken(combined,
+                "STALE_REVISION", "STALE_STEP_TOKEN", "IDEMPOTENCY_KEY_CONFLICT",
+                "WORKSPACE_DIVERGED", "WORKFLOW_CONFLICT", "MERGE_CONFLICT",
+                "stale revision", "merge conflict", "合并冲突", "修订冲突", "陈旧", "乐观锁"))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.StaleConflict, Enum_CauseConfidence.Inferred, defaultNote);
+        }
+
+        // 2. Policy / scope / exit-condition / governance gate violations
+        if (advanceRejectionCount > 0
+            || ContainsAnyToken(combined,
+                "SCOPE_VIOLATION", "OUT_OF_SCOPE", "READ_ONLY_WORKSPACE_MUTATED",
+                "EXIT_CONDITION", "POLICY_VIOLATION", "EXTENSION_FORBIDDEN", "CLI_ROLE_FORBIDDEN",
+                "COMMAND_VERIFY_SAVE_FORBIDDEN", "TASK_REPO_SAVE_FORBIDDEN", "GATE_REJECTED",
+                "GOVERNANCE", "FORBIDDEN", "越界", "批准修改范围", "退出门禁", "门禁", "策略违规", "只读篡改", "权限不足"))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.PolicyOrScopeViolation, Enum_CauseConfidence.Inferred, defaultNote);
+        }
+
+        // 3. Tool / adapter / environment / timeout / quota failures
+        if (ContainsAnyToken(combined,
+                "TIMEOUT", "TIMED OUT", "ADAPTER", "HARNESS", "CONNECTION", "NETWORK",
+                "CLI_ERROR", "PROCESS_EXIT", "UNAVAILABLE", "ENV_ERROR", "ENVIRONMENT",
+                "RATE_LIMIT", "QUOTA", "ECONNREFUSED", "502", "503", "504",
+                "SocketException", "IOException", "OnBudgetExceeded",
+                "超时", "适配器", "环境异常", "环境故障", "连接失败", "不可用", "工具异常", "进程崩溃", "预算上限"))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.ToolOrEnvError, Enum_CauseConfidence.Inferred, defaultNote);
+        }
+
+        // 4. Code / test / review / audit defects
+        if (stepKind == WorkflowStepKind.Verify
+            || IsCodeDefectVerdict(verdict)
+            || string.Equals(transitionEdgeKind, WorkflowEdgeKind.OnFail.ToString(), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(transitionEdgeKind, "DeliverFailed", StringComparison.OrdinalIgnoreCase)
+            || ContainsAnyToken(combined,
+                "TEST_FAIL", "TESTS_FAILED", "BUILD_FAIL", "COMPILE", "ASSERT",
+                "DEFECT", "BUG", "REGRESSION", "NEEDS_CHANGES", "AUDIT", "LINT", "TYPECHECK",
+                "测试失败", "编译失败", "审查", "阻塞", "缺陷", "回归", "单测"))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.CodeOrTestDefect, Enum_CauseConfidence.Inferred, defaultNote);
+        }
+
+        // 5. Approval rejections with explicit human-intent / aesthetic language
+        if (stepKind == WorkflowStepKind.Approval
+            && ContainsAnyToken(combined,
+                "审美", "需求变更", "需求调整", "意图", "风格", "配色", "文案", "方向调整", "交互体验",
+                "aesthetic", "intent", "requirement change", "direction change", "design preference", "visual polish"))
+        {
+            return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.HumanIntentOrAestheticChange, Enum_CauseConfidence.Inferred, defaultNote);
+        }
+
+        return new WorkflowReworkCauseAttribution(Enum_ReworkCauseKind.Unknown, Enum_CauseConfidence.Unknown, defaultNote);
+    }
+
+    private static void ApplyReworkCause(
+        WorkflowStepExecutionRecord execution,
+        WorkflowStepKind stepKind,
+        bool isLoopEdge,
+        Enum_ReworkCauseKind? explicitCauseKind,
+        Enum_CauseConfidence? explicitConfidence,
+        string? explicitNote,
+        string? summary,
+        string? errorOverride = null)
+    {
+        WorkflowReworkCauseAttribution resolved = ResolveReworkCause(
+            stepKind,
+            execution.Status,
+            execution.TransitionEdgeKind,
+            execution.NextStepId,
+            execution.Verdict,
+            errorOverride ?? execution.Error,
+            summary ?? execution.Output?.Summary,
+            execution.AdvanceRejectionCount,
+            explicitCauseKind,
+            explicitConfidence,
+            explicitNote,
+            isLoopEdge);
+
+        if (resolved.Kind != Enum_ReworkCauseKind.Unknown || resolved.Confidence != Enum_CauseConfidence.Unknown)
+        {
+            execution.ReworkCauseKind = resolved.Kind;
+            execution.ReworkCauseConfidence = resolved.Confidence;
+            execution.ReworkCauseNote = resolved.Note;
+        }
+        else if (!string.IsNullOrWhiteSpace(resolved.Note) && string.IsNullOrWhiteSpace(execution.ReworkCauseNote))
+        {
+            execution.ReworkCauseNote = resolved.Note;
+        }
+    }
+
+    private static bool IsReworkEvent(
+        WorkflowStepExecutionStatus status,
+        string? transitionEdgeKind,
+        string? nextStepId,
+        string? verdict,
+        int advanceRejectionCount,
+        bool isLoopEdge)
+    {
+        if (status == WorkflowStepExecutionStatus.Failed || isLoopEdge || advanceRejectionCount > 0)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(transitionEdgeKind))
+        {
+            if (transitionEdgeKind.Equals(WorkflowEdgeKind.OnFail.ToString(), StringComparison.OrdinalIgnoreCase)
+                || transitionEdgeKind.Equals(WorkflowEdgeKind.OnReject.ToString(), StringComparison.OrdinalIgnoreCase)
+                || transitionEdgeKind.Equals(WorkflowEdgeKind.OnMergeFail.ToString(), StringComparison.OrdinalIgnoreCase)
+                || transitionEdgeKind.Equals(WorkflowEdgeKind.OnMaxIterations.ToString(), StringComparison.OrdinalIgnoreCase)
+                || transitionEdgeKind.Equals(WorkflowEdgeKind.OnBudgetExceeded.ToString(), StringComparison.OrdinalIgnoreCase)
+                || transitionEdgeKind.Equals("DeliverFailed", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (string.Equals(nextStepId, WorkflowTargets.Fail, StringComparison.Ordinal)
+            || string.Equals(nextStepId, WorkflowTargets.Escalate, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return IsFailFastVerdict(verdict)
+            || string.Equals(verdict?.Trim(), "merge_failed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(verdict?.Trim(), "publish_failed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(verdict?.Trim(), "fail_fast", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsCodeDefectVerdict(string? verdict)
+    {
+        if (string.IsNullOrWhiteSpace(verdict))
+        {
+            return false;
+        }
+
+        return verdict.Trim().ToLowerInvariant() is "fail" or "failed" or "needs_changes" or "needschanges" or "blocked" or "fail_fast";
+    }
+
+    private static bool ContainsAnyToken(string text, params string[] tokens)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        foreach (string token in tokens)
+        {
+            if (text.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? NormalizeCauseNote(string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note))
+        {
+            return null;
+        }
+
+        string trimmed = note.Trim();
+        return trimmed.Length <= 240 ? trimmed : $"{trimmed[..239]}…";
     }
 }

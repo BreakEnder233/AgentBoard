@@ -23,6 +23,7 @@ public sealed class RepoKnowledgeService
     private readonly TaskStorageService? _storageService;
     private readonly BoardChangeNotifier? _notifier;
     private volatile bool _fts5Available = true;
+    private volatile bool _usageStatsTableEnsured;
 
     public RepoKnowledgeService(
         ISqliteTransactionScope scope,
@@ -393,6 +394,552 @@ public sealed class RepoKnowledgeService
     public IReadOnlyList<RepoLesson> ListLessons(string? category = null, int limit = 50)
     {
         return ListLessonsFiltered(category: category, sourceTaskId: null, scope: "repo", limit: limit, ascending: false);
+    }
+
+    public RepoLessonUsageStats? GetLessonUsageStats(long lessonId)
+    {
+        if (lessonId <= 0)
+        {
+            return null;
+        }
+
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            EnsureUsageStatsTable(conn, tx);
+            return ReadLessonUsageStatsById(conn, tx, lessonId);
+        });
+    }
+
+    public RepoLessonUsageStats RecordLessonInjection(
+        long lessonId,
+        long taskId,
+        DateTimeOffset? nowUtc = null)
+    {
+        if (lessonId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(lessonId), "教训 ID 必须为正整数。");
+        }
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            EnsureUsageStatsTable(conn, tx);
+            EnsureLessonExists(conn, tx, lessonId);
+
+            RepoLessonUsageStats stats = ReadLessonUsageStatsById(conn, tx, lessonId) ?? new RepoLessonUsageStats
+            {
+                LessonId = lessonId,
+                LifecycleStatus = LessonLifecycleStatuses.Active
+            };
+
+            stats.InjectedCount += 1;
+            if (taskId > 0 && !stats.DistinctTaskIds.Contains(taskId))
+            {
+                stats.DistinctTaskIds.Add(taskId);
+                stats.DistinctTaskIds.Sort();
+            }
+
+            stats.DistinctTaskIdsJson = JsonSerializer.Serialize(stats.DistinctTaskIds, BoardJsonOptions.McpCompact);
+            stats.LastInjectedAtUtc = now;
+            stats.UpdatedAtUtc = now;
+
+            UpsertLessonUsageStats(conn, tx, stats);
+            return stats;
+        });
+    }
+
+    public IReadOnlyList<RepoLessonUsageStats> RecordLessonTaskOutcome(
+        long taskId,
+        bool hadRework,
+        DateTimeOffset? nowUtc = null)
+    {
+        if (taskId <= 0)
+        {
+            return [];
+        }
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            EnsureUsageStatsTable(conn, tx);
+            List<RepoLessonUsageStats> allStats = ReadAllLessonUsageStats(conn, tx);
+            List<RepoLessonUsageStats> updated = [];
+
+            foreach (RepoLessonUsageStats stats in allStats)
+            {
+                if (!stats.DistinctTaskIds.Contains(taskId))
+                {
+                    continue;
+                }
+
+                if (hadRework)
+                {
+                    stats.SubsequentReworkCount += 1;
+                }
+                else
+                {
+                    stats.SubsequentSuccessCount += 1;
+                }
+
+                stats.UpdatedAtUtc = now;
+                UpsertLessonUsageStats(conn, tx, stats);
+                updated.Add(stats);
+            }
+
+            return (IReadOnlyList<RepoLessonUsageStats>)updated;
+        });
+    }
+
+    public RepoLessonUsageStats UpdateLessonLifecycle(
+        long lessonId,
+        string status,
+        string? promotedRef = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        if (lessonId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(lessonId), "教训 ID 必须为正整数。");
+        }
+
+        if (!LessonLifecycleStatuses.TryNormalize(status, out string normalizedStatus))
+        {
+            throw new ArgumentException(
+                $"不支持的教训生命周期状态 '{status}'（允许值：Active / CandidatePromotion / Promoted / Retired）。",
+                nameof(status));
+        }
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        RepoLessonUsageStats updated = _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            EnsureUsageStatsTable(conn, tx);
+            EnsureLessonExists(conn, tx, lessonId);
+
+            RepoLessonUsageStats stats = ReadLessonUsageStatsById(conn, tx, lessonId) ?? new RepoLessonUsageStats
+            {
+                LessonId = lessonId,
+                DistinctTaskIds = [],
+                DistinctTaskIdsJson = "[]"
+            };
+
+            stats.LifecycleStatus = normalizedStatus;
+            if (promotedRef is not null)
+            {
+                stats.PromotedTargetRef = string.IsNullOrWhiteSpace(promotedRef) ? null : promotedRef.Trim();
+            }
+
+            stats.UpdatedAtUtc = now;
+            UpsertLessonUsageStats(conn, tx, stats);
+            return stats;
+        });
+
+        _notifier?.NotifyChanged("repo_knowledge_updated");
+        return updated;
+    }
+
+    public RepoLessonLifecycleReport EvaluateLessonLifecycle(RepoLessonLifecycleOptions? options = null)
+    {
+        RepoLessonLifecycleOptions opts = options ?? new RepoLessonLifecycleOptions();
+        DateTimeOffset now = opts.NowUtc ?? DateTimeOffset.UtcNow;
+        int minDistinctTasks = Math.Max(1, opts.MinDistinctTasksForPromotion);
+        int minInjectionsForRetire = Math.Max(1, opts.MinInjectionsForRetirementCheck);
+        double baseline = Math.Clamp(opts.BaselineReworkRate, 0.01d, 0.99d);
+        double promotionMaxReworkRate = Math.Max(0d, baseline - Math.Max(0d, opts.PromotionMaxReworkRateDeltaBelowBaseline));
+        int staleDays = Math.Max(1, opts.StaleUnusedDays);
+
+        bool anyPersistedChange = false;
+        RepoLessonLifecycleReport report = _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            EnsureUsageStatsTable(conn, tx);
+
+            List<RepoLesson> lessons = [];
+            using (SqliteCommand lessonCmd = CreateCommand(conn, tx, """
+                SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+                FROM RepoLessons
+                ORDER BY Id ASC;
+                """))
+            using (SqliteDataReader reader = lessonCmd.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    lessons.Add(ReadLesson(reader));
+                }
+            }
+
+            Dictionary<long, RepoLessonUsageStats> statsByLessonId = ReadAllLessonUsageStats(conn, tx)
+                .ToDictionary(s => s.LessonId);
+
+            List<RepoLessonLifecycleEntry> entries = new(lessons.Count);
+            List<RepoLessonLifecycleEntry> promoCandidates = [];
+            List<RepoLessonLifecycleEntry> retireCandidates = [];
+
+            foreach (RepoLesson lesson in lessons)
+            {
+                statsByLessonId.TryGetValue(lesson.Id, out RepoLessonUsageStats? stats);
+
+                string status = stats?.LifecycleStatus ?? LessonLifecycleStatuses.Active;
+                int injectedCount = stats?.InjectedCount ?? 0;
+                List<long> distinctTaskIds = stats?.DistinctTaskIds is { Count: > 0 }
+                    ? [.. stats.DistinctTaskIds]
+                    : [];
+                int distinctTaskCount = distinctTaskIds.Count;
+                int reworkCount = stats?.SubsequentReworkCount ?? 0;
+                int successCount = stats?.SubsequentSuccessCount ?? 0;
+                int evaluatedOutcomes = reworkCount + successCount;
+                double? reworkRate = evaluatedOutcomes > 0
+                    ? Math.Round((double)reworkCount / evaluatedOutcomes, 4)
+                    : null;
+                DateTimeOffset? lastInjectedAt = stats?.LastInjectedAtUtc;
+
+                double mdlScore = ComputeMdlUtilityScore(distinctTaskCount, injectedCount, successCount, reworkCount);
+
+                string recommendation = LessonLifecycleRecommendations.None;
+                string? recommendationReason = null;
+                string? suggestedTargetKind = null;
+                string? suggestedTargetRef = null;
+
+                bool isTerminalLifecycle = string.Equals(status, LessonLifecycleStatuses.Promoted, StringComparison.Ordinal)
+                    || string.Equals(status, LessonLifecycleStatuses.Retired, StringComparison.Ordinal);
+
+                if (!isTerminalLifecycle)
+                {
+                    bool meetsPromotionByOutcome = distinctTaskCount >= minDistinctTasks
+                        && evaluatedOutcomes > 0
+                        && (reworkRate!.Value <= promotionMaxReworkRate
+                            || (reworkCount == 0 && successCount >= minDistinctTasks));
+
+                    if (meetsPromotionByOutcome)
+                    {
+                        (suggestedTargetKind, suggestedTargetRef) = BuildSuggestedPromotionTarget(lesson);
+                        recommendation = LessonLifecycleRecommendations.PromotionCandidate;
+                        recommendationReason =
+                            $"跨 {distinctTaskCount} 个独立工单复用且后续返工率 {reworkRate!.Value:P1} 低于基线 {baseline:P1}（成功 {successCount} / 返工 {reworkCount}），建议晋升为 {suggestedTargetKind}（{suggestedTargetRef}）。";
+
+                        if (opts.PersistStatusTransitions
+                            && !string.Equals(status, LessonLifecycleStatuses.CandidatePromotion, StringComparison.Ordinal))
+                        {
+                            status = LessonLifecycleStatuses.CandidatePromotion;
+                            RepoLessonUsageStats toSave = stats ?? new RepoLessonUsageStats
+                            {
+                                LessonId = lesson.Id,
+                                DistinctTaskIds = distinctTaskIds,
+                                DistinctTaskIdsJson = JsonSerializer.Serialize(distinctTaskIds, BoardJsonOptions.McpCompact)
+                            };
+                            toSave.LifecycleStatus = status;
+                            toSave.UpdatedAtUtc = now;
+                            UpsertLessonUsageStats(conn, tx, toSave);
+                            anyPersistedChange = true;
+                        }
+                    }
+                    else
+                    {
+                        bool highInjectionIneffective = injectedCount >= minInjectionsForRetire
+                            && evaluatedOutcomes > 0
+                            && reworkRate!.Value > baseline;
+
+                        double daysSinceUpdated = (now - lesson.UpdatedAtUtc).TotalDays;
+                        bool zeroHitExpired = injectedCount == 0 && daysSinceUpdated >= staleDays;
+
+                        double? daysSinceLastInjected = lastInjectedAt.HasValue
+                            ? (now - lastInjectedAt.Value).TotalDays
+                            : null;
+                        bool longDormantLowReuse = daysSinceLastInjected.HasValue
+                            && daysSinceLastInjected.Value >= staleDays * 2
+                            && distinctTaskCount < minDistinctTasks;
+
+                        if (highInjectionIneffective)
+                        {
+                            recommendation = LessonLifecycleRecommendations.RetirementCandidate;
+                            recommendationReason =
+                                $"高频注入 {injectedCount} 次但后续返工率 {reworkRate!.Value:P1} 高于基线 {baseline:P1}（返工 {reworkCount} / 成功 {successCount}），建议淘汰或重写。";
+                        }
+                        else if (zeroHitExpired)
+                        {
+                            recommendation = LessonLifecycleRecommendations.RetirementCandidate;
+                            recommendationReason =
+                                $"已存在 {(int)Math.Floor(daysSinceUpdated)} 天仍零命中注入（过期阈值 {staleDays} 天），建议归档淘汰。";
+                        }
+                        else if (longDormantLowReuse)
+                        {
+                            recommendation = LessonLifecycleRecommendations.RetirementCandidate;
+                            recommendationReason =
+                                $"距上次注入已超过 {(int)Math.Floor(daysSinceLastInjected!.Value)} 天且复用工单仅 {distinctTaskCount} 个，建议淘汰清理。";
+                        }
+
+                        if (opts.PersistStatusTransitions
+                            && string.Equals(status, LessonLifecycleStatuses.CandidatePromotion, StringComparison.Ordinal))
+                        {
+                            status = LessonLifecycleStatuses.Active;
+                            if (stats is not null)
+                            {
+                                stats.LifecycleStatus = status;
+                                stats.UpdatedAtUtc = now;
+                                UpsertLessonUsageStats(conn, tx, stats);
+                                anyPersistedChange = true;
+                            }
+                        }
+                    }
+                }
+
+                RepoLessonLifecycleEntry entry = new()
+                {
+                    LessonId = lesson.Id,
+                    Category = lesson.Category,
+                    Title = lesson.Title,
+                    Tags = [.. lesson.Tags],
+                    LifecycleStatus = status,
+                    Recommendation = recommendation,
+                    RecommendationReason = recommendationReason,
+                    SuggestedTargetKind = suggestedTargetKind,
+                    SuggestedTargetRef = suggestedTargetRef,
+                    PromotedTargetRef = stats?.PromotedTargetRef,
+                    InjectedCount = injectedCount,
+                    DistinctTaskCount = distinctTaskCount,
+                    DistinctTaskIds = distinctTaskIds,
+                    SubsequentReworkCount = reworkCount,
+                    SubsequentSuccessCount = successCount,
+                    SubsequentReworkRate = reworkRate,
+                    MdlUtilityScore = mdlScore,
+                    CreatedAtUtc = lesson.CreatedAtUtc,
+                    UpdatedAtUtc = lesson.UpdatedAtUtc,
+                    LastInjectedAtUtc = lastInjectedAt
+                };
+
+                entries.Add(entry);
+                if (recommendation == LessonLifecycleRecommendations.PromotionCandidate)
+                {
+                    promoCandidates.Add(entry);
+                }
+                else if (recommendation == LessonLifecycleRecommendations.RetirementCandidate)
+                {
+                    retireCandidates.Add(entry);
+                }
+            }
+
+            return new RepoLessonLifecycleReport
+            {
+                EvaluatedAtUtc = now,
+                BaselineReworkRate = Math.Round(baseline, 4),
+                TotalLessons = entries.Count,
+                ActiveCount = entries.Count(e => e.LifecycleStatus == LessonLifecycleStatuses.Active),
+                CandidatePromotionCount = entries.Count(e => e.LifecycleStatus == LessonLifecycleStatuses.CandidatePromotion),
+                PromotedCount = entries.Count(e => e.LifecycleStatus == LessonLifecycleStatuses.Promoted),
+                RetiredCount = entries.Count(e => e.LifecycleStatus == LessonLifecycleStatuses.Retired),
+                RetirementCandidateCount = retireCandidates.Count,
+                PromotionCandidates = promoCandidates.OrderByDescending(e => e.MdlUtilityScore).ThenBy(e => e.LessonId).ToList(),
+                RetirementCandidates = retireCandidates.OrderBy(e => e.MdlUtilityScore).ThenBy(e => e.LessonId).ToList(),
+                Entries = entries
+            };
+        });
+
+        if (anyPersistedChange)
+        {
+            _notifier?.NotifyChanged("repo_knowledge_updated");
+        }
+
+        return report;
+    }
+
+    private void EnsureUsageStatsTable(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        if (_usageStatsTableEnsured && tx is null)
+        {
+            return;
+        }
+
+        using SqliteCommand cmd = CreateCommand(conn, tx, """
+            CREATE TABLE IF NOT EXISTS RepoLessonUsageStats (
+                LessonId INTEGER PRIMARY KEY,
+                InjectedCount INTEGER NOT NULL DEFAULT 0,
+                DistinctTaskIdsJson TEXT NOT NULL DEFAULT '[]',
+                SubsequentReworkCount INTEGER NOT NULL DEFAULT 0,
+                SubsequentSuccessCount INTEGER NOT NULL DEFAULT 0,
+                LifecycleStatus TEXT NOT NULL DEFAULT 'Active',
+                PromotedTargetRef TEXT NULL,
+                LastInjectedAtUtc TEXT NULL,
+                UpdatedAtUtc TEXT NOT NULL,
+                FOREIGN KEY (LessonId) REFERENCES RepoLessons(Id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS IX_RepoLessonUsageStats_Status
+                ON RepoLessonUsageStats(LifecycleStatus, InjectedCount DESC);
+            """);
+        cmd.ExecuteNonQuery();
+        if (tx is null)
+        {
+            _usageStatsTableEnsured = true;
+        }
+    }
+
+    private static void EnsureLessonExists(SqliteConnection conn, SqliteTransaction? tx, long lessonId)
+    {
+        using SqliteCommand cmd = CreateCommand(conn, tx, "SELECT COUNT(1) FROM RepoLessons WHERE Id = $id;");
+        cmd.Parameters.AddWithValue("$id", lessonId);
+        long count = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+        if (count == 0)
+        {
+            throw new KeyNotFoundException($"找不到仓库教训 #{lessonId}。");
+        }
+    }
+
+    private static RepoLessonUsageStats? ReadLessonUsageStatsById(SqliteConnection conn, SqliteTransaction? tx, long lessonId)
+    {
+        using SqliteCommand cmd = CreateCommand(conn, tx, """
+            SELECT LessonId, InjectedCount, DistinctTaskIdsJson, SubsequentReworkCount, SubsequentSuccessCount,
+                   LifecycleStatus, PromotedTargetRef, LastInjectedAtUtc, UpdatedAtUtc
+            FROM RepoLessonUsageStats
+            WHERE LessonId = $lessonId;
+            """);
+        cmd.Parameters.AddWithValue("$lessonId", lessonId);
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadLessonUsageStats(reader) : null;
+    }
+
+    private static List<RepoLessonUsageStats> ReadAllLessonUsageStats(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        List<RepoLessonUsageStats> list = [];
+        using SqliteCommand cmd = CreateCommand(conn, tx, """
+            SELECT LessonId, InjectedCount, DistinctTaskIdsJson, SubsequentReworkCount, SubsequentSuccessCount,
+                   LifecycleStatus, PromotedTargetRef, LastInjectedAtUtc, UpdatedAtUtc
+            FROM RepoLessonUsageStats
+            ORDER BY LessonId ASC;
+            """);
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(ReadLessonUsageStats(reader));
+        }
+
+        return list;
+    }
+
+    private static void UpsertLessonUsageStats(SqliteConnection conn, SqliteTransaction? tx, RepoLessonUsageStats stats)
+    {
+        string taskIdsJson = JsonSerializer.Serialize(stats.DistinctTaskIds, BoardJsonOptions.McpCompact);
+        stats.DistinctTaskIdsJson = taskIdsJson;
+
+        using SqliteCommand cmd = CreateCommand(conn, tx, """
+            INSERT INTO RepoLessonUsageStats (
+                LessonId, InjectedCount, DistinctTaskIdsJson, SubsequentReworkCount, SubsequentSuccessCount,
+                LifecycleStatus, PromotedTargetRef, LastInjectedAtUtc, UpdatedAtUtc
+            ) VALUES (
+                $lessonId, $injectedCount, $distinctTaskIdsJson, $reworkCount, $successCount,
+                $lifecycleStatus, $promotedTargetRef, $lastInjectedAtUtc, $updatedAtUtc
+            )
+            ON CONFLICT(LessonId) DO UPDATE SET
+                InjectedCount = excluded.InjectedCount,
+                DistinctTaskIdsJson = excluded.DistinctTaskIdsJson,
+                SubsequentReworkCount = excluded.SubsequentReworkCount,
+                SubsequentSuccessCount = excluded.SubsequentSuccessCount,
+                LifecycleStatus = excluded.LifecycleStatus,
+                PromotedTargetRef = excluded.PromotedTargetRef,
+                LastInjectedAtUtc = excluded.LastInjectedAtUtc,
+                UpdatedAtUtc = excluded.UpdatedAtUtc;
+            """);
+        cmd.Parameters.AddWithValue("$lessonId", stats.LessonId);
+        cmd.Parameters.AddWithValue("$injectedCount", Math.Max(0, stats.InjectedCount));
+        cmd.Parameters.AddWithValue("$distinctTaskIdsJson", taskIdsJson);
+        cmd.Parameters.AddWithValue("$reworkCount", Math.Max(0, stats.SubsequentReworkCount));
+        cmd.Parameters.AddWithValue("$successCount", Math.Max(0, stats.SubsequentSuccessCount));
+        cmd.Parameters.AddWithValue("$lifecycleStatus", string.IsNullOrWhiteSpace(stats.LifecycleStatus) ? LessonLifecycleStatuses.Active : stats.LifecycleStatus);
+        cmd.Parameters.AddWithValue("$promotedTargetRef", (object?)stats.PromotedTargetRef ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$lastInjectedAtUtc", stats.LastInjectedAtUtc.HasValue ? stats.LastInjectedAtUtc.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$updatedAtUtc", stats.UpdatedAtUtc.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+
+    private static RepoLessonUsageStats ReadLessonUsageStats(SqliteDataReader reader)
+    {
+        string rawTaskIds = reader.IsDBNull(2) ? "[]" : reader.GetString(2);
+        List<long> taskIds = ParseDistinctTaskIdsJson(rawTaskIds);
+        return new RepoLessonUsageStats
+        {
+            LessonId = reader.GetInt64(0),
+            InjectedCount = reader.GetInt32(1),
+            DistinctTaskIds = taskIds,
+            DistinctTaskIdsJson = rawTaskIds,
+            SubsequentReworkCount = reader.GetInt32(3),
+            SubsequentSuccessCount = reader.GetInt32(4),
+            LifecycleStatus = reader.IsDBNull(5) ? LessonLifecycleStatuses.Active : reader.GetString(5),
+            PromotedTargetRef = reader.IsDBNull(6) ? null : reader.GetString(6),
+            LastInjectedAtUtc = reader.IsDBNull(7)
+                ? null
+                : DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+        };
+    }
+
+    private static List<long> ParseDistinctTaskIdsJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        try
+        {
+            List<long>? parsed = JsonSerializer.Deserialize<List<long>>(json, BoardJsonOptions.McpCompact);
+            return parsed is null
+                ? []
+                : parsed.Where(id => id > 0).Distinct().OrderBy(id => id).ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static double ComputeMdlUtilityScore(int distinctTasks, int injectedCount, int successCount, int reworkCount)
+    {
+        int totalOutcomes = successCount + reworkCount;
+        if (totalOutcomes <= 0)
+        {
+            return Math.Round(distinctTasks * 0.25d, 4);
+        }
+
+        double successRatio = (double)successCount / totalOutcomes;
+        double reworkRatio = (double)reworkCount / totalOutcomes;
+        double compressionBenefit = distinctTasks * successRatio * (1.0d - reworkRatio);
+        double noisePenalty = reworkRatio * Math.Max(1, injectedCount) * 0.5d;
+        return Math.Round(compressionBenefit - noisePenalty, 4);
+    }
+
+    private static (string TargetKind, string TargetRef) BuildSuggestedPromotionTarget(RepoLesson lesson)
+    {
+        string slug = BuildLessonSlug(lesson);
+        string categoryLower = (lesson.Category ?? string.Empty).Trim().ToLowerInvariant();
+        bool preferCheckPreset = categoryLower is "ci" or "ci-stability" or "test" or "testing" or "verify" or "lint" or "gate" or "check" or "build" or "security"
+            || lesson.Tags.Any(t => t.Trim().ToLowerInvariant() is "ci" or "test" or "lint" or "verify" or "gate" or "check-preset" or "check_preset" or "static-analysis");
+
+        return preferCheckPreset
+            ? ("CheckPreset", $"CheckPreset:{slug}")
+            : ("Skill", $"repo:.agentboard/skills/{slug}/SKILL.md");
+    }
+
+    private static string BuildLessonSlug(RepoLesson lesson)
+    {
+        StringBuilder sb = new();
+        bool prevDash = false;
+        foreach (char ch in lesson.Title)
+        {
+            if (ch is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9')
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+                prevDash = false;
+            }
+            else if (sb.Length > 0 && !prevDash)
+            {
+                sb.Append('-');
+                prevDash = true;
+            }
+
+            if (sb.Length >= 40)
+            {
+                break;
+            }
+        }
+
+        string slug = sb.ToString().Trim('-');
+        return string.IsNullOrWhiteSpace(slug) ? $"lesson-{lesson.Id}" : slug;
     }
 
     public void TryIndexTaskQuietly(TaskItem task, string? walkthroughText = null)

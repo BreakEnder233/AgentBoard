@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 
@@ -55,6 +57,30 @@ public sealed record WorkflowRoundAnalytics(
     string? StartCheckpointId = null,
     string? EndCheckpointId = null);
 
+public sealed record WorkflowReworkCauseSummary(
+    Enum_ReworkCauseKind CauseKind,
+    int Count,
+    double Share,
+    int ExplicitCount,
+    int InferredCount,
+    long TotalInputTokens,
+    long TotalOutputTokens,
+    long TotalCachedTokens,
+    long TotalTokens,
+    decimal TotalEstimatedCostUsd,
+    double? AverageDurationSeconds);
+
+public sealed record WorkflowReworkBreakdown(
+    int TotalReworkCount,
+    int TechnicalReworkCount,
+    int HumanIntentChangeCount,
+    int UnknownCauseCount,
+    double TechnicalReworkRate,
+    long TotalReworkTokens,
+    decimal TotalReworkCostUsd,
+    double? AverageReworkDurationSeconds,
+    IReadOnlyList<WorkflowReworkCauseSummary> ByCause);
+
 public sealed record WorkflowAnalyticsResult(
     string? WorkflowIdFilter,
     int TotalRuns,
@@ -72,7 +98,9 @@ public sealed record WorkflowAnalyticsResult(
     decimal TotalEstimatedCostUsd,
     IReadOnlyList<WorkflowStepAnalytics> Steps,
     IReadOnlyList<WorkflowModelUsageSummary> ModelUsage,
-    IReadOnlyList<WorkflowRoundAnalytics>? Rounds = null);
+    IReadOnlyList<WorkflowRoundAnalytics>? Rounds = null,
+    WorkflowReworkBreakdown? ReworkBreakdown = null,
+    RepoLessonLifecycleReport? LessonLifecycle = null);
 
 /// <summary>
 /// 多运行聚合分析器（analytics）：
@@ -277,6 +305,11 @@ public static class WorkflowAnalyticsAggregator
             ? AggregateRounds(filtered)
             : null;
 
+        List<WorkflowStepExecutionRecord> allExecutions = filtered
+            .SelectMany(f => f.Executions)
+            .ToList();
+        WorkflowReworkBreakdown reworkBreakdown = ComputeReworkBreakdown(allExecutions);
+
         return new WorkflowAnalyticsResult(
             normalizedFilter,
             totalRuns,
@@ -294,7 +327,152 @@ public static class WorkflowAnalyticsAggregator
             Math.Round(totalCostUsd, 6),
             stepAnalytics,
             modelUsage,
-            rounds);
+            rounds,
+            reworkBreakdown);
+    }
+
+    public static WorkflowReworkBreakdown ComputeReworkBreakdown(
+        IReadOnlyList<WorkflowStepExecutionRecord> executions)
+    {
+        ArgumentNullException.ThrowIfNull(executions);
+
+        Dictionary<Enum_ReworkCauseKind, ReworkCauseAccumulator> byCause = [];
+        List<double> allReworkDurations = [];
+        int totalReworkCount = 0;
+        int technicalReworkCount = 0;
+        int humanIntentCount = 0;
+        int unknownCount = 0;
+        long totalReworkTokens = 0;
+        decimal totalReworkCostUsd = 0m;
+
+        foreach (WorkflowStepExecutionRecord exec in executions)
+        {
+            if (!TryResolveEffectiveReworkCause(exec, out Enum_ReworkCauseKind causeKind, out Enum_CauseConfidence confidence))
+            {
+                continue;
+            }
+
+            totalReworkCount++;
+            if (causeKind == Enum_ReworkCauseKind.HumanIntentOrAestheticChange)
+            {
+                humanIntentCount++;
+            }
+            else if (causeKind == Enum_ReworkCauseKind.Unknown)
+            {
+                unknownCount++;
+            }
+            else
+            {
+                technicalReworkCount++;
+            }
+
+            if (!byCause.TryGetValue(causeKind, out ReworkCauseAccumulator? acc))
+            {
+                acc = new ReworkCauseAccumulator(causeKind);
+                byCause[causeKind] = acc;
+            }
+
+            acc.Count++;
+            if (confidence == Enum_CauseConfidence.Explicit)
+            {
+                acc.ExplicitCount++;
+            }
+            else if (confidence == Enum_CauseConfidence.Inferred)
+            {
+                acc.InferredCount++;
+            }
+
+            long inTok = Math.Max(0L, exec.InputTokens);
+            long outTok = Math.Max(0L, exec.OutputTokens);
+            long cachedTok = Math.Max(0L, exec.CachedTokens);
+            decimal cost = Math.Max(0m, exec.EstimatedCostUsd);
+
+            acc.InputTokens += inTok;
+            acc.OutputTokens += outTok;
+            acc.CachedTokens += cachedTok;
+            acc.EstimatedCostUsd += cost;
+
+            totalReworkTokens += inTok + outTok;
+            totalReworkCostUsd += cost;
+
+            if (exec.EndedAtUtc.HasValue)
+            {
+                double dur = Math.Max(0d, (exec.EndedAtUtc.Value - exec.StartedAtUtc).TotalSeconds);
+                acc.DurationsSeconds.Add(dur);
+                allReworkDurations.Add(dur);
+            }
+        }
+
+        List<WorkflowReworkCauseSummary> summaries = byCause.Values
+            .OrderByDescending(a => a.Count)
+            .ThenBy(a => (int)a.CauseKind)
+            .Select(a => new WorkflowReworkCauseSummary(
+                CauseKind: a.CauseKind,
+                Count: a.Count,
+                Share: totalReworkCount > 0 ? Math.Round((double)a.Count / totalReworkCount, 4) : 0d,
+                ExplicitCount: a.ExplicitCount,
+                InferredCount: a.InferredCount,
+                TotalInputTokens: a.InputTokens,
+                TotalOutputTokens: a.OutputTokens,
+                TotalCachedTokens: a.CachedTokens,
+                TotalTokens: a.InputTokens + a.OutputTokens,
+                TotalEstimatedCostUsd: Math.Round(a.EstimatedCostUsd, 6),
+                AverageDurationSeconds: a.DurationsSeconds.Count > 0
+                    ? Math.Round(a.DurationsSeconds.Average(), 2)
+                    : null))
+            .ToList();
+
+        double technicalReworkRate = executions.Count > 0
+            ? Math.Round((double)technicalReworkCount / executions.Count, 4)
+            : 0d;
+
+        return new WorkflowReworkBreakdown(
+            TotalReworkCount: totalReworkCount,
+            TechnicalReworkCount: technicalReworkCount,
+            HumanIntentChangeCount: humanIntentCount,
+            UnknownCauseCount: unknownCount,
+            TechnicalReworkRate: technicalReworkRate,
+            TotalReworkTokens: totalReworkTokens,
+            TotalReworkCostUsd: Math.Round(totalReworkCostUsd, 6),
+            AverageReworkDurationSeconds: allReworkDurations.Count > 0
+                ? Math.Round(allReworkDurations.Average(), 2)
+                : null,
+            ByCause: summaries);
+    }
+
+    internal static bool TryResolveEffectiveReworkCause(
+        WorkflowStepExecutionRecord exec,
+        out Enum_ReworkCauseKind causeKind,
+        out Enum_CauseConfidence confidence)
+    {
+        if (exec.ReworkCauseKind != Enum_ReworkCauseKind.Unknown)
+        {
+            causeKind = exec.ReworkCauseKind;
+            confidence = exec.ReworkCauseConfidence == Enum_CauseConfidence.Unknown
+                ? Enum_CauseConfidence.Explicit
+                : exec.ReworkCauseConfidence;
+            return true;
+        }
+
+        if (!WorkflowRuntimeEngine.IsReworkExecution(exec))
+        {
+            causeKind = Enum_ReworkCauseKind.Unknown;
+            confidence = Enum_CauseConfidence.Unknown;
+            return false;
+        }
+
+        WorkflowReworkCauseAttribution inferred = WorkflowRuntimeEngine.ResolveReworkCause(
+            exec.StepKind,
+            exec.Status,
+            exec.TransitionEdgeKind,
+            exec.NextStepId,
+            exec.Verdict,
+            exec.Error,
+            exec.Output?.Summary,
+            exec.AdvanceRejectionCount);
+        causeKind = inferred.Kind;
+        confidence = inferred.Confidence;
+        return true;
     }
 
     private static IReadOnlyList<WorkflowRoundAnalytics> AggregateRounds(IReadOnlyList<WorkflowRunAnalyticsInput> runs)
@@ -575,6 +753,19 @@ public static class WorkflowAnalyticsAggregator
         public long OutputTokens { get; set; }
         public long CachedTokens { get; set; }
         public decimal EstimatedCostUsd { get; set; }
+    }
+
+    private sealed class ReworkCauseAccumulator(Enum_ReworkCauseKind causeKind)
+    {
+        public Enum_ReworkCauseKind CauseKind { get; } = causeKind;
+        public int Count { get; set; }
+        public int ExplicitCount { get; set; }
+        public int InferredCount { get; set; }
+        public long InputTokens { get; set; }
+        public long OutputTokens { get; set; }
+        public long CachedTokens { get; set; }
+        public decimal EstimatedCostUsd { get; set; }
+        public List<double> DurationsSeconds { get; } = [];
     }
 
     private sealed class ModelKeyComparer : IEqualityComparer<(string Adapter, string Model)>

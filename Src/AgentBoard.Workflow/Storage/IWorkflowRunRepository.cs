@@ -1,3 +1,5 @@
+using AgentBoard.Core.Enums;
+
 namespace AgentBoard.Workflow.Storage;
 
 /// <summary>
@@ -21,6 +23,11 @@ public interface IWorkflowRunRepository
 
     void InsertStepExecution(WorkflowStepExecutionRecord execution);
     void UpdateStepExecution(WorkflowStepExecutionRecord execution);
+    bool UpdateStepReworkCause(
+        string executionId,
+        Enum_ReworkCauseKind causeKind,
+        Enum_CauseConfidence confidence,
+        string? note);
     WorkflowStepExecutionRecord? GetStepExecution(string executionId);
     IReadOnlyList<WorkflowStepExecutionRecord> GetStepExecutions(string runId);
 

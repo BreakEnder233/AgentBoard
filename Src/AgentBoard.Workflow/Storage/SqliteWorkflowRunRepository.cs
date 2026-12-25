@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Storage;
 using AgentBoard.Workflow.Dsl;
 using Microsoft.Data.Sqlite;
@@ -125,6 +126,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     EstimatedCostUsd REAL NOT NULL DEFAULT 0,
                     UsageSource TEXT NULL,
                     AdvanceRejectionCount INTEGER NOT NULL DEFAULT 0,
+                    ReworkCauseKind INTEGER NOT NULL DEFAULT 0,
+                    ReworkCauseConfidence INTEGER NOT NULL DEFAULT 0,
+                    ReworkCauseNote TEXT NULL,
                     StartedAtUtc TEXT NOT NULL,
                     EndedAtUtc TEXT NULL,
                     FOREIGN KEY (RunId) REFERENCES WorkflowRuns(RunId) ON DELETE CASCADE
@@ -205,7 +209,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("RoundIndex", "INTEGER NOT NULL DEFAULT 1"),
             ("MetricsJson", "TEXT NULL"),
             ("BeforeCheckpointId", "TEXT NULL"),
-            ("AfterCheckpointId", "TEXT NULL")
+            ("AfterCheckpointId", "TEXT NULL"),
+            ("ReworkCauseKind", "INTEGER NOT NULL DEFAULT 0"),
+            ("ReworkCauseConfidence", "INTEGER NOT NULL DEFAULT 0"),
+            ("ReworkCauseNote", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -478,14 +485,16 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
                     Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
                     AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
-                    ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId
+                    ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId,
+                    ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote
                 ) VALUES (
                     $executionId, $runId, $sequence, $stepId, $stepKind, $subflowInstanceId, $subflowDomainId,
                     $globalAttempt, $loopIteration, $stepToken, $status, $sessionId, $adapterName, $model,
                     $testRunId, $candidateFingerprint, $verdict, $nextStepId, $transitionEdgeKind, $outputJson,
                     $error, $inputTokens, $outputTokens, $cachedTokens, $estimatedCostUsd, $usageSource,
                     $advanceRejectionCount, $startedAtUtc, $endedAtUtc,
-                    $parentExecutionId, $parallelBranchId, $roundIndex, $metricsJson, $beforeCheckpointId, $afterCheckpointId
+                    $parentExecutionId, $parallelBranchId, $roundIndex, $metricsJson, $beforeCheckpointId, $afterCheckpointId,
+                    $reworkCauseKind, $reworkCauseConfidence, $reworkCauseNote
                 );
                 """);
             BindExecutionParameters(cmd, execution);
@@ -533,7 +542,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     RoundIndex = $roundIndex,
                     MetricsJson = $metricsJson,
                     BeforeCheckpointId = $beforeCheckpointId,
-                    AfterCheckpointId = $afterCheckpointId
+                    AfterCheckpointId = $afterCheckpointId,
+                    ReworkCauseKind = $reworkCauseKind,
+                    ReworkCauseConfidence = $reworkCauseConfidence,
+                    ReworkCauseNote = $reworkCauseNote
                 WHERE ExecutionId = $executionId;
                 """);
             BindExecutionParameters(cmd, execution);
@@ -544,6 +556,35 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             }
 
             return affected;
+        });
+    }
+
+    public bool UpdateStepReworkCause(
+        string executionId,
+        Enum_ReworkCauseKind causeKind,
+        Enum_CauseConfidence confidence,
+        string? note)
+    {
+        if (string.IsNullOrWhiteSpace(executionId))
+        {
+            return false;
+        }
+
+        string? normalizedNote = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions SET
+                    ReworkCauseKind = $reworkCauseKind,
+                    ReworkCauseConfidence = $reworkCauseConfidence,
+                    ReworkCauseNote = $reworkCauseNote
+                WHERE ExecutionId = $executionId;
+                """);
+            cmd.Parameters.AddWithValue("$reworkCauseKind", (int)causeKind);
+            cmd.Parameters.AddWithValue("$reworkCauseConfidence", (int)confidence);
+            cmd.Parameters.AddWithValue("$reworkCauseNote", (object?)normalizedNote ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
+            return cmd.ExecuteNonQuery() > 0;
         });
     }
 
@@ -653,7 +694,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
         Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
         AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
-        ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId
+        ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId,
+        ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote
         """;
 
     private static void BindRunParameters(SqliteCommand cmd, WorkflowRunRecord run)
@@ -787,6 +829,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$metricsJson", (object?)execution.MetricsJson ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$beforeCheckpointId", (object?)execution.BeforeCheckpointId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$afterCheckpointId", (object?)execution.AfterCheckpointId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$reworkCauseKind", (int)execution.ReworkCauseKind);
+        cmd.Parameters.AddWithValue("$reworkCauseConfidence", (int)execution.ReworkCauseConfidence);
+        cmd.Parameters.AddWithValue("$reworkCauseNote", (object?)execution.ReworkCauseNote ?? DBNull.Value);
     }
 
     private static WorkflowStepExecutionRecord ReadExecution(SqliteDataReader reader)
@@ -831,7 +876,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             RoundIndex = reader.IsDBNull(31) ? 1 : Math.Max(1, reader.GetInt32(31)),
             MetricsJson = reader.IsDBNull(32) ? null : reader.GetString(32),
             BeforeCheckpointId = reader.IsDBNull(33) ? null : reader.GetString(33),
-            AfterCheckpointId = reader.IsDBNull(34) ? null : reader.GetString(34)
+            AfterCheckpointId = reader.IsDBNull(34) ? null : reader.GetString(34),
+            ReworkCauseKind = reader.IsDBNull(35) ? Enum_ReworkCauseKind.Unknown : (Enum_ReworkCauseKind)reader.GetInt32(35),
+            ReworkCauseConfidence = reader.IsDBNull(36) ? Enum_CauseConfidence.Unknown : (Enum_CauseConfidence)reader.GetInt32(36),
+            ReworkCauseNote = reader.IsDBNull(37) ? null : reader.GetString(37)
         };
     }
 

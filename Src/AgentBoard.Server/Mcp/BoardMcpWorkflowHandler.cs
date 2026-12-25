@@ -81,7 +81,10 @@ public sealed class BoardMcpWorkflowHandler
             "describe_schema" => DescribeSchemaInternal(ctx),
             "simulate" => HandleSimulateWorkflow(args, ctx),
             "analytics" => HandleAnalytics(args, repoSelector),
-            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics）。")
+            "lesson_lifecycle" => HandleLessonLifecycle(args, repoSelector),
+            "mark_promoted" => HandleUpdateLessonLifecycle(args, repoSelector, LessonLifecycleStatuses.Promoted),
+            "retire" => HandleUpdateLessonLifecycle(args, repoSelector, LessonLifecycleStatuses.Retired),
+            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics / lesson_lifecycle / mark_promoted / retire）。")
         };
 
         return result;
@@ -290,9 +293,12 @@ public sealed class BoardMcpWorkflowHandler
                 ?? McpJsonArgReader.GetLong(args, "expectedRevision")
                 ?? McpJsonArgReader.GetLong(args, "ifRevision")
                 ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
+            Enum_ReworkCauseKind? reworkCauseKind = ParseReworkCauseKindOptional(McpJsonArgReader.GetString(args, "reworkCauseKind"));
+            string? reworkCauseNote = McpJsonArgReader.GetString(args, "reworkCauseNote");
 
             if (runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
             {
+                string? approvalExecutionId = _sessionLocalService.GetRunSnapshot(runId)?.Run.CurrentExecutionId;
                 SessionLocalWorkflowOperationResult resolved = _sessionLocalService.ResolveApproval(
                     runId,
                     approved,
@@ -313,12 +319,21 @@ public sealed class BoardMcpWorkflowHandler
                     throw new InvalidOperationException(FormatDiagnostics(resolved.Diagnostics));
                 }
 
+                if (!approved && reworkCauseKind.HasValue && reworkCauseKind.Value != Enum_ReworkCauseKind.Unknown && !string.IsNullOrWhiteSpace(approvalExecutionId))
+                {
+                    SqliteWorkflowRunRepository localRepo = new(_sessionLocalService.DatabasePath);
+                    localRepo.UpdateStepReworkCause(approvalExecutionId, reworkCauseKind.Value, Enum_CauseConfidence.Explicit, reworkCauseNote ?? note);
+                    SessionLocalWorkflowRunSnapshot refreshed = _sessionLocalService.GetRunSnapshotRequired(runId);
+                    resolved = resolved with { Executions = refreshed.Executions };
+                }
+
                 return BuildSanitizedOperationPayload(resolved);
             }
 
             if (runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
             {
                 BoardRepositoryContext ctx = ResolveTaskBoundContext(runId, repoSelector);
+                string? approvalExecutionId = ctx.WorkflowRunRepository.GetRun(runId)?.CurrentExecutionId;
                 WorkflowTaskOperationResult resolved = await ctx.WorkflowCoordinator
                     .ResolveApprovalAsync(
                         runId,
@@ -346,6 +361,12 @@ public sealed class BoardMcpWorkflowHandler
                 if (!resolved.Succeeded)
                 {
                     throw new InvalidOperationException(FormatDiagnostics(resolved.Diagnostics));
+                }
+
+                if (!approved && reworkCauseKind.HasValue && reworkCauseKind.Value != Enum_ReworkCauseKind.Unknown && !string.IsNullOrWhiteSpace(approvalExecutionId))
+                {
+                    ctx.WorkflowRunRepository.UpdateStepReworkCause(approvalExecutionId, reworkCauseKind.Value, Enum_CauseConfidence.Explicit, reworkCauseNote ?? note);
+                    resolved = resolved with { Executions = ctx.WorkflowRunRepository.GetStepExecutions(runId) };
                 }
 
                 return BuildSanitizedTaskBoundOperationPayload(resolved, ctx.RepoId);
@@ -1135,7 +1156,63 @@ public sealed class BoardMcpWorkflowHandler
         int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
         string? carrier = McpJsonArgReader.GetString(args, "carrier");
         bool includeRounds = McpJsonArgReader.GetBool(args, "includeRounds") ?? false;
-        return GetAnalyticsInternal(workflowId, limit, carrier, repoSelector, runId, includeRounds);
+        bool includeLessonLifecycle = McpJsonArgReader.GetBool(args, "includeLessonLifecycle") ?? false;
+        return GetAnalyticsInternal(workflowId, limit, carrier, repoSelector, runId, includeRounds, includeLessonLifecycle);
+    }
+
+    private object HandleLessonLifecycle(JsonElement args, string? repoSelector)
+    {
+        bool persist = McpJsonArgReader.GetBool(args, "persist") ?? false;
+        int? minDistinctTasks = McpJsonArgReader.GetInt(args, "minDistinctTasks");
+        int? minInjections = McpJsonArgReader.GetInt(args, "minInjections");
+        int? staleUnusedDays = McpJsonArgReader.GetInt(args, "staleUnusedDays");
+        return EvaluateLessonLifecycleInternal(
+            repoSelector,
+            new RepoLessonLifecycleOptions
+            {
+                MinDistinctTasksForPromotion = minDistinctTasks ?? 3,
+                MinInjectionsForRetirementCheck = minInjections ?? 5,
+                StaleUnusedDays = staleUnusedDays ?? 30,
+                PersistStatusTransitions = persist
+            });
+    }
+
+    private object HandleUpdateLessonLifecycle(JsonElement args, string? repoSelector, string targetStatus)
+    {
+        long lessonId = McpJsonArgReader.RequireLong(args, "lessonId");
+        string? promotedRef = McpJsonArgReader.GetString(args, "promotedTargetRef")
+            ?? McpJsonArgReader.GetString(args, "promotedRef")
+            ?? McpJsonArgReader.GetString(args, "targetRef");
+        return UpdateLessonLifecycleInternal(lessonId, targetStatus, promotedRef, repoSelector);
+    }
+
+    internal object EvaluateLessonLifecycleInternal(
+        string? repoSelector,
+        RepoLessonLifecycleOptions? options = null)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        RepoLessonLifecycleReport report = ctx.KnowledgeService.EvaluateLessonLifecycle(options);
+        return new
+        {
+            repoId = ctx.RepoId,
+            report
+        };
+    }
+
+    internal object UpdateLessonLifecycleInternal(
+        long lessonId,
+        string status,
+        string? promotedRef,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        RepoLessonUsageStats stats = ctx.KnowledgeService.UpdateLessonLifecycle(lessonId, status, promotedRef);
+        return new
+        {
+            repoId = ctx.RepoId,
+            updated = true,
+            stats
+        };
     }
 
     internal WorkflowAnalyticsResult GetAnalyticsInternal(
@@ -1144,16 +1221,17 @@ public sealed class BoardMcpWorkflowHandler
         string? carrier,
         string? repoSelector,
         string? runId = null,
-        bool includeRounds = false)
+        bool includeRounds = false,
+        bool includeLessonLifecycle = false)
     {
         string? normalizedRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
         if (normalizedRunId is not null)
         {
-            return GetSingleRunAnalyticsInternal(normalizedRunId, workflowId, carrier, repoSelector, includeRounds);
+            return GetSingleRunAnalyticsInternal(normalizedRunId, workflowId, carrier, repoSelector, includeRounds, includeLessonLifecycle);
         }
 
         BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
-        return GetAnalyticsInternal(workflowId, limit, carrier, ctx, includeRounds);
+        return GetAnalyticsInternal(workflowId, limit, carrier, ctx, includeRounds, includeLessonLifecycle);
     }
 
     internal WorkflowAnalyticsResult GetAnalyticsInternal(
@@ -1161,7 +1239,8 @@ public sealed class BoardMcpWorkflowHandler
         int limit,
         string? carrier,
         BoardRepositoryContext? ctx,
-        bool includeRounds = false)
+        bool includeRounds = false,
+        bool includeLessonLifecycle = false)
     {
         int clampedLimit = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
         string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
@@ -1206,11 +1285,20 @@ public sealed class BoardMcpWorkflowHandler
             .Take(clampedLimit)
             .ToList();
 
-        return WorkflowAnalyticsAggregator.Aggregate(
+        WorkflowAnalyticsResult aggregated = WorkflowAnalyticsAggregator.Aggregate(
             ordered,
             workflowIdFilter: normalizedFilter,
             runIdFilter: null,
             includeRounds: includeRounds);
+
+        if (includeLessonLifecycle && ctx is not null)
+        {
+            RepoLessonLifecycleReport lifecycle = ctx.KnowledgeService.EvaluateLessonLifecycle(
+                new RepoLessonLifecycleOptions { PersistStatusTransitions = false });
+            return aggregated with { LessonLifecycle = lifecycle };
+        }
+
+        return aggregated;
     }
 
     private WorkflowAnalyticsResult GetSingleRunAnalyticsInternal(
@@ -1218,7 +1306,8 @@ public sealed class BoardMcpWorkflowHandler
         string? workflowId,
         string? carrier,
         string? repoSelector,
-        bool includeRounds)
+        bool includeRounds,
+        bool includeLessonLifecycle)
     {
         string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
         bool includeTaskBound = normalizedCarrier is "all" or "task_bound" or "taskbound";
@@ -1230,6 +1319,7 @@ public sealed class BoardMcpWorkflowHandler
 
         string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
         List<WorkflowRunAnalyticsInput> inputs = [];
+        BoardRepositoryContext? resolvedRepoCtx = null;
 
         if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
         {
@@ -1243,10 +1333,10 @@ public sealed class BoardMcpWorkflowHandler
         {
             if (includeTaskBound)
             {
-                BoardRepositoryContext ownerCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
-                WorkflowRunRecord run = ownerCtx.WorkflowRunRepository.GetRun(normalizedRunId)
+                resolvedRepoCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                WorkflowRunRecord run = resolvedRepoCtx.WorkflowRunRepository.GetRun(normalizedRunId)
                     ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
-                IReadOnlyList<WorkflowStepExecutionRecord> executions = ownerCtx.WorkflowRunRepository.GetStepExecutions(normalizedRunId);
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = resolvedRepoCtx.WorkflowRunRepository.GetStepExecutions(normalizedRunId);
                 inputs.Add(new WorkflowRunAnalyticsInput(run, executions));
             }
         }
@@ -1255,11 +1345,24 @@ public sealed class BoardMcpWorkflowHandler
             throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
         }
 
-        return WorkflowAnalyticsAggregator.Aggregate(
+        WorkflowAnalyticsResult aggregated = WorkflowAnalyticsAggregator.Aggregate(
             inputs,
             workflowIdFilter: normalizedFilter,
             runIdFilter: normalizedRunId,
             includeRounds: includeRounds);
+
+        if (includeLessonLifecycle)
+        {
+            resolvedRepoCtx ??= ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+            if (resolvedRepoCtx is not null)
+            {
+                RepoLessonLifecycleReport lifecycle = resolvedRepoCtx.KnowledgeService.EvaluateLessonLifecycle(
+                    new RepoLessonLifecycleOptions { PersistStatusTransitions = false });
+                return aggregated with { LessonLifecycle = lifecycle };
+            }
+        }
+
+        return aggregated;
     }
 
     internal static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesFromJson(
@@ -1651,7 +1754,9 @@ public sealed class BoardMcpWorkflowHandler
                             SessionId = McpJsonArgReader.GetString(args, "sessionId"),
                             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
                             Model = McpJsonArgReader.GetString(args, "model"),
-                            Error = McpJsonArgReader.GetString(args, "error")
+                            Error = McpJsonArgReader.GetString(args, "error"),
+                            ReworkCauseKind = ParseReworkCauseKindOptional(McpJsonArgReader.GetString(args, "reworkCauseKind")),
+                            ReworkCauseNote = McpJsonArgReader.GetString(args, "reworkCauseNote")
                         },
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -1827,6 +1932,9 @@ public sealed class BoardMcpWorkflowHandler
             summary = exec.Output?.Summary,
             artifactPath = exec.Output?.ArtifactPath,
             advanceRejectionCount = exec.AdvanceRejectionCount,
+            reworkCauseKind = exec.ReworkCauseKind,
+            reworkCauseConfidence = exec.ReworkCauseConfidence,
+            reworkCauseNote = exec.ReworkCauseNote,
             error = exec.Error,
             inputTokens = exec.InputTokens,
             outputTokens = exec.OutputTokens,
@@ -2157,6 +2265,22 @@ public sealed class BoardMcpWorkflowHandler
             "subflow" => WorkflowKind.Subflow,
             _ => throw new ArgumentException($"不支持的工作流类型 '{rawKind}'（支持 workflow / subflow）。")
         };
+    }
+
+    internal static Enum_ReworkCauseKind? ParseReworkCauseKindOptional(string? rawCause)
+    {
+        if (string.IsNullOrWhiteSpace(rawCause))
+        {
+            return null;
+        }
+
+        if (!WorkflowRuntimeEngine.TryParseReworkCauseKind(rawCause, out Enum_ReworkCauseKind parsed))
+        {
+            throw new ArgumentException(
+                $"无效的返工因果归因标签 '{rawCause}'（允许值：Unknown / ToolOrEnvError / StaleConflict / PolicyOrScopeViolation / CodeOrTestDefect / HumanIntentOrAestheticChange）。");
+        }
+
+        return parsed;
     }
 
     private static Dictionary<string, string>? ReadStringDictionary(JsonElement element, string propertyName)

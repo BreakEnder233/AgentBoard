@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
@@ -78,6 +80,8 @@ public sealed class AdvanceSessionLocalWorkflowApiRequest
     public string? SessionId { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
+    public string? ReworkCauseKind { get; set; }
+    public string? ReworkCauseNote { get; set; }
 }
 
 public sealed class ResolveWorkflowApprovalApiRequest
@@ -87,6 +91,16 @@ public sealed class ResolveWorkflowApprovalApiRequest
     public string? Note { get; set; }
     public List<string>? ApprovedScopes { get; set; }
     public long? ExpectedTaskRevision { get; set; }
+    public string? ReworkCauseKind { get; set; }
+    public string? ReworkCauseNote { get; set; }
+}
+
+public sealed class UpdateLessonLifecycleApiRequest
+{
+    public string? Action { get; set; }
+    public string? Status { get; set; }
+    public string? PromotedTargetRef { get; set; }
+    public string? TargetRef { get; set; }
 }
 
 public sealed class CancelWorkflowRunApiRequest
@@ -271,6 +285,7 @@ public static class WorkflowApiEndpoints
             int? limit,
             string? carrier,
             bool? includeRounds,
+            bool? includeLessonLifecycle,
             HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
@@ -281,8 +296,53 @@ public static class WorkflowApiEndpoints
                     carrier,
                     repoSelector,
                     runId,
-                    includeRounds ?? false);
+                    includeRounds ?? false,
+                    includeLessonLifecycle ?? false);
                 return Results.Ok(analytics);
+            }));
+
+        app.MapGet("/api/workflows/lessons/lifecycle", (
+            bool? persist,
+            int? minDistinctTasks,
+            int? minInjections,
+            double? baselineReworkRate,
+            int? staleUnusedDays,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object result = sharedWorkflowHandler.EvaluateLessonLifecycleInternal(
+                    repoSelector,
+                    new RepoLessonLifecycleOptions
+                    {
+                        MinDistinctTasksForPromotion = minDistinctTasks ?? 3,
+                        MinInjectionsForRetirementCheck = minInjections ?? 5,
+                        BaselineReworkRate = baselineReworkRate ?? 0.35,
+                        StaleUnusedDays = staleUnusedDays ?? 30,
+                        PersistStatusTransitions = persist ?? false
+                    });
+                return Results.Ok(result);
+            }));
+
+        app.MapPost("/api/workflows/lessons/{lessonId:long}/lifecycle", (
+            long lessonId,
+            UpdateLessonLifecycleApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? rawStatus = !string.IsNullOrWhiteSpace(request.Status) ? request.Status : request.Action;
+                if (string.IsNullOrWhiteSpace(rawStatus))
+                {
+                    throw new ArgumentException("缺少必填参数：status 或 action（如 mark_promoted / retire）。");
+                }
+
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object result = sharedWorkflowHandler.UpdateLessonLifecycleInternal(
+                    lessonId,
+                    rawStatus,
+                    request.PromotedTargetRef ?? request.TargetRef,
+                    repoSelector);
+                return Results.Ok(result);
             }));
 
         app.MapGet("/api/workflows/trace", (
@@ -558,7 +618,9 @@ public static class WorkflowApiEndpoints
                                 Error = request.Error,
                                 SessionId = request.SessionId,
                                 AdapterName = request.AdapterName,
-                                Model = request.Model
+                                Model = request.Model,
+                                ReworkCauseKind = BoardMcpWorkflowHandler.ParseReworkCauseKindOptional(request.ReworkCauseKind),
+                                ReworkCauseNote = request.ReworkCauseNote
                             },
                             cancellationToken)
                         .ConfigureAwait(false);
@@ -673,11 +735,13 @@ public static class WorkflowApiEndpoints
                 string normalizedRunId = runId.Trim();
                 ILogger logger = loggerFactory.CreateLogger("WorkflowApprovalAudit");
                 const string auditSource = "user:http_api";
+                Enum_ReworkCauseKind? explicitCauseKind = BoardMcpWorkflowHandler.ParseReworkCauseKindOptional(request.ReworkCauseKind);
 
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
                     BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
                     long? expectedTaskRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedTaskRevision);
+                    string? approvalExecutionId = ctx.WorkflowRunRepository.GetRun(normalizedRunId)?.CurrentExecutionId;
                     WorkflowTaskOperationResult taskResolved = await ctx.WorkflowCoordinator
                         .ResolveApprovalAsync(
                             normalizedRunId,
@@ -698,9 +762,26 @@ public static class WorkflowApiEndpoints
                         throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(taskResolved.Diagnostics));
                     }
 
+                    if (!request.Approved
+                        && explicitCauseKind.HasValue
+                        && explicitCauseKind.Value != Enum_ReworkCauseKind.Unknown
+                        && !string.IsNullOrWhiteSpace(approvalExecutionId))
+                    {
+                        ctx.WorkflowRunRepository.UpdateStepReworkCause(
+                            approvalExecutionId,
+                            explicitCauseKind.Value,
+                            Enum_CauseConfidence.Explicit,
+                            request.ReworkCauseNote ?? request.Note);
+                        taskResolved = taskResolved with
+                        {
+                            Executions = ctx.WorkflowRunRepository.GetStepExecutions(normalizedRunId)
+                        };
+                    }
+
                     return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedTaskBoundOperationPayload(taskResolved, ctx.RepoId));
                 }
 
+                string? localApprovalExecutionId = workflowService.GetRunSnapshot(normalizedRunId)?.Run.CurrentExecutionId;
                 SessionLocalWorkflowOperationResult resolved = workflowService.ResolveApproval(
                     normalizedRunId,
                     request.Approved,
@@ -712,6 +793,21 @@ public static class WorkflowApiEndpoints
                 if (!resolved.Succeeded)
                 {
                     throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(resolved.Diagnostics));
+                }
+
+                if (!request.Approved
+                    && explicitCauseKind.HasValue
+                    && explicitCauseKind.Value != Enum_ReworkCauseKind.Unknown
+                    && !string.IsNullOrWhiteSpace(localApprovalExecutionId))
+                {
+                    SqliteWorkflowRunRepository localRepo = new(workflowService.DatabasePath);
+                    localRepo.UpdateStepReworkCause(
+                        localApprovalExecutionId,
+                        explicitCauseKind.Value,
+                        Enum_CauseConfidence.Explicit,
+                        request.ReworkCauseNote ?? request.Note);
+                    SessionLocalWorkflowRunSnapshot refreshed = workflowService.GetRunSnapshotRequired(normalizedRunId);
+                    resolved = resolved with { Executions = refreshed.Executions };
                 }
 
                 return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(resolved));
