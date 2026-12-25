@@ -384,7 +384,8 @@ public sealed class VcsCheckpointDivergenceGuardTests : IDisposable
             host.BaseUrl,
             userHome);
         Assert.Equal(CliExitCodes.ConflictOrGovernanceGate, cliBlocked.ExitCode);
-        using (JsonDocument cliDoc = JsonDocument.Parse(cliBlocked.StdOut))
+        string cliBlockedPayload = !string.IsNullOrWhiteSpace(cliBlocked.StdErr) ? cliBlocked.StdErr : cliBlocked.StdOut;
+        using (JsonDocument cliDoc = JsonDocument.Parse(cliBlockedPayload))
         {
             Assert.False(cliDoc.RootElement.GetProperty("ok").GetBoolean());
             JsonElement err = cliDoc.RootElement.GetProperty("error");
@@ -409,6 +410,11 @@ public sealed class VcsCheckpointDivergenceGuardTests : IDisposable
             host.BaseUrl,
             userHome);
         Assert.Equal(CliExitCodes.ConflictOrGovernanceGate, cliWrongFp.ExitCode);
+        string cliWrongFpPayload = !string.IsNullOrWhiteSpace(cliWrongFp.StdErr) ? cliWrongFp.StdErr : cliWrongFp.StdOut;
+        using (JsonDocument wrongFpDoc = JsonDocument.Parse(cliWrongFpPayload))
+        {
+            Assert.Equal(CliErrorCodes.WORKSPACE_DIVERGED, wrongFpDoc.RootElement.GetProperty("error").GetProperty("code").GetString());
+        }
         Assert.Equal(humanBytes, File.ReadAllBytes(manualFile));
 
         // 2g) CLI: 传 --force -> 退出码 0，成功回滚且在工单事件中记录 [CHECKPOINT_FORCE_ROLLBACK] 审计日志
