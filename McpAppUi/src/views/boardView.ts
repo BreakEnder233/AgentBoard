@@ -17,7 +17,7 @@ import type {
   TaskItem,
   TestRunRecord
 } from '../types';
-import { STATUS_LABELS, confirmAction, esc, formatCountdown, formatDuration, getTaskStatusLabel, shortHash } from '../utils';
+import { STATUS_LABELS, classifyTaskMergeFailure, confirmAction, esc, formatCountdown, formatDuration, getTaskStatusLabel, shortHash } from '../utils';
 import { formatShortWorkflowRef } from '../utils/workflowUi';
 import { svgIcon } from '../utils/icons';
 
@@ -1121,7 +1121,12 @@ function renderHorizontalCard(
 
   let subExcerptHtml = '';
   if (t.status === 'Failed' && t.lastError) {
-    subExcerptHtml = `<div class="row-excerpt row-excerpt-err" title="${esc(t.lastError)}">${esc(t.lastError)}</div>`;
+    const failureInfo = classifyTaskMergeFailure(t.lastError);
+    if (failureInfo?.isTransientNetwork) {
+      subExcerptHtml = `<div class="row-excerpt row-excerpt-warn" title="${esc(failureInfo.hint)}">🌐 ${esc(failureInfo.label)}（代码无异常）：${esc(t.lastError)}</div>`;
+    } else {
+      subExcerptHtml = `<div class="row-excerpt row-excerpt-err" title="${esc(t.lastError)}">${failureInfo ? `[${esc(failureInfo.label)}] ` : ''}${esc(t.lastError)}</div>`;
+    }
   } else if (t.status === 'PlanReady' && t.planSummary) {
     subExcerptHtml = `<div class="row-excerpt row-excerpt-warn" title="${esc(t.planSummary)}">${esc(t.planSummary)}</div>`;
   } else if (isHumanAction && t.description) {

@@ -914,6 +914,19 @@ export interface TaskGovernanceSummary {
   parentAuditStale: boolean;
 }
 
+export type ScopeRevisionStatus = 'Approved' | 'Pending' | 'Rejected' | 'Superseded' | string;
+
+export type MergeFailureKind =
+  | 'None'
+  | 'RebaseConflict'
+  | 'VerifyFailed'
+  | 'PushRejected'
+  | 'WorkspaceInvalid'
+  | 'InternalError'
+  | 'DeliveryVerificationFailed'
+  | 'TransientNetworkFailed'
+  | string;
+
 export interface TaskScopeRevisionItem {
   id: number;
   taskId: number;
@@ -922,16 +935,21 @@ export interface TaskScopeRevisionItem {
   cumulativePaths: string[];
   approvedBy?: string | null;
   approvalSource?: string | null;
+  approvalText?: string | null;
   reason?: string | null;
-  status: 'Approved' | 'Pending' | 'Rejected' | string;
+  status: ScopeRevisionStatus;
+  isExcludedOverride?: boolean;
   createdAtUtc: string;
 }
 
 export interface TaskGovernanceDetailPayload {
   taskId: number;
+  taskRevision?: number;
   scopeEnforcement?: string;
   reviewPolicy?: string;
-  allowedScopes: string[];
+  allowAgentSelfExpandScope?: boolean;
+  allowedScopes?: string[];
+  cumulativeAllowedScopes?: string[];
   excludedScopes: string[];
   scopeRevisions: TaskScopeRevisionItem[];
   pendingScopeRevisions?: TaskScopeRevisionItem[];

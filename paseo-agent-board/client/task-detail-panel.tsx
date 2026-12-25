@@ -26,9 +26,11 @@ import {
   ChipButton,
   MESSAGE_KIND_LABELS,
   PanelContainer,
+  SCOPE_REVISION_STATUS_LABELS,
   STATUS_LABELS,
   StatusBadge,
   TagChip,
+  classifyTaskMergeFailure,
   formatShortTime,
   getInputStyle,
   shortHash,
@@ -101,6 +103,8 @@ export function TaskDetailPanel({
     message: string;
     divergedFiles: string[];
   } | null>(null);
+  const [overrideByReqId, setOverrideByReqId] = useState<Record<number, boolean>>({});
+  const [approvalTextByReqId, setApprovalTextByReqId] = useState<Record<number, string>>({});
 
   useEffect(() => {
     setExpandedStepId(null);
@@ -170,6 +174,22 @@ export function TaskDetailPanel({
     refetchInterval: !isTerminalTask ? 5000 : false,
   });
 
+  const govSummary = detail?.governance ?? null;
+  const shouldFetchGovernance = Boolean(
+    task &&
+      (govSummary?.pendingExpandCount ||
+        govSummary?.scopeRevision ||
+        govSummary?.excludedScopeCount ||
+        isTerminalTask ||
+        task.status === "Failed"),
+  );
+  const governanceQuery = useQuery({
+    queryKey: ["agentboard", "governance", taskId],
+    queryFn: () => runQuery({ kind: "governance", taskId }),
+    enabled: shouldFetchGovernance,
+    refetchInterval: !isTerminalTask ? 6000 : false,
+  });
+
   const checkpointDiffQuery = useQuery({
     queryKey: ["agentboard", "checkpointDiff", taskId, selectedCpDiffId ?? ""],
     queryFn: () =>
@@ -226,6 +246,7 @@ export function TaskDetailPanel({
   const invalidateDetail = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", taskId] });
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "steering", taskId] });
+    void queryClient.invalidateQueries({ queryKey: ["agentboard", "governance", taskId] });
     if (checkpointsOpen) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "checkpoints", taskId] });
     }
@@ -391,11 +412,148 @@ export function TaskDetailPanel({
           </Text>
         </View>
       ) : null}
-      {task.lastError ? (
-        <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#ef444418", borderWidth: 1, borderColor: "#ef444466" }}>
-          <Text style={{ color: "#ef4444", fontSize: 12 }}>错误：{task.lastError}</Text>
-        </View>
-      ) : null}
+      {task.lastError ? (() => {
+        const failureInfo = classifyTaskMergeFailure(task.lastError, detail.events);
+        const isNet = Boolean(failureInfo?.isTransientNetwork);
+        return (
+          <View
+            style={{
+              padding: 8,
+              borderRadius: 6,
+              backgroundColor: isNet ? "#f59e0b18" : "#ef444418",
+              borderWidth: 1,
+              borderColor: isNet ? "#f59e0b66" : "#ef444466",
+              gap: 3,
+            }}
+          >
+            <Text style={{ color: isNet ? "#d97706" : "#ef4444", fontSize: 12, fontWeight: "700" }}>
+              {isNet ? `🌐 ${failureInfo!.label}（区别于代码冲突/验证失败）` : failureInfo ? `⚠ ${failureInfo.label}` : "⚠ 最近异常"}
+            </Text>
+            <Text style={{ color: isNet ? "#d97706" : "#ef4444", fontSize: 12 }}>{task.lastError}</Text>
+            {isNet ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{failureInfo!.hint}</Text>
+            ) : null}
+          </View>
+        );
+      })() : null}
+
+      {/* 范围扩充审批与历史（支持 Superseded 与 IsExcludedOverride 标识） */}
+      {(() => {
+        const govDetail = governanceQuery.data?.governance ?? null;
+        const revisions = govDetail?.scopeRevisions ?? [];
+        const pendingRevs = govDetail?.pendingScopeRevisions ?? revisions.filter((r) => r.status === "Pending");
+        const historyRevs = revisions.filter((r) => r.status !== "Pending");
+        const pendingCount = govSummary?.pendingExpandCount ?? pendingRevs.length;
+        if (pendingCount <= 0 && pendingRevs.length === 0 && historyRevs.length === 0) return null;
+
+        return (
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: colors.surface0,
+              borderWidth: 1,
+              borderColor: pendingCount > 0 ? "#f59e0b" : colors.border,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <Text style={{ color: pendingCount > 0 ? "#d97706" : colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                {pendingCount > 0
+                  ? `⚠ 待审批扩范围申请 (${pendingCount} · r${task.revision ?? 1})`
+                  : `🛡 范围变更与豁免记录 (${historyRevs.length} · r${task.revision ?? 1})`}
+              </Text>
+              <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void governanceQuery.refetch()} />
+            </View>
+            {pendingRevs.map((req) => {
+              const overrideChecked = overrideByReqId[req.id] ?? Boolean(req.isExcludedOverride);
+              const approvalDraft = approvalTextByReqId[req.id] ?? "";
+              return (
+                <View
+                  key={req.id}
+                  style={{
+                    padding: 8,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: "#f59e0b88",
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "600" }}>
+                    申请 #{req.id} · [{SCOPE_REVISION_STATUS_LABELS[req.status] ?? req.status}]
+                    {req.isExcludedOverride ? " [黑名单精确豁免]" : ""} · {req.addedPaths.join(", ")}
+                  </Text>
+                  {req.reason ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>理由：{req.reason}</Text>
+                  ) : null}
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                    <ChipButton
+                      label={overrideChecked ? "☑ 允许黑名单精确豁免" : "☐ 允许黑名单精确豁免"}
+                      active={overrideChecked}
+                      theme={theme}
+                      onPress={() => setOverrideByReqId((prev) => ({ ...prev, [req.id]: !overrideChecked }))}
+                    />
+                    <BoardButton
+                      label="✓ 批准扩范围"
+                      variant="success"
+                      size="xs"
+                      disabled={busy}
+                      theme={theme}
+                      onPress={() => {
+                        const effectiveText =
+                          approvalDraft.trim() || (overrideChecked ? "人工在 Paseo 面板批准黑名单精确豁免" : undefined);
+                        onAction(
+                          {
+                            action: "approve-expand",
+                            taskId: task.id,
+                            pendingRevisionId: req.id,
+                            allowExcludedOverride: overrideChecked,
+                            approvalText: effectiveText,
+                            expectedRevision: task.revision,
+                          },
+                          invalidateDetail,
+                        );
+                      }}
+                    />
+                  </View>
+                  <TextInput
+                    value={approvalDraft}
+                    onChangeText={(txt) => setApprovalTextByReqId((prev) => ({ ...prev, [req.id]: txt }))}
+                    placeholder="审批意见/豁免依据（开启豁免时必填）..."
+                    placeholderTextColor={colors.foregroundMuted}
+                    style={{ ...inputStyle, fontSize: 11 }}
+                  />
+                </View>
+              );
+            })}
+            {historyRevs.slice().reverse().map((rev) => (
+              <View
+                key={rev.id}
+                style={{
+                  padding: 7,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  gap: 2,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                  #{rev.id}
+                  {rev.revision > 0 ? ` · Rev.${rev.revision}` : ""} · [{SCOPE_REVISION_STATUS_LABELS[rev.status] ?? rev.status}]
+                  {rev.isExcludedOverride ? " [黑名单精确豁免]" : ""} · {rev.addedPaths.join(", ")}
+                </Text>
+                {rev.approvalText || rev.reason ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
+                    {rev.approvalText || rev.reason}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        );
+      })()}
 
       {/* 突出显示的工作流人工审批卡片 */}
       {isWorkflowApprovalWait && task.workflowRunId ? (

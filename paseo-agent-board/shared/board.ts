@@ -496,6 +496,78 @@ export const taskStageSpanSchema = z.object({
 
 export type TaskStageSpan = z.infer<typeof taskStageSpanSchema>;
 
+export const scopeRevisionStatusSchema = z
+  .enum(["Approved", "Pending", "Rejected", "Superseded"])
+  .or(z.string());
+
+export type ScopeRevisionStatus = z.infer<typeof scopeRevisionStatusSchema>;
+
+export const mergeFailureKindSchema = z
+  .enum([
+    "None",
+    "RebaseConflict",
+    "VerifyFailed",
+    "PushRejected",
+    "WorkspaceInvalid",
+    "InternalError",
+    "DeliveryVerificationFailed",
+    "TransientNetworkFailed",
+  ])
+  .or(z.string());
+
+export type MergeFailureKind = z.infer<typeof mergeFailureKindSchema>;
+
+export const taskScopeRevisionSchema = z.object({
+  id: z.number(),
+  taskId: z.number(),
+  revision: z.number(),
+  addedPaths: z.array(z.string()),
+  cumulativePaths: z.array(z.string()),
+  approvedBy: z.string().nullable().optional(),
+  approvalSource: z.string().nullable().optional(),
+  approvalText: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+  status: scopeRevisionStatusSchema,
+  isExcludedOverride: z.boolean().optional(),
+  createdAtUtc: z.string(),
+});
+
+export type TaskScopeRevision = z.infer<typeof taskScopeRevisionSchema>;
+
+export const taskGovernanceSummarySchema = z.object({
+  planVersion: z.number(),
+  planSha256: z.string().nullable().optional(),
+  scopeRevision: z.number(),
+  allowedScopeCount: z.number(),
+  excludedScopeCount: z.number(),
+  pendingExpandCount: z.number(),
+  latestReviewVerdict: z.string(),
+  latestReviewStale: z.boolean(),
+  deliveredByteVerified: z.boolean(),
+  requireParentAuditRound: z.boolean(),
+  parentAuditRoundCount: z.number(),
+  latestParentAuditVerdict: z.string(),
+  latestParentAuditorId: z.string().nullable().optional(),
+  latestParentAuditReportPath: z.string().nullable().optional(),
+  parentAuditStale: z.boolean(),
+});
+
+export type TaskGovernanceSummary = z.infer<typeof taskGovernanceSummarySchema>;
+
+export const taskGovernanceDetailSchema = z.object({
+  taskId: z.number(),
+  taskRevision: z.number().optional(),
+  scopeEnforcement: z.string().optional(),
+  reviewPolicy: z.string().optional(),
+  allowAgentSelfExpandScope: z.boolean().optional(),
+  cumulativeAllowedScopes: z.array(z.string()),
+  excludedScopes: z.array(z.string()),
+  scopeRevisions: z.array(taskScopeRevisionSchema),
+  pendingScopeRevisions: z.array(taskScopeRevisionSchema).optional(),
+});
+
+export type TaskGovernanceDetail = z.infer<typeof taskGovernanceDetailSchema>;
+
 export const taskDetailOutputSchema = z.object({
   ok: z.boolean(),
   error: z.string().nullable(),
@@ -523,6 +595,7 @@ export const taskDetailOutputSchema = z.object({
   isStaleSession: z.boolean(),
   pendingMergeRetry: z.boolean(),
   latestTestRun: testRunRecordSchema.nullable(),
+  governance: taskGovernanceSummarySchema.nullable().optional(),
 });
 
 export type TaskDetailOutput = z.infer<typeof taskDetailOutputSchema>;
@@ -1582,6 +1655,7 @@ export const queryBoardDataRpc = defineRpc({
       "checkpoints",
       "checkpoint-diff",
       "steering",
+      "governance",
       "recent-events",
       "extensions",
       "extension-jobs",
@@ -1638,6 +1712,7 @@ export const queryBoardDataRpc = defineRpc({
     checkpoints: z.array(vcsCheckpointInfoSchema).optional(),
     checkpointDiff: vcsCheckpointDiffResultSchema.nullable().optional(),
     steering: taskSteeringListSchema.nullable().optional(),
+    governance: taskGovernanceDetailSchema.nullable().optional(),
     activityEvents: z.array(boardActivityEventSchema).optional(),
     latestActivitySeq: z.number().optional(),
     resyncRequired: z.boolean().optional(),
@@ -1656,6 +1731,7 @@ export const runBoardActionRpc = defineRpc({
       "archive-batch",
       "publish",
       "approve-plan",
+      "approve-expand",
       "retry",
       "start-now",
       "requeue",
@@ -1788,6 +1864,10 @@ export const runBoardActionRpc = defineRpc({
     expectedRevision: z.number().optional(),
     expectedPlanSha256: z.string().optional(),
     expectedTaskRevision: z.number().optional(),
+    pendingRevisionId: z.number().optional(),
+    paths: z.array(z.string()).optional(),
+    approvalText: z.string().optional(),
+    allowExcludedOverride: z.boolean().optional(),
     extensionRef: z.string().optional(),
     extensionCommand: z.string().optional(),
     extensionInput: z.record(z.string(), z.unknown()).optional(),

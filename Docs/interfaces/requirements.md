@@ -89,4 +89,4 @@
 
 ### `IF-12` 热更新、双 Junction 原子切换与守护进程生命周期（High | T + I）
 - **REQ-IF12-1（双模式启动与锁护栏）**：`ServerHostCommandResolver` 统一支持 `ReleaseBundle` 与 `GitSource`（含 `.old-runtime` 路径修正）；`UpdateLockHelper` 提供更新互斥锁与停机令牌常量时间校验。
-- **REQ-IF12-2（无锁原子切换与包完整性）**：`UpdateApplier` 通过 `current` 与 `bin` 双 Junction 原子切换 `Server + CLI` 并同步 `server-host.json` 及双角色 Skill/`AGENTS.md`；下载包强制校验 SHA-256 并拦截 Zip-Slip。
+- **REQ-IF12-2（无锁原子切换与包完整性）**：`UpdateApplier` 通过 `current` 与 `bin` 双 Junction 原子切换 `Server + CLI`，并将 `~/.agentboard/skills` 及 Antigravity 插件只读子目录（`skills`/`rules`/`assets`）通过安全 Directory Junction（非 Windows 回退 `SymbolicLink`）联接至单一事实源，同时同步 `server-host.json`、`AGENTS.md` 与 `hooks.json`/`mcp_config.json`；清理旧联接严禁递归删源目录；下载包强制校验 SHA-256 并拦截 Zip-Slip。

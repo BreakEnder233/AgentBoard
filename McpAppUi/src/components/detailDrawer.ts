@@ -24,8 +24,10 @@ import type {
 } from '../types';
 import {
   MESSAGE_KIND_LABELS,
+  SCOPE_REVISION_STATUS_LABELS,
   STAGE_COLORS,
   STATUS_LABELS,
+  classifyTaskMergeFailure,
   confirmAction,
   copyTextWithToast,
   describePrecheckOutcome,
@@ -487,6 +489,14 @@ function updateDynamicSlots(
   if (t.isArchived) {
     warnings.push(`<div class="banner banner-warn">📦 该工单已于 ${formatTime(t.archivedAtUtc)} 归档（已收纳到归档箱，可随时点击上方“取消归档”恢复）。</div>`);
   }
+  const failureInfo = t.status === 'Failed' || Boolean(t.lastError)
+    ? classifyTaskMergeFailure(t.lastError, events)
+    : null;
+  if (t.status === 'Failed' && failureInfo?.isTransientNetwork) {
+    warnings.push(
+      `<div class="banner banner-warn">🌐 <strong>${esc(failureInfo.label)}（区别于代码冲突/验证失败）</strong>：${esc(failureInfo.hint)}</div>`
+    );
+  }
   if (pendingMergeRetry) {
     warnings.push('<div class="banner banner-warn">⏳ 合并/变基验证失败，修复指令已投递回原会话等待接取。</div>');
   }
@@ -828,7 +838,7 @@ function updateDynamicSlots(
         ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
         ${t.completionSummary ? `<div class="kv-k">交付摘要</div><div class="desc-box">${esc(t.completionSummary)}</div>` : ''}
         ${changedFilesRowHtml}
-        ${t.lastError ? `<div class="kv-k">最近异常</div><div style="color:var(--err);white-space:pre-wrap;">${esc(t.lastError)}</div>` : ''}
+        ${t.lastError ? `<div class="kv-k">${failureInfo?.isTransientNetwork ? '网络故障说明' : '最近异常'}</div><div style="color:${failureInfo?.isTransientNetwork ? 'var(--warn)' : 'var(--err)'};white-space:pre-wrap;">${failureInfo ? `<span class="tag ${failureInfo.isTransientNetwork ? 'tag-warn' : 'tag-err'}">${esc(failureInfo.label)}</span> ` : ''}${esc(t.lastError)}</div>` : ''}
       </div>
     </div>
     ${spansHtml}
@@ -2684,8 +2694,11 @@ function renderGovernanceScopeSlot(
   const task = payload.detail.task;
   const gov = payload.detail.governance;
   const pendingCount = gov?.pendingExpandCount ?? 0;
+  const hasGovernanceActivity = Boolean(
+    gov && (pendingCount > 0 || (gov.scopeRevision ?? 0) > 0 || (gov.excludedScopeCount ?? 0) > 0 || ['Done', 'Cancelled', 'Failed'].includes(task.status))
+  );
 
-  if (pendingCount <= 0) {
+  if (!hasGovernanceActivity) {
     governanceDetailCache.delete(task.id);
     host.innerHTML = '';
     return;
@@ -2709,29 +2722,80 @@ function renderGovernanceScopeSlot(
       });
   }
 
+  const allRevisions = cached?.scopeRevisions || [];
   const pendingList = cached
     ? (cached.pendingScopeRevisions && cached.pendingScopeRevisions.length > 0
       ? cached.pendingScopeRevisions
-      : (cached.scopeRevisions || []).filter(r => r.status === 'Pending'))
+      : allRevisions.filter(r => r.status === 'Pending'))
     : [];
+  const historyList = allRevisions.filter(r => r.status !== 'Pending');
+
+  if (pendingCount <= 0 && pendingList.length === 0 && historyList.length === 0) {
+    host.innerHTML = '';
+    return;
+  }
+
+  const renderStatusTag = (status: string): string => {
+    const label = SCOPE_REVISION_STATUS_LABELS[status] || status;
+    const cls = status === 'Approved'
+      ? 'tag-hash'
+      : status === 'Pending'
+        ? 'tag-warn'
+        : status === 'Rejected'
+          ? 'tag-err'
+          : '';
+    return `<span class="tag ${cls}">${esc(label)}</span>`;
+  };
 
   host.innerHTML = `
-    <div class="section" style="border-color:color-mix(in srgb, var(--warn) 60%, var(--border));">
+    <div class="section" style="${pendingCount > 0 ? 'border-color:color-mix(in srgb, var(--warn) 60%, var(--border));' : ''}">
       <div class="section-head">
-        <h3>⚠ 待审批扩范围申请（${pendingCount} · r${task.revision ?? 1}）</h3>
+        <h3>${pendingCount > 0 ? `⚠ 待审批扩范围申请（${pendingCount} · r${task.revision ?? 1}）` : `🛡 范围变更与豁免记录（${historyList.length} · r${task.revision ?? 1}）`}</h3>
         <button type="button" class="btn btn-xs" id="actRefreshGovScope">刷新申请</button>
       </div>
-      ${pendingList.length === 0
+      ${pendingCount > 0 && pendingList.length === 0
         ? '<div class="text-muted" style="font-size:12px;">正在加载待审批扩范围明细…</div>'
         : pendingList.map(req => `
-            <div class="checkpoint-row" style="margin-top:4px;">
-              <div style="min-width:0;flex:1;">
-                <div><strong>申请 #${req.id}</strong> · <span class="mono">${esc((req.addedPaths || []).join(', '))}</span></div>
-                ${req.reason ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">理由：${esc(req.reason)}</div>` : ''}
+            <div class="checkpoint-row" style="margin-top:4px;flex-direction:column;align-items:stretch;gap:6px;">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div style="min-width:0;flex:1;">
+                  <div>
+                    <strong>申请 #${req.id}</strong> ${renderStatusTag(req.status)}
+                    ${req.isExcludedOverride ? ' <span class="tag tag-warn">黑名单精确豁免</span>' : ''}
+                    · <span class="mono">${esc((req.addedPaths || []).join(', '))}</span>
+                  </div>
+                  ${req.reason ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">理由：${esc(req.reason)}</div>` : ''}
+                </div>
+                <button type="button" class="btn btn-success btn-xs" data-approve-scope-id="${req.id}">✓ 批准扩范围</button>
               </div>
-              <button type="button" class="btn btn-success btn-xs" data-approve-scope-id="${req.id}">✓ 批准扩范围</button>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;">
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input type="checkbox" data-override-scope-id="${req.id}" ${req.isExcludedOverride ? 'checked' : ''} />
+                  <span>允许黑名单精确豁免 (allowExcludedOverride)</span>
+                </label>
+                <input type="text" data-approval-text-id="${req.id}" placeholder="审批意见/豁免依据（豁免时必填）" style="flex:1;min-width:160px;font-size:11.5px;padding:2px 6px;" />
+              </div>
             </div>
           `).join('')}
+      ${historyList.length > 0
+        ? `
+          <div style="margin-top:${pendingList.length > 0 ? '8px' : '2px'};display:flex;flex-direction:column;gap:4px;">
+            ${historyList.slice().reverse().map(rev => `
+              <div class="checkpoint-row" style="margin-top:2px;">
+                <div style="min-width:0;flex:1;font-size:12px;">
+                  <div>
+                    <strong>#${rev.id}${rev.revision > 0 ? ` · Rev.${rev.revision}` : ''}</strong>
+                    ${renderStatusTag(rev.status)}
+                    ${rev.isExcludedOverride ? ' <span class="tag tag-warn">黑名单精确豁免</span>' : ''}
+                    · <span class="mono">${esc((rev.addedPaths || []).join(', '))}</span>
+                  </div>
+                  ${(rev.approvalText || rev.reason) ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">${esc(rev.approvalText || rev.reason || '')}</div>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `
+        : ''}
     </div>
   `;
 
@@ -2743,15 +2807,22 @@ function renderGovernanceScopeSlot(
   host.querySelectorAll<HTMLButtonElement>('[data-approve-scope-id]').forEach(btn => {
     btn.addEventListener('click', () => {
       const pendingRevisionId = Number(btn.dataset.approveScopeId);
+      const overrideEl = host.querySelector<HTMLInputElement>(`[data-override-scope-id="${pendingRevisionId}"]`);
+      const approvalInput = host.querySelector<HTMLInputElement>(`[data-approval-text-id="${pendingRevisionId}"]`);
+      const allowExcludedOverride = Boolean(overrideEl?.checked);
+      const rawApprovalText = approvalInput?.value.trim() || '';
+      const approvalText = rawApprovalText || (allowExcludedOverride ? '人工在看板 UI 批准黑名单精确豁免' : undefined);
       btn.disabled = true;
       void (async () => {
         try {
           await transport.approveExpandScope(task.id, {
             pendingRevisionId,
+            allowExcludedOverride,
+            ...(approvalText ? { approvalText } : {}),
             expectedRevision: task.revision
           });
           governanceDetailCache.delete(task.id);
-          showToast(`工单 #${task.id} 扩范围申请 #${pendingRevisionId} 已批准`);
+          showToast(`工单 #${task.id} 扩范围申请 #${pendingRevisionId} 已批准${allowExcludedOverride ? '（含黑名单精确豁免）' : ''}`);
           await callbacks.onRefresh();
         } catch (err) {
           const handled = await handleStaleRevisionConflict(err, {

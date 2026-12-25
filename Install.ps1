@@ -222,10 +222,51 @@ function Move-LockedRuntimeFiles {
     }
 }
 
+function Remove-JunctionSafely {
+    param([string]$JunctionPath)
+    if ([string]::IsNullOrWhiteSpace($JunctionPath)) { return }
+    $item = Get-Item -LiteralPath $JunctionPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    {
+        # 直接删除重解析点本身（绝不递归删目标内容），兼容 PS 5.1/7 及含空格路径
+        [System.IO.Directory]::Delete($JunctionPath, $false)
+    }
+    else
+    {
+        throw "路径 $JunctionPath 已存在但不是目录联接（Junction），为避免误删数据已中止操作。"
+    }
+}
+
+function Remove-PathSafely {
+    param([string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return }
+    $item = Get-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    {
+        Remove-JunctionSafely -JunctionPath $TargetPath
+        return
+    }
+    if ($item.PSIsContainer)
+    {
+        foreach ($child in @(Get-ChildItem -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue))
+        {
+            Remove-PathSafely -TargetPath $child.FullName
+        }
+        [System.IO.Directory]::Delete($TargetPath, $false)
+    }
+    else
+    {
+        Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Set-DirectoryJunction {
     param(
         [string]$LinkPath,
-        [string]$TargetPath
+        [string]$TargetPath,
+        [switch]$ReplaceExistingDirectory
     )
     $fullTarget = [System.IO.Path]::GetFullPath($TargetPath)
     $parentDir = Split-Path -Parent $LinkPath
@@ -234,13 +275,16 @@ function Set-DirectoryJunction {
         New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
     }
 
-    if (Test-Path -LiteralPath $LinkPath)
+    $existingItem = Get-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingItem)
     {
-        $item = Get-Item -LiteralPath $LinkPath -Force
-        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         {
-            # 直接删除重解析点本身（不递归删目标目录内容），避免 PS 5.1 下 cmd /c 含空格路径引号错乱
-            [System.IO.Directory]::Delete($LinkPath, $false)
+            Remove-JunctionSafely -JunctionPath $LinkPath
+        }
+        elseif ($ReplaceExistingDirectory)
+        {
+            Remove-PathSafely -TargetPath $LinkPath
         }
         else
         {
@@ -349,34 +393,28 @@ function Sync-UserHomeSkillsAndRules {
         Copy-Item -LiteralPath $rulesSource -Destination (Join-Path $TargetUserHome 'AGENTS.md') -Force
     }
 
+    $srcSkillsDir = Join-Path $PluginRootDir 'skills'
     $userSkillsDir = Join-Path $TargetUserHome 'skills'
-    New-Item -ItemType Directory -Force -Path $userSkillsDir | Out-Null
-
-    foreach ($skillName in @('agent-board-orchestrator', 'agent-board-ops'))
+    if (Test-Path -LiteralPath $srcSkillsDir -PathType Container)
     {
-        $srcSkillDir = Join-Path $PluginRootDir "skills\$skillName"
-        $destSkillDir = Join-Path $userSkillsDir $skillName
-        if (Test-Path -LiteralPath $srcSkillDir -PathType Container)
+        foreach ($skillName in @('agent-board-orchestrator', 'agent-board-ops'))
         {
-            if (Test-Path -LiteralPath $destSkillDir)
+            $expectedSkillDir = Join-Path $srcSkillsDir $skillName
+            if (-not (Test-Path -LiteralPath $expectedSkillDir -PathType Container))
             {
-                try { Remove-Item -LiteralPath $destSkillDir -Recurse -Force -ErrorAction Stop } catch {}
+                Write-Warning "源 Skill 目录缺少预期技能：$expectedSkillDir"
             }
-            Copy-Item -LiteralPath $srcSkillDir -Destination $destSkillDir -Recurse -Force
         }
+        Set-DirectoryJunction -LinkPath $userSkillsDir -TargetPath $srcSkillsDir -ReplaceExistingDirectory
     }
 
-    # 清理旧单体 SKILL.md、references/ 与 skills/agent-board/
+    # 清理旧单体 SKILL.md 与 references/（skills/ 已整体通过安全联接指向单一事实源）
     foreach ($legacyPath in @(
         (Join-Path $TargetUserHome 'SKILL.md'),
-        (Join-Path $TargetUserHome 'references'),
-        (Join-Path $userSkillsDir 'agent-board')
+        (Join-Path $TargetUserHome 'references')
     ))
     {
-        if (Test-Path -LiteralPath $legacyPath)
-        {
-            try { Remove-Item -LiteralPath $legacyPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-        }
+        Remove-PathSafely -TargetPath $legacyPath
     }
 }
 
@@ -500,7 +538,7 @@ if ($Uninstall)
 
     if (Test-Path -LiteralPath $AntigravityPluginDir)
     {
-        Remove-Item -LiteralPath $AntigravityPluginDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-PathSafely -TargetPath $AntigravityPluginDir
         Write-Host "  已移除 Antigravity 插件目录：$AntigravityPluginDir" -ForegroundColor Green
     }
 
@@ -514,7 +552,7 @@ if ($Uninstall)
         $binItem = Get-Item -LiteralPath $binLinkUninstall -Force
         if ($binItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         {
-            [System.IO.Directory]::Delete($binLinkUninstall, $false)
+            Remove-JunctionSafely -JunctionPath $binLinkUninstall
             Write-Host "  已移除 CLI 联接：$binLinkUninstall" -ForegroundColor Green
         }
     }
@@ -891,34 +929,18 @@ try
 
                 $pluginSource = Join-Path $agentBoardRoot 'plugin'
                 New-Item -ItemType Directory -Force -Path $AntigravityPluginDir | Out-Null
-                foreach ($item in (Get-ChildItem -Path $pluginSource))
+                foreach ($item in @(Get-ChildItem -LiteralPath $pluginSource))
                 {
                     if ($item.Name -eq 'mcp_config.template.json' -or $item.Name -eq 'mcp_config.json') { continue }
                     $destItemPath = Join-Path $AntigravityPluginDir $item.Name
                     if ($item.PSIsContainer)
                     {
-                        if (Test-Path -LiteralPath $destItemPath)
-                        {
-                            try { Remove-Item -LiteralPath $destItemPath -Recurse -Force -ErrorAction Stop } catch {}
-                        }
-                        if (Test-Path -LiteralPath $destItemPath)
-                        {
-                            Copy-Item -Path (Join-Path $item.FullName '*') -Destination $destItemPath -Recurse -Force
-                        }
-                        else
-                        {
-                            Copy-Item -Path $item.FullName -Destination $destItemPath -Recurse -Force
-                        }
+                        Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory
                     }
                     else
                     {
-                        Copy-Item -Path $item.FullName -Destination $destItemPath -Force
+                        Copy-Item -LiteralPath $item.FullName -Destination $destItemPath -Force
                     }
-                }
-                $legacyAgSkillDir = Join-Path $AntigravityPluginDir 'skills\agent-board'
-                if (Test-Path -LiteralPath $legacyAgSkillDir)
-                {
-                    try { Remove-Item -LiteralPath $legacyAgSkillDir -Recurse -Force -ErrorAction Stop } catch {}
                 }
 
                 $eagerTools = Get-AntigravityEagerMcpTools -ServerDllPath $serverDll

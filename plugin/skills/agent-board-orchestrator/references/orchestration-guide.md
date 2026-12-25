@@ -15,7 +15,8 @@
 讨论完多子任务需求或由当前设计会话统筹派单时，按以下顺序编排：
 
 1. **创建草稿父单并沉淀共享底稿 `context.md`**：
-   - `agentboard task create --title "..." --description-file desc.md --shared-context-file context.md --execution-mode PlanOnly --auto-merge false --publish false --tag-ids <t1,t2>`
+   - `agentboard task create --title "..." --description-file desc.md --shared-context-file context.md --execution-mode PlanOnly --publish false --tag-ids <t1,t2>`
+   - 默认保持 `autoMerge=true`（**勿传 `--auto-merge false`**），确保 `[收尾]` 若修复代码可经串行合并队列合入 `main` 避免遗落孤儿分支；若 `[收尾]` 无需改代码，直接调 `agentboard complete -m "..."` 闭单。
    - `--shared-context-file`（或 `--shared-context`）自动落盘至父单 `context.md`（建议 2~6 KB，只写高密度模块地图、核心调用链与公共契约），派发子单时以字节级一致前缀注入首轮 Prompt，省去子单重复调研并最大化 Prefix Cache 命中。
 2. **批量创建子单（精准指针、范围、粒度与模型分级）**：
    - 通过 `agentboard task create-batch --input batch.json`（JSON 中设 `parentTaskId: <parentId>`、`publishImmediately: false`，配 `dependsOnTempKeys` 与 `existingDependencyIds`）统一创建在父单下。
@@ -26,7 +27,7 @@
    - **拆单粒度与模型分级**：共享同一批核心文件、强串行的小改动优先合并；按复杂度分级指定 `model`（核心架构用高阶档位，常规/文档/小改动用 `flash` 或更轻档位）。
    - **旧测试影响面**：改既有行为/接口的子单须在 `description` 注明受影响旧测试目录或 `// 行为:` 标注；大跨度重构可在末尾单拆“跨模块回归测试修复与全量验证”子单。
 3. **父单前置依赖设为全部子单**：调 `agentboard task update <parentId> --dependency-ids <C1,C2,...>`（含父单自身外部前置依赖）。
-4. **登记原设计师会话**：调 `agentboard session bind-wait <parentId> --session-id <当前会话ID>`（默认 `wakeExistingSession=false`），便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
+4. **登记原设计师会话**：调 `agentboard session bind-wait <parentId> --session-id <当前会话ID> [--adapter <适配器>]`（默认 `wakeExistingSession=false`），显式记录原会话适配器（如 `antigravity`/`paseo`/`claude-code`）防跨适配器错投并便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
 5. **发布全部子单与父单**：先逐一 `agentboard task publish <C>` 发布所有子单，再 `agentboard task publish <parentId>` 发布父单（自动进入 `Blocked` 不占槽）；除非用户明确要求存草稿或存在待拍板冲突，不要停留在草稿状态。
 6. **直接汇报并结束本轮**：无需长挂等待进程。全部子单终结后看板自动拉起干净的 `[#P][收尾]` 会话并注入所有子单提交与交付摘要。
 
@@ -38,12 +39,15 @@
   - **R1**：全量审查跨子单集成、旧测试回归、技术债与程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[P3]`/`[Nit]`/`[Info]`/`[Minor]` 含 `[P2-1]` 等带编号前缀均不阻塞）；
   - **R2**：仅增量核查上轮阻塞项闭环及 R1 整改引入的新回归；
   - **终审上限轮（如 R3）**：仅真 `[P0]`（崩溃/数据损坏/安全绕过/死锁/功能回归）阻塞并自动转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 记入报告并放行 `Passed`，物理禁止 R4+ 无限循环。
-- **`[收尾]` 整改与测试**：若父单需修改代码整改，经 `agentboard plan start <parentId>` 获取隔离目录，跑全量测试**必须**走 `agentboard test --wait` 托管队列（勿在终端并发裸跑）。
+- **`[收尾]` 整改与测试**：若父单需修改代码整改，经 `agentboard plan start <parentId>` 获取隔离目录，跑全量测试**必须**走 `agentboard test --wait` 托管队列（勿在终端并发裸跑），过测后走 `agentboard submit -m "..." [--auto-merge true|false]` 显式确认或覆写合入策略（默认 `true` 合入主干）；无需改代码则走 `agentboard complete -m "..."`。
 
 ## 四、低耗监控、预打包仲裁、外部会话与定时建单
 
 - **低耗进度查询**：优先调 `agentboard task progress <taskId> --budget-bytes 2048` 获取定长紧凑摘要。
-- **治理工具与预打包仲裁**：`agentboard gov` 支持 `get` / `check-scope` / `request-expand` / `approve-expand` / `reject-expand` / `record-review` / `run-parent-audit` / `record-parent-audit` / `export-report` / `grant-scale-waiver` / `retry-child`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围；父单仲裁遇 `Failed` 子单且根因已排除或属瞬时派发异常时，可用 `gov retry-child <childId> --from-task-id <parentId> --reason "..." [-m "..."]` 受控重激活，受 `MaxParentArbitrationRetries` 熔断上限保护）。子单触发仲裁时服务端自动预打包 ≤2.5KB 紧凑上下文（含 VCS DiffStat、活跃兄弟范围冲突预检与未读请示）；离线会话唤醒在 ≤4KB 预算内直接内联全部未读消息与附件路径并标记已读。
+- **治理工具与预打包仲裁**：`agentboard gov` 支持 `get` / `check-scope` / `request-expand` / `approve-expand` / `reject-expand` / `record-review` / `run-parent-audit` / `record-parent-audit` / `export-report` / `grant-scale-waiver` / `retry-child`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围）：
+  - **子单受控重激活**：父单仲裁遇 `Failed` 子单且根因已排除或属瞬时派发/网络故障时，可调 `agentboard task retry <childId> --from-task-id <parentId> --reason "..."`（或 `gov retry-child <childId> --from-task-id <parentId> --reason "..." [-m "..."]`），仅允许所属父单重激活 `Failed` 子单（永不复活 `Cancelled`，受 `MaxParentArbitrationRetries` 熔断上限保护）。
+  - **部分批准与黑名单精确豁免**：`gov approve-expand <childId> --pending-revision-id <revId> --from-task-id <parentId> [--paths <p1,p2>] [--allow-excluded-override] [--approval-text "..."] [--if-revision <N>]` 支持传 `--paths` 子集执行部分批准（未批路径自动落库为 `Rejected`，不会静默放行）；`--allow-excluded-override` 仅限所属父单或人工 UI 对精确单文件路径开启（禁止通配符 `*`/`?` 或目录），且须附非空 `--approval-text`。工单进入终态（`Done`/`Cancelled`）后未决申请自动关闭为 `Superseded`。
+  - 子单触发仲裁时服务端自动预打包 ≤2.5KB 紧凑上下文（含 VCS DiffStat、活跃兄弟范围冲突预检与未读请示）；离线会话唤醒在 ≤4KB 预算内直接内联全部未读消息与附件路径并标记已读。
 - **外部运行中会话追踪**：`agentboard session attach <sessionId> --title "..." --auto-complete-on-idle-push true`。
 - **定时自动建单**：`agentboard schedule list|create|update|delete|toggle|trigger-now|clear-warning` 支持固定间隔或 5 段 Cron；若同定时任务上个工单尚未终结，系统自动拦截并在看板保留警告标识。
 

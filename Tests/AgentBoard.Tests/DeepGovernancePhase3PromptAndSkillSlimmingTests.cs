@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -334,9 +335,23 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.Contains("agentboard", orchText);
         Assert.Contains("audit run", orchText);
         Assert.Contains("docs-only", orchText);
+        Assert.Contains("task retry", orchText);
+        Assert.Contains("--from-task-id", orchText);
+        Assert.Contains("approve-expand", orchText);
+        Assert.Contains("--allow-excluded-override", orchText);
+        Assert.Contains("--auto-merge true|false", orchText);
+        Assert.Contains("bind-wait", orchText);
+        Assert.Contains("--adapter", orchText);
+        Assert.DoesNotContain("--execution-mode PlanOnly --auto-merge false", orchText);
         Assert.DoesNotContain("board_run_tests", orchText);
         Assert.DoesNotContain("board_submit_for_merge", orchText);
         Assert.DoesNotContain("--wait-task", orchText);
+
+        Assert.Contains("approve-expand", agentsText);
+        Assert.Contains("--allow-excluded-override", agentsText);
+        Assert.Contains("--auto-merge", agentsText);
+        Assert.Contains("task retry", agentsText);
+        Assert.Contains("bind-wait", agentsText);
 
         string[] expectedRefs =
         [
@@ -355,6 +370,13 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.DoesNotContain("board_run_tests", refContent);
             Assert.DoesNotContain("board_create_task", refContent);
             Assert.DoesNotContain("--wait-task", refContent);
+            if (refFile == "orchestration-guide.md")
+            {
+                Assert.DoesNotContain("--execution-mode PlanOnly --auto-merge false", refContent);
+                Assert.Contains("--allow-excluded-override", refContent);
+                Assert.Contains("task retry", refContent);
+                Assert.Contains("Superseded", refContent);
+            }
         }
 
         // 3. agent-board-ops/SKILL.md <= 2,800 B 且覆盖 10 大运维领域
@@ -399,6 +421,11 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         // 5. Install.ps1 / InstallRelease.ps1 / PublishRelease.ps1 / release.yml / SyncAntigravity.ps1 对齐校验
         string installScript = File.ReadAllText(installScriptPath, Encoding.UTF8);
         Assert.Contains("Sync-UserHomeSkillsAndRules", installScript);
+        Assert.Contains("Remove-JunctionSafely", installScript);
+        Assert.Contains("Remove-PathSafely", installScript);
+        Assert.Contains("Set-DirectoryJunction", installScript);
+        Assert.DoesNotContain("Remove-Item -LiteralPath $AntigravityPluginDir -Recurse", installScript);
+        Assert.DoesNotContain("Remove-Item -LiteralPath $destSkillDir -Recurse", installScript);
         Assert.Contains("agent-board-orchestrator", installScript);
         Assert.Contains("agent-board-ops", installScript);
         Assert.Contains("Src\\AgentBoard.Cli\\bin\\Release\\net10.0", installScript);
@@ -421,6 +448,11 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.True(File.Exists(installReleaseScriptPath), $"缺少发行安装脚本：{installReleaseScriptPath}");
         string installReleaseScript = File.ReadAllText(installReleaseScriptPath, Encoding.UTF8);
         Assert.Contains("Sync-UserHomeSkillsAndRules", installReleaseScript);
+        Assert.Contains("Remove-JunctionSafely", installReleaseScript);
+        Assert.Contains("Remove-PathSafely", installReleaseScript);
+        Assert.Contains("Set-DirectoryJunction", installReleaseScript);
+        Assert.DoesNotContain("Remove-Item -LiteralPath $AntigravityPluginDir -Recurse", installReleaseScript);
+        Assert.DoesNotContain("Remove-Item -LiteralPath $destSkillDir -Recurse", installReleaseScript);
         Assert.Contains("agent-board-orchestrator", installReleaseScript);
         Assert.Contains("agent-board-ops", installReleaseScript);
         Assert.Contains("Join-Path $currentLink 'cli'", installReleaseScript);
@@ -769,6 +801,8 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         List<string> logs = [];
         UpdateApplier.SyncUserHomeSkillFiles(userHome, currentLink, logs.Add);
 
+        string userSkillsDir = Path.Combine(userHome, "skills");
+        Assert.True(IsDirectoryLinkOrReparsePoint(userSkillsDir), "userHome/skills 应为 Directory Junction 或 SymbolicLink");
         Assert.True(File.Exists(Path.Combine(userHome, "AGENTS.md")));
         Assert.Contains("# Hard Boundaries", File.ReadAllText(Path.Combine(userHome, "AGENTS.md"), Encoding.UTF8));
         Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator", "SKILL.md")));
@@ -783,6 +817,191 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.False(Directory.Exists(Path.Combine(userHome, "references")));
         Assert.False(Directory.Exists(Path.Combine(userHome, "skills", "agent-board")));
         Assert.False(File.Exists(staleOrchFile));
+
+        // 重复同步与安全移除联接绝不能误删源目录文件
+        UpdateApplier.SyncUserHomeSkillFiles(userHome, currentLink, logs.Add);
+        UpdateApplier.RemoveDirectoryOrLinkSafely(userSkillsDir);
+        Assert.False(Directory.Exists(userSkillsDir));
+        Assert.True(File.Exists(Path.Combine(pluginOrchDir, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(pluginOpsDir, "SKILL.md")));
+    }
+
+    // 行为: UpdateApplier同步Antigravity插件只读静态子目录为目录联接并在卸载清理时不误删源目录文件
+    [Fact]
+    public void UpdateApplier_SyncAntigravityPluginStaticFiles_CreatesJunctions_AndSafeCleanupPreservesSource()
+    {
+        string pluginSource = Path.Combine(_tempDir, "repo-plugin");
+        string agPluginDir = Path.Combine(_tempDir, "ag-plugin");
+        string srcOrchDir = Path.Combine(pluginSource, "skills", "agent-board-orchestrator");
+        string srcOpsDir = Path.Combine(pluginSource, "skills", "agent-board-ops");
+        string srcRulesDir = Path.Combine(pluginSource, "rules");
+        string srcAssetsDir = Path.Combine(pluginSource, "assets");
+        Directory.CreateDirectory(srcOrchDir);
+        Directory.CreateDirectory(srcOpsDir);
+        Directory.CreateDirectory(srcRulesDir);
+        Directory.CreateDirectory(srcAssetsDir);
+
+        File.WriteAllText(Path.Combine(pluginSource, "plugin.json"), """{"name":"agent-board"}""", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginSource, "hooks.json"), """{"agentboard-env-sync":{}}""", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginSource, "mcp_config.template.json"), """{"skip":true}""", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcOrchDir, "SKILL.md"), "# Orchestrator\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcOpsDir, "SKILL.md"), "# Ops\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcRulesDir, "AGENTS.md"), "# Rules\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcAssetsDir, "logo.svg"), "<svg/>", Encoding.UTF8);
+
+        // 预置旧普通目录（含残留文件）以及动态生成的 mcp_config.json
+        string oldSkillsCopy = Path.Combine(agPluginDir, "skills", "agent-board");
+        Directory.CreateDirectory(oldSkillsCopy);
+        File.WriteAllText(Path.Combine(oldSkillsCopy, "SKILL.md"), "legacy", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(agPluginDir, "mcp_config.json"), """{"mcpServers":{"agent-board":{}}}""", Encoding.UTF8);
+
+        List<string> logs = [];
+        UpdateApplier.SyncAntigravityPluginStaticFiles(pluginSource, agPluginDir, logs.Add);
+
+        Assert.True(IsDirectoryLinkOrReparsePoint(Path.Combine(agPluginDir, "skills")));
+        Assert.True(IsDirectoryLinkOrReparsePoint(Path.Combine(agPluginDir, "rules")));
+        Assert.True(IsDirectoryLinkOrReparsePoint(Path.Combine(agPluginDir, "assets")));
+        Assert.True(File.Exists(Path.Combine(agPluginDir, "plugin.json")));
+        Assert.True(File.Exists(Path.Combine(agPluginDir, "hooks.json")));
+        Assert.True(File.Exists(Path.Combine(agPluginDir, "mcp_config.json")));
+        Assert.False(File.Exists(Path.Combine(agPluginDir, "mcp_config.template.json")));
+        Assert.False(Directory.Exists(Path.Combine(agPluginDir, "skills", "agent-board")));
+        Assert.True(File.Exists(Path.Combine(agPluginDir, "skills", "agent-board-orchestrator", "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(agPluginDir, "skills", "agent-board-ops", "SKILL.md")));
+
+        // 整目录安全清理绝不能递归穿透联接误删 pluginSource
+        UpdateApplier.RemoveDirectoryOrLinkSafely(agPluginDir);
+        Assert.False(Directory.Exists(agPluginDir));
+        Assert.True(File.Exists(Path.Combine(srcOrchDir, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(srcOpsDir, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(srcRulesDir, "AGENTS.md")));
+        Assert.True(File.Exists(Path.Combine(srcAssetsDir, "logo.svg")));
+    }
+
+    // 行为: Install.ps1/InstallRelease.ps1的Set-DirectoryJunction/Remove-JunctionSafely/Remove-PathSafely在pwsh下安全替换且不误删源目录
+    [Fact]
+    public async Task InstallScripts_JunctionHelpers_SafelyCreateReplaceAndDeleteWithoutTouchingSource()
+    {
+        if (!TryResolvePwshExecutable(out string pwshExe))
+        {
+            return;
+        }
+
+        string repoRoot = LocateRepoRoot();
+        string installScript = Path.Combine(repoRoot, "Install.ps1");
+        string sourcePlugin = Path.Combine(_tempDir, "src-plugin");
+        string srcOrch = Path.Combine(sourcePlugin, "skills", "agent-board-orchestrator");
+        string srcOps = Path.Combine(sourcePlugin, "skills", "agent-board-ops");
+        string srcRules = Path.Combine(sourcePlugin, "rules");
+        Directory.CreateDirectory(srcOrch);
+        Directory.CreateDirectory(srcOps);
+        Directory.CreateDirectory(srcRules);
+        File.WriteAllText(Path.Combine(srcOrch, "SKILL.md"), "orch", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcOps, "SKILL.md"), "ops", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(srcRules, "AGENTS.md"), "rules", Encoding.UTF8);
+
+        string targetUserHome = Path.Combine(_tempDir, "pwsh-home");
+        string oldSkills = Path.Combine(targetUserHome, "skills", "agent-board");
+        Directory.CreateDirectory(oldSkills);
+        File.WriteAllText(Path.Combine(oldSkills, "SKILL.md"), "legacy", Encoding.UTF8);
+
+        string agDir = Path.Combine(_tempDir, "pwsh-ag-plugin");
+        Directory.CreateDirectory(agDir);
+
+        // 仅提取函数定义段并在隔离临时目录执行（避免触发 Install.ps1 主安装流程）
+        string scriptText = File.ReadAllText(installScript, Encoding.UTF8);
+        int fnStart = scriptText.IndexOf("function Remove-JunctionSafely", StringComparison.Ordinal);
+        int fnEnd = scriptText.IndexOf("function Test-LegacyCliMcpRegistered", StringComparison.Ordinal);
+        Assert.True(fnStart >= 0 && fnEnd > fnStart);
+        string helperDefs = scriptText[fnStart..fnEnd];
+
+        string testScriptPath = Path.Combine(_tempDir, "test-junctions.ps1");
+        string psBody = $$"""
+            $ErrorActionPreference = 'Stop'
+            {{helperDefs}}
+
+            Sync-UserHomeSkillsAndRules -PluginRootDir '{{sourcePlugin.Replace("'", "''")}}' -TargetUserHome '{{targetUserHome.Replace("'", "''")}}'
+            $userSkills = Join-Path '{{targetUserHome.Replace("'", "''")}}' 'skills'
+            $item = Get-Item -LiteralPath $userSkills -Force
+            if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected ReparsePoint on $userSkills"
+            }
+
+            # 重复替换已存在联接 + 普通目录保护校验
+            Sync-UserHomeSkillsAndRules -PluginRootDir '{{sourcePlugin.Replace("'", "''")}}' -TargetUserHome '{{targetUserHome.Replace("'", "''")}}'
+            $agSkills = Join-Path '{{agDir.Replace("'", "''")}}' 'skills'
+            Set-DirectoryJunction -LinkPath $agSkills -TargetPath (Join-Path '{{sourcePlugin.Replace("'", "''")}}' 'skills') -ReplaceExistingDirectory
+
+            $normalDir = Join-Path '{{_tempDir.Replace("'", "''")}}' 'normal-dir'
+            New-Item -ItemType Directory -Force -Path $normalDir | Out-Null
+            $threw = $false
+            try { Remove-JunctionSafely -JunctionPath $normalDir } catch { $threw = $true }
+            if (-not $threw) { throw "Remove-JunctionSafely should reject non-reparse directory" }
+
+            Remove-PathSafely -TargetPath $userSkills
+            Remove-PathSafely -TargetPath '{{agDir.Replace("'", "''")}}'
+            """;
+        File.WriteAllText(testScriptPath, psBody, new UTF8Encoding(false));
+
+        ProcessStartInfo psi = new()
+        {
+            FileName = pwshExe,
+            WorkingDirectory = _tempDir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-NonInteractive");
+        psi.ArgumentList.Add("-ExecutionPolicy");
+        psi.ArgumentList.Add("Bypass");
+        psi.ArgumentList.Add("-File");
+        psi.ArgumentList.Add(testScriptPath);
+
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start pwsh");
+        string stdout = await proc.StandardOutput.ReadToEndAsync();
+        string stderr = await proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+        Assert.True(proc.ExitCode == 0, $"pwsh 校验失败 (exit={proc.ExitCode}): {stderr}\n{stdout}");
+
+        Assert.False(Directory.Exists(Path.Combine(targetUserHome, "skills")));
+        Assert.False(Directory.Exists(agDir));
+        Assert.True(File.Exists(Path.Combine(srcOrch, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(srcOps, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(srcRules, "AGENTS.md")));
+    }
+
+    private static bool IsDirectoryLinkOrReparsePoint(string path)
+    {
+        DirectoryInfo info = new(path);
+        return info.Exists && (info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint));
+    }
+
+    private static bool TryResolvePwshExecutable(out string pwshPath)
+    {
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            string[] exts = OperatingSystem.IsWindows() ? [".exe", ".cmd", ""] : [""];
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                foreach (string ext in exts)
+                {
+                    string candidate = Path.Combine(dir.Trim(), "pwsh" + ext);
+                    if (File.Exists(candidate))
+                    {
+                        pwshPath = candidate;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        pwshPath = string.Empty;
+        return false;
     }
 
     private static string LocateRepoRoot()

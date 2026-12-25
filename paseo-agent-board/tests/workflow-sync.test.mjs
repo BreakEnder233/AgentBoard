@@ -840,3 +840,64 @@ test("paseo-agent-board supports agentboard.extensions/1 discovery, plan, run an
     globalThis.fetch = originalFetch;
   }
 });
+
+test("paseo-agent-board aligns Superseded, IsExcludedOverride and TransientNetworkFailed schemas and labels", async () => {
+  assert.equal(helpers.SCOPE_REVISION_STATUS_LABELS.Superseded, "已失效/终态关闭");
+  assert.equal(helpers.MERGE_FAILURE_KIND_LABELS.TransientNetworkFailed, "纯网络抖动故障");
+
+  const netFailure = helpers.classifyTaskMergeFailure(
+    "推送 origin/main 遇瞬时网络故障（已重试 3 次仍失败，代码变更本身无问题，待网络恢复后重试合入即可）",
+  );
+  assert.equal(netFailure?.kind, "TransientNetworkFailed");
+  assert.equal(netFailure?.isTransientNetwork, true);
+
+  const conflictFailure = helpers.classifyTaskMergeFailure("上游主干推进导致变基冲突（REBASE_CONFLICT）");
+  assert.equal(conflictFailure?.kind, "RebaseConflict");
+  assert.equal(conflictFailure?.isTransientNetwork, false);
+
+  const parsedGov = server.parseTaskGovernanceDetail({
+    taskId: 72,
+    taskRevision: 4,
+    cumulativeAllowedScopes: ["Src/**"],
+    excludedScopes: ["Src/Core/Secret.cs"],
+    scopeRevisions: [
+      {
+        id: 1,
+        taskId: 72,
+        revision: 2,
+        addedPaths: ["Src/Core/Secret.cs"],
+        cumulativePaths: ["Src/**", "Src/Core/Secret.cs"],
+        status: "Approved",
+        isExcludedOverride: true,
+        approvalText: "父单精确放行单文件",
+        createdAtUtc: "2026-12-26T00:00:00Z",
+      },
+      {
+        id: 2,
+        taskId: 72,
+        revision: 0,
+        addedPaths: ["Docs/**"],
+        cumulativePaths: ["Src/**", "Src/Core/Secret.cs"],
+        status: "Superseded",
+        isExcludedOverride: false,
+        approvalText: "工单已进入终态，待审批范围申请自动置为 Superseded。",
+        createdAtUtc: "2026-12-26T00:05:00Z",
+      },
+    ],
+  });
+
+  assert.equal(parsedGov?.scopeRevisions.length, 2);
+  assert.equal(parsedGov?.scopeRevisions[0].isExcludedOverride, true);
+  assert.equal(parsedGov?.scopeRevisions[1].status, "Superseded");
+  assert.equal(parsedGov?.pendingScopeRevisions?.length, 0);
+
+  const actionInput = shared.runBoardActionRpc.input.parse({
+    action: "approve-expand",
+    taskId: 72,
+    pendingRevisionId: 3,
+    allowExcludedOverride: true,
+    approvalText: "人工豁免确认",
+    expectedRevision: 4,
+  });
+  assert.equal(actionInput.allowExcludedOverride, true);
+});

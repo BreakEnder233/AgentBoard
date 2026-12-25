@@ -112,7 +112,14 @@ export interface BoardTransport {
   getTaskGovernance(taskId: number): Promise<TaskGovernanceDetailPayload>;
   approveExpandScope(
     taskId: number,
-    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+    payload: {
+      pendingRevisionId?: number;
+      paths?: string[];
+      reason?: string;
+      approvalText?: string;
+      allowExcludedOverride?: boolean;
+      expectedRevision?: number;
+    }
   ): Promise<unknown>;
   listCheckpoints(taskId: number): Promise<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>;
   saveCheckpoint(taskId: number, label?: string): Promise<unknown>;

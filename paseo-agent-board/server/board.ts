@@ -42,7 +42,10 @@ import type {
   TaskCommitInspection,
   TaskDetailOutput,
   TaskEvent,
+  TaskGovernanceDetail,
+  TaskGovernanceSummary,
   TaskMessage,
+  TaskScopeRevision,
   TaskStageSpan,
   TaskSteeringList,
   TaskSteeringNote,
@@ -1795,10 +1798,78 @@ export async function getTaskDetail(input: { taskId: number }): Promise<TaskDeta
       isStaleSession: asBoolean(raw.isStaleSession, false),
       pendingMergeRetry: asBoolean(raw.pendingMergeRetry, false),
       latestTestRun: parseTestRunRecord(raw.latestTestRun),
+      governance: parseTaskGovernanceSummary(detail.governance),
     };
   } catch (err) {
     return emptyTaskDetail(err instanceof Error ? err.message : "加载工单详情失败");
   }
+}
+
+function parseTaskGovernanceSummary(raw: unknown): TaskGovernanceSummary | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    planVersion: asNumber(obj.planVersion, 0),
+    planSha256: asNullableString(obj.planSha256),
+    scopeRevision: asNumber(obj.scopeRevision, 0),
+    allowedScopeCount: asNumber(obj.allowedScopeCount, 0),
+    excludedScopeCount: asNumber(obj.excludedScopeCount, 0),
+    pendingExpandCount: asNumber(obj.pendingExpandCount, 0),
+    latestReviewVerdict: asString(obj.latestReviewVerdict, "None"),
+    latestReviewStale: asBoolean(obj.latestReviewStale, false),
+    deliveredByteVerified: asBoolean(obj.deliveredByteVerified, false),
+    requireParentAuditRound: asBoolean(obj.requireParentAuditRound, false),
+    parentAuditRoundCount: asNumber(obj.parentAuditRoundCount, 0),
+    latestParentAuditVerdict: asString(obj.latestParentAuditVerdict, "None"),
+    latestParentAuditorId: asNullableString(obj.latestParentAuditorId),
+    latestParentAuditReportPath: asNullableString(obj.latestParentAuditReportPath),
+    parentAuditStale: asBoolean(obj.parentAuditStale, false),
+  };
+}
+
+function parseTaskScopeRevision(raw: unknown): TaskScopeRevision | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asNumber(obj.id, 0);
+  if (id <= 0) return null;
+  return {
+    id,
+    taskId: asNumber(obj.taskId, 0),
+    revision: asNumber(obj.revision, 0),
+    addedPaths: asStringArray(obj.addedPaths),
+    cumulativePaths: asStringArray(obj.cumulativePaths),
+    approvedBy: asNullableString(obj.approvedBy),
+    approvalSource: asNullableString(obj.approvalSource),
+    approvalText: asNullableString(obj.approvalText),
+    reason: asNullableString(obj.reason),
+    status: asString(obj.status, "Pending"),
+    isExcludedOverride: typeof obj.isExcludedOverride === "boolean" ? obj.isExcludedOverride : false,
+    createdAtUtc: asString(obj.createdAtUtc),
+  };
+}
+
+export function parseTaskGovernanceDetail(raw: unknown): TaskGovernanceDetail | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const taskId = asNumber(obj.taskId, 0);
+  if (taskId <= 0) return null;
+  const scopeRevisions = Array.isArray(obj.scopeRevisions)
+    ? obj.scopeRevisions.map(parseTaskScopeRevision).filter((r): r is TaskScopeRevision => r !== null)
+    : [];
+  const pendingScopeRevisions = Array.isArray(obj.pendingScopeRevisions)
+    ? obj.pendingScopeRevisions.map(parseTaskScopeRevision).filter((r): r is TaskScopeRevision => r !== null)
+    : scopeRevisions.filter((r) => r.status === "Pending");
+  return {
+    taskId,
+    taskRevision: typeof obj.taskRevision === "number" ? obj.taskRevision : undefined,
+    scopeEnforcement: asNullableString(obj.scopeEnforcement) ?? undefined,
+    reviewPolicy: asNullableString(obj.reviewPolicy) ?? undefined,
+    allowAgentSelfExpandScope: typeof obj.allowAgentSelfExpandScope === "boolean" ? obj.allowAgentSelfExpandScope : undefined,
+    cumulativeAllowedScopes: asStringArray(obj.cumulativeAllowedScopes ?? obj.allowedScopes),
+    excludedScopes: asStringArray(obj.excludedScopes),
+    scopeRevisions,
+    pendingScopeRevisions,
+  };
 }
 
 function emptyTaskDetail(error: string): TaskDetailOutput {
@@ -1822,6 +1893,7 @@ function emptyTaskDetail(error: string): TaskDetailOutput {
     isStaleSession: false,
     pendingMergeRetry: false,
     latestTestRun: null,
+    governance: null,
   };
 }
 
@@ -2527,6 +2599,19 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         return { ok: true, error: null, steering };
       }
 
+      case "governance": {
+        if (!input.taskId) return { ok: false, error: "缺少 taskId" };
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/tasks/${input.taskId}/governance`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取治理详情失败（HTTP ${res.status}）` };
+        const governance = parseTaskGovernanceDetail(await res.json());
+        if (!governance) return { ok: false, error: "治理详情返回格式异常" };
+        return { ok: true, error: null, governance };
+      }
+
       case "checkpoint-diff": {
         if (!input.taskId) return { ok: false, error: "缺少 taskId" };
         const qs = toQueryString({
@@ -2889,6 +2974,25 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         }
         body = JSON.stringify(approveBody);
         defaultOkMessage = `已批准工单 #${input.taskId} 方案并开工。`;
+        break;
+      }
+
+      case "approve-expand": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/governance/expand-scope`;
+        method = "POST";
+        const expandBody: Record<string, unknown> = {
+          ...(input.pendingRevisionId ? { pendingRevisionId: input.pendingRevisionId } : {}),
+          ...(input.paths ? { paths: input.paths } : {}),
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+          ...(input.approvalText?.trim() ? { approvalText: input.approvalText.trim() } : {}),
+          ...(typeof input.allowExcludedOverride === "boolean"
+            ? { allowExcludedOverride: input.allowExcludedOverride }
+            : {}),
+          ...(typeof input.expectedRevision === "number" ? { expectedRevision: Math.round(input.expectedRevision) } : {}),
+        };
+        body = JSON.stringify(expandBody);
+        defaultOkMessage = `已批准工单 #${input.taskId} 扩范围申请${input.allowExcludedOverride ? "（含黑名单精确豁免）" : ""}。`;
         break;
       }
 

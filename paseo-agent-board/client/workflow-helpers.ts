@@ -1,4 +1,6 @@
 import type {
+  MergeFailureKind,
+  TaskEvent,
   WorkflowBudgetsSpec,
   WorkflowCompiledBudgets,
   WorkflowDefinition,
@@ -14,6 +16,90 @@ import type {
   WorkflowStepExecution,
   WorkflowSubflowDomainPreview,
 } from "../shared/board";
+
+export const SCOPE_REVISION_STATUS_LABELS: Record<string, string> = {
+  Approved: "已批准",
+  Pending: "待审批",
+  Rejected: "已驳回",
+  Superseded: "已失效/终态关闭",
+};
+
+export const MERGE_FAILURE_KIND_LABELS: Record<string, string> = {
+  None: "无",
+  RebaseConflict: "变基冲突",
+  VerifyFailed: "验证失败",
+  PushRejected: "推送被拒",
+  WorkspaceInvalid: "工作区无效",
+  InternalError: "内部异常",
+  DeliveryVerificationFailed: "交付校验失败",
+  TransientNetworkFailed: "纯网络抖动故障",
+};
+
+export interface ClassifiedMergeFailure {
+  kind: MergeFailureKind;
+  label: string;
+  isTransientNetwork: boolean;
+  hint: string;
+}
+
+export function classifyTaskMergeFailure(
+  lastError: string | null | undefined,
+  events?: TaskEvent[],
+): ClassifiedMergeFailure | null {
+  const errText = (lastError ?? "").trim();
+  const latestFailEvent = events
+    ?.slice()
+    .reverse()
+    .find((e) => e.kind === "MergeFailed" || e.kind === "DeliveryMismatch");
+  const combined = `${errText}\n${latestFailEvent?.message ?? ""}`;
+  if (!combined.trim()) return null;
+
+  if (
+    /TRANSIENT_NETWORK_FAILED|纯网络故障|瞬时网络故障|纯网络抖动|不计入代码修复失败次数|不会拉起\s*LLM\s*修复会话|svn commit 遇瞬时网络故障/i.test(
+      combined,
+    )
+  ) {
+    return {
+      kind: "TransientNetworkFailed",
+      label: MERGE_FAILURE_KIND_LABELS.TransientNetworkFailed,
+      isTransientNetwork: true,
+      hint: "远端网络瞬时抖动导致推送/提交失败（代码变更与本地验证均无异常，未计入修复失败次数），待网络恢复后直接重试合入即可。",
+    };
+  }
+  if (/交付校验未通过|DeliveryVerificationFailed|DeliveryMismatch|READ_ONLY_REVIEW_MUTATED_WORKTREE/i.test(combined)) {
+    return {
+      kind: "DeliveryVerificationFailed",
+      label: MERGE_FAILURE_KIND_LABELS.DeliveryVerificationFailed,
+      isTransientNetwork: false,
+      hint: "交付范围或字节校验未通过（区别于网络故障），请核查改动范围与审阅结论。",
+    };
+  }
+  if (/推送被拒|PUSH_REJECTED/i.test(combined)) {
+    return {
+      kind: "PushRejected",
+      label: MERGE_FAILURE_KIND_LABELS.PushRejected,
+      isTransientNetwork: false,
+      hint: "上游主干已推进导致推送被拒，需同步最新主干后重交卷。",
+    };
+  }
+  if (/变基冲突|REBASE_CONFLICT/i.test(combined)) {
+    return {
+      kind: "RebaseConflict",
+      label: MERGE_FAILURE_KIND_LABELS.RebaseConflict,
+      isTransientNetwork: false,
+      hint: "合入主干时发生代码变基冲突，需解决冲突后重新验证提交。",
+    };
+  }
+  if (/验证失败|VerifyFailed|测试失败/i.test(combined)) {
+    return {
+      kind: "VerifyFailed",
+      label: MERGE_FAILURE_KIND_LABELS.VerifyFailed,
+      isTransientNetwork: false,
+      hint: "合入前构建或测试验证未通过，需修复代码或测试后重新提交。",
+    };
+  }
+  return null;
+}
 
 export interface WorkflowInputSpec {
   name: string;

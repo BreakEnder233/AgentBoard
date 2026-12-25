@@ -2,6 +2,12 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { BoardTag, BoardTask } from "../shared/board";
+export {
+  type ClassifiedMergeFailure,
+  MERGE_FAILURE_KIND_LABELS,
+  SCOPE_REVISION_STATUS_LABELS,
+  classifyTaskMergeFailure,
+} from "./workflow-helpers";
 
 export type BoardTheme = PluginScreenProps["theme"];
 

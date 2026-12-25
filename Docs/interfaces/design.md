@@ -93,5 +93,5 @@
 - **安全与生命周期**：Schema 深度 `<= 5`、参数 `<= 48`、`additionalProperties: false`、禁 `$ref`/`pattern`；计划 64 位 SHA-256 + `15m` TTL（过期 `409 EXTENSION_PLAN_EXPIRED`）；状态机 `checking -> queued -> running -> publishing -> succeeded`（产物核验失败切 `verification_failed`）；越权 `403 EXTENSION_FORBIDDEN`、非法输入 `400 EXTENSION_INVALID_INPUT`。
 
 ### 2.9 `IF-12`：热更新与双 Junction 生命周期
-- **目录与描述符**：`~/.agentboard/app/releases/vX.Y.Z/{server,cli}`、`~/.agentboard/app/current` Junction、`~/.agentboard/bin` Junction、`~/.agentboard/server-host.json`（`ServerHostDescriptor`）、`~/.agentboard/updates/update.lock`（`UpdateLockHelper`）。
+- **目录与描述符**：`~/.agentboard/app/releases/vX.Y.Z/{server,cli}`、`~/.agentboard/app/current` Junction、`~/.agentboard/bin` Junction、`~/.agentboard/skills` 与 `~/.gemini/config/plugins/agent-board/{skills,rules,assets}` 单一事实源 Junction（源码模式指 `<Repo>/plugin/<subDir>`，发行/自更新模式指 `~/.agentboard/app/current/plugin/<subDir>`；删联接严守 `ReparsePoint` 非递归 `Directory.Delete($path, $false)`）、`~/.agentboard/server-host.json`（`ServerHostDescriptor`）、`~/.agentboard/updates/update.lock`（`UpdateLockHelper`）。
 - **审计豁免**：`BoardRequestAuditMiddleware.IsSlowRequestExemptPath` 豁免 `/api/events`、`/mcp` 与全部 5 类 `/wait*` 长轮询端点。

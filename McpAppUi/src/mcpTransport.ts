@@ -441,10 +441,17 @@ export class McpBoardTransport implements BoardTransport {
 
   approveExpandScope(
     taskId: number,
-    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+    payload: {
+      pendingRevisionId?: number;
+      paths?: string[];
+      reason?: string;
+      approvalText?: string;
+      allowExcludedOverride?: boolean;
+      expectedRevision?: number;
+    }
   ): Promise<unknown> {
     return this.callTool('board_manage_governance', {
-      action: 'approve_expand_scope',
+      action: 'approve_expand',
       taskId,
       ...payload
     });

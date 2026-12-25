@@ -897,32 +897,7 @@ public static class UpdateApplier
                 string pluginSource = Path.Combine(currentLink, "plugin");
                 if (Directory.Exists(pluginSource))
                 {
-                    Directory.CreateDirectory(agPluginDir);
-                    foreach (string file in Directory.GetFiles(pluginSource, "*", SearchOption.TopDirectoryOnly))
-                    {
-                        string name = Path.GetFileName(file);
-                        if (string.Equals(name, "mcp_config.json", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(name, "mcp_config.template.json", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        File.Copy(file, Path.Combine(agPluginDir, name), overwrite: true);
-                    }
-
-                    foreach (string subDir in Directory.GetDirectories(pluginSource, "*", SearchOption.TopDirectoryOnly))
-                    {
-                        string name = Path.GetFileName(subDir);
-                        string destSub = Path.Combine(agPluginDir, name);
-                        TryDeleteDirectoryQuietly(destSub);
-                        CopyDirectoryRecursive(subDir, destSub);
-                    }
-
-                    // 显式清理旧单体 skills/agent-board 目录，避免部分文件被锁定时与双 Skill 并存
-                    if (Directory.Exists(Path.Combine(pluginSource, "skills", "agent-board-orchestrator")))
-                    {
-                        TryDeleteDirectoryQuietly(Path.Combine(agPluginDir, "skills", "agent-board"));
-                    }
+                    SyncAntigravityPluginStaticFiles(pluginSource, agPluginDir, log);
                 }
 
                 IReadOnlyList<string> eagerTools = await QueryEagerMcpToolsAsync(stableExePath, log).ConfigureAwait(false);
@@ -1118,6 +1093,34 @@ public static class UpdateApplier
         }
     }
 
+    /// <summary>
+    /// 同步 Antigravity 插件目录：复制顶层静态清单文件（跳过 mcp_config*.json），
+    /// 并将 skills/rules/assets 等只读静态子目录通过安全目录联接指向单一事实源。
+    /// </summary>
+    public static void SyncAntigravityPluginStaticFiles(string pluginSource, string agPluginDir, Action<string> log)
+    {
+        Directory.CreateDirectory(agPluginDir);
+        foreach (string file in Directory.GetFiles(pluginSource, "*", SearchOption.TopDirectoryOnly))
+        {
+            string name = Path.GetFileName(file);
+            if (string.Equals(name, "mcp_config.json", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "mcp_config.template.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            File.Copy(file, Path.Combine(agPluginDir, name), overwrite: true);
+        }
+
+        foreach (string subDir in Directory.GetDirectories(pluginSource, "*", SearchOption.TopDirectoryOnly))
+        {
+            string name = Path.GetFileName(subDir);
+            string destSub = Path.Combine(agPluginDir, name);
+            RemoveDirectoryOrLinkSafely(destSub);
+            SwitchCurrentDirectoryLink(destSub, subDir, log);
+        }
+    }
+
     public static void SyncUserHomeSkillFiles(string userHome, string currentLink, Action<string> log)
     {
         try
@@ -1136,45 +1139,18 @@ public static class UpdateApplier
                 log("已同步全局规则 AGENTS.md 至用户目录。");
             }
 
+            string srcSkillsDir = Path.Combine(currentLink, "plugin", "skills");
             string userSkillsDir = Path.Combine(userHome, "skills");
-            Directory.CreateDirectory(userSkillsDir);
-            int syncedModernSkills = 0;
-            foreach (string skillName in new[] { "agent-board-orchestrator", "agent-board-ops" })
+            if (Directory.Exists(srcSkillsDir))
             {
-                string srcSkillDir = Path.Combine(currentLink, "plugin", "skills", skillName);
-                if (!Directory.Exists(srcSkillDir))
-                {
-                    continue;
-                }
-
-                string destSkillDir = Path.Combine(userSkillsDir, skillName);
-                TryDeleteDirectoryQuietly(destSkillDir);
-                CopyDirectoryRecursive(srcSkillDir, destSkillDir);
-                syncedModernSkills++;
-                log($"已同步 Skill {skillName} 至用户目录。");
+                RemoveDirectoryOrLinkSafely(userSkillsDir);
+                SwitchCurrentDirectoryLink(userSkillsDir, srcSkillsDir, log);
+                log($"已将 Skill 目录联接至单一事实源：{userSkillsDir} -> {srcSkillsDir}");
             }
 
-            if (syncedModernSkills > 0)
-            {
-                // 清理旧单体 SKILL.md、references/ 与 skills/agent-board/ 避免残留误触发
-                TryDeleteFileQuietly(Path.Combine(userHome, "SKILL.md"));
-                TryDeleteDirectoryQuietly(Path.Combine(userHome, "references"));
-                TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board"));
-            }
-            else
-            {
-                // 回滚兼容：若旧版发行包仅包含旧单体 skills/agent-board，则恢复旧 Skill 并清理新版双 Skill
-                string legacySkillDir = Path.Combine(currentLink, "plugin", "skills", "agent-board");
-                if (Directory.Exists(legacySkillDir))
-                {
-                    string destLegacy = Path.Combine(userSkillsDir, "agent-board");
-                    TryDeleteDirectoryQuietly(destLegacy);
-                    CopyDirectoryRecursive(legacySkillDir, destLegacy);
-                    TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board-orchestrator"));
-                    TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board-ops"));
-                    log("检测到旧版发行包布局，已回滚恢复旧单体 Skill agent-board。");
-                }
-            }
+            // 清理旧单体 SKILL.md 与 references/ 避免残留误触发
+            TryDeleteFileQuietly(Path.Combine(userHome, "SKILL.md"));
+            TryDeleteDirectoryQuietly(Path.Combine(userHome, "references"));
         }
         catch (Exception ex)
         {
@@ -1625,20 +1601,6 @@ public static class UpdateApplier
         return (proc.ExitCode, stdout, stderr);
     }
 
-    private static void CopyDirectoryRecursive(string sourceDir, string destinationDir)
-    {
-        Directory.CreateDirectory(destinationDir);
-        foreach (string file in Directory.GetFiles(sourceDir, "*", SearchOption.TopDirectoryOnly))
-        {
-            File.Copy(file, Path.Combine(destinationDir, Path.GetFileName(file)), overwrite: true);
-        }
-
-        foreach (string subDir in Directory.GetDirectories(sourceDir, "*", SearchOption.TopDirectoryOnly))
-        {
-            CopyDirectoryRecursive(subDir, Path.Combine(destinationDir, Path.GetFileName(subDir)));
-        }
-    }
-
     private static void WriteUtf8NoBom(string path, string content)
     {
         string? dir = Path.GetDirectoryName(path);
@@ -1683,6 +1645,67 @@ public static class UpdateApplier
         }
     }
 
+    /// <summary>
+    /// 安全删除普通目录或重解析点（Directory Junction / SymbolicLink）：
+    /// 若目标为重解析点，仅删除联接壳本身，严禁递归删除源目录内容。
+    /// </summary>
+    public static void RemoveDirectoryOrLinkSafely(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        DirectoryInfo dirInfo = new(path);
+        FileInfo fileInfo = new(path);
+        if (dirInfo.LinkTarget is not null || fileInfo.LinkTarget is not null)
+        {
+            try
+            {
+                Directory.Delete(path, recursive: false);
+            }
+            catch
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+
+            return;
+        }
+
+        if (!Directory.Exists(path))
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+
+            return;
+        }
+
+        FileAttributes attrs = File.GetAttributes(path);
+        if (attrs.HasFlag(FileAttributes.ReparsePoint))
+        {
+            Directory.Delete(path, recursive: false);
+            return;
+        }
+
+        foreach (string subDir in Directory.GetDirectories(path, "*", SearchOption.TopDirectoryOnly))
+        {
+            RemoveDirectoryOrLinkSafely(subDir);
+        }
+
+        foreach (string file in Directory.GetFiles(path, "*", SearchOption.TopDirectoryOnly))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+            File.Delete(file);
+        }
+
+        Directory.Delete(path, recursive: false);
+    }
+
     private static void TryDeleteDirectoryQuietly(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -1692,10 +1715,7 @@ public static class UpdateApplier
 
         try
         {
-            if (Directory.Exists(path))
-            {
-                Directory.Delete(path, recursive: true);
-            }
+            RemoveDirectoryOrLinkSafely(path);
         }
         catch
         {

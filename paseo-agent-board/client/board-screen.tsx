@@ -41,6 +41,7 @@ import {
   TagChip,
   buildFlatTagTree,
   buildTaskForest,
+  classifyTaskMergeFailure,
   collectParentIds,
   flattenTaskForest,
   getInputStyle,
@@ -1734,11 +1735,15 @@ function TaskCard({
         {task.dependencyIds.length > 0 ? ` · 依赖 ${task.dependencyIds.map((d) => `#${d}`).join(",")}` : ""}
       </Text>
 
-      {task.lastError ? (
-        <Text style={{ color: "#ef4444", fontSize: 11 }} numberOfLines={2}>
-          错误：{task.lastError}
-        </Text>
-      ) : null}
+      {task.lastError ? (() => {
+        const failureInfo = classifyTaskMergeFailure(task.lastError);
+        return (
+          <Text style={{ color: failureInfo?.isTransientNetwork ? "#d97706" : "#ef4444", fontSize: 11 }} numberOfLines={2}>
+            {failureInfo?.isTransientNetwork ? `🌐 ${failureInfo.label}（代码无异常）：` : failureInfo ? `[${failureInfo.label}] ` : "错误："}
+            {task.lastError}
+          </Text>
+        );
+      })() : null}
 
       {/* 快捷操作按钮 */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
