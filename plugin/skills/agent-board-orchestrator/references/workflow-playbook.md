@@ -37,19 +37,20 @@
 - **轻量会话级（`session_local`，`wfl_*`）**：无需建单，单会话内按步骤编排；支持 `start`、`status`、`prompt`、`advance`（携带 `<runId> --step-token <tok>` 与 `--summary`/`--artifact-path`/`--verdict`/`--branch`）、`cancel`（仅限 `wfl_*`）。
 - **工单绑定级（`task_bound`，`wft_*`）**：由工单自动创建调度，支持跨步骤懒隔离、`InPlaceBackup` 零死锁与跨仓库 `wft_*` 反查；AI 步骤可用 `status`/`prompt`/`advance` 查询与推进；`verify`/`publish`/`deliver` 由服务端自动托管；取消工单工作流统一用 `agentboard task cancel <id>`，失败后由界面重试。
 
-## 四、人工审批门禁与安全隔离
+## 四、人工审批门禁、防陈旧与安全隔离
 
 - 进入 `approval` 节点后运行转入 `WaitingApproval`，**AI 严禁调用 `agentboard wf advance` 绕过，也不可获取 `approvalNonce` 或调用 `appOnly` 工具 `board_workflow_approval`**（CLI 会直接以 403 拒绝）。
-- 审批仅限人类用户在看板 Web UI 或调用 `open_agent_board` 打开宿主侧边栏完成，全链路审计日志留痕。
+- 审批仅限人类用户在看板 Web UI 或调用 `open_agent_board` 打开宿主侧边栏完成，全链路审计日志留痕；审批请求绑定 `expectedTaskRevision`，等待期间工单变更则返回 `409 STALE_REVISION`。
+- 运行中可通过 `agentboard msg steer <taskId> -m "..."` 注入纠偏指令，下一安全步骤边界由 `WorkflowPromptComposer` 追加至动态尾部，**零破坏 `StablePrefix` Prefix Cache**。
 
-## 五、AI 编排原语与双向经验闭环
+## 五、AI 编排原语、SET 归因与双向经验闭环
 
 1. **拉取权威 Schema**：`agentboard wf schema` 获取 DSL 规范、退出条件原语、内置模板签名、可用 Skill、模型档位（`lite`/`flash`/`pro`）及当前仓库 `VerifyPresets`/`CheckPresets`。
-2. **轨迹提取与瓶颈分析**：
-   - `agentboard wf trace <runId> --budget-bytes 16384`（或 `--task-id <id>`）提取单次运行轨迹（耗时、模型、Token、`skillsUsed`、`advanceRejectionCount`）；
-   - `agentboard wf analytics [--workflow-id <id>] [--limit N]` 统计跨运行步骤通过率、重试/循环/升级率、均耗时与分模型 Token 消耗。
-3. **编写 YAML 与双向经验闭环**：
-   - **读经验**：在 `defaults` 或步骤配置 `knowledge: { enabled: true, sourceKind: "lesson", maxItems: 5, maxBytes: 2048, query: "..." }`，派发时按预算自动检索 `RepoKnowledgeService` 注入；
-   - **写经验**：复盘步骤配置 `governanceBridge: record_lesson`（配合 `builtin:lesson-distiller`）沉淀高信噪比教训至 `RepoLessons`；终态工作流摘要自动索引至 `TaskKnowledgeFts`（`agentboard kb search "..." --source-kind workflow`）。
+2. **SET 因果归因与轨迹瓶颈分析**：
+   - `agentboard wf trace <runId> --budget-bytes 16384`（或 `--task-id <id>`）提取单次运行轨迹（耗时、模型、Token、`skillsUsed`、`advanceRejectionCount` 与 `reworkBreakdown`）；
+   - `agentboard wf analytics [--workflow-id <id>] [--limit N]` 统计跨运行步骤通过率、均耗时、分模型 Token 消耗及按 `ReworkCauseKind` 拆账的 `technicalReworkRate`（自动剔除 `HumanIntentOrAestheticChange`）。
+3. **编写 YAML 与 MDL 教训晋升/淘汰闭环**：
+   - **读经验**：在 `defaults` 或步骤配置 `knowledge: { enabled: true, sourceKind: "lesson", maxItems: 5, maxBytes: 2048, query: "..." }`，派发时按预算自动检索 `RepoKnowledgeService` 并记录复用统计；
+   - **写经验与晋升**：复盘步骤配置 `governanceBridge: record_lesson`（配合 `builtin:lesson-distiller`）沉淀高信噪比教训至 `RepoLessons`；通过 `board_manage_workflows(action="lesson_lifecycle"|"mark_promoted"|"retire")` 推动高价值教训晋升为 `Skill` / `CheckPreset` 并淘汰噪声或过期教训。
 4. **静态校验 → 干跑演练 → 图预览**：依次调 `agentboard wf validate --yaml-file wf.yaml`（0 错误）、`agentboard wf simulate <id>`（无副作用演练循环边界、条件跳过、模型路由与治理/VCS/`check_preset` 预检）、`agentboard wf preview <id>`（Mermaid `flowchart TD`）。
 5. **合规落库保存**：通用流程存 `--scope global`；工单会话内（带 `taskId`）写入仓库流程库**必须**用 `--scope task_worktree` 并满足 `allowedScopes`，严禁带 `taskId` 用 `--scope repo`。

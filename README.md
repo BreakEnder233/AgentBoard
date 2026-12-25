@@ -48,4 +48,13 @@ pwsh -File Install.ps1 -Uninstall
 - **托管测试队列与串行合并**：统一限制并发测试与 CPU 核数，支持干净提交结果复用到合并队列。
 - **定时任务与性能计划**：支持固定间隔/Cron 定时建单、前置健康检查与分时段并发/CPU 性能计划。
 - **统一前端与 MCP 能力**：Web 浏览器版与 MCP App 侧边栏共用 `McpAppUi` 前端源码，并对外提供标准 `/mcp` Streamable HTTP 与 `--mcp-stdio` 接口。
+- **多 VCS 隔离与诚实回滚**：全面支持 **Git（Worktree / InPlaceBackup）、SVN（Isolated / InPlaceBackup）与纯目录 Directory（Isolated / InPlaceBackup）** 6 种隔离模式；仓外 Delta+CAS 检查点在遇人工未登记分叉修改时默认 `409 WORKSPACE_DIVERGED` 保护人工劳动。
+- **阿拉克涅标准协作协议（`agentboard.collab/1`）与受控扩展（`agentboard.extensions/1`）**：支持工单级乐观并发（`--if-revision` 禁止静默覆盖）、`--key` 24h 幂等重放与四态正交回执、`--brief` 精简输出、离线 `agentboard schema` 自省、SSE `Follow Agent` 无打扰跟随、运行中 `msg steer` 步骤边界插话、SET 因果归因与 MDL 教训晋升，以及封闭 Schema `plan -> run -> verify` 受控扩展。
 - **自主优化循环与双独立评审工作流**：内置 `builtin:dual-review-loop` 与 `builtin:autonomous-opt-loop`，支持并发只读双审、全 VCS 仓外检查点回滚、独占宿主资源锁、Token/成本硬预算熔断与分轮 KPI 账本，详见 [多轮自主优化循环与双独立评审工作流使用指南](Docs/autonomous-optimization-workflow.md)。
+
+## 协议规范、接口追踪与基准文档
+
+- **协作协议标准**：[AgentBoard 阿拉克涅标准协作协议规范（`agentboard.collab/1` & `agentboard.extensions/1`）](Docs/protocols/arachne-collab-protocol.md)
+- **IEEE 接口规格追踪三联文档**：[接口需求（IRS）](Docs/interfaces/requirements.md) ｜ [接口设计（IDD）](Docs/interfaces/design.md) ｜ [验证追踪矩阵（V&V）](Docs/interfaces/verification.md)
+- **效能基准方法论**：[Model × Harness 双因素效能基准方法论](Docs/benchmarks/two-factor-harness-benchmark.md)
+- **架构调研归档**：[AvroraCL/Arachne AI 协作架构深度剖析与落地总览](Docs/references/arachne-ai-collaboration-study.md)

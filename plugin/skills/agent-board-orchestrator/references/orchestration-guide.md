@@ -56,6 +56,15 @@
 2. **工单专属持久存储空间（`agentboard file`）**：
    - 独立于代码工作区（默认 `~/.agentboard/repos/<repoId>/task-storage/task-{id}/`），**归档后永久保留且看板可直览**。文档内图片与子文档统一用相对路径（如 `![架构图](./assets/arch.png)`）。
    - 支持子命令：`list`、`read`（支持 `--start-line`/`--end-line`）、`write`（支持 `--mark-as-plan` / `--mark-as-walkthrough`）、`edit`（`--old-text`→`--new-text` / `--append-text`）、`import`、`upload`、`download`、`delete`、`open-folder`。建单/更新/发消息时也可直接传 `--attachment-paths` 入库。
-3. **持久化信箱（`agentboard msg`）**：
+3. **持久化信箱与运行中插话（`agentboard msg`）**：
    - 调 `agentboard msg send <targetTaskId> -m @msg.md --attachment-paths a.png --from-task-id <ID> --kind Instruction`（支持 `Instruction|Question|Reply|Notice`）紧急协调；
+   - 调 `agentboard msg steer <targetTaskId> -m "..." [--live]` 发送运行中补充指令（支持 `--if-revision`；`Antigravity`/`Paseo`/`RemoteBridge` 支持即时投递或安全降级，`Claude Code`/`Codex` 安全入队并在下一步边界注入；终态返回 `409 STEERING_REJECTED`）；
    - 调 `agentboard msg list [taskId]` 查阅消息与附件；若信箱有未确认 `Instruction`，`agentboard submit` 会先拦截提醒，处理后传 `--ack` 放行。
+
+## 六、`agentboard.collab/1` 标准协作契约
+
+1. **离线自省与精简回执**：新接入 Agent 优先执行 `agentboard schema [topic] [--role ...] [--example]` 获取参数约束，查询/交卷优先加 `--brief` 降低上下文膨胀。
+2. **乐观并发与禁止静默覆盖**：写操作与审批携带 `--if-revision <N>`；收到 `409 STALE_REVISION`（退出码 `4`，`retryable: false`）时**严禁自动拉取新版重试覆盖人工修改**，必须重读状态核对意图。
+3. **幂等执行键（`--key`）与四态回执**：高风险写入携带 `--key <id>`（`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`），同键同摘要自动重放（`replayed=true, stateChanged=false`），异摘要返回 `409 IDEMPOTENCY_KEY_CONFLICT`；以 `meta.stateChanged` 与 `meta.verified` 判定结果，勿仅凭退出码 `0` 推断成功。
+4. **诚实回滚与 Follow Agent**：`agentboard checkpoint rollback <taskId> <cpId>` 在全 6 种 VCS 模式下若检测到人工分叉，默认返回 `409 WORKSPACE_DIVERGED` 保护人工字节，仅匹配 `--expected-fingerprint` 或显式 `--force` 放行；看板端 SSE `/api/events` 支持 `Follow Agent` 自动高亮与人工交互自动暂停。
+5. **受控扩展（`agentboard.extensions/1`）**：优先用 `agentboard ext list|describe|schema|plan|run|verify|jobs` 执行只读分析或主仓受信任 `CheckPresets` 扩展（15 分钟签名计划 + SHA-256 产物独立核验）。

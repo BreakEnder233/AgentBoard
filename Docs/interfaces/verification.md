@@ -1,0 +1,35 @@
+# AgentBoard 接口验证与可追踪矩阵（V&V：`IF-01..IF-12`）
+
+> 本文档将 [IRS（`IF-01..IF-12`）](./requirements.md) 与 [IDD](./design.md) 逐项映射至 `Tests/AgentBoard.Tests/` 真实自动化测试类、测试方法与核心断言，实现“接口需求 → 设计实现 → 回归守卫”的 100% 闭环追踪。
+
+---
+
+## 1. 接口追踪总矩阵
+
+| 接口 ID | 关键性 | 验证方法 | 自动化测试文件（`Tests/AgentBoard.Tests/`） | 核心验证方法与守卫断言 |
+| :--- | :---: | :---: | :--- | :--- |
+| **IF-01** | Critical | T + I | `CollabProtocolCoreTests.cs`<br>`CliInvokeEndpointTests.cs`<br>`AgentBoardCliEndToEndTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `ProtocolModels_ExitCodes_AotJsonContext_AndOfflineSchema_WorkWithoutServer`、`CliInvoke_Enforces37ToolWhitelist_RejectsAll13AppOnlyTools_AndReturnsBootIdHeader`、`CliInvoke_RoleGating_EnforcesWorkerAndOrchestratorBoundaries_AndNeverEscalates`、`CliInvoke_FiveLevelRouting_RootSessionGuard_ChineseCwdQuery_AndAgentCliNonHumanGovernance`、`Cli_ArgsLongTextChineseCwdMultipartAndHelp_WorkEndToEnd` |
+| **IF-02** | Critical | T | `CollabProtocolCoreTests.cs`<br>`VcsCheckpointDivergenceGuardTests.cs`<br>`BoardSseAndFollowAgentTests.cs` | `TaskRevision_MigratesLegacyDb_MonotonicallyIncrements_AndRejectsStaleMutations`（`StaleRevisionException.Retryable == false`）、`CliInvokeAndHttpApis_SupportIdempotency_StalePlanApproval_FourStateMeta_Brief_AndSchema`（`approve-plan` 409）、`WorkflowApproval_RejectsStaleExpectedTaskRevision_With409`、`FollowAgentAndConflictUiContracts_PresentAcrossWebMcpAppAndPaseo` |
+| **IF-03** | Critical | T | `CollabProtocolCoreTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `CliInvokeAndHttpApis_SupportIdempotency_StalePlanApproval_FourStateMeta_Brief_AndSchema`（24h TTL、`CanonicalJsonHasher` 键序无关重放、`IDEMPOTENCY_KEY_CONFLICT` 409、四态 `CliInvokeMeta`、5 大高频工具 `--brief` 压缩与 `CliBriefResponseProjector`）、`CliProcess_OfflineSchema_AndOnlineFlags_WorkEndToEnd`、HTTP 协议头与四态回执端到端校验 |
+| **IF-04** | High | T + I | `CollabProtocolCoreTests.cs`<br>`DeclarativeExtensionProtocolTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `ProtocolModels_ExitCodes_AotJsonContext_AndOfflineSchema_WorkWithoutServer`、`CliProcess_OfflineSchema_AndOnlineFlags_WorkEndToEnd`（不可达端口 `--no-auto-start` 离线运行）、`HttpCompactMcpCliAndBudgetGuardrails_WorkEndToEnd`（`ext` 7 子命令）、新命令全覆盖自省校验 |
+| **IF-05** | Critical | T | `VcsCheckpointDivergenceGuardTests.cs`<br>`CheckpointMcpHttpCliTests.cs` | `AllSixVcsModes_BlockDivergedRollbackWithBytePreservation_AndSupportExpectedFingerprintAndForce`（全 6 VCS 模式 `WORKSPACE_DIVERGED` 与人工修改字节级 100% 保留）、`CheckpointRollback_DivergenceGuard_HttpMcpCli_EndToEnd_WithAuditAndStaleRevision`（HTTP/MCP/CLI 退出码 4 与 `[CHECKPOINT_FORCE_ROLLBACK]` 审计）、`Checkpoint_McpHttpAndCli_SaveListDiffRollback_WorkAcrossVcsModes` |
+| **IF-06** | High | T + I | `BoardSseAndFollowAgentTests.cs` | `BoardChangeNotifier_MonotonicSeqAndRingBuffer_ReplaysMissedAndDetectsGaps`、`BoardActivitySanitizer_RedactsAbsolutePathsSecretsAndLargeContent`、`SseEventsEndpoint_SupportsLastEventIdSinceCursorResyncAndLegacyBoardChanged`（`Last-Event-ID`、`resync_required`、`/api/events/recent`）、`TaskBoardService_KeyTransitions_EmitStructuredActivitiesAndExposeInSnapshot`、`FollowAgentAndConflictUiContracts_PresentAcrossWebMcpAppAndPaseo` |
+| **IF-07** | Critical | T + I | `McpUiOnlyShellTests.cs`<br>`CheckpointMcpHttpCliTests.cs`<br>`DeclarativeExtensionProtocolTests.cs` | `UiOnlyMode_ExposesTwoToolsUnder360Bytes_RejectsDirectOldTools_AndHonorsModeOverride`、`BoardUiCall_EnforcesFourLayerSecurityGates_AndForwardsRepoIdAndApprovalNonce`、`BoardUiCall_AllowsUiOperationsUnderPluginAndUnregisteredCwd_WhileDirectMcpStillRejects`、`McpToolCatalog_BoardManageCheckpoints_IsLazyUnder550BytesAndInWorkerAndUiWhitelists`、`HttpCompactMcpCliAndBudgetGuardrails_WorkEndToEnd`（四层字节预算门禁） |
+| **IF-08** | High | T | `WorkflowSessionLocalAndMcpTests.cs`<br>`WorkflowApprovalAndMcpSessionTests.cs`<br>`WorkflowPhase4SkillsAiPrimitivesKnowledgeTests.cs`<br>`WorkflowDslParallelBudgetsAndKnowledgeTests.cs` | `SessionLocalService_PersistsIsolatedArtifacts_AndPrunesByCountAndTtl`（`wfl_*` 隔离持久化与 30 天/数量清理）、审批 `approvalNonce` 门禁、5 级 Skill 冻结注入与 `builtin:*` 保护 |
+| **IF-09** | High | T | `MidFlightSteeringAndHarnessParityTests.cs`<br>`RemoteBridgeHarnessAdapterTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `WorkflowPromptComposer_SteeringNotes_AppendedToVolatileTailWithoutMutatingStablePrefix`、`TaskSteeringService_EnforcesExpectedRevision_BumpsRevision_EmitsActivity_AndRejectsTerminalTasks`、`AllFiveHarnesses_Capabilities_LiveDelivery_AndSafeDegradation_Parity`、`WorkflowCoordinator_ConsumesPendingSteeringAtNextStepBoundary_ExactlyOnce`、`McpDispatcher_BoardSendMessageSteering_SupportsQueueListRevisionAndRejectsTerminal` |
+| **IF-10** | Medium | T | `SetCausalAttributionAndLessonPromotionTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `WorkflowRuntimeEngine_InfersTechnicalReworkCauses_AndMigratesSqliteColumnsIdempotently`、`WorkflowAnalyticsAndTrace_ComputeReworkBreakdown_ExcludingHumanIntentFromTechnicalRate`、`HttpApprovalReject_WithExplicitHumanIntentCause_PersistsAndReportsInTraceAndAnalytics`、`RepoKnowledgeService_MdlLessonLifecycle_EvaluatesPromotionsAndRetirements_AndSupportsMcpAndHttpActions` |
+| **IF-11** | Critical | T + I | `DeclarativeExtensionProtocolTests.cs`<br>`CollabProtocolBenchmarkAndContractTests.cs` | `BoundedSchemaValidator_RejectsInvalidSchemasAndUnknownFields_AndNormalizesDefaults`、`ManifestSecurityAndDiscovery_BlocksUntrustedShellAndWorktree_AndAllowsTrustedCheckPreset`、`PlanRunVerify_SupportsReplayConflictExpirationStaleRevisionAndTamperDetection`、`HttpCompactMcpCliAndBudgetGuardrails_WorkEndToEnd` |
+| **IF-12** | High | T + I | `AutoUpdateFoundationTests.cs`<br>`SelfUpdateTests.cs`<br>`DeepGovernancePhase3PromptAndSkillSlimmingTests.cs`<br>`CiTestHygieneGuardTests.cs` | `ServerHostCommandResolver_SupportsReleaseBundle_AndGitSource_IncludingOldRuntimeCorrection`、`UpdateApplier_CliBinJunction_AndServerHostJson_SwitchAndRollbackAtomically`、`UpdateLockHelper_Lifecycle_Expiration_Corruption_AndTokenValidation`、`ReleaseBundle_ZeroNetworkStatus_Check_DownloadSha256Verify_AndZipSlipProtection`、`RulesAndSkillFiles_StayWithinSizeBudgets_AndReferenceFilesExist`、`TestSuite_CompliesWithCiDeterminismHygieneGuards` |
+
+---
+
+## 2. 关键跨端门禁守卫汇总
+
+1. **字节与提示词预算守卫**：
+   - `DeepGovernancePhase3PromptAndSkillSlimmingTests`：守卫 `plugin/rules/AGENTS.md <= 1200 B`、`plugin/skills/agent-board-orchestrator/SKILL.md <= 4200 B`、`plugin/skills/agent-board-ops/SKILL.md <= 2800 B`、自动实现子单标准样板 `<= 1400 B` 与 `Install.ps1`/`InstallRelease.ps1` Eager 工具兜底集合不漂移。
+   - `McpToolCatalog` 四层预算：单工具 `<= 2200 B`、Eager `<= 15000 B`、ModelVisible `<= 24000 B`、Total `<= 28000 B`。
+2. **CI 跨环境确定性守卫**：
+   - `CiTestHygieneGuardTests` 每次 `dotnet test` 自动扫描 `Tests/AgentBoard.Tests/**/*.cs`，拦截缺分支 `git init`、未显式 `StandardInputEncoding` 的 UTF-8 stdin 重定向、Windows 下冷启动 `powershell.exe`、`.cmd` 非原子多行 `>>` 直写与轮询裸调 `File.ReadAllText*`。
+3. **持续回归入口**：
+   - 隔离工单内开发：`agentboard test run --wait`（自动按范围提交并短路 `docs-only` 变更）。
+   - 全量 / CI 仿真：`pwsh -File VerifyCi.ps1`（完整复刻 GitHub Actions Windows Runner 校验）。
