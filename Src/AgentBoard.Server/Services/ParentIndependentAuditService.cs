@@ -153,7 +153,7 @@ public sealed class ParentIndependentAuditService
             _boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
             _vcsProvider.Capabilities.SupportsAutoStageCommit)
         {
-            IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(parent.Id);
+            IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetApprovedExcludedScopeExemptions(parent.Id);
             string autoCommitSummary = $"chore(task-#{parent.Id}): auto-commit before parent audit round {nextRound}";
             VcsPrepareCandidateResult prepResult = approvedExcludedExemptions.Count > 0
                 ? await _vcsProvider.PrepareCandidateAsync(

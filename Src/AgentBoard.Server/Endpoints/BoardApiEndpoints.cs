@@ -572,13 +572,18 @@ public static class BoardApiEndpoints
                     request.ApprovalText,
                     approvedBy: "user",
                     approvalSource: "user:ui",
-                    expectedRevision: expectedRevision);
-                if (newlyAdded.Count > 0)
+                    expectedRevision: expectedRevision,
+                    allowExcludedOverride: request.AllowExcludedOverride);
+                IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
+                    revision,
+                    autoApproved: true,
+                    newlyAdded);
+                if (pathsToHydrate.Count > 0)
                 {
                     TaskItem? t = ctx.BoardService.GetTaskDetail(taskId)?.Task;
                     if (t is not null)
                     {
-                        await ctx.VcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                        await ctx.VcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 return Results.Ok(new { revision, newlyAddedPaths = newlyAdded });

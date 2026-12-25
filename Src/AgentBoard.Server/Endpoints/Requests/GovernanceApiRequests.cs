@@ -30,6 +30,7 @@ public sealed class ApproveExpandScopeApiRequest
     public List<string>? Paths { get; set; }
     public string? Reason { get; set; }
     public string? ApprovalText { get; set; }
+    public bool AllowExcludedOverride { get; set; }
     public long? ExpectedRevision { get; set; }
 }
 

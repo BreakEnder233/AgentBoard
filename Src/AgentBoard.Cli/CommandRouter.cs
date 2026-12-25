@@ -665,6 +665,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "allowUnbounded", args.GetBool("allow-unbounded"));
         ParsedCommandArgs.SetIfNotNull(payload, "pendingRevisionId", args.GetLong("pending-revision-id", "revision-id"));
         ParsedCommandArgs.SetIfNotNull(payload, "approvalText", args.GetText("approval-text"));
+        ParsedCommandArgs.SetIfNotNull(payload, "allowExcludedOverride", args.GetBool("allow-excluded-override"));
         ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id", "from-task"));
         ParsedCommandArgs.SetIfNotNull(payload, "planVersion", args.GetInt("plan-version"));
         ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));

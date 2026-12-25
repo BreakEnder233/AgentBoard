@@ -2693,7 +2693,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             return;
         }
 
-        IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
+        IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetApprovedExcludedScopeExemptions(task.Id) ?? [];
         VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
             task,
             commitSummary: null,

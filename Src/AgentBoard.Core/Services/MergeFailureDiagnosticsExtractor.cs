@@ -93,11 +93,11 @@ public static partial class MergeFailureDiagnosticsExtractor
             explicitConflicts,
             effectiveConflictBudget);
 
-        IReadOnlyList<TestFailureDiagnostic> failedTests = failureKind == Enum_MergeFailureKind.PushRejected
+        IReadOnlyList<TestFailureDiagnostic> failedTests = failureKind is Enum_MergeFailureKind.PushRejected or Enum_MergeFailureKind.TransientNetworkFailed
             ? []
             : ExtractTestFailures(outputLog);
 
-        IReadOnlyList<string> buildErrors = failureKind == Enum_MergeFailureKind.PushRejected
+        IReadOnlyList<string> buildErrors = failureKind is Enum_MergeFailureKind.PushRejected or Enum_MergeFailureKind.TransientNetworkFailed
             ? []
             : ExtractBuildErrors(outputLog);
 

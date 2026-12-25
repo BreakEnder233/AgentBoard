@@ -2617,6 +2617,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 Enum_EventKind.MergeSucceeded,
                 $"工作流交付已合入主分支并推送，提交哈希：{applyResult.DeliveredRef}",
                 applyResult.OutputLog);
+            _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(currentTask.Id, "工作流合入主分支完成（Done）");
 
             _boardService.UnlockEligibleDependentsInTransaction(now);
             return (true, run.RunId, exec.ExecutionId);
@@ -5419,6 +5420,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             repo.UpdateTask(current);
             repo.RecordStageTransition(current.Id, Enum_TaskStatus.Done, now, "工作流 deliver(complete) 完成");
             repo.AppendEvent(current.Id, Enum_EventKind.StatusChanged, summary);
+            _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(current.Id, "工作流 deliver(complete) 完成（Done）");
             _boardService.UnlockEligibleDependentsInTransaction(now);
 
             if (!string.IsNullOrWhiteSpace(existingWorktree) || _vcsProvider.Capabilities.UsesInPlaceWorkspace)
@@ -5753,7 +5755,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         IReadOnlyList<string> approvedExcludedExemptions =
-            _governanceService?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
+            _governanceService?.GetApprovedExcludedScopeExemptions(task.Id) ?? [];
         string commitSummary = $"chore(task-#{task.Id}): auto-commit before workflow {gateReason}";
         VcsPrepareCandidateResult prepResult = approvedExcludedExemptions.Count > 0
             ? await _vcsProvider.PrepareCandidateAsync(
@@ -6406,6 +6408,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             repo.UpdateTask(task);
             repo.RecordStageTransition(task.Id, Enum_TaskStatus.Done, now, "工作流完成");
             repo.AppendEvent(task.Id, Enum_EventKind.StatusChanged, run.OutcomeSummary ?? "工作流执行完成。");
+            _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(task.Id, "工作流执行完成（Done）");
             _boardService.UnlockEligibleDependentsInTransaction(now);
             return;
         }

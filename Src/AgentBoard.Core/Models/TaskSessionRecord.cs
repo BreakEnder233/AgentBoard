@@ -8,4 +8,5 @@ public sealed record TaskSessionRecord(
     string AdapterName,
     string Model,
     string? StepId = null,
-    DateTimeOffset CreatedAtUtc = default);
+    DateTimeOffset CreatedAtUtc = default,
+    string? Purpose = null);

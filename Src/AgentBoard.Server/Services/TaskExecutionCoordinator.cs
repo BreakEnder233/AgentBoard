@@ -1911,7 +1911,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             _boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
             _vcsProvider.Capabilities.SupportsAutoStageCommit)
         {
-            IReadOnlyList<string> approvedExcludedExemptions = _governanceService?.GetEvidenceBackedTestRepairApprovedPaths(detail.Task.Id) ?? [];
+            IReadOnlyList<string> approvedExcludedExemptions = _governanceService?.GetApprovedExcludedScopeExemptions(detail.Task.Id) ?? [];
             VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
                 detail.Task,
                 completionSummary,

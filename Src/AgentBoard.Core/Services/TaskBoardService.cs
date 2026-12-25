@@ -1729,6 +1729,7 @@ public sealed class TaskBoardService
                     _repository.UpdateTask(target);
                     _repository.RecordStageTransition(target.Id, target.Status, now, stageNote);
                     _repository.AppendEvent(target.Id, Enum_EventKind.Cancelled, errorReason);
+                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(target.Id, $"工单已撤销：{errorReason}");
                     cancelledTasks.Add(target);
                 }
 
@@ -2819,6 +2820,7 @@ public sealed class TaskBoardService
                         Enum_EventKind.BranchDelivered,
                         $"已完成开发并保留在分支 {task.BranchName ?? "(未知)"}（提交：{shortHash}），等待母单或人工验收。",
                         task.CompletionSummary);
+                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(task.Id, "工单已分支交付完成（Done）");
                     UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
                 });
                 updated = task;
@@ -3040,6 +3042,7 @@ public sealed class TaskBoardService
                         Enum_EventKind.MergeSucceeded,
                         $"已合入主分支并推送，提交哈希：{mergedCommitHash}",
                         CapEventDetail(detail));
+                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(task.Id, "工单已合入主分支完成（Done）");
 
                     UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
                 });
@@ -3257,7 +3260,12 @@ public sealed class TaskBoardService
         _notifier.NotifyChanged($"task_notice:{taskId}");
     }
 
-    public void RegisterAssociatedSession(long taskId, string sessionId, string? notice = null)
+    public void RegisterAssociatedSession(
+        long taskId,
+        string sessionId,
+        string? notice = null,
+        string? adapterName = null,
+        string? purpose = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -3273,9 +3281,12 @@ public sealed class TaskBoardService
                 return;
             }
 
+            string resolvedAdapter = string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim();
+            string? normalizedPurpose = string.IsNullOrWhiteSpace(purpose) ? null : purpose.Trim();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             RecordAssociatedSession(task, trimmed);
-            EnsureSessionRecord(task, trimmed, task.AdapterName, task.Model, stepId: null, DateTimeOffset.UtcNow);
-            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            EnsureSessionRecord(task, trimmed, resolvedAdapter, task.Model, stepId: null, now, normalizedPurpose);
+            task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
@@ -3434,6 +3445,9 @@ public sealed class TaskBoardService
                             ? $"【人工参与】工单已由人工确认完成（提交：{hashPart}），并解锁所有下游依赖工单。"
                             : $"已手动标记为已完成（提交：{hashPart}），并解锁所有下游依赖工单。";
                     _repository.AppendEvent(task.Id, Enum_EventKind.MergeSucceeded, msg, task.CompletionSummary);
+                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(
+                        task.Id,
+                        autoDetected ? "外部会话自动检测完成（Done）" : "工单已手动标记完成（Done）");
 
                     UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
                 });
@@ -3828,7 +3842,11 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem RegisterSourceSessionForWrapUp(long taskId, string sessionId, string? sessionTitle = null)
+    public TaskItem RegisterSourceSessionForWrapUp(
+        long taskId,
+        string sessionId,
+        string? sessionTitle = null,
+        string? adapterName = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -3850,14 +3868,17 @@ public sealed class TaskBoardService
             }
 
             string trimmedId = sessionId.Trim();
+            string resolvedAdapter = string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
             RecordAssociatedSession(task, task.SessionId);
             RecordAssociatedSession(task, trimmedId);
+            UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "SourceDesign");
             if (!string.IsNullOrWhiteSpace(sessionTitle))
             {
                 task.SessionTitle = sessionTitle.Trim();
             }
-            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            task.UpdatedAtUtc = now;
 
             _repository.ExecuteInTransaction(() =>
             {
@@ -3866,7 +3887,7 @@ public sealed class TaskBoardService
                     task.Id,
                     Enum_EventKind.SystemNotice,
                     $"已登记原设计会话：{trimmedId}（全部前置完成后将自动拉起干净的收尾会话，新旧会话均记入本工单下以便一并归档）。",
-                    $"SessionId={trimmedId}");
+                    $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=SourceDesign");
             });
 
             updated = task;
@@ -4603,7 +4624,8 @@ public sealed class TaskBoardService
         string adapterName,
         string model,
         string? stepId,
-        DateTimeOffset createdAtUtc)
+        DateTimeOffset createdAtUtc,
+        string? purpose = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4611,12 +4633,20 @@ public sealed class TaskBoardService
         }
 
         string trimmed = sessionId.Trim();
-        if (task.SessionRecords.Any(r => string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase)))
+        string? normalizedPurpose = string.IsNullOrWhiteSpace(purpose) ? null : purpose.Trim();
+        int existingIndex = task.SessionRecords.FindIndex(r =>
+            string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
         {
+            TaskSessionRecord existing = task.SessionRecords[existingIndex];
+            if (!string.IsNullOrWhiteSpace(normalizedPurpose) && string.IsNullOrWhiteSpace(existing.Purpose))
+            {
+                task.SessionRecords[existingIndex] = existing with { Purpose = normalizedPurpose };
+            }
             return;
         }
 
-        task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, createdAtUtc));
+        task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, createdAtUtc, normalizedPurpose));
     }
 
     private static void UpsertSessionRecord(
@@ -4625,7 +4655,8 @@ public sealed class TaskBoardService
         string adapterName,
         string model,
         string? stepId,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        string? purpose = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4633,18 +4664,23 @@ public sealed class TaskBoardService
         }
 
         string trimmed = sessionId.Trim();
+        string? normalizedPurpose = string.IsNullOrWhiteSpace(purpose) ? null : purpose.Trim();
         int existingIndex = task.SessionRecords.FindIndex(r =>
             string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
         {
-            DateTimeOffset originalCreated = task.SessionRecords[existingIndex].CreatedAtUtc == default
+            TaskSessionRecord existing = task.SessionRecords[existingIndex];
+            DateTimeOffset originalCreated = existing.CreatedAtUtc == default
                 ? nowUtc
-                : task.SessionRecords[existingIndex].CreatedAtUtc;
-            task.SessionRecords[existingIndex] = new TaskSessionRecord(trimmed, adapterName, model, stepId, originalCreated);
+                : existing.CreatedAtUtc;
+            string? effectivePurpose = !string.IsNullOrWhiteSpace(normalizedPurpose)
+                ? normalizedPurpose
+                : (string.IsNullOrWhiteSpace(existing.Purpose) ? null : existing.Purpose);
+            task.SessionRecords[existingIndex] = new TaskSessionRecord(trimmed, adapterName, model, stepId, originalCreated, effectivePurpose);
         }
         else
         {
-            task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, nowUtc));
+            task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, nowUtc, normalizedPurpose));
         }
     }
 

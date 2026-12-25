@@ -19,6 +19,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
     internal const int MANIFEST_DEDUP_MIN_BYTES = 256;
 
     private readonly ISqliteTransactionScope _scope;
+    private volatile bool _scopeRevisionColumnsEnsured;
 
     public SqliteTaskGovernanceRepository(ISqliteTransactionScope scope)
     {
@@ -30,6 +31,22 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         SqliteTaskRepository repo = new(databasePath);
         repo.Initialize();
         _scope = repo;
+    }
+
+    private void EnsureScopeRevisionColumns(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        if (_scopeRevisionColumnsEnsured)
+        {
+            return;
+        }
+
+        SqliteConnectionHelper.EnsureColumnExists(
+            conn,
+            "TaskScopeRevisions",
+            "IsExcludedOverride",
+            "INTEGER NOT NULL DEFAULT 0",
+            tx);
+        _scopeRevisionColumnsEnsured = true;
     }
 
     public long InsertPlanVersion(TaskPlanVersion version)
@@ -97,9 +114,10 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
     {
         return _scope.ExecuteWithConnection((conn, tx) =>
         {
+            EnsureScopeRevisionColumns(conn, tx);
             using SqliteCommand cmd = CreateCommand(conn, tx, """
-                INSERT INTO TaskScopeRevisions (TaskId, Revision, PlanVersionId, AddedPathsJson, CumulativePathsJson, ApprovedBy, ApprovalSource, ApprovalText, Reason, Status, CreatedAtUtc)
-                VALUES ($taskId, $revision, $planVersionId, $addedPathsJson, $cumulativePathsJson, $approvedBy, $approvalSource, $approvalText, $reason, $status, $createdAtUtc);
+                INSERT INTO TaskScopeRevisions (TaskId, Revision, PlanVersionId, AddedPathsJson, CumulativePathsJson, ApprovedBy, ApprovalSource, ApprovalText, Reason, Status, IsExcludedOverride, CreatedAtUtc)
+                VALUES ($taskId, $revision, $planVersionId, $addedPathsJson, $cumulativePathsJson, $approvedBy, $approvalSource, $approvalText, $reason, $status, $isExcludedOverride, $createdAtUtc);
                 SELECT last_insert_rowid();
                 """);
             cmd.Parameters.AddWithValue("$taskId", revision.TaskId);
@@ -112,6 +130,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
             cmd.Parameters.AddWithValue("$approvalText", (object?)revision.ApprovalText ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$reason", (object?)revision.Reason ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$status", (int)revision.Status);
+            cmd.Parameters.AddWithValue("$isExcludedOverride", revision.IsExcludedOverride ? 1 : 0);
             cmd.Parameters.AddWithValue("$createdAtUtc", revision.CreatedAtUtc.ToString("O"));
             long id = (long)(cmd.ExecuteScalar() ?? throw new InvalidOperationException("插入范围修订失败。"));
             revision.Id = id;
@@ -123,25 +142,30 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
     {
         _scope.ExecuteWithConnection((conn, tx) =>
         {
+            EnsureScopeRevisionColumns(conn, tx);
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 UPDATE TaskScopeRevisions SET
                     Revision = $revision,
+                    AddedPathsJson = $addedPathsJson,
                     CumulativePathsJson = $cumulativePathsJson,
                     ApprovedBy = $approvedBy,
                     ApprovalSource = $approvalSource,
                     ApprovalText = $approvalText,
                     Reason = $reason,
-                    Status = $status
+                    Status = $status,
+                    IsExcludedOverride = $isExcludedOverride
                 WHERE Id = $id;
                 """);
             cmd.Parameters.AddWithValue("$id", revision.Id);
             cmd.Parameters.AddWithValue("$revision", revision.Revision);
+            cmd.Parameters.AddWithValue("$addedPathsJson", JsonSerializer.Serialize(revision.AddedPaths, BoardJsonOptions.McpCompact));
             cmd.Parameters.AddWithValue("$cumulativePathsJson", JsonSerializer.Serialize(revision.CumulativePaths, BoardJsonOptions.McpCompact));
             cmd.Parameters.AddWithValue("$approvedBy", revision.ApprovedBy);
             cmd.Parameters.AddWithValue("$approvalSource", revision.ApprovalSource);
             cmd.Parameters.AddWithValue("$approvalText", (object?)revision.ApprovalText ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$reason", (object?)revision.Reason ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$status", (int)revision.Status);
+            cmd.Parameters.AddWithValue("$isExcludedOverride", revision.IsExcludedOverride ? 1 : 0);
             cmd.ExecuteNonQuery();
             return 0;
         });
@@ -151,9 +175,10 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
     {
         return _scope.ExecuteWithConnection((conn, tx) =>
         {
+            EnsureScopeRevisionColumns(conn, tx);
             List<TaskScopeRevision> list = [];
             using SqliteCommand cmd = CreateCommand(conn, tx, """
-                SELECT Id, TaskId, Revision, PlanVersionId, AddedPathsJson, CumulativePathsJson, ApprovedBy, ApprovalSource, ApprovalText, Reason, Status, CreatedAtUtc
+                SELECT Id, TaskId, Revision, PlanVersionId, AddedPathsJson, CumulativePathsJson, ApprovedBy, ApprovalSource, ApprovalText, Reason, Status, CreatedAtUtc, IsExcludedOverride
                 FROM TaskScopeRevisions
                 WHERE TaskId = $taskId
                 ORDER BY Id ASC;
@@ -796,7 +821,8 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         ApprovalText = reader.IsDBNull(8) ? null : reader.GetString(8),
         Reason = reader.IsDBNull(9) ? null : reader.GetString(9),
         Status = (Enum_ScopeRevisionStatus)reader.GetInt32(10),
-        CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(11))
+        CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(11)),
+        IsExcludedOverride = reader.FieldCount > 12 && !reader.IsDBNull(12) && reader.GetInt32(12) != 0
     };
 
     private static (TaskReviewRecord Record, string? RawCandidateFiles) ReadReviewRaw(SqliteDataReader reader) =>

@@ -247,6 +247,10 @@ public static class BoardConfigHotReloader
             config.EnableTestProfiling,
             config.EnableAsyncSubmitVerification,
             config.MaxParentAuditRounds,
+            config.MaxTransientDispatchRetries,
+            config.MaxTransientPushRetries,
+            config.MaxArbitrationTurnsPerSession,
+            config.ArbitrationBurstCooldownSeconds,
             config.IndependentDiffReview,
             config.VerifyFailFastInBatch,
             config.VerifyScalePolicy,
@@ -409,6 +413,18 @@ public static class BoardConfigHotReloader
         target.EnableTestProfiling = source.EnableTestProfiling;
         target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
         target.MaxParentAuditRounds = source.MaxParentAuditRounds;
+        target.MaxTransientDispatchRetries = source.MaxTransientDispatchRetries >= 0
+            ? source.MaxTransientDispatchRetries
+            : 2;
+        target.MaxTransientPushRetries = source.MaxTransientPushRetries >= 0
+            ? source.MaxTransientPushRetries
+            : 3;
+        target.MaxArbitrationTurnsPerSession = source.MaxArbitrationTurnsPerSession >= 0
+            ? source.MaxArbitrationTurnsPerSession
+            : 6;
+        target.ArbitrationBurstCooldownSeconds = source.ArbitrationBurstCooldownSeconds >= 0
+            ? source.ArbitrationBurstCooldownSeconds
+            : 15;
         target.IndependentDiffReview = CloneIndependentDiffReviewConfig(source.IndependentDiffReview);
         target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
         target.VerifyScalePolicy = CloneVerifyScalePolicyConfig(source.VerifyScalePolicy);

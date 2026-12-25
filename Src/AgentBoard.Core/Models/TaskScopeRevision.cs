@@ -15,5 +15,6 @@ public sealed class TaskScopeRevision
     public string? ApprovalText { get; set; }
     public string? Reason { get; set; }
     public Enum_ScopeRevisionStatus Status { get; set; } = Enum_ScopeRevisionStatus.Approved;
+    public bool IsExcludedOverride { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
 }

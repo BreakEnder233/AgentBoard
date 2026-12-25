@@ -627,6 +627,7 @@ public static class CliCapabilitiesCatalog
                 ["fromTaskId"] = Prop("integer", "--from-task-id"),
                 ["pendingRevisionId"] = Prop("integer", "--pending-revision-id"),
                 ["approvalText"] = Prop("string", "--approval-text"),
+                ["allowExcludedOverride"] = Prop("boolean", "--allow-excluded-override", defaultVal: "false"),
                 ["summary"] = Prop("string", "--summary|-m"),
                 ["reason"] = Prop("string", "--reason|-r"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")

@@ -1475,6 +1475,7 @@ public static class McpToolCatalog
                         allowUnbounded = new { type = "boolean" },
                         pendingRevisionId = new { type = "integer" },
                         approvalText = new { type = "string" },
+                        allowExcludedOverride = new { type = "boolean" },
                         fromTaskId = new { type = "integer" },
                         planVersion = new { type = "integer" },
                         verdict = new { type = "string", @enum = new[] { "Passed", "NeedsChanges", "Blocked" } },

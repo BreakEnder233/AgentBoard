@@ -115,6 +115,10 @@ public sealed class BoardProjectConfig
     public int MaxMergeRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_MERGE_RETRIES;
     public int MaxUpstreamConflictRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_UPSTREAM_CONFLICT_RETRIES;
     public int MaxAutoRebaseOnPushRejected { get; set; } = 4;
+    public int MaxTransientDispatchRetries { get; set; } = 2;
+    public int MaxTransientPushRetries { get; set; } = 3;
+    public int MaxArbitrationTurnsPerSession { get; set; } = 6;
+    public int ArbitrationBurstCooldownSeconds { get; set; } = 15;
     public int MaxSubtaskDepth { get; set; } = BoardCoreConsts.MAX_SUBTASK_DEPTH;
     public int MaxSubtasksPerParent { get; set; } = BoardCoreConsts.MAX_SUBTASKS_PER_PARENT;
     public int DefaultWaitTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_WAIT_TIMEOUT_SECONDS;

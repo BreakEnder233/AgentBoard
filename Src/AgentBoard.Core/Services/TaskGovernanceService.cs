@@ -189,10 +189,11 @@ public sealed partial class TaskGovernanceService
     }
 
     /// <summary>
-    /// 统一解析扩范围自动批准后需传给 VCS 水合（补拷/预备份）的路径集合（供 MCP 与 HTTP 入口共用）：
+    /// 统一解析扩范围批准后需传给 VCS 水合（补拷/预备份）的路径集合（供 MCP 与 HTTP 入口共用）：
     /// 常规扩范围使用新增到 AllowedScopes 的路径；
-    /// 证据驱动测试自愈对混合申请（部分新增 AllowedScopes + 部分仅豁免粗粒度 ExcludedScopes）返回两者的去重并集，
-    /// 确保非 Git Scoped Snapshot / InPlaceBackup 完整水合全部受影响测试文件。
+    /// 证据驱动测试自愈与受控黑名单豁免（<see cref="TaskScopeRevision.IsExcludedOverride"/>）对混合申请
+    /// （部分新增 AllowedScopes + 部分已在 AllowedScopes 内仅解除 ExcludedScopes）返回两者的去重并集，
+    /// 确保非 Git Scoped Snapshot / InPlaceBackup 完整水合全部受影响文件。
     /// </summary>
     public static IReadOnlyList<string> ResolvePathsToHydrateAfterExpand(
         TaskScopeRevision revision,
@@ -204,7 +205,8 @@ public sealed partial class TaskGovernanceService
             return [];
         }
 
-        if (!string.Equals(revision.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase))
+        if (!revision.IsExcludedOverride &&
+            !string.Equals(revision.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase))
         {
             return newlyAdded;
         }
@@ -550,9 +552,59 @@ public sealed partial class TaskGovernanceService
         return result;
     }
 
+    /// <summary>
+    /// 返回全部已批准的 ExcludedScopes 精确路径豁免去重并集（含证据驱动测试自愈与父单/人工受控 IsExcludedOverride）。
+    /// 供范围求值与自动暂存门禁使用；防作弊守卫与 MaxFiles 统计必须继续只读 <see cref="GetEvidenceBackedTestRepairApprovedPaths"/>。
+    /// </summary>
+    public IReadOnlyList<string> GetApprovedExcludedScopeExemptions(long taskId)
+    {
+        IReadOnlyList<TaskScopeRevision> revisions = _govRepository.GetScopeRevisions(taskId);
+        if (revisions.Count == 0)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (TaskScopeRevision rev in revisions)
+        {
+            if (rev.Status != Enum_ScopeRevisionStatus.Approved)
+            {
+                continue;
+            }
+
+            bool isEvidenceRepair = string.Equals(
+                rev.ApprovalSource,
+                EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
+                StringComparison.OrdinalIgnoreCase);
+            if (!isEvidenceRepair && !rev.IsExcludedOverride)
+            {
+                continue;
+            }
+
+            foreach (string rawPath in rev.AddedPaths)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Trim().EndsWith('/') || rawPath.Trim().EndsWith('\\'))
+                {
+                    continue;
+                }
+
+                string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(norm) &&
+                    norm.IndexOfAny(['*', '?']) < 0 &&
+                    seen.Add(norm))
+                {
+                    result.Add(norm);
+                }
+            }
+        }
+
+        return result;
+    }
+
     public ScopeEvaluationResult EvaluateChangedPaths(TaskItem task, IEnumerable<string> changedPaths)
     {
-        IReadOnlyList<string> approvedExcludedExemptions = GetEvidenceBackedTestRepairApprovedPaths(task.Id);
+        IReadOnlyList<string> approvedExcludedExemptions = GetApprovedExcludedScopeExemptions(task.Id);
         return ScopePathMatcher.Evaluate(
             changedPaths,
             task.AllowedScopes,
@@ -794,13 +846,21 @@ public sealed partial class TaskGovernanceService
         string approvedBy = "user",
         string approvalSource = "user:ui",
         long? callerFromTaskId = null,
-        long? expectedRevision = null)
+        long? expectedRevision = null,
+        bool allowExcludedOverride = false)
     {
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
         string effectiveApprovalSource = ResolveEffectiveApprovalSource(approvalSource);
         bool isUserChannel = IsHumanApprovalSource(effectiveApprovalSource);
-        if (!isUserChannel && !_config.AllowAgentSelfExpandScope)
+        if (allowExcludedOverride)
+        {
+            if (string.IsNullOrWhiteSpace(approvalText))
+            {
+                throw new InvalidOperationException("开启 allowExcludedOverride 豁免黑名单时，必须提供非空的 approvalText（审批依据/用户或父单裁决原文）。");
+            }
+        }
+        else if (!isUserChannel && !_config.AllowAgentSelfExpandScope)
         {
             if (callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
             {
@@ -814,6 +874,11 @@ public sealed partial class TaskGovernanceService
         }
 
         string? targetWorktreePath = _taskRepository.GetTask(taskId)?.WorktreePath;
+        if (allowExcludedOverride && paths is { Count: > 0 })
+        {
+            ValidateExactExcludedOverridePaths(paths, _config.RepositoryRoot, targetWorktreePath);
+        }
+
         List<string>? explicitPaths = paths is { Count: > 0 }
             ? ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot, targetWorktreePath)
             : null;
@@ -824,7 +889,9 @@ public sealed partial class TaskGovernanceService
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         TaskScopeRevision resultRevision = null!;
+        TaskScopeRevision? rejectedRemainder = null;
         List<string> addedPaths = [];
+        IReadOnlyList<string> pathsToReturn = [];
         int nextRev = 0;
 
         _taskRepository.ExecuteInTransaction(() =>
@@ -835,6 +902,21 @@ public sealed partial class TaskGovernanceService
             if (expectedRevision.HasValue)
             {
                 _taskRepository.EnsureTaskRevision(taskId, expectedRevision.Value, "approve_expand_scope");
+            }
+
+            if (allowExcludedOverride)
+            {
+                bool isAuthorizedParent = task.ParentTaskId.HasValue
+                    && callerFromTaskId.HasValue
+                    && callerFromTaskId.Value > 0
+                    && callerFromTaskId.Value == task.ParentTaskId.Value;
+                if (!isUserChannel && !isAuthorizedParent)
+                {
+                    throw new InvalidOperationException(
+                        task.ParentTaskId.HasValue
+                            ? $"禁止越权豁免黑名单（ExcludedScopes）：仅人工 UI（user:ui）或所属父单（#{task.ParentTaskId.Value}）可开启 allowExcludedOverride，施工会话与非所属父单即使开启 AllowAgentSelfExpandScope 亦不可自拆黑名单。"
+                            : "禁止越权豁免黑名单（ExcludedScopes）：本工单无父单，仅人工 UI（user:ui）可开启 allowExcludedOverride，施工会话即使开启 AllowAgentSelfExpandScope 亦不可自拆黑名单。");
+                }
             }
 
             IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
@@ -861,7 +943,14 @@ public sealed partial class TaskGovernanceService
                 throw new ArgumentException("批准的路径列表不能为空。");
             }
 
-            EnsureNoExcludedIntersection(task, pathsToAdd);
+            if (allowExcludedOverride)
+            {
+                ValidateExactExcludedOverridePaths(pathsToAdd, _config.RepositoryRoot, task.WorktreePath);
+            }
+            else
+            {
+                EnsureNoExcludedIntersection(task, pathsToAdd);
+            }
 
             List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, pathsToAdd, out addedPaths);
             nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
@@ -871,11 +960,30 @@ public sealed partial class TaskGovernanceService
             task.UpdatedAtUtc = now;
             _taskRepository.UpdateTask(task);
 
+            string effectiveApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
             if (targetPending is not null)
             {
+                List<string> remainingRejectedPaths = [];
+                if (explicitPaths is { Count: > 0 })
+                {
+                    HashSet<string> approvedNormalizedSet = new(
+                        pathsToAdd.Select(p => ScopePathMatcher.NormalizePath(p, allowTrailingSlash: true)),
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (string pendingPath in targetPending.AddedPaths)
+                    {
+                        string normPending = ScopePathMatcher.NormalizePath(pendingPath, allowTrailingSlash: true);
+                        if (!string.IsNullOrWhiteSpace(normPending) && !approvedNormalizedSet.Contains(normPending))
+                        {
+                            remainingRejectedPaths.Add(normPending);
+                        }
+                    }
+
+                    targetPending.AddedPaths = [.. pathsToAdd];
+                }
+
                 targetPending.Revision = nextRev;
                 targetPending.CumulativePaths = cumulative;
-                targetPending.ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
+                targetPending.ApprovedBy = effectiveApprovedBy;
                 targetPending.ApprovalSource = effectiveApprovalSource;
                 targetPending.ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? targetPending.Reason : approvalText.Trim();
                 if (!string.IsNullOrWhiteSpace(reason))
@@ -883,8 +991,31 @@ public sealed partial class TaskGovernanceService
                     targetPending.Reason = reason.Trim();
                 }
                 targetPending.Status = Enum_ScopeRevisionStatus.Approved;
+                targetPending.IsExcludedOverride = allowExcludedOverride;
                 _govRepository.UpdateScopeRevision(targetPending);
                 resultRevision = targetPending;
+
+                if (remainingRejectedPaths.Count > 0)
+                {
+                    rejectedRemainder = new TaskScopeRevision
+                    {
+                        TaskId = taskId,
+                        Revision = 0,
+                        PlanVersionId = targetPending.PlanVersionId ?? _govRepository.GetLatestPlanVersion(taskId)?.Id,
+                        AddedPaths = remainingRejectedPaths,
+                        CumulativePaths = cumulative,
+                        ApprovedBy = effectiveApprovedBy,
+                        ApprovalSource = effectiveApprovalSource,
+                        ApprovalText = string.IsNullOrWhiteSpace(reason)
+                            ? $"部分批准申请 #{targetPending.Id}，其余路径未予批准：{targetPending.ApprovalText}"
+                            : reason.Trim(),
+                        Reason = targetPending.Reason,
+                        Status = Enum_ScopeRevisionStatus.Rejected,
+                        IsExcludedOverride = false,
+                        CreatedAtUtc = now
+                    };
+                    _govRepository.InsertScopeRevision(rejectedRemainder);
+                }
             }
             else
             {
@@ -893,33 +1024,115 @@ public sealed partial class TaskGovernanceService
                     TaskId = taskId,
                     Revision = nextRev,
                     PlanVersionId = _govRepository.GetLatestPlanVersion(taskId)?.Id,
-                    AddedPaths = addedPaths.Count > 0 ? addedPaths : pathsToAdd,
+                    AddedPaths = allowExcludedOverride || addedPaths.Count == 0 ? [.. pathsToAdd] : addedPaths,
                     CumulativePaths = cumulative,
-                    ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim(),
+                    ApprovedBy = effectiveApprovedBy,
                     ApprovalSource = effectiveApprovalSource,
                     ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? (reason ?? "批准追加改动范围") : approvalText.Trim(),
                     Reason = reason ?? "显式追加改动范围",
                     Status = Enum_ScopeRevisionStatus.Approved,
+                    IsExcludedOverride = allowExcludedOverride,
                     CreatedAtUtc = now
                 };
                 _govRepository.InsertScopeRevision(resultRevision);
             }
 
+            pathsToReturn = ResolvePathsToHydrateAfterExpand(resultRevision, autoApproved: true, addedPaths);
+
+            string overrideTag = allowExcludedOverride ? "（含黑名单精确豁免）" : string.Empty;
+            string eventMsg = rejectedRemainder is not null
+                ? $"已部分批准扩大修改范围至 Rev.{nextRev}{overrideTag}（批准 {resultRevision.AddedPaths.Count} 项，驳回 {rejectedRemainder.AddedPaths.Count} 项，审批方：{resultRevision.ApprovedBy} / {resultRevision.ApprovalSource}）"
+                : $"已批准扩大修改范围至 Rev.{nextRev}{overrideTag}（审批方：{resultRevision.ApprovedBy} / {resultRevision.ApprovalSource}）";
+            string eventDetail = rejectedRemainder is not null
+                ? $"Approved=[{string.Join(", ", resultRevision.AddedPaths)}]; Rejected=[{string.Join(", ", rejectedRemainder.AddedPaths)}]"
+                : string.Join(", ", resultRevision.AddedPaths);
             _taskRepository.AppendEvent(
                 taskId,
                 Enum_EventKind.ScopeUpdated,
-                $"已批准扩大修改范围至 Rev.{nextRev}（审批方：{resultRevision.ApprovedBy} / {resultRevision.ApprovalSource}）",
-                string.Join(", ", resultRevision.AddedPaths));
+                eventMsg,
+                eventDetail);
         });
 
         _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+        string decisionContent = rejectedRemainder is not null
+            ? $"扩范围申请已部分批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：已批准允许范围 {string.Join("、", resultRevision.AddedPaths)}；未批准（已驳回，请勿修改）{string.Join("、", rejectedRemainder.AddedPaths)}。审批意见：{resultRevision.ApprovalText}"
+            : $"扩范围申请已批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：新增允许范围 {string.Join("、", resultRevision.AddedPaths)}。审批意见：{resultRevision.ApprovalText}";
         NotifyChildScopeDecision(
             taskId,
             callerFromTaskId,
             isUserChannel,
             Enum_MessageKind.Reply,
-            $"扩范围申请已批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：新增允许范围 {string.Join("、", resultRevision.AddedPaths)}。审批意见：{resultRevision.ApprovalText}");
-        return (resultRevision, addedPaths);
+            decisionContent);
+        return (resultRevision, pathsToReturn);
+    }
+
+    /// <summary>
+    /// 在工单进入终态（Done / Cancelled）的同一数据库事务内，将遗留的 Pending 范围申请统一关闭为 Superseded，
+    /// 避免终态工单仍残留待审批角标或触发误仲裁。
+    /// </summary>
+    public int ClosePendingScopeRevisionsOnTerminalUnderTransaction(long taskId, string reason)
+    {
+        IReadOnlyList<TaskScopeRevision> revisions = _govRepository.GetScopeRevisions(taskId);
+        List<TaskScopeRevision> pending = revisions
+            .Where(r => r.Status == Enum_ScopeRevisionStatus.Pending)
+            .ToList();
+        if (pending.Count == 0)
+        {
+            return 0;
+        }
+
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? "工单已进入终态，待审批范围申请自动置为 Superseded。"
+            : reason.Trim();
+        List<long> closedIds = new(pending.Count);
+        foreach (TaskScopeRevision rev in pending)
+        {
+            rev.Status = Enum_ScopeRevisionStatus.Superseded;
+            rev.ApprovedBy = "system";
+            rev.ApprovalSource = "system:task_terminal";
+            rev.ApprovalText = effectiveReason;
+            _govRepository.UpdateScopeRevision(rev);
+            closedIds.Add(rev.Id);
+        }
+
+        _taskRepository.AppendEvent(
+            taskId,
+            Enum_EventKind.SystemNotice,
+            $"工单进入终态，已自动关闭 {closedIds.Count} 条遗留待审批扩范围申请（Superseded）：{effectiveReason}",
+            $"RevisionIds=[{string.Join(",", closedIds)}]");
+        return closedIds.Count;
+    }
+
+    private static void ValidateExactExcludedOverridePaths(
+        IReadOnlyList<string> paths,
+        string? repositoryRoot,
+        string? worktreePath)
+    {
+        foreach (string rawPath in paths)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                throw new ArgumentException("开启 allowExcludedOverride 豁免黑名单时路径不能为空。");
+            }
+
+            string trimmed = rawPath.Trim().Trim('"').Replace('\\', '/');
+            if (trimmed.IndexOfAny(['*', '?']) >= 0 || trimmed.EndsWith('/'))
+            {
+                throw new ArgumentException($"开启 allowExcludedOverride 豁免黑名单时仅允许精确单文件路径，禁止通配符（* / ?）或目录路径（尾 /）：{rawPath}");
+            }
+
+            string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(rawPath, repositoryRoot, worktreePath);
+            if (normalized.IndexOfAny(['*', '?']) >= 0 || normalized.EndsWith('/'))
+            {
+                throw new ArgumentException($"开启 allowExcludedOverride 豁免黑名单时仅允许精确单文件路径，禁止通配符或目录路径：{rawPath}");
+            }
+
+            if (IsExistingDirectoryInWorkspace(repositoryRoot, normalized) ||
+                IsExistingDirectoryInWorkspace(worktreePath, normalized))
+            {
+                throw new ArgumentException($"开启 allowExcludedOverride 豁免黑名单时目标路径不能为目录，仅允许精确单文件：{rawPath}");
+            }
+        }
     }
 
     public TaskScopeRevision RejectExpandScope(
@@ -1440,9 +1653,9 @@ public sealed partial class TaskGovernanceService
                 if (isCapRound && !isUserRole)
                 {
                     int p0Count = CountTrueP0Findings(effectiveFindings);
-                    if (p0Count == 0 && effectiveFindings.Count == 0 && IsTrueP0Finding(effectiveSummary))
+                    if (p0Count == 0 && effectiveFindings.Count == 0 && !string.IsNullOrWhiteSpace(effectiveSummary))
                     {
-                        p0Count = 1;
+                        p0Count = CountTrueP0Findings([effectiveSummary]);
                     }
                     if (verdict == Enum_ReviewVerdict.Blocked ||
                         (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
@@ -1457,14 +1670,24 @@ public sealed partial class TaskGovernanceService
                     }
                     else if (verdict == Enum_ReviewVerdict.NeedsChanges)
                     {
-                        for (int i = 0; i < effectiveFindings.Count; i++)
+                        List<string> downgradedFindings = new(effectiveFindings.Count);
+                        foreach (string rawFinding in effectiveFindings)
                         {
-                            if (!IsNonBlockingFinding(effectiveFindings[i]))
+                            IReadOnlyList<string> segments = SplitCompositeFindingSegments(rawFinding);
+                            if (segments.Count == 0)
                             {
-                                effectiveFindings[i] = $"[Nit][终审降级] {effectiveFindings[i]}";
+                                continue;
+                            }
+
+                            foreach (string seg in segments)
+                            {
+                                downgradedFindings.Add(IsNonBlockingFinding(seg)
+                                    ? seg
+                                    : $"[Nit][终审降级] {seg}");
                             }
                         }
 
+                        effectiveFindings = downgradedFindings;
                         effectiveVerdict = Enum_ReviewVerdict.Passed;
                         blockingCount = 0;
                         autoConvergedAtCap = true;
@@ -1723,7 +1946,21 @@ public sealed partial class TaskGovernanceService
     }
 
     /// <summary>
-    /// 统计明确标注为真 [P0] 的审计意见条数。
+    /// 按分号（; / ；）与换行（\r / \n）拆分可能被单条拼接的复合审计意见，确保每条独立发现单独分类计数。
+    /// </summary>
+    public static IReadOnlyList<string> SplitCompositeFindingSegments(string? finding)
+    {
+        if (string.IsNullOrWhiteSpace(finding))
+        {
+            return [];
+        }
+
+        string[] parts = finding.Split([';', '；', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length == 0 ? [] : parts;
+    }
+
+    /// <summary>
+    /// 统计明确标注为真 [P0] 的审计意见条数（先拆分分号/换行拼接的复合条目再逐条分类）。
     /// </summary>
     public static int CountTrueP0Findings(IReadOnlyList<string>? findings)
     {
@@ -1735,9 +1972,12 @@ public sealed partial class TaskGovernanceService
         int count = 0;
         foreach (string item in findings)
         {
-            if (IsTrueP0Finding(item))
+            foreach (string segment in SplitCompositeFindingSegments(item))
             {
-                count++;
+                if (IsTrueP0Finding(segment))
+                {
+                    count++;
+                }
             }
         }
 
@@ -1745,7 +1985,7 @@ public sealed partial class TaskGovernanceService
     }
 
     /// <summary>
-    /// 统计父单独立审计轮次中的阻塞级问题数（排除以 [P2]/[P3]/[Nit]/[Info]/[Minor] 及带编号变体开头的非阻塞建议）。
+    /// 统计父单独立审计轮次中的阻塞级问题数（先按 ; / ； / \n 拆分复合条目，再排除 [P2]/[P3]/[Nit]/[Info]/[Minor] 及带编号变体开头的非阻塞建议）。
     /// </summary>
     public static int CountBlockingFindings(Enum_ReviewVerdict verdict, IReadOnlyList<string>? findings)
     {
@@ -1762,14 +2002,12 @@ public sealed partial class TaskGovernanceService
         int blocking = 0;
         foreach (string item in findings)
         {
-            if (string.IsNullOrWhiteSpace(item))
+            foreach (string segment in SplitCompositeFindingSegments(item))
             {
-                continue;
-            }
-
-            if (!IsNonBlockingFinding(item))
-            {
-                blocking++;
+                if (!IsNonBlockingFinding(segment))
+                {
+                    blocking++;
+                }
             }
         }
 
@@ -2587,7 +2825,7 @@ public sealed partial class TaskGovernanceService
                     if (excludedByOther)
                     {
                         otherExemptions ??= new HashSet<string>(
-                            GetEvidenceBackedTestRepairApprovedPaths(other.Id),
+                            GetApprovedExcludedScopeExemptions(other.Id),
                             StringComparer.OrdinalIgnoreCase);
                         excludedByOther = !otherExemptions.Contains(candidate);
                     }

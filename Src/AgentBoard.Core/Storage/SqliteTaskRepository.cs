@@ -288,6 +288,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     ApprovalText TEXT NULL,
                     Reason TEXT NULL,
                     Status INTEGER NOT NULL DEFAULT 0,
+                    IsExcludedOverride INTEGER NOT NULL DEFAULT 0,
                     CreatedAtUtc TEXT NOT NULL,
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
@@ -477,6 +478,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskScopeRevisions", "IsExcludedOverride", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "AuditedCommitHash", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "BlockingFindingsCount", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskScaleWaivers", "MaxTotalAddedTestFiles", "INTEGER NULL");

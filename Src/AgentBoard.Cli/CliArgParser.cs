@@ -285,6 +285,7 @@ internal sealed class ParsedCommandArgs
                 or "auto-complete-on-idle-push" or "allow-unbounded" or "write-walkthrough-skeleton"
                 or "write-file" or "include-hidden" or "include-shadowed" or "include-rounds" or "create-directory"
                 or "initialize-git" or "create-initial-commit" or "activate" or "allow-agent-self-expand-scope"
+                or "allow-excluded-override"
                 or "clear-parent-task-id" or "clear-workflow-id" or "clear-workflow-inputs"
                 or "clear-walkthrough-doc-path" or "clear-base-branch-override" or "use-default-model"
                 or "clear-parent-id" or "clear-default-model" or "clear-default-verify-preset"

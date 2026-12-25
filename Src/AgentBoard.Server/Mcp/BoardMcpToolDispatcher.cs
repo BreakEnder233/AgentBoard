@@ -1433,7 +1433,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ? null
                     : escalatedToParentTaskId.HasValue
                         ? $"已自动通知父工单 #{escalatedToParentTaskId.Value} 的设计师会话评估此申请。请执行 `agentboard collab wait {taskId} --reason \"等待父单设计师裁决扩范围申请 #{revision.Id}\"` 释放并发槽并等待裁决回复，不要直接执行 `agentboard block` 标记失败。"
-                        : "扩范围申请已进入待审批状态，请等待审批或按指引处理。";
+                        : "本工单无父单，扩范围申请已进入待人工审批状态，需等待人工在看板 UI 审批，请勿重复提交。";
                 return new { autoApproved, newlyAddedPaths = newlyAdded, revision, escalatedToParentTaskId, nextStepHint };
             }
 
@@ -1445,6 +1445,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     : null;
                 string? reason = McpJsonArgReader.GetString(args, "reason");
                 string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
+                bool allowExcludedOverride = McpJsonArgReader.GetBool(args, "allowExcludedOverride") ?? false;
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
@@ -1459,13 +1460,18 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     approvedBy,
                     approvalSource,
                     fromTaskId,
-                    expectedRevision: expectedRevision);
-                if (newlyAdded.Count > 0 && _vcsProvider is not null)
+                    expectedRevision: expectedRevision,
+                    allowExcludedOverride: allowExcludedOverride);
+                IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
+                    revision,
+                    autoApproved: true,
+                    newlyAdded);
+                if (pathsToHydrate.Count > 0 && _vcsProvider is not null)
                 {
                     TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
                     if (t is not null)
                     {
-                        await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                        await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 return new { revision, newlyAddedPaths = newlyAdded };
@@ -1509,7 +1515,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                         !string.IsNullOrWhiteSpace(t.WorktreePath) &&
                         Directory.Exists(t.WorktreePath))
                     {
-                        IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(t.Id);
+                        IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetApprovedExcludedScopeExemptions(t.Id);
                         VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
                             t,
                             commitSummary: null,
