@@ -1750,6 +1750,24 @@ export function mountBoardApp(transport: BoardTransport): void {
               }
             })();
           },
+          onCompleteManualTask: (id) => {
+            void (async () => {
+              const target = boardState?.snapshot?.tasks?.find(item => item.id === id);
+              const ok = await confirmAction(
+                `确认人工参与工单 #${id}${target ? `《${target.title}》` : ''}已完成并解锁下游依赖工单吗？（如需填写处理备注或拉起 AI 协助会话，请点“取消”后点击卡片进入详情页）`,
+                '确认完成人工工单',
+                '确认完成'
+              );
+              if (!ok) return;
+              try {
+                await transport.completeTask(id, '人工确认完成');
+                showToast(`人工参与工单 #${id} 已确认完成`);
+                await refreshAll(false, true);
+              } catch (err) {
+                showToast(`标记完成失败：${(err as Error).message}`);
+              }
+            })();
+          },
           onRetryTask: (id) => {
             void (async () => {
               try {
@@ -1960,7 +1978,8 @@ export function mountBoardApp(transport: BoardTransport): void {
         allTasksById,
         activeMerge,
         mergeQueueEntry,
-        hibernateActive: Boolean(boardState?.snapshot?.hibernateActive)
+        hibernateActive: Boolean(boardState?.snapshot?.hibernateActive),
+        adapters: boardState?.adapters || []
       }
     );
     tickLiveClock();

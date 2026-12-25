@@ -25,6 +25,9 @@ public sealed class TaskBoardService
     private volatile RepoKnowledgeService? _knowledgeService;
     private readonly ConcurrentDictionary<long, (string SessionId, bool IsReadOnly)> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
+    private readonly List<TaskItem> _pendingHumanActionNotifications = [];
+
+    public event Action<TaskItem>? HumanActionReady;
 
     public TaskBoardService(
         ITaskRepository repository,
@@ -94,13 +97,26 @@ public sealed class TaskBoardService
         ArgumentNullException.ThrowIfNull(action);
 
         TResult result = default!;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            _repository.ExecuteInTransaction(() =>
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                result = action(_repository);
-            });
+                _repository.ExecuteInTransaction(() =>
+                {
+                    result = action(_repository);
+                });
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
+
+        DispatchHumanActionReadyNotifications(readyManualTasks);
 
         string? reason = notificationReasonSelector?.Invoke(result);
         if (!string.IsNullOrWhiteSpace(reason))
@@ -358,9 +374,20 @@ public sealed class TaskBoardService
         }
 
         TaskItem created;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            created = CreateTaskUnderLock(request);
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
+                created = CreateTaskUnderLock(request);
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         _ = _storageService.GetTaskStorageDir(created.Id, createIfMissing: true);
@@ -379,6 +406,7 @@ public sealed class TaskBoardService
             _attachmentService!.AttachToTask(created.Id, request.AttachmentIds, request.AttachmentPaths);
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_created:{created.Id}");
         return created;
     }
@@ -402,54 +430,65 @@ public sealed class TaskBoardService
 
         List<(TaskItem Task, BatchTaskSpec Spec)> createdPairs = [];
         List<TaskItem> createdItems = [];
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            _repository.ExecuteInTransaction(() =>
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                Dictionary<string, long> createdIdsByKey = new(StringComparer.Ordinal);
-                foreach (BatchTaskSpec spec in orderedSpecs)
+                _repository.ExecuteInTransaction(() =>
                 {
-                    List<long> resolvedDeps = [.. spec.ExistingDependencyIds];
-                    foreach (string depKey in spec.DependsOnTempKeys)
+                    Dictionary<string, long> createdIdsByKey = new(StringComparer.Ordinal);
+                    foreach (BatchTaskSpec spec in orderedSpecs)
                     {
-                        resolvedDeps.Add(createdIdsByKey[depKey.Trim()]);
+                        List<long> resolvedDeps = [.. spec.ExistingDependencyIds];
+                        foreach (string depKey in spec.DependsOnTempKeys)
+                        {
+                            resolvedDeps.Add(createdIdsByKey[depKey.Trim()]);
+                        }
+
+                        long? resolvedParentId = spec.ParentTaskId;
+                        if (!resolvedParentId.HasValue && !string.IsNullOrWhiteSpace(spec.ParentTempKey))
+                        {
+                            resolvedParentId = createdIdsByKey[spec.ParentTempKey.Trim()];
+                        }
+
+                        TaskItem created = CreateTaskUnderLock(new CreateTaskRequest
+                        {
+                            Title = spec.Title,
+                            Description = spec.Description,
+                            ParentTaskId = resolvedParentId,
+                            Priority = spec.Priority,
+                            ExecutionMode = spec.ExecutionMode,
+                            WorkflowId = spec.WorkflowId,
+                            WorkflowInputs = spec.WorkflowInputs,
+                            AutoMerge = spec.AutoMerge,
+                            RequireWalkthrough = spec.RequireWalkthrough,
+                            AdapterName = spec.AdapterName,
+                            Model = spec.Model,
+                            VerifyPreset = spec.VerifyPreset,
+                            BaseBranchOverride = spec.BaseBranchOverride,
+                            DependencyIds = resolvedDeps,
+                            TagIds = [.. spec.TagIds],
+                            ContextRefs = [.. spec.ContextRefs],
+                            ExcludedScopes = [.. spec.ExcludedScopes],
+                            AllowedScopes = [.. spec.AllowedScopes],
+                            SharedContextContent = spec.SharedContextContent,
+                            PublishImmediately = spec.PublishImmediately
+                        });
+
+                        createdIdsByKey[spec.TempKey] = created.Id;
+                        createdItems.Add(created);
+                        createdPairs.Add((created, spec));
                     }
-
-                    long? resolvedParentId = spec.ParentTaskId;
-                    if (!resolvedParentId.HasValue && !string.IsNullOrWhiteSpace(spec.ParentTempKey))
-                    {
-                        resolvedParentId = createdIdsByKey[spec.ParentTempKey.Trim()];
-                    }
-
-                    TaskItem created = CreateTaskUnderLock(new CreateTaskRequest
-                    {
-                        Title = spec.Title,
-                        Description = spec.Description,
-                        ParentTaskId = resolvedParentId,
-                        Priority = spec.Priority,
-                        ExecutionMode = spec.ExecutionMode,
-                        WorkflowId = spec.WorkflowId,
-                        WorkflowInputs = spec.WorkflowInputs,
-                        AutoMerge = spec.AutoMerge,
-                        RequireWalkthrough = spec.RequireWalkthrough,
-                        AdapterName = spec.AdapterName,
-                        Model = spec.Model,
-                        VerifyPreset = spec.VerifyPreset,
-                        BaseBranchOverride = spec.BaseBranchOverride,
-                        DependencyIds = resolvedDeps,
-                        TagIds = [.. spec.TagIds],
-                        ContextRefs = [.. spec.ContextRefs],
-                        ExcludedScopes = [.. spec.ExcludedScopes],
-                        AllowedScopes = [.. spec.AllowedScopes],
-                        SharedContextContent = spec.SharedContextContent,
-                        PublishImmediately = spec.PublishImmediately
-                    });
-
-                    createdIdsByKey[spec.TempKey] = created.Id;
-                    createdItems.Add(created);
-                    createdPairs.Add((created, spec));
-                }
-            });
+                });
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         foreach ((TaskItem item, BatchTaskSpec spec) in createdPairs)
@@ -476,6 +515,7 @@ public sealed class TaskBoardService
             }
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_batch_created:{createdItems.Count}");
         return createdItems;
     }
@@ -483,30 +523,44 @@ public sealed class TaskBoardService
     public TaskItem PublishTask(long taskId)
     {
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
-            TaskItem task = RequireTask(taskById, taskId);
-            if (!TaskStateMachine.CanPublish(task.Status))
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能执行发布操作。");
-            }
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
+                if (!TaskStateMachine.CanPublish(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能执行发布操作。");
+                }
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
-                ? Enum_TaskStatus.Queued
-                : Enum_TaskStatus.Blocked;
-            task.UpdatedAtUtc = now;
-            _repository.ExecuteInTransaction(() =>
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                bool prereqsSatisfied = AreTaskPrerequisitesSatisfied(task, allTasks, taskById);
+                ApplyPublishedStatusUnderLock(task, prereqsSatisfied, now);
+                task.UpdatedAtUtc = now;
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, "发布工单");
+                    string publishMsg = IsManualHumanActionWaiting(task)
+                        ? "人工参与工单已发布，前置已满足，进入待人工处理状态。"
+                        : $"工单已发布，进入状态：{task.Status}";
+                    _repository.AppendEvent(task.Id, Enum_EventKind.Published, publishMsg);
+                });
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
             {
-                _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, "发布工单");
-                _repository.AppendEvent(task.Id, Enum_EventKind.Published, $"工单已发布，进入状态：{task.Status}");
-            });
-            updated = task;
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_published:{updated.Id}");
         return updated;
     }
@@ -514,8 +568,12 @@ public sealed class TaskBoardService
     public TaskItem UpdateTask(long taskId, UpdateTaskRequest request)
     {
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem task = RequireTask(taskById, taskId);
@@ -733,9 +791,11 @@ public sealed class TaskBoardService
             }
 
             Enum_TaskStatus previousStatus = task.Status;
+            Enum_WaitKind previousWaitKind = task.WaitKind;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             if (request.DependencyIds is not null)
             {
-                if (!TaskStateMachine.CanEditDependencies(task.Status))
+                if (!TaskStateMachine.CanEditDependencies(task))
                 {
                     throw new InvalidOperationException($"工单 #{taskId} 正在执行中（{task.Status}），当前不允许修改前置依赖。");
                 }
@@ -745,13 +805,16 @@ public sealed class TaskBoardService
                 DependencyGraphValidator.EnsureNoCycle(allTasks, taskId, distinctDeps);
                 task.DependencyIds = distinctDeps;
 
-                if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued)
+                if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued || IsManualHumanActionWaiting(task))
                 {
-                    task.Status = DeterminePublishedStatus(distinctDeps, taskById);
+                    ApplyPublishedStatusUnderLock(task, AreAllDependenciesDone(distinctDeps, taskById), now);
                 }
             }
+            else if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
+            {
+                ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+            }
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
@@ -768,14 +831,24 @@ public sealed class TaskBoardService
                 {
                     _repository.ReplaceTaskTags(task.Id, task.TagIds);
                 }
-                if (task.Status != previousStatus)
+                if (task.Status != previousStatus || task.WaitKind != previousWaitKind)
                 {
-                    _repository.RecordStageTransition(task.Id, task.Status, now, "依赖变更导致状态变化");
+                    string reason = IsManualHumanActionWaiting(task)
+                        ? "进入待人工处理状态"
+                        : "依赖或模式变更导致状态变化";
+                    _repository.RecordStageTransition(task.Id, task.Status, now, reason);
                 }
                 _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, "工单信息已更新。");
             });
 
             updated = task;
+            readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         ApplyTaskAttachmentUpdates(taskId, request);
@@ -789,6 +862,7 @@ public sealed class TaskBoardService
                 caption: "共享调研上下文底稿");
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_updated:{updated.Id}");
         return updated;
     }
@@ -875,9 +949,13 @@ public sealed class TaskBoardService
 
         List<TaskItem> updatedTasks = [];
         List<BatchUpdateTaskFailure> failures = [];
+        List<TaskItem> readyManualTasks;
 
         lock (_mutationLock)
         {
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
             List<TaskItem> allTasks = _repository.GetAllTasks().ToList();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -980,7 +1058,7 @@ public sealed class TaskBoardService
                         || request.RemoveDependencyIds is { Count: > 0 };
                     if (depsTouched)
                     {
-                        if (!TaskStateMachine.CanEditDependencies(task.Status))
+                        if (!TaskStateMachine.CanEditDependencies(task))
                         {
                             throw new InvalidOperationException($"工单 #{taskId} 正在执行中（{task.Status}），当前不允许修改前置依赖。");
                         }
@@ -1144,17 +1222,19 @@ public sealed class TaskBoardService
                     if (nextDeps is not null)
                     {
                         task.DependencyIds = nextDeps;
-                        if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued)
+                        if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued || IsManualHumanActionWaiting(task))
                         {
-                            task.Status = DeterminePublishedStatus(nextDeps, taskById);
+                            ApplyPublishedStatusUnderLock(task, AreAllDependenciesDone(nextDeps, taskById), now);
                         }
                     }
 
                     if (request.PublishDrafts == true && TaskStateMachine.CanPublish(task.Status))
                     {
-                        task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
-                            ? Enum_TaskStatus.Queued
-                            : Enum_TaskStatus.Blocked;
+                        ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                    }
+                    else if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
+                    {
+                        ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
                     }
 
                     task.UpdatedAtUtc = now;
@@ -1199,7 +1279,16 @@ public sealed class TaskBoardService
                     }
                 });
             }
+            readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
+
+        DispatchHumanActionReadyNotifications(readyManualTasks);
 
         if (updatedTasks.Count > 0)
         {
@@ -1427,8 +1516,12 @@ public sealed class TaskBoardService
     public IReadOnlyList<TaskItem> CancelTask(long taskId, Enum_CancelCascadePolicy cascadePolicy, string? reason = null)
     {
         List<TaskItem> cancelledTasks = [];
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem root = RequireTask(taskById, taskId);
@@ -1580,17 +1673,30 @@ public sealed class TaskBoardService
                     foreach (long depId in touchedDependentIds.OrderBy(id => id))
                     {
                         TaskItem dep = taskById[depId];
-                        if (dep.Status == Enum_TaskStatus.Blocked && AreAllDependenciesDone(dep.DependencyIds, taskById))
+                        if (dep.Status == Enum_TaskStatus.Blocked && AreTaskPrerequisitesSatisfied(dep, allTasks, taskById))
                         {
-                            dep.Status = Enum_TaskStatus.Queued;
+                            ApplyPublishedStatusUnderLock(dep, prerequisitesSatisfied: true, now);
                             dep.UpdatedAtUtc = now;
                             _repository.UpdateTask(dep);
-                            _repository.RecordStageTransition(dep.Id, dep.Status, now, "解除前置阻塞进入排队");
-                            _repository.AppendEvent(dep.Id, Enum_EventKind.StatusChanged, "所有前置依赖已解除或完成，进入排队就绪状态。");
+                            string stageNote = IsManualHumanActionWaiting(dep)
+                                ? "解除前置阻塞进入待人工处理"
+                                : "解除前置阻塞进入排队";
+                            string eventMsg = IsManualHumanActionWaiting(dep)
+                                ? "所有前置依赖已解除或完成，进入待人工处理状态。"
+                                : "所有前置依赖已解除或完成，进入排队就绪状态。";
+                            _repository.RecordStageTransition(dep.Id, dep.Status, now, stageNote);
+                            _repository.AppendEvent(dep.Id, Enum_EventKind.StatusChanged, eventMsg);
                         }
                     }
                 }
             });
+            readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         foreach (TaskItem cancelled in cancelledTasks)
@@ -1598,6 +1704,7 @@ public sealed class TaskBoardService
             _runtimeController.ClearMergeLockIfHeldBy(cancelled.Id);
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_cancelled:{taskId}");
         return cancelledTasks;
     }
@@ -1605,35 +1712,50 @@ public sealed class TaskBoardService
     public TaskItem RetryTask(long taskId)
     {
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
-            TaskItem task = RequireTask(taskById, taskId);
-
-            if (!TaskStateMachine.CanRetry(task.Status))
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能重试。");
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
+
+                if (!TaskStateMachine.CanRetry(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能重试。");
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                task.LastError = null;
+                task.RetryCount = 0;
+                task.LastMergeConflictBaseHash = null;
+                task.UpstreamConflictRetryCount = 0;
+                ClearWaitingFields(task);
+                ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                task.UpdatedAtUtc = now;
+
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, "重新激活");
+                    string msg = IsManualHumanActionWaiting(task)
+                        ? "人工参与工单已重新激活，进入待人工处理状态。"
+                        : $"工单已重新激活，进入状态：{task.Status}";
+                    _repository.AppendEvent(task.Id, Enum_EventKind.Retried, msg);
+                });
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
             }
-
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = DeterminePublishedStatus(task.DependencyIds, taskById);
-            task.LastError = null;
-            task.RetryCount = 0;
-            task.LastMergeConflictBaseHash = null;
-            task.UpstreamConflictRetryCount = 0;
-            ClearWaitingFields(task);
-            task.UpdatedAtUtc = now;
-
-            _repository.ExecuteInTransaction(() =>
+            catch
             {
-                _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, "重新激活");
-                _repository.AppendEvent(task.Id, Enum_EventKind.Retried, $"工单已重新激活，进入状态：{task.Status}");
-            });
-            updated = task;
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_retried:{updated.Id}");
         return updated;
     }
@@ -1753,6 +1875,7 @@ public sealed class TaskBoardService
             // 只要全部前置与子单均已终结即可优先立即派发，不受开发并发槽位上限阻塞。
             TaskItem? candidate = allTasks
                 .Where(task => task.Status == Enum_TaskStatus.Queued &&
+                               task.ExecutionMode != Enum_ExecutionMode.Manual &&
                                IsPriorityWrapUpTask(task, allTasks) &&
                                AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                CanDispatchWithInPlaceGate(task))
@@ -1769,6 +1892,7 @@ public sealed class TaskBoardService
 
                 candidate = allTasks
                     .Where(task => task.Status == Enum_TaskStatus.Queued &&
+                                   task.ExecutionMode != Enum_ExecutionMode.Manual &&
                                    !IsPriorityWrapUpTask(task, allTasks) &&
                                    AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                    CanDispatchWithInPlaceGate(task))
@@ -1831,6 +1955,11 @@ public sealed class TaskBoardService
             if (!taskById.TryGetValue(taskId, out TaskItem? candidate))
             {
                 throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            }
+
+            if (candidate.ExecutionMode == Enum_ExecutionMode.Manual)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是【人工参与】类型工单，不自动调度 AI 会话，请由人工处理并确认完成。");
             }
 
             if (candidate.Status != Enum_TaskStatus.Queued)
@@ -2259,6 +2388,7 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotManualExecutionMode(task, "提交方案");
             EnsureNotWorkflowApprovalWaiting(task, "提交方案");
             EnsureNotActiveWorkflowLegacyLifecycle(task, "提交方案");
             if (!TaskStateMachine.CanSubmitPlan(task.Status))
@@ -2335,7 +2465,7 @@ public sealed class TaskBoardService
             candidatePath = targetPath;
         }
 
-        if (task.RequireWalkthrough)
+        if (task.RequireWalkthrough && task.ExecutionMode != Enum_ExecutionMode.Manual)
         {
             return _storageService.ValidateExistingNonEmptyFile(taskId, candidatePath, "Walkthrough 文档");
         }
@@ -2363,6 +2493,7 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotManualExecutionMode(task, "启动开发");
             EnsureNotWorkflowApprovalWaiting(task, "启动开发");
             EnsureNotActiveWorkflowLegacyLifecycle(task, "启动开发");
             if (!TaskStateMachine.CanStartImplementation(task.Status) && task.Status != Enum_TaskStatus.Running)
@@ -2422,6 +2553,7 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotManualExecutionMode(task, "提交合并");
             EnsureNotWorkflowApprovalWaiting(task, "提交合并");
             if (!allowWorkflowEngineCaller)
             {
@@ -2473,60 +2605,73 @@ public sealed class TaskBoardService
         List<string>? normalizedChangedFiles = NormalizeChangedFiles(changedFiles);
 
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
-            TaskItem task = RequireTask(taskById, taskId);
-            EnsureNotWorkflowApprovalWaiting(task, "分支交付");
-            if (!allowWorkflowEngineCaller)
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                EnsureNotActiveWorkflowLegacyLifecycle(task, "分支交付");
-            }
-            if (!TaskStateMachine.CanSubmitForMerge(task.Status))
-            {
-                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能标记分支交付完成。");
-            }
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
+                EnsureNotManualExecutionMode(task, "分支交付");
+                EnsureNotWorkflowApprovalWaiting(task, "分支交付");
+                if (!allowWorkflowEngineCaller)
+                {
+                    EnsureNotActiveWorkflowLegacyLifecycle(task, "分支交付");
+                }
+                if (!TaskStateMachine.CanSubmitForMerge(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能标记分支交付完成。");
+                }
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = Enum_TaskStatus.Done;
-            task.DeliveredBranchHash = branchCommitHash.Trim();
-            if (!string.IsNullOrWhiteSpace(completionSummary))
-            {
-                task.CompletionSummary = completionSummary.Trim();
-            }
-            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
-            {
-                task.WalkthroughDocPath = validatedWalkthroughPath;
-            }
-            if (normalizedChangedFiles is not null)
-            {
-                task.ChangedFiles = normalizedChangedFiles;
-            }
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                task.Status = Enum_TaskStatus.Done;
+                task.DeliveredBranchHash = branchCommitHash.Trim();
+                if (!string.IsNullOrWhiteSpace(completionSummary))
+                {
+                    task.CompletionSummary = completionSummary.Trim();
+                }
+                if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+                {
+                    task.WalkthroughDocPath = validatedWalkthroughPath;
+                }
+                if (normalizedChangedFiles is not null)
+                {
+                    task.ChangedFiles = normalizedChangedFiles;
+                }
 
-            task.LastError = null;
-            task.LastMergeConflictBaseHash = null;
-            task.UpstreamConflictRetryCount = 0;
-            ClearWaitingFields(task);
-            task.UpdatedAtUtc = now;
-            task.CompletedAtUtc = now;
+                task.LastError = null;
+                task.LastMergeConflictBaseHash = null;
+                task.UpstreamConflictRetryCount = 0;
+                ClearWaitingFields(task);
+                task.UpdatedAtUtc = now;
+                task.CompletedAtUtc = now;
 
-            _repository.ExecuteInTransaction(() =>
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, "分支独立交付完成");
+                    string shortHash = task.DeliveredBranchHash[..Math.Min(12, task.DeliveredBranchHash.Length)];
+                    _repository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.BranchDelivered,
+                        $"已完成开发并保留在分支 {task.BranchName ?? "(未知)"}（提交：{shortHash}），等待母单或人工验收。",
+                        task.CompletionSummary);
+                    UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
+                });
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
             {
-                _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, "分支独立交付完成");
-                string shortHash = task.DeliveredBranchHash[..Math.Min(12, task.DeliveredBranchHash.Length)];
-                _repository.AppendEvent(
-                    task.Id,
-                    Enum_EventKind.BranchDelivered,
-                    $"已完成开发并保留在分支 {task.BranchName ?? "(未知)"}（提交：{shortHash}），等待母单或人工验收。",
-                    task.CompletionSummary);
-                UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
-            });
-            updated = task;
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         _knowledgeService?.TryIndexTaskQuietly(updated);
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -2686,51 +2831,63 @@ public sealed class TaskBoardService
         List<string>? normalizedChangedFiles = NormalizeChangedFiles(changedFiles);
 
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
-            TaskItem task = RequireTask(taskById, taskId);
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = Enum_TaskStatus.Done;
-            task.MergedCommitHash = mergedCommitHash;
-            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
-            {
-                task.WalkthroughDocPath = validatedWalkthroughPath;
-            }
-            if (normalizedChangedFiles is not null)
-            {
-                task.ChangedFiles = normalizedChangedFiles;
-            }
-            if (clearWorktreeLocation)
-            {
-                task.WorktreePath = null;
-            }
-            task.LastError = null;
-            task.LastMergeConflictBaseHash = null;
-            task.UpstreamConflictRetryCount = 0;
-            ClearWaitingFields(task);
-            task.UpdatedAtUtc = now;
-            task.CompletedAtUtc = now;
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                task.Status = Enum_TaskStatus.Done;
+                task.MergedCommitHash = mergedCommitHash;
+                if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+                {
+                    task.WalkthroughDocPath = validatedWalkthroughPath;
+                }
+                if (normalizedChangedFiles is not null)
+                {
+                    task.ChangedFiles = normalizedChangedFiles;
+                }
+                if (clearWorktreeLocation)
+                {
+                    task.WorktreePath = null;
+                }
+                task.LastError = null;
+                task.LastMergeConflictBaseHash = null;
+                task.UpstreamConflictRetryCount = 0;
+                ClearWaitingFields(task);
+                task.UpdatedAtUtc = now;
+                task.CompletedAtUtc = now;
 
-            _repository.ExecuteInTransaction(() =>
-            {
-                _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, "合入主分支完成");
-                _repository.AppendEvent(
-                    task.Id,
-                    Enum_EventKind.MergeSucceeded,
-                    $"已合入主分支并推送，提交哈希：{mergedCommitHash}",
-                    CapEventDetail(detail));
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, "合入主分支完成");
+                    _repository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.MergeSucceeded,
+                        $"已合入主分支并推送，提交哈希：{mergedCommitHash}",
+                        CapEventDetail(detail));
 
-                UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
-            });
-            updated = task;
+                    UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
+                });
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -3022,72 +3179,89 @@ public sealed class TaskBoardService
         {
             IReadOnlyList<TaskItem> preTasks = _repository.GetAllTasks();
             TaskItem preTask = RequireTask(preTasks.ToDictionary(item => item.Id), taskId);
-            List<TaskItem> preSubtasks = preTasks.Where(t => t.ParentTaskId == taskId).ToList();
-            _governanceService.ValidateParentAuditForClosure(preTask, preSubtasks, parentCandidateFingerprint);
+            if (preTask.ExecutionMode != Enum_ExecutionMode.Manual)
+            {
+                List<TaskItem> preSubtasks = preTasks.Where(t => t.ParentTaskId == taskId).ToList();
+                _governanceService.ValidateParentAuditForClosure(preTask, preSubtasks, parentCandidateFingerprint);
+            }
         }
 
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
 
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
-            TaskItem task = RequireTask(taskById, taskId);
-            EnsureNotWorkflowApprovalWaiting(task, "手动标记完成");
-
-            if (!TaskStateMachine.CanMarkCompletedManually(task.Status))
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能直接标记为已完成。");
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
+                EnsureNotWorkflowApprovalWaiting(task, "手动标记完成");
+
+                if (!TaskStateMachine.CanMarkCompletedManually(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能直接标记为已完成。");
+                }
+
+                if (!skipParentAuditValidation && _governanceService is not null && task.ExecutionMode != Enum_ExecutionMode.Manual)
+                {
+                    List<TaskItem> subtasks = allTasks.Where(t => t.ParentTaskId == taskId).ToList();
+                    _governanceService.ValidateParentAuditForClosure(task, subtasks, parentCandidateFingerprint);
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                task.Status = Enum_TaskStatus.Done;
+                if (!string.IsNullOrWhiteSpace(commitHash))
+                {
+                    task.MergedCommitHash = commitHash.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(completionSummary))
+                {
+                    task.CompletionSummary = completionSummary.Trim();
+                }
+                if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+                {
+                    task.WalkthroughDocPath = validatedWalkthroughPath;
+                }
+
+                task.LastError = null;
+                ClearWaitingFields(task);
+                task.UpdatedAtUtc = now;
+                task.CompletedAtUtc = now;
+
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, autoDetected ? "外部会话自动检测完成" : "人工标记完成");
+                    string hashPart = string.IsNullOrWhiteSpace(task.MergedCommitHash)
+                        ? "无"
+                        : task.MergedCommitHash[..Math.Min(12, task.MergedCommitHash.Length)];
+                    string msg = autoDetected
+                        ? $"已自动监听到外部会话完成并推送主分支（提交：{hashPart}），标记为已完成并解锁下游工单。"
+                        : task.ExecutionMode == Enum_ExecutionMode.Manual
+                            ? $"【人工参与】工单已由人工确认完成（提交：{hashPart}），并解锁所有下游依赖工单。"
+                            : $"已手动标记为已完成（提交：{hashPart}），并解锁所有下游依赖工单。";
+                    _repository.AppendEvent(task.Id, Enum_EventKind.MergeSucceeded, msg, task.CompletionSummary);
+
+                    UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
+                });
+
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
             }
-
-            if (!skipParentAuditValidation && _governanceService is not null)
+            catch
             {
-                List<TaskItem> subtasks = allTasks.Where(t => t.ParentTaskId == taskId).ToList();
-                _governanceService.ValidateParentAuditForClosure(task, subtasks, parentCandidateFingerprint);
+                _pendingHumanActionNotifications.Clear();
+                throw;
             }
-
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = Enum_TaskStatus.Done;
-            if (!string.IsNullOrWhiteSpace(commitHash))
-            {
-                task.MergedCommitHash = commitHash.Trim();
-            }
-
-            if (!string.IsNullOrWhiteSpace(completionSummary))
-            {
-                task.CompletionSummary = completionSummary.Trim();
-            }
-            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
-            {
-                task.WalkthroughDocPath = validatedWalkthroughPath;
-            }
-
-            task.LastError = null;
-            ClearWaitingFields(task);
-            task.UpdatedAtUtc = now;
-            task.CompletedAtUtc = now;
-
-            _repository.ExecuteInTransaction(() =>
-            {
-                _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, autoDetected ? "外部会话自动检测完成" : "人工标记完成");
-                string hashPart = string.IsNullOrWhiteSpace(task.MergedCommitHash)
-                    ? "无"
-                    : task.MergedCommitHash[..Math.Min(12, task.MergedCommitHash.Length)];
-                string msg = autoDetected
-                    ? $"已自动监听到外部会话完成并推送主分支（提交：{hashPart}），标记为已完成并解锁下游工单。"
-                    : $"已手动标记为已完成（提交：{hashPart}），并解锁所有下游依赖工单。";
-                _repository.AppendEvent(task.Id, Enum_EventKind.MergeSucceeded, msg, task.CompletionSummary);
-
-                UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
-            });
-
-            updated = task;
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -3335,6 +3509,11 @@ public sealed class TaskBoardService
             if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
             {
                 throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单（ExternalSession），不支持休眠挂起。");
+            }
+
+            if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是【人工参与】类型工单，不占并发执行槽，不支持休眠挂起。");
             }
 
             if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
@@ -3658,7 +3837,7 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             List<TaskItem> orphans = allTasks
-                .Where(item => item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+                .Where(item => item.ExecutionMode is not (Enum_ExecutionMode.ExternalSession or Enum_ExecutionMode.Manual) &&
                                item.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning &&
                                string.IsNullOrWhiteSpace(item.SessionId) &&
                                (_workflowStateProbe is null || !_workflowStateProbe.IsServerSideStepActive(item.Id)) &&
@@ -3713,6 +3892,11 @@ public sealed class TaskBoardService
             if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
             {
                 throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不支持重置回排队。");
+            }
+
+            if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是【人工参与】类型工单，不自动调度 AI 会话，不支持重置回排队。");
             }
 
             if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
@@ -3848,9 +4032,16 @@ public sealed class TaskBoardService
             nameof(request.BaseBranchOverride));
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        Enum_TaskStatus initialStatus = request.PublishImmediately
-            ? DeterminePublishedStatus(distinctDeps, taskById)
-            : Enum_TaskStatus.Draft;
+        bool isManual = resolvedExecutionMode == Enum_ExecutionMode.Manual;
+        bool depsReadyOnCreate = request.PublishImmediately && AreAllDependenciesDone(distinctDeps, taskById);
+        Enum_TaskStatus initialStatus = !request.PublishImmediately
+            ? Enum_TaskStatus.Draft
+            : depsReadyOnCreate
+                ? (isManual ? Enum_TaskStatus.Waiting : Enum_TaskStatus.Queued)
+                : Enum_TaskStatus.Blocked;
+        Enum_WaitKind initialWaitKind = isManual && depsReadyOnCreate
+            ? Enum_WaitKind.HumanAction
+            : Enum_WaitKind.None;
 
         (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
             request.AdapterName,
@@ -3874,10 +4065,12 @@ public sealed class TaskBoardService
         bool? inheritedRequireWalkthrough = request.ParentTaskId.HasValue
             ? null
             : _tagService?.ResolveInheritedRequireWalkthrough(distinctTags);
-        bool resolvedRequireWalkthrough = request.RequireWalkthrough
-            ?? (request.ParentTaskId.HasValue
-                ? false
-                : inheritedRequireWalkthrough ?? _config.RequireWalkthroughByDefault);
+        bool resolvedRequireWalkthrough = isManual
+            ? (request.RequireWalkthrough ?? false)
+            : (request.RequireWalkthrough
+                ?? (request.ParentTaskId.HasValue
+                    ? false
+                    : inheritedRequireWalkthrough ?? _config.RequireWalkthroughByDefault));
 
         List<string> effectiveAllowedScopes = request.AllowedScopes is { Count: > 0 }
             ? request.AllowedScopes
@@ -3897,7 +4090,10 @@ public sealed class TaskBoardService
             WorkflowId = resolvedWorkflowId,
             WorkflowInputs = resolvedWorkflowInputs,
             Status = initialStatus,
-            AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
+            WaitKind = initialWaitKind,
+            WaitingSinceUtc = initialWaitKind == Enum_WaitKind.HumanAction ? now : null,
+            WaitReason = initialWaitKind == Enum_WaitKind.HumanAction ? "等待人工处理" : null,
+            AutoMerge = isManual ? (request.AutoMerge ?? false) : (request.AutoMerge ?? _config.AutoMergeByDefault),
             RequireWalkthrough = resolvedRequireWalkthrough,
             AdapterName = resolvedAdapter,
             Model = resolvedModel,
@@ -3920,11 +4116,22 @@ public sealed class TaskBoardService
             {
                 _governanceService?.RecordCreatorInitialScopeUnderTransaction(item, validatedAllowedScopes);
             }
-            string msg = request.PublishImmediately
-                ? $"工单已创建并发布，初始状态：{item.Status}"
-                : "工单已创建为草稿。";
+            if (initialWaitKind == Enum_WaitKind.HumanAction)
+            {
+                _repository.RecordStageTransition(item.Id, item.Status, now, "人工参与工单创建并就绪");
+            }
+            string msg = !request.PublishImmediately
+                ? "工单已创建为草稿。"
+                : initialWaitKind == Enum_WaitKind.HumanAction
+                    ? "【人工参与】工单已创建并发布，进入待人工处理状态。"
+                    : $"工单已创建并发布，初始状态：{item.Status}";
             _repository.AppendEvent(item.Id, Enum_EventKind.Created, msg);
         });
+
+        if (initialWaitKind == Enum_WaitKind.HumanAction)
+        {
+            _pendingHumanActionNotifications.Add(item);
+        }
 
         return item;
     }
@@ -3945,12 +4152,161 @@ public sealed class TaskBoardService
         {
             if (AreTaskPrerequisitesSatisfied(candidate, allTasks, taskById))
             {
-                candidate.Status = Enum_TaskStatus.Queued;
+                ApplyPublishedStatusUnderLock(candidate, prerequisitesSatisfied: true, now);
                 candidate.UpdatedAtUtc = now;
                 _repository.UpdateTask(candidate);
-                _repository.RecordStageTransition(candidate.Id, candidate.Status, now, "前置全部完成自动解锁");
-                _repository.AppendEvent(candidate.Id, Enum_EventKind.StatusChanged, "所有前置工单已完成，自动解锁并进入排队就绪状态。");
+                bool isHumanReady = IsManualHumanActionWaiting(candidate);
+                _repository.RecordStageTransition(
+                    candidate.Id,
+                    candidate.Status,
+                    now,
+                    isHumanReady ? "前置全部完成进入待人工处理" : "前置全部完成自动解锁");
+                _repository.AppendEvent(
+                    candidate.Id,
+                    Enum_EventKind.StatusChanged,
+                    isHumanReady
+                        ? "所有前置工单已完成，已自动进入待人工处理状态。"
+                        : "所有前置工单已完成，自动解锁并进入排队就绪状态。");
             }
+        }
+    }
+
+    public TaskItem BindAssistSessionForManualTask(
+        long taskId,
+        string sessionId,
+        string sessionTitle,
+        string adapterName,
+        string model,
+        string? userInstruction = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (task.ExecutionMode != Enum_ExecutionMode.Manual)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 不是【人工参与】类型工单，无法绑定人工协助会话。");
+            }
+
+            if (TaskStateMachine.IsTerminal(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 已处于终态 {task.Status}，无法再拉起协助会话。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            task.SessionId = sessionId.Trim();
+            task.SessionTitle = sessionTitle.Trim();
+            RecordAssociatedSession(task, task.SessionId);
+            UpsertSessionRecord(
+                task,
+                task.SessionId,
+                string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim(),
+                string.IsNullOrWhiteSpace(model) ? task.Model : model.Trim(),
+                stepId: "manual-assist",
+                now);
+            task.UpdatedAtUtc = now;
+
+            string msg = $"人工已拉起 AI 协助会话（{adapterName} / {model}）：{task.SessionTitle}";
+            string? detail = string.IsNullOrWhiteSpace(userInstruction) ? null : $"人工补充指示：{userInstruction.Trim()}";
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, msg, detail);
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_assist_session:{updated.Id}");
+        return updated;
+    }
+
+    private static bool IsManualHumanActionWaiting(TaskItem task)
+    {
+        return task.ExecutionMode == Enum_ExecutionMode.Manual
+            && task.Status == Enum_TaskStatus.Waiting
+            && task.WaitKind == Enum_WaitKind.HumanAction;
+    }
+
+    private void ApplyPublishedStatusUnderLock(
+        TaskItem task,
+        bool prerequisitesSatisfied,
+        DateTimeOffset now,
+        string? humanReason = null)
+    {
+        if (!prerequisitesSatisfied)
+        {
+            if (IsManualHumanActionWaiting(task))
+            {
+                ClearWaitingFields(task);
+            }
+            task.Status = Enum_TaskStatus.Blocked;
+            return;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+        {
+            bool alreadyWaiting = IsManualHumanActionWaiting(task);
+            task.Status = Enum_TaskStatus.Waiting;
+            task.WaitKind = Enum_WaitKind.HumanAction;
+            if (!alreadyWaiting || !task.WaitingSinceUtc.HasValue)
+            {
+                task.WaitingSinceUtc = now;
+            }
+            task.WaitTimeoutAtUtc = null;
+            task.WaitingForTaskIds = [];
+            task.WaitResumeStatus = null;
+            task.WaitReason = string.IsNullOrWhiteSpace(humanReason) ? "等待人工处理" : humanReason.Trim();
+            if (!alreadyWaiting)
+            {
+                _pendingHumanActionNotifications.Add(task);
+            }
+            return;
+        }
+
+        ClearWaitingFields(task);
+        task.Status = Enum_TaskStatus.Queued;
+    }
+
+    private List<TaskItem> DrainPendingHumanActionNotificationsUnderLock()
+    {
+        if (_pendingHumanActionNotifications.Count == 0)
+        {
+            return [];
+        }
+
+        List<TaskItem> drained = [.. _pendingHumanActionNotifications];
+        _pendingHumanActionNotifications.Clear();
+        return drained;
+    }
+
+    private void DispatchHumanActionReadyNotifications(IReadOnlyList<TaskItem> readyManualTasks)
+    {
+        Action<TaskItem>? handler = HumanActionReady;
+        if (handler is null || readyManualTasks.Count == 0)
+        {
+            return;
+        }
+
+        foreach (TaskItem item in readyManualTasks)
+        {
+            try
+            {
+                handler(item);
+            }
+            catch
+            {
+                // 系统通知失败绝不阻断核心状态流转。
+            }
+        }
+    }
+
+    private static void EnsureNotManualExecutionMode(TaskItem task, string actionDescription)
+    {
+        if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+        {
+            throw new InvalidOperationException(
+                $"工单 #{task.Id} 是【人工参与】类型工单，不支持 AI 生命周期操作「{actionDescription}」，请由人类处理后在看板界面确认完成。");
         }
     }
 

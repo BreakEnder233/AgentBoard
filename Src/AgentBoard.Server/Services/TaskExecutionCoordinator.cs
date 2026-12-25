@@ -21,6 +21,14 @@ public sealed record StepWorkspaceEnsureResult(
     bool BlockedByInPlaceHolder = false,
     long InPlaceHolderTaskId = 0);
 
+public sealed record ManualAssistSessionLaunchResult(
+    TaskItem Task,
+    string SessionId,
+    string SessionTitle,
+    string AdapterName,
+    string Model,
+    string? SessionOpenHint);
+
 public sealed class TaskExecutionCoordinator : IDisposable
 {
     private readonly TaskBoardService _boardService;
@@ -143,6 +151,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     public bool CanDispatchTask(TaskItem task)
     {
+        if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+        {
+            return false;
+        }
+
         SyncIsolationStateToRuntime();
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
             _boardService.RequiresInPlaceWorkspace(task) &&
@@ -368,6 +381,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         try
         {
+            if (task.ExecutionMode == Enum_ExecutionMode.Manual)
+            {
+                _logger.LogInformation("工单 #{TaskId} 为【人工参与】模式，跳过 AI 自动派发。", task.Id);
+                return;
+            }
+
             if (task.ExecutionMode == Enum_ExecutionMode.Workflow)
             {
                 if (_workflowCoordinator is null)
@@ -716,7 +735,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         string? walkthroughContent = null)
     {
         TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
-        if (_governanceService is not null && detail is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        bool isManualTask = detail?.Task.ExecutionMode == Enum_ExecutionMode.Manual;
+        if (!isManualTask && _governanceService is not null && detail is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
         {
             string? parentCandidateFingerprint = null;
             if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
@@ -737,9 +757,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             walkthroughDocPath,
             walkthroughContent);
 
-        string? resolvedHash = string.IsNullOrWhiteSpace(commitHash)
-            ? await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false)
-            : commitHash.Trim();
+        string? resolvedHash = !string.IsNullOrWhiteSpace(commitHash)
+            ? commitHash.Trim()
+            : isManualTask
+                ? null
+                : await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
 
         TaskItem updated = _boardService.MarkCompletedManually(
             taskId,
@@ -764,6 +786,132 @@ public sealed class TaskExecutionCoordinator : IDisposable
             $"工单 #{taskId} 已标记完成（提交：{hashText}）。");
         await TryRecordTaskLedgerAsync(updated, ResolveLedgerPhase(updated), cancellationToken).ConfigureAwait(false);
         return updated;
+    }
+
+    /// <summary>
+    /// 由人工从【人工参与】工单主动拉起 AI 协助会话（不改变工单 Waiting/HumanAction 状态、不创建 Worktree、不占并发槽）。
+    /// 统一走 IHarnessAdapter.LaunchSessionAsync，同步兼容所有已支持的 Harness。
+    /// </summary>
+    public async Task<ManualAssistSessionLaunchResult> LaunchManualAssistSessionAsync(
+        long taskId,
+        string? userInstruction,
+        string? adapterNameOverride,
+        string? modelOverride,
+        CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem task = detail.Task;
+        if (task.ExecutionMode != Enum_ExecutionMode.Manual)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 不是【人工参与】类型工单，无法通过该入口拉起人工协助会话。");
+        }
+
+        if (TaskStateMachine.IsTerminal(task.Status))
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 已处于终态 {task.Status}，不能再拉起协助会话。");
+        }
+
+        (string resolvedAdapterName, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+            requestedAdapter: !string.IsNullOrWhiteSpace(adapterNameOverride) ? adapterNameOverride.Trim() : task.AdapterName,
+            requestedModel: !string.IsNullOrWhiteSpace(modelOverride) ? modelOverride.Trim() : task.Model,
+            inheritedTagModel: null,
+            _boardService.Config.DefaultAdapter,
+            _boardService.Config.DefaultModel);
+
+        IHarnessAdapter adapter = _adapterRegistry.Resolve(resolvedAdapterName);
+        if (!adapter.IsAvailable)
+        {
+            throw new InvalidOperationException($"目标执行环境 {adapter.Name} 当前不可用（{adapter.StatusSummary}），请切换其他可用环境或先恢复连接。");
+        }
+
+        string? effectiveLaunchModel = string.IsNullOrWhiteSpace(resolvedModel)
+            ? ResolveEffectiveLaunchModel(task, adapter)
+            : resolvedModel;
+        string sessionTitle = TaskPromptBuilder.BuildManualAssistSessionTitle(task);
+        IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
+        HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(adapter.Name);
+        HydratedContextPack hydratedContext = TaskContextHydrator.Hydrate(
+            _boardService.Config.RepositoryRoot,
+            task.ContextRefs,
+            _boardService.Config,
+            _boardService.Config.RepositoryRoot,
+            detail.StorageDirPath);
+
+        string prompt = TaskPromptBuilder.BuildManualAssistPrompt(
+            detail,
+            _boardService.Config,
+            userInstruction,
+            tagHints,
+            promptProfile,
+            hydratedContext,
+            _vcsProvider.Capabilities);
+
+        AdapterLaunchRequest launchRequest = new()
+        {
+            Task = task,
+            SessionTitle = sessionTitle,
+            Prompt = prompt,
+            ExecutionMode = Enum_ExecutionMode.Manual,
+            RepositoryRoot = _boardService.Config.RepositoryRoot,
+            WorktreePath = null,
+            ModelOverride = effectiveLaunchModel,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.None,
+            PromptTempDirectory = detail.StorageDirPath,
+            RepositoryId = _boardService.Config.RepositoryId,
+            ToolProfile = null,
+            Tags =
+            [
+                AdapterConsts.TAG_AGENT_BOARD,
+                $"task-{task.Id}",
+                AdapterConsts.TAG_MANUAL_ASSIST
+            ]
+        };
+
+        int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
+        AdapterLaunchResult launchResult;
+        if (launchTimeoutSeconds > 0)
+        {
+            using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
+            try
+            {
+                launchResult = await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"调用 {adapter.Name} 拉起人工协助会话超时（超过 {launchTimeoutSeconds} 秒）。");
+            }
+        }
+        else
+        {
+            launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
+        }
+
+        string recordedModel = string.IsNullOrWhiteSpace(effectiveLaunchModel) ? task.Model : effectiveLaunchModel;
+        TaskItem updated = _boardService.BindAssistSessionForManualTask(
+            taskId,
+            launchResult.SessionId,
+            launchResult.SessionTitle,
+            adapter.Name,
+            recordedModel,
+            userInstruction);
+        string? openHint = adapter.BuildSessionOpenHint(launchResult.SessionId);
+
+        _logger.LogInformation(
+            "人工参与工单 #{TaskId} 已由用户拉起 AI 协助会话 {SessionId}（Adapter={Adapter}, Model={Model}）",
+            taskId,
+            launchResult.SessionId,
+            adapter.Name,
+            recordedModel);
+
+        return new ManualAssistSessionLaunchResult(
+            updated,
+            launchResult.SessionId,
+            launchResult.SessionTitle,
+            adapter.Name,
+            recordedModel,
+            openHint);
     }
 
     public Task<TaskArchiveResult> ArchiveTaskAsync(

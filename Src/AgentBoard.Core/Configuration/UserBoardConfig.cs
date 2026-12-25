@@ -16,5 +16,6 @@ public sealed class UserBoardConfig
     public string ServerHost { get; set; } = BoardCoreConsts.DEFAULT_HOST;
     public int ServerPort { get; set; } = BoardCoreConsts.DEFAULT_PORT;
     public string UpdateFeedUrl { get; set; } = string.Empty;
+    public bool NotifyOnHumanActionReady { get; set; } = true;
     public List<RegisteredRepositoryEntry> Repositories { get; set; } = [];
 }

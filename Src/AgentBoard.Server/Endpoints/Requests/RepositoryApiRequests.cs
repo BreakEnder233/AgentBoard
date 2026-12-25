@@ -54,6 +54,7 @@ public sealed class UpdateUserConfigApiRequest
     public string? ServerHost { get; set; }
     public int? ServerPort { get; set; }
     public string? UpdateFeedUrl { get; set; }
+    public bool? NotifyOnHumanActionReady { get; set; }
 }
 
 public sealed class CreateDirectoryApiRequest

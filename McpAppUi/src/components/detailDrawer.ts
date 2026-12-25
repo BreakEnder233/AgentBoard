@@ -1,6 +1,7 @@
 import type { BoardTransport } from '../transport';
 import type {
   ActiveMergeStatus,
+  AdapterStatusItem,
   MergeQueueEntrySnapshot,
   ScheduledTaskItem,
   SessionActivityStatus,
@@ -38,6 +39,7 @@ import {
   renderWorkflowRoundAnalyticsHtml
 } from '../utils/workflowUi';
 import { topoSortSiblings } from '../utils/topoSort';
+import { renderMarkdownHtml } from '../utils/markdown';
 import {
   bindAttachmentInteractions,
   extractFilesFromClipboard,
@@ -71,6 +73,7 @@ export interface DetailDrawerContext {
   activeMerge?: ActiveMergeStatus | null;
   mergeQueueEntry?: MergeQueueEntrySnapshot;
   hibernateActive?: boolean;
+  adapters?: AdapterStatusItem[];
 }
 
 // 缓存同一工单的提交检查结果、折叠状态、工作流运行快照与消息待发附件队列，避免 4 秒轮询刷没用户输入。
@@ -91,6 +94,12 @@ const workflowApprovalError = new Map<string, string>();
 const workflowFetchInFlight = new Set<string>();
 const workflowApprovalDraftByRun = new Map<string, string>();
 const workflowRetryModeByTask = new Map<number, WorkflowRetryMode>();
+const manualCompleteSummaryDraftByTask = new Map<number, string>();
+const manualCommitHashDraftByTask = new Map<number, string>();
+const manualAssistInstructionDraftByTask = new Map<number, string>();
+const manualAssistAdapterByTask = new Map<number, string>();
+const manualAssistExpandedByTask = new Set<number>();
+let lastRenderedHumanSlotKey = '';
 let detailRuntimeCanvas: WorkflowDagCanvasController | null = null;
 let detailWfViewMode: 'graph' | 'strip' = 'graph';
 
@@ -126,6 +135,7 @@ function clearWorkflowApprovalCacheForRun(runId: string): void {
 export function resetDetailDrawerState(): void {
   mountedTaskId = null;
   msgUploadingCount = 0;
+  lastRenderedHumanSlotKey = '';
   destroyDetailRuntimeCanvas();
 }
 
@@ -143,6 +153,12 @@ export function clearDetailDrawerCaches(): void {
   workflowApprovalError.clear();
   workflowApprovalDraftByRun.clear();
   workflowRetryModeByTask.clear();
+  manualCompleteSummaryDraftByTask.clear();
+  manualCommitHashDraftByTask.clear();
+  manualAssistInstructionDraftByTask.clear();
+  manualAssistAdapterByTask.clear();
+  manualAssistExpandedByTask.clear();
+  lastRenderedHumanSlotKey = '';
 }
 
 export function hasUnsavedDetailChanges(): boolean {
@@ -169,15 +185,16 @@ export function renderDetailDrawer(
   const bodyEl = document.getElementById('detailBody')!;
 
   const isWorkflowApprovalHeader = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
+  const isHumanActionHeader = t.status === 'Waiting' && t.waitKind === 'HumanAction';
   const isUserPausedHeader = t.status === 'Waiting' && t.waitKind === 'UserPaused';
   const detailIdEl = document.getElementById('detailId')!;
   detailIdEl.textContent = `#${t.id}`;
-  detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApprovalHeader) ? 'task-key-warn' : ''}`;
+  detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApprovalHeader || isHumanActionHeader) ? 'task-key-warn' : ''}`;
   detailIdEl.onclick = () => copyTextWithToast(`#${t.id}`, '已复制工单编号');
 
   const st = document.getElementById('detailStatus')!;
   st.textContent = getTaskStatusLabel(t.status, t.waitKind);
-  st.className = `status-badge st-${isUserPausedHeader ? 'UserPaused' : t.status}`;
+  st.className = `status-badge st-${isUserPausedHeader ? 'UserPaused' : isHumanActionHeader ? 'HumanAction' : t.status}`;
   document.getElementById('detailTitle')!.textContent = t.title;
 
   const isSameTaskMounted = mountedTaskId === t.id && Boolean(bodyEl.querySelector('#detailSlotTop'));
@@ -185,9 +202,11 @@ export function renderDetailDrawer(
   // 首次打开或切换工单时创建“静态表单壳 + 动态内容槽”，静默刷新时绝不销毁输入框与提交检查区。
   if (!isSameTaskMounted) {
     destroyDetailRuntimeCanvas();
+    lastRenderedHumanSlotKey = '';
     mountedTaskId = t.id;
     bodyEl.innerHTML = `
       <div id="detailSlotTop" class="stack-sm"></div>
+      <div id="detailSlotHuman" class="stack-sm"></div>
       <div id="detailSlotWorkflow" class="stack-sm"></div>
       <div id="detailSlotInfo" class="stack-sm"></div>
       <div class="section">
@@ -297,6 +316,8 @@ function updateDynamicSlots(
   const workspaceFiles = Array.isArray(detail.workspaceFiles) ? detail.workspaceFiles : [];
   const schedules = Array.isArray(ctx.schedules) ? ctx.schedules : [];
 
+  const isManualTask = t.executionMode === 'Manual';
+  const isHumanAction = t.status === 'Waiting' && t.waitKind === 'HumanAction';
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
   const isUserPaused = t.status === 'Waiting' && t.waitKind === 'UserPaused';
@@ -319,8 +340,8 @@ function updateDynamicSlots(
     || (t.status === 'Running' && !t.sessionId)
   );
   const effectiveLiveSessionState = (isServerSideWorkflowStep || isUserPaused) ? undefined : liveSessionState;
-  const effectiveIsStaleSession = (isServerSideWorkflowStep || isUserPaused) ? false : isStaleSession;
-  const effectiveSessionActivity = (isServerSideWorkflowStep || isUserPaused) && sessionActivity && (
+  const effectiveIsStaleSession = (isServerSideWorkflowStep || isUserPaused || isManualTask) ? false : isStaleSession;
+  const effectiveSessionActivity = (isServerSideWorkflowStep || isUserPaused || isManualTask) && sessionActivity && (
     sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
   )
     ? undefined
@@ -333,7 +354,7 @@ function updateDynamicSlots(
   if (t.status === 'Draft') {
     actions.push('<button type="button" class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
   }
-  if (t.status === 'Queued') {
+  if (t.status === 'Queued' && !isManualTask) {
     const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
     const depBlocked = unmetDeps.length > 0;
     const hibernateBlocked = Boolean(ctx.hibernateActive);
@@ -344,27 +365,29 @@ function updateDynamicSlots(
         : '忽略暂停派发开关，在槽位不满时立即开始执行此工单';
     actions.push(`<button type="button" class="btn btn-primary btn-sm" id="actStartNow" ${(depBlocked || hibernateBlocked) ? 'disabled' : ''} title="${esc(tip)}">▶ 立即开始执行</button>`);
   }
-  if (t.status === 'Waiting' && !isWorkflowApproval && !isUserPaused) {
+  if (t.status === 'Waiting' && !isWorkflowApproval && !isUserPaused && !isHumanAction) {
     actions.push('<button type="button" class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');
   }
-  if (!isWorkflowTask && t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(t.status)) {
+  if (!isWorkflowTask && !isManualTask && t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(t.status)) {
     actions.push('<button type="button" class="btn btn-sm" id="actSwitchNew">改由新会话启动</button>');
   }
-  if (!isWorkflowTask && t.status === 'PlanReady') {
+  if (!isWorkflowTask && !isManualTask && t.status === 'PlanReady') {
     actions.push('<button type="button" class="btn btn-success btn-sm" id="actApprove">✓ 批准方案并开干</button>');
   }
-  if (!isWorkflowTask && t.executionMode !== 'ExternalSession' && ['Running', 'Waiting', 'Failed'].includes(t.status)) {
+  if (!isWorkflowTask && !isManualTask && t.executionMode !== 'ExternalSession' && ['Running', 'Waiting', 'Failed'].includes(t.status)) {
     actions.push(`<button type="button" class="btn btn-sm" id="actMerge">${t.autoMerge ? '手动送入合并队列' : '手动标记分支交付'}</button>`);
   }
-  if (!isWorkflowTask && ['Running', 'Planning', 'PlanReady', 'Waiting', 'MergeQueued', 'Failed'].includes(t.status)) {
+  if (!isWorkflowTask && !isManualTask && ['Running', 'Planning', 'PlanReady', 'Waiting', 'MergeQueued', 'Failed'].includes(t.status)) {
     actions.push('<button type="button" class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
   }
   const isOrphanRunning = !isServerSideWorkflowStep
+    && !isManualTask
     && t.executionMode !== 'ExternalSession'
     && ['Running', 'Planning'].includes(t.status)
     && !t.sessionId;
   const isSessionNotFound = effectiveLiveSessionState === 'NotFound';
   const canRequeue = !isServerSideWorkflowStep
+    && !isManualTask
     && t.executionMode !== 'ExternalSession'
     && ['Running', 'Planning', 'Waiting'].includes(t.status)
     && (effectiveIsStaleSession || isOrphanRunning || isSessionNotFound);
@@ -441,6 +464,7 @@ function updateDynamicSlots(
     ${testProgressHtml}
   `;
 
+  renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
   renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
 
   // 基本与 Git 信息槽
@@ -469,7 +493,14 @@ function updateDynamicSlots(
               <strong>工作流人工审批关卡</strong>（<code>${esc(t.waitReason || 'WorkflowApproval')}</code>）
             </div>
           `
-          : `
+          : isHumanAction
+            ? `
+              <div class="kv-k">人工参与</div>
+              <div>
+                <strong>👤 等待人工处理并确认完成</strong>（不占 AI 并发槽，AI 禁止自动完单）
+              </div>
+            `
+            : `
             <div class="kv-k">协作等待</div>
             <div>
               目标：${t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(', ') : '等待信箱消息'}（${esc(t.waitMode || 'All')}）<br/>
@@ -676,10 +707,12 @@ function updateDynamicSlots(
   document.getElementById('detailSlotInfo')!.innerHTML = `
     ${walkthroughCardHtml}
     ${parentAuditCardHtml}
-    <div class="section">
-      <h3>需求描述</h3>
-      <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
-    </div>
+    ${isManualTask ? '' : `
+      <div class="section">
+        <h3>需求描述</h3>
+        <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
+      </div>
+    `}
     ${contextSectionHtml}
     <div class="section" id="detailTaskAttSection">
       <div class="section-head">
@@ -718,8 +751,8 @@ function updateDynamicSlots(
         <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
         <div class="kv-k">所属父单</div><div>${parentHtml}</div>
         ${scheduleRowHtml}
-        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : t.executionMode === 'Workflow' ? `工作流编排（${esc(formatShortWorkflowRef(t.workflowId) || t.workflowId || '默认')}）` : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority} · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}</div>
-        <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>${formatModelSourceTag(t.modelSource)} · 验证：${esc(t.verifyPreset)}</div>
+        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'Manual' ? '👤 人工参与（不自动调度 AI · 需人工确认完成）' : `${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : t.executionMode === 'Workflow' ? `工作流编排（${esc(formatShortWorkflowRef(t.workflowId) || t.workflowId || '默认')}）` : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'}`} · P${t.priority}${isManualTask ? '' : ` · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}`}</div>
+        <div class="kv-k">${isManualTask ? '协助环境' : '环境 / 模型'}</div><div>${isManualTask ? (t.sessionId ? `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>` : '<span class="text-muted">按需手动拉起 AI 协助会话</span>') : `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>${formatModelSourceTag(t.modelSource)} · 验证：${esc(t.verifyPreset)}`}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
         ${mergeWaitRow}
         ${waitingInfoRow}
@@ -1844,6 +1877,262 @@ function renderWorkflowLoopRecordsHtml(
   `;
 }
 
+function renderHumanActionDetailSlot(
+  payload: TaskDetailPayload,
+  transport: BoardTransport,
+  callbacks: DetailDrawerCallbacks,
+  ctx: DetailDrawerContext,
+  sessionOpenHint: string
+): void {
+  const host = document.getElementById('detailSlotHuman');
+  if (!host) return;
+  const task = payload.detail.task;
+  if (task.executionMode !== 'Manual') {
+    host.innerHTML = '';
+    lastRenderedHumanSlotKey = '';
+    return;
+  }
+
+  // 在重渲染前抢先保留用户正在输入的草稿
+  const prevSummaryEl = host.querySelector<HTMLTextAreaElement>('#humanCompleteSummary');
+  if (prevSummaryEl) manualCompleteSummaryDraftByTask.set(task.id, prevSummaryEl.value);
+  const prevCommitEl = host.querySelector<HTMLInputElement>('#humanCompleteCommit');
+  if (prevCommitEl) manualCommitHashDraftByTask.set(task.id, prevCommitEl.value);
+  const prevAssistInstrEl = host.querySelector<HTMLTextAreaElement>('#humanAssistInstruction');
+  if (prevAssistInstrEl) manualAssistInstructionDraftByTask.set(task.id, prevAssistInstrEl.value);
+  const prevAssistAdapterEl = host.querySelector<HTMLSelectElement>('#humanAssistAdapter');
+  if (prevAssistAdapterEl) manualAssistAdapterByTask.set(task.id, prevAssistAdapterEl.value);
+
+  const prerequisites = Array.isArray(payload.detail.prerequisites) ? payload.detail.prerequisites : [];
+  const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
+  const isTerminal = task.status === 'Done' || task.status === 'Cancelled';
+  const isReady = task.status === 'Waiting' && task.waitKind === 'HumanAction';
+  const canConfirmComplete = !isTerminal && (isReady || task.status === 'Failed');
+  const assistExpanded = manualAssistExpandedByTask.has(task.id);
+  const adapters = ctx.adapters || [];
+
+  const renderSig = JSON.stringify({
+    id: task.id,
+    status: task.status,
+    waitKind: task.waitKind,
+    desc: task.description,
+    sessionId: task.sessionId || '',
+    sessionTitle: task.sessionTitle || '',
+    openHint: sessionOpenHint || '',
+    unmetIds: unmetDeps.map(d => d.taskId),
+    assistExpanded,
+    adapters: adapters.map(a => `${a.name}:${a.isAvailable ? 1 : 0}`)
+  });
+
+  if (renderSig === lastRenderedHumanSlotKey && host.children.length > 0) {
+    return;
+  }
+  lastRenderedHumanSlotKey = renderSig;
+
+  const renderedDescHtml = task.description?.trim()
+    ? renderMarkdownHtml(task.description)
+    : '<p class="text-muted">（未填写操作说明，可点击上方「编辑工单」补充面向人类的 Markdown 指引）</p>';
+
+  const summaryDraft = manualCompleteSummaryDraftByTask.get(task.id) ?? '';
+  const commitDraft = manualCommitHashDraftByTask.get(task.id) ?? '';
+  const assistInstrDraft = manualAssistInstructionDraftByTask.get(task.id) ?? '';
+  const assistAdapterDraft = manualAssistAdapterByTask.get(task.id) ?? '';
+
+  const adapterOptionsHtml = [
+    `<option value=""${!assistAdapterDraft ? ' selected' : ''}>跟随当前仓库/用户默认环境</option>`,
+    ...adapters.map(a => {
+      const label = a.displayName || a.name;
+      return `<option value="${esc(a.name)}"${assistAdapterDraft === a.name ? ' selected' : ''}>${esc(label)}（${a.isAvailable ? '就绪' : '未连'}）</option>`;
+    })
+  ].join('');
+
+  const statusHeadline = isReady
+    ? '👤 已就绪 · 等待您人工处理并确认完成'
+    : task.status === 'Blocked'
+      ? `⏳ 等待前置完成（${unmetDeps.map(d => `#${d.taskId}`).join('、') || '前置未就绪'}）`
+      : task.status === 'Draft'
+        ? '📝 草稿状态 · 发布后按前置依赖自动流转'
+        : task.status === 'Failed'
+          ? '⚠️ 当前处于需介入状态 · 可处理后确认完成或重新激活'
+          : '';
+
+  const assistSessionLinkHtml = task.sessionId
+    ? `
+      <div class="text-muted" style="font-size:11.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span>最近协助会话：<strong>${esc(task.sessionTitle || task.sessionId)}</strong></span>
+        ${sessionOpenHint ? `<code style="font-size:11px;">${esc(sessionOpenHint)}</code><button type="button" class="btn btn-xs" id="humanCopyAssistSessionBtn">复制</button>` : ''}
+      </div>
+    `
+    : '';
+
+  const workbenchHtml = !isTerminal
+    ? `
+      <div class="human-workbench-card ${task.status === 'Blocked' ? 'is-blocked' : ''}" id="humanWorkbenchCard">
+        <div class="human-workbench-head">
+          <div>
+            <div style="font-weight:700;font-size:13px;">${esc(statusHeadline)}</div>
+            <div class="text-muted" style="font-size:11.5px;margin-top:2px;">
+              本工单为【人工参与】关卡，不自动调度 AI，且禁止 AI 通过 CLI/MCP 自动完单。
+            </div>
+          </div>
+          <div class="action-bar">
+            <button type="button" class="btn btn-sm" id="humanAssistToggleBtn" title="拉起一个 AI 会话协助调整上下游工单、修改计划或排查前置成果问题">
+              🤖 ${assistExpanded ? '收起 AI 协助面板' : '拉起 AI 会话进行调整'}
+            </button>
+          </div>
+        </div>
+        ${assistSessionLinkHtml}
+        ${canConfirmComplete ? `
+          <div class="human-workbench-form">
+            <label class="field">
+              <span>处理备注 / 操作结果（可选，确认完成后会自动带入下游 AI 工单上下文）</span>
+              <textarea id="humanCompleteSummary" rows="2" placeholder="例如：已审核通过并完成受保护分支推送 / 已在生产控制台完成密钥配置...">${esc(summaryDraft)}</textarea>
+            </label>
+            <div class="field-row" style="align-items:flex-end;">
+              <label class="field" style="flex:1;">
+                <span>相关提交哈希（可选，如手动推送 Git 受保护分支后的 commit）</span>
+                <input id="humanCompleteCommit" type="text" class="mono" value="${esc(commitDraft)}" placeholder="留空表示无代码提交" />
+              </label>
+              <button type="button" class="btn btn-success" id="humanCompleteBtn" style="height:34px;flex-shrink:0;">✓ 确认完成并解锁下游</button>
+            </div>
+          </div>
+        ` : ''}
+        ${assistExpanded ? `
+          <div class="human-assist-box" id="humanAssistBox">
+            <div class="human-assist-box-head">
+              <span>🤖 拉起 AI 协助会话（不改变本单待人工状态，不创建 Worktree）</span>
+            </div>
+            <label class="field">
+              <span>补充指示（可选：告诉 AI 需要修改哪些下游工单、调整计划或核查什么问题）</span>
+              <textarea id="humanAssistInstruction" rows="3" placeholder="例如：审核发现前置接口字段命名不规范，请帮我调整下游工单 #12 的描述并新增一个修复子单...">${esc(assistInstrDraft)}</textarea>
+            </label>
+            <div class="field-row" style="align-items:flex-end;">
+              <label class="field" style="flex:1;">
+                <span>执行环境（Harness）</span>
+                <select id="humanAssistAdapter">${adapterOptionsHtml}</select>
+              </label>
+              <button type="button" class="btn btn-primary btn-sm" id="humanAssistLaunchBtn" style="height:32px;flex-shrink:0;">🚀 立即拉起 AI 协助会话</button>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `
+    : '';
+
+  host.innerHTML = `
+    <div class="human-guide-card">
+      <div class="human-guide-head">
+        <div class="human-guide-title">
+          <span class="tag tag-manual">👤 人工参与</span>
+          <span>人工操作说明</span>
+        </div>
+        <span class="text-faint" style="font-size:11px;">Markdown 渲染</span>
+      </div>
+      <div class="md-body human-guide-body" id="humanGuideMarkdownBody">${renderedDescHtml}</div>
+    </div>
+    ${workbenchHtml}
+  `;
+
+  // 绑定 Markdown 内相对文档链接点击预览
+  const mdBodyEl = host.querySelector<HTMLElement>('#humanGuideMarkdownBody');
+  if (mdBodyEl) {
+    mdBodyEl.querySelectorAll<HTMLAnchorElement>('a.md-rel-link').forEach(link => {
+      link.onclick = (ev) => {
+        ev.preventDefault();
+        const rel = link.dataset.mdRelLink;
+        if (!rel) return;
+        callbacks.onOpenDocument({
+          taskId: task.id,
+          relativePath: rel,
+          readOnly: isTerminal || Boolean(task.isArchived)
+        });
+      };
+    });
+  }
+
+  const summaryEl = host.querySelector<HTMLTextAreaElement>('#humanCompleteSummary');
+  if (summaryEl) {
+    summaryEl.oninput = () => manualCompleteSummaryDraftByTask.set(task.id, summaryEl.value);
+  }
+  const commitEl = host.querySelector<HTMLInputElement>('#humanCompleteCommit');
+  if (commitEl) {
+    commitEl.oninput = () => manualCommitHashDraftByTask.set(task.id, commitEl.value);
+  }
+  const assistInstrEl = host.querySelector<HTMLTextAreaElement>('#humanAssistInstruction');
+  if (assistInstrEl) {
+    assistInstrEl.oninput = () => manualAssistInstructionDraftByTask.set(task.id, assistInstrEl.value);
+  }
+  const assistAdapterEl = host.querySelector<HTMLSelectElement>('#humanAssistAdapter');
+  if (assistAdapterEl) {
+    assistAdapterEl.onchange = () => manualAssistAdapterByTask.set(task.id, assistAdapterEl.value);
+  }
+
+  const copyAssistBtn = host.querySelector<HTMLButtonElement>('#humanCopyAssistSessionBtn');
+  if (copyAssistBtn && sessionOpenHint) {
+    copyAssistBtn.onclick = () => copyTextWithToast(sessionOpenHint, '已复制协助会话标识');
+  }
+
+  const toggleAssistBtn = host.querySelector<HTMLButtonElement>('#humanAssistToggleBtn');
+  if (toggleAssistBtn) {
+    toggleAssistBtn.onclick = () => {
+      if (manualAssistExpandedByTask.has(task.id)) {
+        manualAssistExpandedByTask.delete(task.id);
+      } else {
+        manualAssistExpandedByTask.add(task.id);
+      }
+      renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+    };
+  }
+
+  const completeBtn = host.querySelector<HTMLButtonElement>('#humanCompleteBtn');
+  if (completeBtn) {
+    completeBtn.onclick = () => {
+      void (async () => {
+        const note = (summaryEl?.value || '').trim() || '人工确认完成';
+        const commitHash = (commitEl?.value || '').trim() || undefined;
+        completeBtn.disabled = true;
+        completeBtn.textContent = '提交中...';
+        try {
+          await transport.completeTask(task.id, note, commitHash);
+          manualCompleteSummaryDraftByTask.delete(task.id);
+          manualCommitHashDraftByTask.delete(task.id);
+          manualAssistExpandedByTask.delete(task.id);
+          lastRenderedHumanSlotKey = '';
+          showToast(`人工参与工单 #${task.id} 已确认完成，已解锁下游工单`);
+          await callbacks.onRefresh();
+        } catch (err) {
+          showToast(`确认完成失败：${(err as Error).message}`);
+          completeBtn.disabled = false;
+          completeBtn.textContent = '✓ 确认完成并解锁下游';
+        }
+      })();
+    };
+  }
+
+  const launchAssistBtn = host.querySelector<HTMLButtonElement>('#humanAssistLaunchBtn');
+  if (launchAssistBtn) {
+    launchAssistBtn.onclick = () => {
+      void (async () => {
+        const instruction = (assistInstrEl?.value || '').trim() || undefined;
+        const adapterName = (assistAdapterEl?.value || '').trim() || undefined;
+        launchAssistBtn.disabled = true;
+        launchAssistBtn.textContent = '正在拉起会话...';
+        try {
+          const res = await transport.launchAssistSession(task.id, { instruction, adapterName });
+          manualAssistInstructionDraftByTask.delete(task.id);
+          lastRenderedHumanSlotKey = '';
+          showToast(`已拉起 AI 协助会话：${res.sessionTitle || res.sessionId}（${res.adapterName}）`);
+          await callbacks.onRefresh();
+        } catch (err) {
+          showToast(`拉起 AI 协助会话失败：${(err as Error).message}`);
+          launchAssistBtn.disabled = false;
+          launchAssistBtn.textContent = '🚀 立即拉起 AI 协助会话';
+        }
+      })();
+    };
+  }
+}
+
 function renderWorkflowDetailSlot(
   payload: TaskDetailPayload,
   transport: BoardTransport,
@@ -2250,7 +2539,8 @@ async function hydrateWorkflowData(
       if (runUpdated) {
         updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
       } else {
-        renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+        renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+  renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
       }
     }
   } catch (err) {

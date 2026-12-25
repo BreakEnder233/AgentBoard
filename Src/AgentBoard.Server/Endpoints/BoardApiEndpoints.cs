@@ -329,6 +329,32 @@ public static class BoardApiEndpoints
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
+        app.MapPost("/api/tasks/{taskId:long}/launch-assist-session", async (
+            long taskId,
+            LaunchManualAssistSessionApiRequest? request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                ManualAssistSessionLaunchResult launched = await ctx.Coordinator.LaunchManualAssistSessionAsync(
+                    taskId,
+                    request?.Instruction,
+                    request?.AdapterName,
+                    request?.Model,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(new
+                {
+                    task = launched.Task,
+                    sessionId = launched.SessionId,
+                    sessionTitle = launched.SessionTitle,
+                    adapterName = launched.AdapterName,
+                    model = launched.Model,
+                    sessionOpenHint = launched.SessionOpenHint
+                });
+            }).ConfigureAwait(false));
+
         app.MapPost("/api/tasks/{taskId:long}/submit-plan", (
             long taskId,
             SubmitPlanApiRequest request,

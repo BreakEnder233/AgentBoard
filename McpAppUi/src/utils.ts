@@ -53,6 +53,9 @@ export function getTaskStatusLabel(status: string, waitKind?: string | null): st
   if (status === 'Waiting' && waitKind === 'WorkflowApproval') {
     return '待审批';
   }
+  if (status === 'Waiting' && waitKind === 'HumanAction') {
+    return '待人工处理';
+  }
   if (status === 'Waiting' && waitKind === 'UserPaused') {
     return '💤 已休眠';
   }

@@ -188,16 +188,21 @@
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
               <option value="Workflow">工作流编排 (Workflow)</option>
+              <option value="Manual">人工参与 (Manual)</option>
               <option value="ExternalSession" hidden>外部绑定会话 (ExternalSession)</option>
             </select>
           </label>
-          <label class="field">
+          <label id="taskAutoMergeWrap" class="field">
             <span>成果交付方式</span>
             <select id="inAutoMerge">
               <option value="true">验证并合入主分支</option>
               <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
+        </div>
+
+        <div id="taskManualNotice" class="banner banner-warn hidden" style="margin-bottom:8px;">
+          👤 <strong>人工参与模式</strong>：不自动派发 AI 会话、不创建 Worktree、不占并发槽；前置依赖全部完成后自动置顶【需介入、待审核】区等待您手动确认完成（需求描述支持 Markdown 排版以便阅读，详情页也可按需一键拉起 AI 会话协助调整）。
         </div>
 
         <div id="taskWorkflowLockNotice" class="badge-notice hidden" style="margin-bottom:8px;">
@@ -214,20 +219,22 @@
           </label>
           <div id="inWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
         </div>
-        <div id="taskTierShortcutHost" class="field"></div>
-        <div class="field-row">
-          <label class="field">
-            <span>运行环境</span>
-            <select id="inAdapter"></select>
-          </label>
-          <div class="field" style="flex:1.45;">
-            <span>模型选择</span>
-            <div id="inModelSelectorHost"></div>
+        <div id="taskAiConfigWrap">
+          <div id="taskTierShortcutHost" class="field"></div>
+          <div class="field-row">
+            <label class="field">
+              <span>运行环境</span>
+              <select id="inAdapter"></select>
+            </label>
+            <div class="field" style="flex:1.45;">
+              <span>模型选择</span>
+              <div id="inModelSelectorHost"></div>
+            </div>
+            <label class="field">
+              <span>验证预设</span>
+              <select id="inPreset"></select>
+            </label>
           </div>
-          <label class="field">
-            <span>验证预设</span>
-            <select id="inPreset"></select>
-          </label>
         </div>
         <label class="field">
           <span>所属父工单（可选，表达父子拆解关系）</span>
@@ -246,7 +253,7 @@
           <div id="depSelectedChips" class="chip-list"></div>
           <div id="depPicker" class="dep-picker"></div>
         </div>
-        <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+        <label id="taskWalkthroughWrap" class="checkbox-inline" style="font-size:12px;color:var(--text);">
           <input id="inRequireWalkthrough" type="checkbox" />
           <span>完成前必须提交 Walkthrough 文档（未写入工单存储空间时不允许关闭工单）</span>
         </label>
@@ -287,6 +294,7 @@
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
               <option value="Workflow">工作流编排 (Workflow)</option>
+              <option value="Manual">人工参与 (Manual)</option>
             </select>
           </label>
           <label class="field">
@@ -498,6 +506,7 @@
                 <option value="AutoImplement">自动开发</option>
                 <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
                 <option value="Workflow">工作流编排 (Workflow)</option>
+                <option value="Manual">人工参与 (Manual)</option>
               </select>
             </label>
             <label class="field">

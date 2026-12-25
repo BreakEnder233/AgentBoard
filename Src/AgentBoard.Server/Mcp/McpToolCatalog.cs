@@ -624,12 +624,19 @@ public static class McpToolCatalog
             new
             {
                 name = "board_start_task_now",
-                description = "立即启动工单(UI)",
+                description = "立即启动或拉起协助会话(UI)",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new { taskId = new { type = "integer" } }
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        mode = new { type = "string" },
+                        instruction = new { type = "string" },
+                        adapterName = new { type = "string" },
+                        model = new { type = "string" }
+                    }
                 },
                 _meta = appOnlyMeta
             },
@@ -870,7 +877,7 @@ public static class McpToolCatalog
                         description = new { type = "string" },
                         parentTaskId = new { type = "integer" },
                         priority = new { type = "integer" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow", "Manual" } },
                         workflowId = new { type = "string" },
                         workflowInputs = new { type = "object" },
                         autoMerge = new { type = "boolean" },
@@ -916,7 +923,7 @@ public static class McpToolCatalog
                                     parentTaskId = new { type = "integer" },
                                     parentTempKey = new { type = "string" },
                                     priority = new { type = "integer" },
-                                    executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                                    executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow", "Manual" } },
                                     workflowId = new { type = "string" },
                                     workflowInputs = new { type = "object" },
                                     autoMerge = new { type = "boolean" },
@@ -976,7 +983,7 @@ public static class McpToolCatalog
                         parentTaskId = new { type = "integer" },
                         clearParentTaskId = new { type = "boolean" },
                         priority = new { type = "integer" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow", "Manual" } },
                         workflowId = new { type = "string" },
                         clearWorkflowId = new { type = "boolean" },
                         workflowInputs = new { type = "object" },
@@ -1379,7 +1386,7 @@ public static class McpToolCatalog
                         taskTitleTemplate = new { type = "string" },
                         taskDescription = new { type = "string" },
                         priority = new { type = "integer" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow", "Manual" } },
                         workflowId = new { type = "string" },
                         clearWorkflowId = new { type = "boolean" },
                         workflowInputs = new { type = "object" },
@@ -1574,6 +1581,7 @@ public static class McpToolCatalog
                         serverHost = new { type = "string" },
                         serverPort = new { type = "integer" },
                         updateFeedUrl = new { type = "string" },
+                        notifyOnHumanActionReady = new { type = "boolean" },
                         mode = new { type = "string" },
                         includeHidden = new { type = "boolean" },
                         parentPath = new { type = "string" },

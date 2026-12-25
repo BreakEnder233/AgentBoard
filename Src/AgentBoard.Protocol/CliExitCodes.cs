@@ -32,6 +32,7 @@ public static class CliExitCodes
                 or CliErrorCodes.CLI_LOOPBACK_ONLY
                 or CliErrorCodes.UI_CAPABILITY_REQUIRED
                 or CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED
+                or CliErrorCodes.HUMAN_ACTION_REQUIRED
                 or CliErrorCodes.UI_TOOL_FORBIDDEN)
             {
                 return Forbidden;
@@ -87,6 +88,7 @@ public static class CliErrorCodes
     public const string UI_CAPABILITY_REQUIRED = "UI_CAPABILITY_REQUIRED";
     public const string UI_TOOL_FORBIDDEN = "UI_TOOL_FORBIDDEN";
     public const string APPROVAL_UI_CAPABILITY_REQUIRED = "APPROVAL_UI_CAPABILITY_REQUIRED";
+    public const string HUMAN_ACTION_REQUIRED = "HUMAN_ACTION_REQUIRED";
     public const string MCP_UI_ONLY_MODE = "MCP_UI_ONLY_MODE";
     public const string SESSION_EXPIRED = "SESSION_EXPIRED";
     public const string INTERNAL_ERROR = "INTERNAL_ERROR";

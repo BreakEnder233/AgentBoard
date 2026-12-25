@@ -562,7 +562,8 @@ public sealed class UserBoardConfigStore
         string? serverHost = null,
         int? serverPort = null,
         UserModelTiersPatch? modelTiers = null,
-        string? updateFeedUrl = null)
+        string? updateFeedUrl = null,
+        bool? notifyOnHumanActionReady = null)
     {
         lock (_syncRoot)
         {
@@ -627,6 +628,11 @@ public sealed class UserBoardConfigStore
                 }
 
                 config.UpdateFeedUrl = trimmedFeedUrl;
+            }
+
+            if (notifyOnHumanActionReady.HasValue)
+            {
+                config.NotifyOnHumanActionReady = notifyOnHumanActionReady.Value;
             }
 
             NormalizeConfig(config);
@@ -762,6 +768,7 @@ public sealed class UserBoardConfigStore
             ServerHost = source.ServerHost,
             ServerPort = source.ServerPort,
             UpdateFeedUrl = source.UpdateFeedUrl,
+            NotifyOnHumanActionReady = source.NotifyOnHumanActionReady,
             Repositories = source.Repositories.Select(CloneEntry).ToList()
         };
     }

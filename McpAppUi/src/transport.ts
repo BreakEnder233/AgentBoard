@@ -17,6 +17,8 @@ import type {
   HibernateActionOptions,
   HibernateOperationReport,
   HibernateStatusSnapshot,
+  LaunchAssistSessionPayload,
+  LaunchAssistSessionResult,
   OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -91,7 +93,8 @@ export interface BoardTransport {
     acknowledgeMessages?: boolean,
     options?: SubmitForMergeOptions
   ): Promise<Record<string, unknown>>;
-  completeTask(taskId: number, summary: string): Promise<unknown>;
+  completeTask(taskId: number, summary: string, commitHash?: string): Promise<unknown>;
+  launchAssistSession(taskId: number, payload?: LaunchAssistSessionPayload): Promise<LaunchAssistSessionResult>;
   recordParentAudit(
     taskId: number,
     payload: {
@@ -387,10 +390,24 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  completeTask(taskId: number, summary: string): Promise<unknown> {
+  completeTask(taskId: number, summary: string, commitHash?: string): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/complete`, {
       method: 'POST',
-      body: JSON.stringify({ completionSummary: summary })
+      body: JSON.stringify({
+        completionSummary: summary,
+        commitHash: commitHash?.trim() || undefined
+      })
+    });
+  }
+
+  launchAssistSession(taskId: number, payload?: LaunchAssistSessionPayload): Promise<LaunchAssistSessionResult> {
+    return apiJson<LaunchAssistSessionResult>(`/api/tasks/${taskId}/launch-assist-session`, {
+      method: 'POST',
+      body: JSON.stringify({
+        instruction: payload?.instruction?.trim() || undefined,
+        adapterName: payload?.adapterName?.trim() || undefined,
+        model: payload?.model?.trim() || undefined
+      })
     });
   }
 

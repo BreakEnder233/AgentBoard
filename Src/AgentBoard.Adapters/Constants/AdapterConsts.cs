@@ -62,6 +62,7 @@ public static class AdapterConsts
     public const string TAG_AGENT_BOARD = "agentboard";
     public const string TAG_PLAN_ONLY = "plan-only";
     public const string TAG_AUTO_IMPL = "auto-implement";
+    public const string TAG_MANUAL_ASSIST = "manual-assist";
     public const string TAG_MERGED = "merged";
     public const string MERGED_TITLE_PREFIX = "[已合入] ";
 

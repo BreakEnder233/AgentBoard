@@ -149,7 +149,8 @@ public static class RepositoryApiEndpoints
                     request.ServerHost,
                     request.ServerPort,
                     request.ModelTiers,
-                    request.UpdateFeedUrl);
+                    request.UpdateFeedUrl,
+                    request.NotifyOnHumanActionReady);
                 return Results.Ok(manager.BuildUserConfigPayload(syncedTaskCount));
             }));
 

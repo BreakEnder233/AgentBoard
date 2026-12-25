@@ -249,7 +249,7 @@ public sealed class TimelineAnalyticsService
                 continue;
             }
 
-            bool isActive = task.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+            bool isActive = task.ExecutionMode is not (Enum_ExecutionMode.ExternalSession or Enum_ExecutionMode.Manual) &&
                             span.Status is Enum_TaskStatus.Planning or Enum_TaskStatus.Running;
             bool isWaiting = span.Status == Enum_TaskStatus.Waiting;
             bool isMerge = span.Status == Enum_TaskStatus.MergeQueued;

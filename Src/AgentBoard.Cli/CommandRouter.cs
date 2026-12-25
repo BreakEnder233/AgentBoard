@@ -1532,6 +1532,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "serverHost", args.GetRawString("server-host"));
         ParsedCommandArgs.SetIfNotNull(payload, "serverPort", args.GetInt("server-port"));
         ParsedCommandArgs.SetIfNotNull(payload, "updateFeedUrl", args.GetRawString("update-feed-url"));
+        ParsedCommandArgs.SetIfNotNull(payload, "notifyOnHumanActionReady", args.GetBool("notify-human-action", "notify-on-human-action-ready"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_manage_repositories", payload, ct).ConfigureAwait(false), context);
     }

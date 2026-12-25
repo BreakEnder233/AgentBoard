@@ -34,6 +34,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
     private readonly BoardLogStore _globalLogStore;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<BoardRepositoryManager> _logger;
+    private readonly ISystemNotificationSender? _notificationSender;
     private readonly Lock _syncRoot = new();
     private readonly ConcurrentDictionary<string, Lock> _repoLoadLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _repoMutationGates = new(StringComparer.OrdinalIgnoreCase);
@@ -54,7 +55,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         HarnessAdapterRegistry adapterRegistry,
         IProcessRunner processRunner,
         BoardLogStore globalLogStore,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        ISystemNotificationSender? notificationSender = null)
     {
         _userConfigStore = userConfigStore;
         _notifier = notifier;
@@ -64,6 +66,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         _globalLogStore = globalLogStore;
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<BoardRepositoryManager>();
+        _notificationSender = notificationSender;
     }
 
     public UserBoardConfigStore UserConfigStore => _userConfigStore;
@@ -1203,7 +1206,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         string? serverHost = null,
         int? serverPort = null,
         UserModelTiersPatch? modelTiers = null,
-        string? updateFeedUrl = null)
+        string? updateFeedUrl = null,
+        bool? notifyOnHumanActionReady = null)
     {
         (UserBoardConfig updated, _) = UpdateUserPreferencesWithSync(
             defaultAdapter,
@@ -1212,7 +1216,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             serverHost,
             serverPort,
             modelTiers,
-            updateFeedUrl);
+            updateFeedUrl,
+            notifyOnHumanActionReady);
         return updated;
     }
 
@@ -1223,7 +1228,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         string? serverHost = null,
         int? serverPort = null,
         UserModelTiersPatch? modelTiers = null,
-        string? updateFeedUrl = null)
+        string? updateFeedUrl = null,
+        bool? notifyOnHumanActionReady = null)
     {
         UserBoardConfig previousUserConfig = _userConfigStore.Load();
         IReadOnlyList<BoardRepositoryContext> loadedContexts = GetAllLoadedContexts();
@@ -1241,7 +1247,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             serverHost,
             serverPort,
             modelTiers,
-            updateFeedUrl);
+            updateFeedUrl,
+            notifyOnHumanActionReady);
 
         int totalSynced = 0;
         foreach (BoardRepositoryContext ctx in loadedContexts)
@@ -1282,6 +1289,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             effectiveUpdateFeedUrl = string.IsNullOrWhiteSpace(userConfig.UpdateFeedUrl)
                 ? UserConfigConsts.DEFAULT_UPDATE_FEED_URL
                 : userConfig.UpdateFeedUrl,
+            notifyOnHumanActionReady = userConfig.NotifyOnHumanActionReady,
             syncedTaskCount
         };
     }
@@ -1706,6 +1714,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 _loggerFactory,
                 Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"),
                 _resourceLockManager);
+            context.BoardService.HumanActionReady += task => HandleHumanActionTaskReady(context.Registration.Name, task);
 
             BoardRepositoryContext? duplicateToDispose = null;
             BoardRepositoryContext? winner = null;
@@ -1898,5 +1907,51 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         {
             return null;
         }
+    }
+
+    private void HandleHumanActionTaskReady(string repoName, TaskItem task)
+    {
+        ISystemNotificationSender? sender = _notificationSender;
+        if (sender is null || !sender.IsSupported)
+        {
+            return;
+        }
+
+        UserBoardConfig cfg;
+        try
+        {
+            cfg = _userConfigStore.Load();
+        }
+        catch
+        {
+            return;
+        }
+
+        if (!cfg.NotifyOnHumanActionReady)
+        {
+            return;
+        }
+
+        string safeRepo = string.IsNullOrWhiteSpace(repoName) ? "AgentBoard" : repoName.Trim();
+        string title = "AgentBoard · 待人工处理";
+        string body = $"[{safeRepo}] 工单 #{task.Id}《{task.Title}》已就绪，请人工处理并确认完成。";
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                (bool ok, string? err) = await sender
+                    .SendAsync(title, body, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (!ok && !string.IsNullOrWhiteSpace(err))
+                {
+                    _logger.LogDebug("发送人工参与工单 #{TaskId} 桌面通知失败：{Error}", task.Id, err);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "发送人工参与工单 #{TaskId} 桌面通知出现异常", task.Id);
+            }
+        });
     }
 }

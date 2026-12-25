@@ -136,10 +136,10 @@ public sealed class ParentEscalationCoordinator
         }
 
         // 场景 2：目标工单处于 Waiting 但无在线 waiter（如服务端重启/长连接断开）收到可唤醒消息 -> 恢复并追发原会话；
-        // 注意：WaitKind=WorkflowApproval 严禁经由消息自动恢复或绕过审批门禁。
+        // 注意：WaitKind=WorkflowApproval / HumanAction 严禁经由消息自动恢复或离开等待门禁。
         // 场景 3：用户（SenderRole=User）向暂停/挂起中的非终态工单（Blocked/PlanReady/Failed）发送消息 -> 追发原会话提醒处理。
         bool isOfflineWaitingWake = targetTask.Status == Enum_TaskStatus.Waiting
-            && targetTask.WaitKind != Enum_WaitKind.WorkflowApproval;
+            && targetTask.WaitKind is not (Enum_WaitKind.WorkflowApproval or Enum_WaitKind.HumanAction);
         bool isUserPokeToPausedTask =
             message.SenderRole == Enum_MessageSenderRole.User &&
             targetTask.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.PlanReady or Enum_TaskStatus.Failed;
@@ -213,7 +213,8 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        if (latest.Status == Enum_TaskStatus.Waiting && latest.WaitKind == Enum_WaitKind.WorkflowApproval)
+        if (latest.Status == Enum_TaskStatus.Waiting &&
+            latest.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.HumanAction)
         {
             return false;
         }
@@ -240,7 +241,8 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        if (task.Status == Enum_TaskStatus.Waiting &&
+            task.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.HumanAction)
         {
             return false;
         }

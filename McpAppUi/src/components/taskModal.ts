@@ -48,6 +48,10 @@ export function createTaskModal(
   const inDesc = document.getElementById('inDesc') as HTMLTextAreaElement;
   const inPriority = document.getElementById('inPriority') as HTMLInputElement;
   const inMode = document.getElementById('inMode') as HTMLSelectElement;
+  const taskAutoMergeWrap = document.getElementById('taskAutoMergeWrap')!;
+  const taskManualNotice = document.getElementById('taskManualNotice')!;
+  const taskAiConfigWrap = document.getElementById('taskAiConfigWrap')!;
+  const taskWalkthroughWrap = document.getElementById('taskWalkthroughWrap')!;
   const taskWorkflowLockNotice = document.getElementById('taskWorkflowLockNotice')!;
   const taskWorkflowWrap = document.getElementById('taskWorkflowWrap')!;
   const inWorkflowId = document.getElementById('inWorkflowId') as HTMLSelectElement;
@@ -99,14 +103,33 @@ export function createTaskModal(
   inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
 
   const isWorkflowLocked = (): boolean => Boolean(editingTask?.workflowRunId);
+  const isExecutionModeLocked = (): boolean => Boolean(
+    editingTask && (
+      editingTask.workflowRunId
+      || !['Draft', 'Blocked', 'Queued'].includes(editingTask.status)
+    )
+  );
+  const defaultDescPlaceholder = inDesc.placeholder || '';
+
+  const syncModeUi = () => {
+    const isManualMode = inMode.value === 'Manual';
+    taskManualNotice.classList.toggle('hidden', !isManualMode);
+    taskAutoMergeWrap.classList.toggle('hidden', isManualMode);
+    taskAiConfigWrap.classList.toggle('hidden', isManualMode);
+    taskWalkthroughWrap.classList.toggle('hidden', isManualMode);
+    inDesc.placeholder = isManualMode
+      ? '面向人类的操作指引（支持 Markdown 标题、列表、代码块、勾选框等），例如：\n## 操作步骤\n1. 审核上游改动与数据库迁移脚本\n2. 在控制台完成配置或推送受保护分支\n3. 完成后点击「确认完成」并备注结果'
+      : defaultDescPlaceholder;
+  };
 
   const syncWorkflowSection = async (preserveInputs = true, explicitWorkflowId?: string | null) => {
     try {
       const isWorkflowMode = inMode.value === 'Workflow';
       const locked = isWorkflowLocked();
       taskWorkflowLockNotice.classList.toggle('hidden', !locked);
-      inMode.disabled = locked;
+      inMode.disabled = isExecutionModeLocked();
       inWorkflowId.disabled = locked;
+      syncModeUi();
       taskWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
       if (!isWorkflowMode) {
         inWorkflowMeta.textContent = '';
@@ -750,14 +773,15 @@ export function createTaskModal(
       try {
         const adapterName = inAdapter.value;
         const resolvedModel = modelSelector?.getValue() || '';
+        const isManualMode = inMode.value === 'Manual';
         const isCustomModel = Boolean(modelSelector?.isCustomValue());
         const shouldSaveCustom = Boolean(modelSelector?.shouldSaveCustom());
-        if (!resolvedModel) {
+        if (!isManualMode && !resolvedModel) {
           showToast('请选择或输入有效的模型 ID');
           return;
         }
 
-        if (isCustomModel && shouldSaveCustom) {
+        if (!isManualMode && isCustomModel && shouldSaveCustom) {
           await transport.saveModel(adapterName, resolvedModel, resolvedModel, '开单时保存的自定义模型');
         }
 
@@ -802,7 +826,7 @@ export function createTaskModal(
         };
 
         if (editingTask) {
-          if (lockedWorkflow) {
+          if (lockedWorkflow || isExecutionModeLocked()) {
             delete payload.executionMode;
           } else if (inMode.value === 'Workflow' && inWorkflowId.value) {
             payload.workflowId = inWorkflowId.value;
@@ -835,8 +859,10 @@ export function createTaskModal(
           } else {
             payload.clearParentTaskId = true;
           }
-          // 运行中工单不能编辑依赖，避免报错
-          if (!['Draft', 'Blocked', 'Queued', 'Failed'].includes(editingTask.status)) {
+          // 运行中 AI 工单不能编辑依赖；人工参与工单在待人工处理阶段允许调整前置依赖
+          const canEditDeps = ['Draft', 'Blocked', 'Queued', 'Failed'].includes(editingTask.status)
+            || (editingTask.executionMode === 'Manual' && editingTask.status === 'Waiting' && editingTask.waitKind === 'HumanAction');
+          if (!canEditDeps) {
             delete payload.dependencyIds;
           }
           await transport.updateTask(editingTask.id, payload);

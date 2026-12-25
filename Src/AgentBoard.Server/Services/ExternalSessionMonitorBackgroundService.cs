@@ -593,7 +593,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         DateTimeOffset now = DateTimeOffset.UtcNow;
         foreach (TaskItem waitingTask in _boardService.GetWaitingTasks())
         {
-            if (waitingTask.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.UserPaused)
+            if (waitingTask.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.UserPaused or Enum_WaitKind.HumanAction)
             {
                 continue;
             }

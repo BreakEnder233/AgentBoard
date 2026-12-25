@@ -17,9 +17,15 @@ public static class TaskPromptBuilder
         {
             Enum_ExecutionMode.PlanOnly => "Plan",
             Enum_ExecutionMode.Workflow => "Flow",
+            Enum_ExecutionMode.Manual => "人工协助",
             _ => "Dev"
         };
         return $"[#{task.Id}][{modePrefix}] {task.Title}";
+    }
+
+    public static string BuildManualAssistSessionTitle(TaskItem task)
+    {
+        return $"[#{task.Id}][人工协助] {task.Title}";
     }
 
     public static string BuildWorkflowStepSessionTitle(TaskItem task, string stepId)
@@ -921,6 +927,99 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 跨工单协同（按需）");
         sb.AppendLine($"- 拆子单先 `agentboard task list --active{repoFlag}` 排冲突，再 `agentboard task create --parent {task.Id}{repoFlag}`；需等待时执行 `agentboard collab wait{ctxFlags} --targets <ids>`（自动释放槽位）。");
         sb.AppendLine($"- 查提交用 `agentboard task commits <id>{repoFlag}`；信箱协调执行 `agentboard msg send <id>{repoFlag}` / `agentboard msg list{ctxFlags}`（附件用{FormatFileReadToolInline(profile)}读取）。");
+    }
+
+    /// <summary>
+    /// 为【人工参与】工单构建由人类手动拉起的 AI 协助会话提示词（用于调整上下游工单、修改计划、排查或反馈产物问题）。
+    /// </summary>
+    public static string BuildManualAssistPrompt(
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        string? userInstruction,
+        IReadOnlyList<string>? tagPromptHints = null,
+        HarnessPromptProfile? promptProfile = null,
+        HydratedContextPack? hydratedContext = null,
+        VcsCapabilities? vcsCapabilities = null)
+    {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
+        TaskItem task = detail.Task;
+        ParentContextSnapshot? parentCtx = detail.ParentContext;
+        bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
+        string repoFlag = BuildCliRepoFlag(config.RepositoryId, profile);
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+
+        StringBuilder sb = new();
+        if (hasSharedParentPrefix && parentCtx is not null)
+        {
+            AppendSharedParentPrefix(sb, parentCtx, config, profile);
+        }
+
+        sb.AppendLine($"你正在响应人类从【人工参与】工单 **#{task.Id}：{task.Title}** 手动拉起的 AI 协助会话（优先级：{task.Priority}，当前状态：{task.Status}）。");
+        if (!hasSharedParentPrefix)
+        {
+            AppendRepositoryHeaderLine(sb, config, profile);
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 你的角色与硬边界");
+        sb.AppendLine("- 本工单属于 **【人工参与（Manual）】** 关卡，不会由调度器自动执行，**严禁尝试直接将本工单标记完成**（`agentboard complete` 已被服务端拦截，最终确认完成由人类在看板界面点击完成）。");
+        sb.AppendLine("- 你的职责是协助人类完成当前阶段的核查、决策或调整：例如审查前置工单产出、调整/新增/更新或撤销下游工单与执行计划、向关联工单发送反馈指令、或解答问题。");
+        sb.AppendLine($"- 当前运行在仓库主目录（未分配隔离 Worktree）；如仅需编排/调整看板工单，请直接使用 `agentboard task list/get/create/update/cancel{repoFlag}` 与 `agentboard msg send <id>{repoFlag}`；若人类明确要求改动代码，请先确认改动意图与影响范围。");
+
+        if (!string.IsNullOrWhiteSpace(userInstruction))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 人类本次特别指示");
+            sb.AppendLine(userInstruction.Trim());
+        }
+
+        bool showStorageSection = !string.IsNullOrWhiteSpace(detail.StorageDirPath) &&
+            (detail.Attachments.Count > 0 || detail.WorkspaceFiles.Count > 0);
+        AppendCommonContextSections(
+            sb,
+            detail,
+            config,
+            profile,
+            hasSharedParentPrefix,
+            hydratedContext,
+            tagPromptHints,
+            includeLegacySubmitHints: false,
+            showStorageSection: showStorageSection,
+            shouldPromptWalkthrough: false,
+            includeMessageAttachments: true);
+
+        if (detail.Dependents.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 下游依赖工单（等待本人工工单完成解锁）");
+            foreach (TaskItem dep in detail.Dependents.OrderBy(d => d.Id))
+            {
+                string modeTag = dep.ExecutionMode.ToString();
+                sb.AppendLine($"- 工单 #{dep.Id}《{dep.Title}》[{dep.Status} / {modeTag} / P{dep.Priority}]");
+            }
+            sb.AppendLine($"- 如需调整下游工单，可使用 `agentboard task get <id>{repoFlag}` 查看详情，或 `agentboard task update <id>{repoFlag} ...` / `agentboard task create{repoFlag} ...` 进行编排。");
+        }
+
+        if (detail.Subtasks.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 名下子工单");
+            foreach (TaskItem sub in detail.Subtasks.OrderBy(s => s.Id))
+            {
+                string summaryText = string.IsNullOrWhiteSpace(sub.CompletionSummary) ? string.Empty : $"：{sub.CompletionSummary}";
+                sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status} / {sub.ExecutionMode}]{summaryText}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 常用协作命令");
+        sb.AppendLine($"- 查看活跃工单：`agentboard task list --active{repoFlag}`");
+        sb.AppendLine($"- 查看前置/下游工单提交：`agentboard task commits <id>{repoFlag}`");
+        sb.AppendLine($"- 查看或回复本单信箱：`agentboard msg list{ctxFlags}` / `agentboard msg send <id>{repoFlag} --content \"...\"`");
+        sb.AppendLine($"- 仓库 VCS 模式：`{vcs.VcsKind}`（主分支 `{config.BaseBranch}`）。请先直接响应人类需求，完成后汇报清楚结果，由人类决定何时在看板点击「确认完成」。");
+
+        return sb.ToString().Trim();
     }
 
     private static void AppendParentAuditInstructions(

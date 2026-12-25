@@ -998,7 +998,8 @@ public sealed class MultiRepoMcpDispatcher
                     serverHost: McpJsonArgReader.GetString(args, "serverHost"),
                     serverPort: McpJsonArgReader.GetInt(args, "serverPort"),
                     modelTiers: modelTiersPatch,
-                    updateFeedUrl: McpJsonArgReader.GetString(args, "updateFeedUrl"));
+                    updateFeedUrl: McpJsonArgReader.GetString(args, "updateFeedUrl"),
+                    notifyOnHumanActionReady: McpJsonArgReader.GetBool(args, "notifyOnHumanActionReady"));
                 return _repoManager.BuildUserConfigPayload(syncedTaskCount);
             }
 
@@ -1315,6 +1316,16 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         string text = execResult.TextContent ?? string.Empty;
+        if (text.Contains($"[{CliErrorCodes.HUMAN_ACTION_REQUIRED}]", StringComparison.Ordinal))
+        {
+            return (CliErrorCodes.HUMAN_ACTION_REQUIRED, StatusCodes.Status403Forbidden);
+        }
+
+        if (text.Contains($"[{CliErrorCodes.UI_CAPABILITY_REQUIRED}]", StringComparison.Ordinal))
+        {
+            return (CliErrorCodes.UI_CAPABILITY_REQUIRED, StatusCodes.Status403Forbidden);
+        }
+
         if (text.Contains("找不到", StringComparison.Ordinal) ||
             text.Contains("未找到", StringComparison.Ordinal) ||
             text.Contains("未知工具", StringComparison.Ordinal))

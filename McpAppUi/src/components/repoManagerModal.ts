@@ -1030,6 +1030,13 @@ export function createRepoManagerModal(
           <input id="ucUpdateFeedUrl" type="text" class="mono" value="${esc(cfg?.updateFeedUrl || '')}" placeholder="留空默认使用 GitHub Releases，可填自定义 manifest.json 或镜像前缀" />
           <span class="text-muted mono" style="font-size:11px;word-break:break-all;">当前实际生效地址：${esc(cfg?.effectiveUpdateFeedUrl || '默认 GitHub Releases')}</span>
         </label>
+        <div class="field" style="margin-top:4px;">
+          <span>桌面系统通知（本机偏好）</span>
+          <label class="checkbox-inline" style="margin-top:4px;font-size:12px;color:var(--text);">
+            <input id="ucNotifyHumanAction" type="checkbox" ${cfg?.notifyOnHumanActionReady !== false ? 'checked' : ''} />
+            <span>当【人工参与】工单前置完成、进入待人工处理状态时发送系统桌面通知（默认开启）</span>
+          </label>
+        </div>
         <div class="action-bar" style="justify-content:flex-end;margin-top:8px;">
           <button type="submit" id="ucSaveBtn" class="btn btn-primary btn-sm">保存用户配置</button>
         </div>
@@ -1126,6 +1133,7 @@ export function createRepoManagerModal(
       const serverHost = (bodyEl.querySelector<HTMLInputElement>('#ucServerHost')!).value.trim();
       const serverPort = Number((bodyEl.querySelector<HTMLInputElement>('#ucServerPort')!).value) || 18490;
       const rawFeedUrl = (bodyEl.querySelector<HTMLInputElement>('#ucUpdateFeedUrl')!).value;
+      const notifyOnHumanActionReady = (bodyEl.querySelector<HTMLInputElement>('#ucNotifyHumanAction')!).checked;
 
       const modelTiers: Record<ModelTierKey, UserModelTierConfig> = {
         pro: {
@@ -1150,7 +1158,8 @@ export function createRepoManagerModal(
         defaultWorktreeRoot,
         serverHost,
         serverPort,
-        updateFeedUrl: rawFeedUrl.trim()
+        updateFeedUrl: rawFeedUrl.trim(),
+        notifyOnHumanActionReady
       }).then(async (updated) => {
         latestUserCfg = updated;
         if (latestBoard) {

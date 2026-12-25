@@ -30,6 +30,7 @@ export interface BoardViewCallbacks {
   onArchiveTask: (taskId: number, archived: boolean) => void;
   onBulkArchiveDone: (taskIds: number[]) => void;
   onApprovePlan: (taskId: number) => void;
+  onCompleteManualTask: (taskId: number) => void;
   onRetryTask: (taskId: number) => void;
   onStartTaskNow: (taskId: number) => void;
   onToggleTreeNode: (taskId: number) => void;
@@ -214,12 +215,12 @@ export function renderBoardView(
     selectedTaskIds: uiState.selectedTaskIds
   };
 
-  // 1. 分区一：【需介入、待审核】按进入该状态的先后顺序排序（含工作流人工审批）
+  // 1. 分区一：【需介入、待审核】按进入该状态的先后顺序排序（含工作流人工审批与人工参与工单）
   const isAttentionTask = (t: TaskItem): boolean =>
     !t.isArchived && (
       t.status === 'Failed'
       || t.status === 'PlanReady'
-      || (t.status === 'Waiting' && t.waitKind === 'WorkflowApproval')
+      || (t.status === 'Waiting' && (t.waitKind === 'WorkflowApproval' || t.waitKind === 'HumanAction'))
     );
 
   const attentionTasks = tasks
@@ -848,6 +849,13 @@ function handleDelegatedClick(ev: MouseEvent, state: VirtualBoardState): void {
     return;
   }
 
+  const completeManualBtn = target.closest<HTMLElement>('.card-complete-manual-btn');
+  if (completeManualBtn) {
+    ev.stopPropagation();
+    state.callbacks.onCompleteManualTask(Number(completeManualBtn.dataset.taskId));
+    return;
+  }
+
   const retryBtn = target.closest<HTMLElement>('.card-retry-btn');
   if (retryBtn) {
     ev.stopPropagation();
@@ -1037,6 +1045,8 @@ function renderHorizontalCard(
   }
 ): string {
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
+  const isManualTask = t.executionMode === 'Manual';
+  const isHumanAction = t.status === 'Waiting' && t.waitKind === 'HumanAction';
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
   const isUserPaused = t.status === 'Waiting' && t.waitKind === 'UserPaused';
@@ -1056,8 +1066,8 @@ function renderHorizontalCard(
     || sessionActivity?.kind === 'WaitingDispatch'
     || (t.status === 'Running' && !t.sessionId)
   );
-  const isStale = (isWorkflowServerPhase || isUserPaused) ? false : ctx.staleSet.has(t.id);
-  const effectiveSessionActivity = (isWorkflowServerPhase || isUserPaused) && sessionActivity && (
+  const isStale = (isWorkflowServerPhase || isUserPaused || isManualTask) ? false : ctx.staleSet.has(t.id);
+  const effectiveSessionActivity = (isWorkflowServerPhase || isUserPaused || isManualTask) && sessionActivity && (
     sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
   )
     ? undefined
@@ -1067,8 +1077,16 @@ function renderHorizontalCard(
   const isMergeLocked = ctx.boardState.snapshot.mergeLockTaskId === t.id;
   const testRun = ctx.testRunByTaskMap.get(t.id);
 
-  const stateCardCls = isUserPaused ? 'card-st-UserPaused' : `card-st-${t.status}`;
-  const keyExtraCls = t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApproval) ? 'task-key-warn' : '';
+  const stateCardCls = isUserPaused
+    ? 'card-st-UserPaused'
+    : isHumanAction
+      ? 'card-st-HumanAction'
+      : `card-st-${t.status}`;
+  const keyExtraCls = t.status === 'Failed'
+    ? 'task-key-err'
+    : (t.status === 'PlanReady' || isWorkflowApproval || isHumanAction)
+      ? 'task-key-warn'
+      : '';
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
   const archivedCls = t.isArchived ? 'card-is-archived' : '';
   const isSelected = ctx.selectedTaskIds.has(t.id);
@@ -1093,6 +1111,14 @@ function renderHorizontalCard(
     subExcerptHtml = `<div class="row-excerpt row-excerpt-err" title="${esc(t.lastError)}">${esc(t.lastError)}</div>`;
   } else if (t.status === 'PlanReady' && t.planSummary) {
     subExcerptHtml = `<div class="row-excerpt row-excerpt-warn" title="${esc(t.planSummary)}">${esc(t.planSummary)}</div>`;
+  } else if (isHumanAction && t.description) {
+    const firstLine = t.description
+      .split(/\r?\n/)
+      .map(line => line.replace(/^[#>*\-\s]+/, '').trim())
+      .find(Boolean);
+    if (firstLine) {
+      subExcerptHtml = `<div class="row-excerpt row-excerpt-warn" title="${esc(firstLine)}">${esc(firstLine)}</div>`;
+    }
   }
 
   // 中区：测试进度、合并进度、剩余时间、等待耗时、子单完成率、会话实时状态
@@ -1125,6 +1151,13 @@ function renderHorizontalCard(
         <span class="telemetry-pill is-warn" title="${esc(t.waitReason || '工作流挂起等待人工审批')}">
           ${svgIcon('check', 12)}
           <span>待人工审批</span>
+        </span>
+      `);
+    } else if (isHumanAction) {
+      centerBlocks.push(`
+        <span class="telemetry-pill is-warn" title="人工参与工单已就绪，请打开详情查看操作指引并确认完成">
+          ${svgIcon('check', 12)}
+          <span>👤 待人工处理</span>
         </span>
       `);
     } else {
@@ -1182,6 +1215,9 @@ function renderHorizontalCard(
   for (const sch of blockingSchedules) {
     badges.push(`<span class="tag tag-err" title="${esc(sch.overlapWarningMessage || '')}">${svgIcon('alert', 11)}<span>阻塞:${esc(sch.name)}</span></span>`);
   }
+  if (isManualTask) {
+    badges.push('<span class="tag tag-manual" title="人工参与工单：不自动调度 AI，需人工处理并确认完成">👤 人工参与</span>');
+  }
   if (t.executionMode === 'PlanOnly' && t.status !== 'PlanReady') {
     badges.push('<span class="tag tag-plan">仅Plan</span>');
   }
@@ -1224,7 +1260,10 @@ function renderHorizontalCard(
   if (!t.isArchived && t.status === 'PlanReady') {
     actions.push(`<button type="button" class="btn btn-success btn-xs card-approve-btn" data-task-id="${t.id}">${svgIcon('check', 11)}<span>批准开工</span></button>`);
   }
-  if (!t.isArchived && t.status === 'Waiting' && t.waitKind !== 'WorkflowApproval' && t.waitKind !== 'UserPaused') {
+  if (!t.isArchived && isHumanAction) {
+    actions.push(`<button type="button" class="btn btn-success btn-xs card-complete-manual-btn" data-task-id="${t.id}" title="快速确认该人工参与工单已完成（点击卡片可查看完整操作说明、填写备注或拉起 AI 协助会话）">${svgIcon('check', 11)}<span>确认完成</span></button>`);
+  }
+  if (!t.isArchived && t.status === 'Waiting' && t.waitKind !== 'WorkflowApproval' && t.waitKind !== 'UserPaused' && t.waitKind !== 'HumanAction') {
     actions.push(`<button type="button" class="btn btn-warn btn-xs card-force-wake" data-task-id="${t.id}">${svgIcon('zap', 11)}<span>唤醒</span></button>`);
   }
   if (!t.isArchived && (t.status === 'Done' || t.status === 'Cancelled')) {
@@ -1242,7 +1281,7 @@ function renderHorizontalCard(
         </label>
         ${toggleHtml}
         <span class="task-key ${keyExtraCls}">#${t.id}</span>
-        <span class="status-badge st-${esc(isUserPaused ? 'UserPaused' : t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
+        <span class="status-badge st-${esc(isUserPaused ? 'UserPaused' : isHumanAction ? 'HumanAction' : t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
         <div class="row-title-wrap">
           <div class="row-title" title="${esc(t.title)}">${esc(t.title)}</div>
           ${subExcerptHtml}
@@ -1253,7 +1292,7 @@ function renderHorizontalCard(
       </div>
       <div class="row-right">
         <div class="row-meta">${badges.join('')}</div>
-        <span class="row-model-hint" title="优先级 P${t.priority} · 模型 ${esc(t.model)}">P${t.priority} · ${esc(t.model)}</span>
+        <span class="row-model-hint" title="${isManualTask ? `优先级 P${t.priority} · 人工参与（不自动调度 AI）` : `优先级 P${t.priority} · 模型 ${esc(t.model)}`}">P${t.priority} · ${isManualTask ? '人工参与' : esc(t.model)}</span>
         ${actions.length > 0 ? `<div class="row-actions">${actions.join('')}</div>` : ''}
       </div>
     </article>
@@ -1290,7 +1329,7 @@ function buildSubtaskProgressMap(
 }
 
 function canManualStartQueuedTask(t: TaskItem, ctx: CardRenderContext): boolean {
-  if (t.status !== 'Queued') return false;
+  if (t.status !== 'Queued' || t.executionMode === 'Manual') return false;
   if (ctx.boardState.snapshot.activeSlotCount >= ctx.boardState.snapshot.maxConcurrency) {
     return false;
   }

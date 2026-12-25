@@ -19,6 +19,8 @@ import type {
   HibernateActionOptions,
   HibernateOperationReport,
   HibernateStatusSnapshot,
+  LaunchAssistSessionPayload,
+  LaunchAssistSessionResult,
   OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -383,8 +385,22 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  completeTask(taskId: number, summary: string): Promise<unknown> {
-    return this.callTool('board_complete_task', { taskId, summary });
+  completeTask(taskId: number, summary: string, commitHash?: string): Promise<unknown> {
+    return this.callTool('board_complete_task', {
+      taskId,
+      summary,
+      ...(commitHash?.trim() ? { commitHash: commitHash.trim() } : {})
+    });
+  }
+
+  launchAssistSession(taskId: number, payload?: LaunchAssistSessionPayload): Promise<LaunchAssistSessionResult> {
+    return this.callTool<LaunchAssistSessionResult>('board_start_task_now', {
+      taskId,
+      mode: 'assist',
+      ...(payload?.instruction?.trim() ? { instruction: payload.instruction.trim() } : {}),
+      ...(payload?.adapterName?.trim() ? { adapterName: payload.adapterName.trim() } : {}),
+      ...(payload?.model?.trim() ? { model: payload.model.trim() } : {})
+    });
   }
 
   recordParentAudit(

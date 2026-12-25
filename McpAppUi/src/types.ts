@@ -720,6 +720,7 @@ export interface UpdateUserConfigPayload {
   serverHost?: string;
   serverPort?: number;
   updateFeedUrl?: string;
+  notifyOnHumanActionReady?: boolean;
 }
 
 export interface UserBoardConfigPayload {
@@ -737,7 +738,24 @@ export interface UserBoardConfigPayload {
   serverPort: number;
   updateFeedUrl?: string;
   effectiveUpdateFeedUrl?: string;
+  notifyOnHumanActionReady?: boolean;
   syncedTaskCount?: number | null;
+}
+
+export interface LaunchAssistSessionPayload {
+  instruction?: string;
+  adapterName?: string;
+  model?: string;
+}
+
+export interface LaunchAssistSessionResult {
+  task: TaskItem;
+  sessionId: string;
+  sessionTitle: string;
+  adapterName: string;
+  model: string;
+  sessionOpenHint?: string | null;
+  message?: string;
 }
 
 export interface RepositoriesListResponse {

@@ -7,8 +7,9 @@ public static class TaskStateMachine
 {
     public static bool OccupiesExecutionSlot(TaskItem task)
     {
-        // Waiting 状态主动释放并发槽，避免父工单等待子工单时发生槽位死锁。
-        return task.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+        // Waiting 状态主动释放并发槽，避免父工单等待子工单时发生槽位死锁；
+        // Manual（人工参与）与 ExternalSession 不占 AI 并发执行槽。
+        return task.ExecutionMode is not (Enum_ExecutionMode.ExternalSession or Enum_ExecutionMode.Manual) &&
                task.Status is Enum_TaskStatus.Planning or Enum_TaskStatus.Running;
     }
 
@@ -30,6 +31,18 @@ public static class TaskStateMachine
     public static bool CanEditDependencies(Enum_TaskStatus status)
     {
         return status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued or Enum_TaskStatus.Failed;
+    }
+
+    public static bool CanEditDependencies(TaskItem task)
+    {
+        if (CanEditDependencies(task.Status))
+        {
+            return true;
+        }
+
+        return task.ExecutionMode == Enum_ExecutionMode.Manual
+            && task.Status == Enum_TaskStatus.Waiting
+            && task.WaitKind == Enum_WaitKind.HumanAction;
     }
 
     public static bool CanEnterWaiting(Enum_TaskStatus status)

@@ -242,7 +242,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_get_snapshot" => BuildBoardSnapshotPayload(args),
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_retry_task" => await HandleRetryTaskAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_start_task_now" => _performanceHandler.HandleStartTaskNow(args),
+                "board_start_task_now" => await HandleStartTaskNowAsync(args, context, cancellationToken).ConfigureAwait(false),
                 "board_requeue_task" => await HandleRequeueTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
@@ -256,7 +256,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_create_task_batch" => HandleCreateTaskBatch(args),
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
-                "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_complete_task" => await HandleCompleteTaskAsync(args, context, cancellationToken).ConfigureAwait(false),
                 "board_bind_wait_session" => HandleBindWaitSession(args),
                 "board_switch_to_new_session" => HandleSwitchToNewSession(args),
                 "board_publish_task" => HandlePublishTask(args),
@@ -319,6 +319,10 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 KeyNotFoundException => (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound),
                 ArgumentException or FormatException or JsonException => (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest),
                 UnauthorizedAccessException => (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden),
+                InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.HUMAN_ACTION_REQUIRED}]", StringComparison.Ordinal)
+                    => (CliErrorCodes.HUMAN_ACTION_REQUIRED, StatusCodes.Status403Forbidden),
+                InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.UI_CAPABILITY_REQUIRED}]", StringComparison.Ordinal)
+                    => (CliErrorCodes.UI_CAPABILITY_REQUIRED, StatusCodes.Status403Forbidden),
                 InvalidOperationException => (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict),
                 _ => (CliErrorCodes.INTERNAL_ERROR, StatusCodes.Status500InternalServerError)
             };
@@ -803,10 +807,19 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         return _boardService.BatchUpdateTasks(request);
     }
 
-    private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
+    private async Task<object> HandleCompleteTaskAsync(JsonElement args, McpToolCallContext context, CancellationToken cancellationToken)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", context.DefaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_complete_task");
+
+        TaskDetailSnapshot? targetDetail = _boardService.GetTaskDetail(taskId);
+        if (targetDetail?.Task.ExecutionMode == Enum_ExecutionMode.Manual &&
+            context.Channel != ToolInvocationChannel.McpAppUi)
+        {
+            throw new InvalidOperationException(
+                $"[HUMAN_ACTION_REQUIRED] 工单 #{taskId} 是【人工参与】类型工单，禁止 AI 通过 CLI/MCP 直接标记完成，请由人类在看板界面确认完成。");
+        }
+
         string? commitHash = McpJsonArgReader.GetString(args, "commitHash");
         string? summary = McpJsonArgReader.GetString(args, "summary");
         string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
@@ -828,6 +841,49 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             updated.MergedCommitHash,
             updated.WalkthroughDocPath,
             message = "工单已标记为已完成，所有符合条件的下游工单已自动解锁。"
+        };
+    }
+
+    private async Task<object> HandleStartTaskNowAsync(JsonElement args, McpToolCallContext context, CancellationToken cancellationToken)
+    {
+        string? mode = McpJsonArgReader.GetString(args, "mode")?.Trim();
+        if (string.Equals(mode, "assist", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleLaunchAssistSessionAsync(args, context, cancellationToken).ConfigureAwait(false);
+        }
+
+        return _performanceHandler.HandleStartTaskNow(args);
+    }
+
+    private async Task<object> HandleLaunchAssistSessionAsync(JsonElement args, McpToolCallContext context, CancellationToken cancellationToken)
+    {
+        if (context.Channel != ToolInvocationChannel.McpAppUi)
+        {
+            throw new InvalidOperationException(
+                "[UI_CAPABILITY_REQUIRED] 人工参与工单协助会话拉起仅看板 UI 可调用，请由人类在详情页操作。");
+        }
+
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", context.DefaultTaskId);
+        string? instruction = McpJsonArgReader.GetString(args, "instruction");
+        string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
+        string? model = McpJsonArgReader.GetString(args, "model");
+
+        ManualAssistSessionLaunchResult launched = await _coordinator.LaunchManualAssistSessionAsync(
+            taskId,
+            instruction,
+            adapterName,
+            model,
+            cancellationToken).ConfigureAwait(false);
+
+        return new
+        {
+            task = launched.Task,
+            sessionId = launched.SessionId,
+            sessionTitle = launched.SessionTitle,
+            adapterName = launched.AdapterName,
+            model = launched.Model,
+            sessionOpenHint = launched.SessionOpenHint,
+            message = $"已为人工参与工单 #{taskId} 拉起 AI 协助会话（{launched.AdapterName} / {launched.Model}）。"
         };
     }
 
