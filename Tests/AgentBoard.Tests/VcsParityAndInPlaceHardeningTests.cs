@@ -1,5 +1,7 @@
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Cli;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -10,6 +12,9 @@ using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Engine;
+using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -294,6 +299,427 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         fakeSvn.StatusOutput = string.Empty;
         fakeSvn.StatusExitCode = 1;
         Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+    }
+
+    // 行为: SvnWorkspaceProvider.VerifyCleanAsync 在 InPlaceBackup 隔离后仅排除与隔离起点内容完全一致的 PreExistingDirty 文件，
+    // 一旦该文件被本工单改写（含同字节长度覆盖）、删除，或预存已删文件被重建，或出现其他脏文件，必须判定为脏（返回 false）
+    [Fact]
+    public async Task SvnInPlaceBackup_VerifyCleanAsync_ExcludesOnlyUnchangedPreExistingDirty()
+    {
+        string repoDir = CreateSubDir("svn-predirty-clean");
+        string dataDir = CreateSubDir("svn-predirty-clean-data");
+        string wtDir = CreateSubDir("svn-predirty-clean-wt");
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        string preDirtyFile = Path.Combine(repoDir, "src", "predirty.txt");
+        string preDeletedFile = Path.Combine(repoDir, "src", "predeleted.txt");
+        string cleanFile = Path.Combine(repoDir, "src", "clean.txt");
+        File.WriteAllText(preDirtyFile, "orig-12345\n", new UTF8Encoding(false));
+        File.WriteAllText(cleanFile, "clean-v0\n", new UTF8Encoding(false));
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "SvnPreDirtyCleanRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            VcsKind = Enum_VcsKind.Svn,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        };
+
+        FakeSvnRawBytesRunner fakeSvn = new(new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase))
+        {
+            StatusOutput = "M       src/predirty.txt\nD       src/predeleted.txt\n",
+            StatusExitCode = 0
+        };
+        using SvnWorkspaceProvider provider = new(config, fakeSvn);
+        TaskItem task = new()
+        {
+            Id = 205,
+            Title = "SVN PreExistingDirty VerifyClean",
+            AllowedScopes = ["src/"]
+        };
+
+        VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+        Assert.True(lease.IsInPlace);
+        task.WorktreePath = lease.WorkspacePath;
+        task.BaselineCommitHash = lease.BaselineId;
+
+        // 1. 仅有与隔离起点内容一致的预存脏文件（含预存已删文件）-> 视为干净
+        Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        // 2. 本工单以相同字节长度覆写预存脏文件（规避 Windows 15.6ms 时间戳粗粒度）-> 必须判定为脏
+        DateTime origMtime = File.GetLastWriteTimeUtc(preDirtyFile);
+        File.WriteAllText(preDirtyFile, "edit-99999\n", new UTF8Encoding(false));
+        File.SetLastWriteTimeUtc(preDirtyFile, origMtime);
+        Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        // 3. 恢复为隔离起点原内容 -> 重新视为干净
+        File.WriteAllText(preDirtyFile, "orig-12345\n", new UTF8Encoding(false));
+        Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        // 4. 删除原本存在的预存脏文件 -> 必须判定为脏
+        File.Delete(preDirtyFile);
+        Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+        File.WriteAllText(preDirtyFile, "orig-12345\n", new UTF8Encoding(false));
+        Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        // 5. 重建原本不存在于磁盘的预存已删文件 -> 必须判定为脏
+        File.WriteAllText(preDeletedFile, "recreated-by-task\n", new UTF8Encoding(false));
+        Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+        File.Delete(preDeletedFile);
+        Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        // 6. 新增非预存脏改动 -> 必须判定为脏
+        fakeSvn.StatusOutput = "M       src/predirty.txt\nD       src/predeleted.txt\nM       src/clean.txt\n";
+        Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        task.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
+    }
+
+    // 行为: BoundedVcsDiffBuilder.BuildCandidateDiffSectionAsync 在全 6 种 VCS 模式下均正确纳入当前工作区改动，
+    // Git Isolated/InPlaceBackup 不再因仅查 baseRef...HEAD 漏掉未提交改动与新建未跟踪文件，且 Git InPlaceBackup 严格过滤 PreExistingUntracked
+    [Theory]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    public async Task BoundedVcsDiffBuilder_AllSixVcsModes_IncludesUncommittedChanges_AndExcludesGitPreExistingUntracked(
+        Enum_VcsKind vcsKind,
+        Enum_WorkspaceIsolationMode mode)
+    {
+        string repoDir = CreateSubDir($"diff-all6-{vcsKind}-{mode}");
+        string dataDir = CreateSubDir($"diff-all6-{vcsKind}-{mode}-data");
+        string wtDir = CreateSubDir($"diff-all6-{vcsKind}-{mode}-wt");
+
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        File.WriteAllText(Path.Combine(repoDir, "src", "committed.txt"), "committed-v0\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(repoDir, "src", "working.txt"), "working-v0\n", new UTF8Encoding(false));
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = $"DiffAll6-{vcsKind}-{mode}",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            BaseBranch = "main",
+            RemoteName = string.Empty,
+            VcsKind = vcsKind,
+            WorkspaceIsolationMode = mode
+        };
+
+        IVcsWorkspaceProvider provider;
+        FakeSvnRawBytesRunner? fakeSvn = null;
+        if (vcsKind == Enum_VcsKind.Git)
+        {
+            await InitGitRepoAsync(repoDir);
+            await CommitAllAsync(repoDir, "init diff fixtures");
+            if (mode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+            {
+                // 隔离前预存未跟踪文件，必须被过滤且不得泄漏进 Diff
+                File.WriteAllText(Path.Combine(repoDir, "user-pre-untracked.txt"), "private-user-secret-note\n", new UTF8Encoding(false));
+            }
+            provider = new GitVcsWorkspaceProvider(new GitWorkspaceManager(config, _runner), config, _runner);
+        }
+        else if (vcsKind == Enum_VcsKind.Svn)
+        {
+            fakeSvn = new FakeSvnRawBytesRunner(new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["src/committed.txt"] = Encoding.UTF8.GetBytes("committed-v0\n"),
+                ["src/working.txt"] = Encoding.UTF8.GetBytes("working-v0\n")
+            });
+            provider = new SvnWorkspaceProvider(config, fakeSvn);
+        }
+        else
+        {
+            provider = new DirectorySnapshotWorkspaceProvider(config);
+        }
+
+        try
+        {
+            TaskItem task = new()
+            {
+                Id = 700 + (int)vcsKind * 10 + (int)mode,
+                Title = $"BoundedDiff {vcsKind} {mode}",
+                AllowedScopes = ["src/"]
+            };
+            VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+            task.BranchName = lease.BranchName;
+            task.WorktreePath = lease.WorkspacePath;
+            task.BaselineCommitHash = lease.BaselineId;
+
+            if (vcsKind == Enum_VcsKind.Git)
+            {
+                // 先提交一笔改动，再留下未提交的已跟踪修改与新建未跟踪文件
+                File.WriteAllText(Path.Combine(lease.WorkspacePath, "src", "committed.txt"), "committed-v1-in-branch\n", new UTF8Encoding(false));
+                await RunGitAsync(lease.WorkspacePath, ["add", "src/committed.txt"]);
+                await RunGitAsync(lease.WorkspacePath, ["commit", "-m", "feat: committed part"]);
+
+                File.WriteAllText(Path.Combine(lease.WorkspacePath, "src", "working.txt"), "working-v1-uncommitted-dirty\n", new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(lease.WorkspacePath, "src", "task-untracked.txt"), "task-created-untracked-line\n", new UTF8Encoding(false));
+            }
+            else
+            {
+                File.WriteAllText(Path.Combine(lease.WorkspacePath, "src", "working.txt"), "working-v1-nongit-dirty\n", new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(lease.WorkspacePath, "src", "task-added.txt"), "nongit-added-line\n", new UTF8Encoding(false));
+                if (fakeSvn is not null)
+                {
+                    fakeSvn.StatusOutput = "M       src/working.txt\n?       src/task-added.txt\n";
+                }
+            }
+
+            VcsCandidateSnapshot candidate = await provider.CaptureCandidateAsync(task, CancellationToken.None);
+            string diffSection = await BoundedVcsDiffBuilder.BuildCandidateDiffSectionAsync(
+                provider,
+                _runner,
+                config,
+                task,
+                candidate,
+                maxBytes: 32768,
+                CancellationToken.None);
+
+            Assert.Contains("```diff", diffSection, StringComparison.Ordinal);
+            if (vcsKind == Enum_VcsKind.Git)
+            {
+                Assert.Contains("committed-v1-in-branch", diffSection, StringComparison.Ordinal);
+                Assert.Contains("working-v1-uncommitted-dirty", diffSection, StringComparison.Ordinal);
+                Assert.Contains("task-created-untracked-line", diffSection, StringComparison.Ordinal);
+                if (mode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+                {
+                    Assert.DoesNotContain("user-pre-untracked.txt", diffSection, StringComparison.Ordinal);
+                    Assert.DoesNotContain("private-user-secret-note", diffSection, StringComparison.Ordinal);
+                }
+            }
+            else
+            {
+                Assert.Contains("working-v1-nongit-dirty", diffSection, StringComparison.Ordinal);
+                Assert.Contains("nongit-added-line", diffSection, StringComparison.Ordinal);
+            }
+
+            task.Status = Enum_TaskStatus.Cancelled;
+            await provider.ReleaseIsolationAsync(task, deleteBranch: vcsKind == Enum_VcsKind.Git, CancellationToken.None);
+        }
+        finally
+        {
+            (provider as IDisposable)?.Dispose();
+        }
+    }
+
+    // 行为: TaskBoardService.MarkDeliveredOnBranch、WaitClient.FormatDispatchWorkspaceLine 与 WorkflowCoordinator（test_queue/publish 脏区提示）
+    // 按 SupportsLocalCommit / BranchName 正确区分 Git 与非 Git 文案，非 Git 不泄漏 "分支 (未知)"、"专属 Worktree" 或 "git commit"
+    [Fact]
+    public async Task NonGitWording_TaskBoardServiceWaitClientAndWorkflowCoordinator_RespectsVcsCapabilities()
+    {
+        // 1) WaitClient.FormatDispatchWorkspaceLine
+        string nonGitWaitLine = WaitClient.FormatDispatchWorkspaceLine("D:/work/dir-task-1", branch: null);
+        Assert.Equal("[AgentBoard] 专属工作区：D:/work/dir-task-1", nonGitWaitLine);
+        Assert.DoesNotContain("Worktree", nonGitWaitLine, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("分支", nonGitWaitLine, StringComparison.Ordinal);
+
+        string gitWaitLine = WaitClient.FormatDispatchWorkspaceLine("D:/work/pool-0", branch: "task/t-82");
+        Assert.Equal("[AgentBoard] 专属 Worktree：D:/work/pool-0（分支：task/t-82）", gitWaitLine);
+
+        // 2) TaskBoardService.MarkDeliveredOnBranch（非 Git 无分支 vs Git 有分支）
+        string boardRepo = CreateSubDir("wording-board-repo");
+        string boardData = CreateSubDir("wording-board-data");
+        BoardProjectConfig boardCfg = new()
+        {
+            RepositoryName = "WordingBoard",
+            RepositoryRoot = boardRepo,
+            DataDirectory = boardData,
+            VcsKind = Enum_VcsKind.Directory
+        };
+        string boardDbPath = boardCfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(boardDbPath);
+        taskRepo.Initialize();
+        TaskBoardService board = new(taskRepo, boardCfg, new BoardChangeNotifier());
+
+        TaskItem nonGitTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Non-Git branchless delivery",
+            AutoMerge = false,
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(t => t.Id == nonGitTask.Id);
+        board.BindWorktreeLocation(nonGitTask.Id, branchName: string.Empty, worktreePath: boardRepo, baselineId: "snap-base");
+        board.MarkDeliveredOnBranch(nonGitTask.Id, "snap-1234567890abcdef", "非 Git 独立交付完成");
+        TaskDetailSnapshot nonGitDetail = board.GetTaskDetail(nonGitTask.Id)!;
+        TaskEvent nonGitEvt = Assert.Single(nonGitDetail.Events, e => e.Kind == Enum_EventKind.BranchDelivered);
+        Assert.DoesNotContain("分支", nonGitEvt.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("(未知)", nonGitEvt.Message, StringComparison.Ordinal);
+        Assert.Contains("独立隔离工作区", nonGitEvt.Message, StringComparison.Ordinal);
+        Assert.Contains("snap-1234567", nonGitEvt.Message, StringComparison.Ordinal);
+
+        TaskItem gitTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Git branch delivery",
+            AutoMerge = false,
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(t => t.Id == gitTask.Id);
+        board.BindWorktreeLocation(gitTask.Id, branchName: "task/t-82", worktreePath: boardRepo, baselineId: "base-sha");
+        board.MarkDeliveredOnBranch(gitTask.Id, "abcdef1234567890", "Git 分支交付完成");
+        TaskDetailSnapshot gitDetail = board.GetTaskDetail(gitTask.Id)!;
+        TaskEvent gitEvt = Assert.Single(gitDetail.Events, e => e.Kind == Enum_EventKind.BranchDelivered);
+        Assert.Contains("分支 task/t-82", gitEvt.Message, StringComparison.Ordinal);
+        Assert.Contains("提交：abcdef123456", gitEvt.Message, StringComparison.Ordinal);
+
+        // 3) WorkflowCoordinator 脏工作区提示（WORKSPACE_DIRTY_BEFORE_TEST 与 WORKSPACE_DIRTY_BEFORE_PUBLISH）
+        foreach (bool supportsLocalCommit in new[] { false, true })
+        {
+            string tag = supportsLocalCommit ? "git" : "nongit";
+            string wfRepoDir = CreateSubDir($"wording-wf-repo-{tag}");
+            string wfDataDir = CreateSubDir($"wording-wf-data-{tag}");
+            string globalWfDir = CreateSubDir($"wording-wf-global-{tag}");
+            BoardProjectConfig wfCfg = new()
+            {
+                RepositoryId = $"wf-wording-{tag}",
+                RepositoryName = $"WfWording-{tag}",
+                RepositoryRoot = wfRepoDir,
+                DataDirectory = wfDataDir,
+                VcsKind = supportsLocalCommit ? Enum_VcsKind.Git : Enum_VcsKind.Svn,
+                AutoStageInScopeChangesOnVerifyOrSubmit = false
+            };
+
+            string wfDbPath = wfCfg.ResolveDatabasePath();
+            SqliteTaskRepository wfTaskRepo = new(wfDbPath);
+            wfTaskRepo.Initialize();
+            SqliteWorkflowRunRepository wfRunRepo = new(wfTaskRepo);
+            wfRunRepo.Initialize();
+            BoardChangeNotifier wfNotifier = new();
+            SqliteTaskAttachmentRepository attRepo = new(wfDbPath);
+            TaskAttachmentService attSvc = new(attRepo, wfTaskRepo, wfCfg, wfNotifier);
+            TaskStorageService storageSvc = new(wfTaskRepo, wfCfg, wfNotifier, attSvc);
+            SqliteTaskMessageRepository msgRepo = new(wfDbPath);
+            TaskMessageService msgSvc = new(wfTaskRepo, msgRepo, wfNotifier);
+            SqliteTaskGovernanceRepository govRepo = new(wfTaskRepo);
+            TaskGovernanceService govSvc = new(wfTaskRepo, govRepo, wfCfg, storageSvc, wfNotifier, msgSvc);
+            TaskBoardService wfBoard = new(
+                wfTaskRepo, wfCfg, wfNotifier,
+                messageService: msgSvc, attachmentService: attSvc, storageService: storageSvc, governanceService: govSvc);
+            VcsCapabilities wfCaps = supportsLocalCommit
+                ? VcsCapabilities.GitDefault
+                : new VcsCapabilities
+                {
+                    VcsKind = Enum_VcsKind.Svn,
+                    SupportsLocalCommit = false,
+                    SupportsRemoteBranchPush = true,
+                    SupportsAtomicDelivery = true,
+                    RequiresSerializedWrite = true
+                };
+            DirtyStubVcsProvider dirtyVcs = new(wfCaps, wfRepoDir);
+            HarnessAdapterRegistry wfRegistry = new([new NoOpWordingHarnessAdapter()]);
+            AdapterPromptProfileResolver promptResolver = new(wfRegistry, wfBoard);
+            TestExecutionQueueService testQueue = new(
+                wfBoard, _runner, wfNotifier, NullLogger<TestExecutionQueueService>.Instance, vcsProvider: dirtyVcs);
+            TaskDeliveryGateService gateSvc = new(wfBoard, dirtyVcs, govSvc, testQueue, storageSvc);
+            using WorkflowCoordinator wfCoord = new(
+                wfBoard, wfRunRepo, dirtyVcs, wfRegistry, promptResolver, gateSvc,
+                new WorkflowWaitHub(wfNotifier), _runner, globalWfDir, NullLogger<WorkflowCoordinator>.Instance,
+                testQueue, govSvc, storageSvc);
+
+            WorkflowLibraryStore lib = wfCoord.CreateLibraryStore();
+
+            // 3a) verify (requireCleanCandidate=true) -> WORKSPACE_DIRTY_BEFORE_TEST
+            WorkflowSaveResult saveVerify = lib.Save($"global:dirty-verify-{tag}", """
+                schemaVersion: 1
+                id: dirty-verify
+                kind: workflow
+                entry: v1
+                steps:
+                  - id: v1
+                    kind: verify
+                    mode: test_queue
+                    requireCleanCandidate: true
+                    maxIterations: 1
+                    onMaxIterations: $fail
+                    onPass: d1
+                    onFail: v1
+                  - id: d1
+                    kind: deliver
+                    mode: complete
+                """, WorkflowSaveScope.Global);
+            Assert.True(saveVerify.Succeeded, string.Join(" | ", saveVerify.Diagnostics.Select(d => d.Message)));
+
+            TaskItem verifyTask = wfBoard.CreateTask(new CreateTaskRequest
+            {
+                Title = $"Dirty verify {tag}",
+                ExecutionMode = Enum_ExecutionMode.Workflow,
+                WorkflowId = $"global:dirty-verify-{tag}",
+                PublishImmediately = true
+            });
+            TaskItem claimedVerify = wfBoard.TryClaimNextQueuedTask(t => t.Id == verifyTask.Id)!;
+            wfBoard.BindWorktreeLocation(claimedVerify.Id, supportsLocalCommit ? "task/t-1" : string.Empty, wfRepoDir, baselineId: "base-1");
+            WorkflowTaskOperationResult verifyStart = await wfCoord.DispatchClaimedWorkflowTaskAsync(
+                wfBoard.GetTaskDetail(claimedVerify.Id)!.Task, CancellationToken.None);
+            Assert.NotNull(verifyStart.Run);
+
+            IReadOnlyList<WorkflowStepExecutionRecord> verifyExecs = wfRunRepo.GetStepExecutions(verifyStart.Run!.RunId);
+            Assert.Single(verifyExecs, e => e.Error == "WORKSPACE_DIRTY_BEFORE_TEST");
+            string? verifySummary = wfRunRepo.GetRun(verifyStart.Run!.RunId)!.StepOutputs["v1"].Summary;
+            Assert.NotNull(verifySummary);
+            if (supportsLocalCommit)
+            {
+                Assert.Contains("git commit", verifySummary!, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.DoesNotContain("git commit", verifySummary!, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 3b) publish -> WORKSPACE_DIRTY_BEFORE_PUBLISH
+            WorkflowSaveResult savePublish = lib.Save($"global:dirty-publish-{tag}", """
+                schemaVersion: 1
+                id: dirty-publish
+                kind: workflow
+                entry: p1
+                steps:
+                  - id: p1
+                    kind: publish
+                    mode: push_branch
+                    maxIterations: 1
+                    onMaxIterations: $fail
+                    onPass: d1
+                    onFail: $fail
+                  - id: d1
+                    kind: deliver
+                    mode: complete
+                """, WorkflowSaveScope.Global);
+            Assert.True(savePublish.Succeeded, string.Join(" | ", savePublish.Diagnostics.Select(d => d.Message)));
+
+            TaskItem publishTask = wfBoard.CreateTask(new CreateTaskRequest
+            {
+                Title = $"Dirty publish {tag}",
+                ExecutionMode = Enum_ExecutionMode.Workflow,
+                WorkflowId = $"global:dirty-publish-{tag}",
+                PublishImmediately = true
+            });
+            TaskItem claimedPublish = wfBoard.TryClaimNextQueuedTask(t => t.Id == publishTask.Id)!;
+            wfBoard.BindWorktreeLocation(claimedPublish.Id, supportsLocalCommit ? "task/t-2" : string.Empty, wfRepoDir, baselineId: "base-1");
+            WorkflowTaskOperationResult publishStart = await wfCoord.DispatchClaimedWorkflowTaskAsync(
+                wfBoard.GetTaskDetail(claimedPublish.Id)!.Task, CancellationToken.None);
+            Assert.NotNull(publishStart.Run);
+
+            IReadOnlyList<WorkflowStepExecutionRecord> publishExecs = wfRunRepo.GetStepExecutions(publishStart.Run!.RunId);
+            Assert.Single(publishExecs, e => e.Error == "WORKSPACE_DIRTY_BEFORE_PUBLISH");
+            string? publishSummary = wfRunRepo.GetRun(publishStart.Run!.RunId)!.StepOutputs["p1"].Summary;
+            Assert.NotNull(publishSummary);
+            if (supportsLocalCommit)
+            {
+                Assert.Contains("git commit", publishSummary!, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.DoesNotContain("git commit", publishSummary!, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("未提交", publishSummary!, StringComparison.Ordinal);
+            }
+
+            Microsoft.Data.Sqlite.SqliteConnection.ClearPool(new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={wfDbPath}"));
+        }
+
+        Microsoft.Data.Sqlite.SqliteConnection.ClearPool(new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={boardDbPath}"));
     }
 
     // 行为: DirectorySnapshotWorkspaceProvider 与 SvnWorkspaceProvider 实现 IDisposable（不污染 IVcsWorkspaceProvider），Dispose 后立刻释放 Windows FileSystemWatcher 目录句柄，临时目录可立即删除
@@ -845,5 +1271,47 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
             TimeSpan timeout,
             CancellationToken cancellationToken) =>
             Task.FromResult(new CommandExecutionResult { ExitCode = 0 });
+    }
+
+    private sealed class DirtyStubVcsProvider(VcsCapabilities capabilities, string workDir) : IVcsWorkspaceProvider
+    {
+        public VcsCapabilities Capabilities => capabilities;
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("base-1");
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease { WorkspacePath = workDir, BaselineId = "base-1" });
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(new HashSet<string>(["src/dirty.cs"], StringComparer.OrdinalIgnoreCase));
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot
+            {
+                BaselineId = "base-1",
+                Fingerprint = "fp-dirty",
+                IsClean = false,
+                DirtyFiles = ["src/dirty.cs"],
+                ChangedPaths = new HashSet<string>(["src/dirty.cs"], StringComparer.OrdinalIgnoreCase)
+            });
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) => Task.FromResult(new VcsApplyResult { Succeeded = true });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(false);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+    }
+
+    private sealed class NoOpWordingHarnessAdapter : IHarnessAdapter
+    {
+        public string Name => "noop-wording";
+        public bool IsAvailable => true;
+        public string StatusSummary => "ok";
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterLaunchResult { SessionId = "s-1", SessionTitle = request.SessionTitle });
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle });
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
     }
 }

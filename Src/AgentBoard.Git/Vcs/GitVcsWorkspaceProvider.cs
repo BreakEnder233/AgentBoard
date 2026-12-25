@@ -921,34 +921,92 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // Dry-Run 提交可达性预检（零写入）：在执行 git reset --mixed 或任何工作区写盘前，
+        // 核验 baselineCommit、检查点记录的基线提交与 cp.GitHeadCommit 均真实可达，避免 cat-file -e 失败静默跳过 reset 留下半回滚状态。
+        if (string.IsNullOrWhiteSpace(baselineCommit))
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：无法解析工单 #{task.Id} 的基线提交（已中止且零写入）。"
+            };
+        }
+
+        CommandExecutionResult baseCatRes = await RunGitAsync(
+            ["cat-file", "-e", $"{baselineCommit}^{{commit}}"],
+            workDir,
+            cancellationToken).ConfigureAwait(false);
+        if (!baseCatRes.Succeeded)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：基线提交 '{baselineCommit}' 在当前仓库不可达（已中止且零写入）。"
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(cp.BaselineId) &&
+            !string.Equals(cp.BaselineId, baselineCommit, StringComparison.OrdinalIgnoreCase))
+        {
+            CommandExecutionResult cpBaseCatRes = await RunGitAsync(
+                ["cat-file", "-e", $"{cp.BaselineId}^{{commit}}"],
+                workDir,
+                cancellationToken).ConfigureAwait(false);
+            if (!cpBaseCatRes.Succeeded)
+            {
+                return new VcsCheckpointRollbackResult
+                {
+                    Succeeded = false,
+                    CheckpointId = trimmedId,
+                    ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                    ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点基线提交 '{cp.BaselineId}' 在当前仓库不可达（已中止且零写入）。"
+                };
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit))
+        {
+            CommandExecutionResult headCatRes = await RunGitAsync(
+                ["cat-file", "-e", $"{cp.GitHeadCommit}^{{commit}}"],
+                workDir,
+                cancellationToken).ConfigureAwait(false);
+            if (!headCatRes.Succeeded)
+            {
+                return new VcsCheckpointRollbackResult
+                {
+                    Succeeded = false,
+                    CheckpointId = trimmedId,
+                    ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                    ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] Git 检查点回滚前 Dry-Run 预检失败：检查点目标提交 '{cp.GitHeadCommit}' 在当前仓库不可达（已中止且零写入）。"
+                };
+            }
+        }
+
         bool resetHeadSucceeded = false;
         string? restoredGitHead = null;
         if (!string.IsNullOrWhiteSpace(cp.GitHeadCommit))
         {
-            CommandExecutionResult catRes = await RunGitAsync(
-                ["cat-file", "-e", $"{cp.GitHeadCommit}^{{commit}}"],
+            CommandExecutionResult resetRes = await RunGitAsync(
+                ["reset", "--mixed", cp.GitHeadCommit],
                 workDir,
                 cancellationToken).ConfigureAwait(false);
-            if (catRes.Succeeded)
+            if (!resetRes.Succeeded)
             {
-                CommandExecutionResult resetRes = await RunGitAsync(
-                    ["reset", "--mixed", cp.GitHeadCommit],
-                    workDir,
-                    cancellationToken).ConfigureAwait(false);
-                if (!resetRes.Succeeded)
+                return new VcsCheckpointRollbackResult
                 {
-                    return new VcsCheckpointRollbackResult
-                    {
-                        Succeeded = false,
-                        CheckpointId = trimmedId,
-                        ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
-                        ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git reset --mixed {cp.GitHeadCommit} 失败：{resetRes.CombinedOutput}"
-                    };
-                }
-
-                resetHeadSucceeded = true;
-                restoredGitHead = cp.GitHeadCommit;
+                    Succeeded = false,
+                    CheckpointId = trimmedId,
+                    ErrorCode = "CHECKPOINT_ROLLBACK_FAILED",
+                    ErrorMessage = $"[CHECKPOINT_ROLLBACK_FAILED] 执行 git reset --mixed {cp.GitHeadCommit} 失败：{resetRes.CombinedOutput}"
+                };
             }
+
+            resetHeadSucceeded = true;
+            restoredGitHead = cp.GitHeadCommit;
         }
 
         HashSet<string> baselinePaths = await ListCommitPathsAsync(workDir, baselineCommit, cancellationToken).ConfigureAwait(false);
@@ -1508,6 +1566,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             }
         }
     }
+
+    public string FilterInPlacePorcelainStatus(long taskId, string porcelainOutput)
+        => FilterInPlaceStatusIfNeeded(taskId, porcelainOutput);
 
     private string FilterInPlaceStatusIfNeeded(long taskId, string porcelainOutput)
     {

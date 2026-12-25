@@ -491,7 +491,29 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             return false;
         }
 
-        return entries.Count == 0;
+        if (entries.Count == 0)
+        {
+            return true;
+        }
+
+        if (inPlaceManifest is null ||
+            inPlaceManifest.IsDelivered ||
+            inPlaceManifest.IsRolledBack ||
+            inPlaceManifest.PreExistingDirty.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (SvnStatusEntry entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!IsUnchangedPreExistingDirtyEntry(repoRoot, inPlaceManifest, entry))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public async Task<VcsCheckpointInfo> SaveCheckpointAsync(
@@ -499,13 +521,14 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         string? label,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(task);
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
             return await _snapshotEngine.SaveCheckpointAsync(task, label, cancellationToken).ConfigureAwait(false);
         }
 
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        string repoRoot = RequireActiveSvnInPlaceWorkspace(task, inPlaceManifest);
         VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
         Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
 
@@ -523,6 +546,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         TaskItem task,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(task);
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
@@ -538,13 +562,14 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         int maxBytes,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(task);
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
             return await _snapshotEngine.DiffCheckpointAsync(task, fromCheckpointId, maxBytes, cancellationToken).ConfigureAwait(false);
         }
 
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        string repoRoot = RequireActiveSvnInPlaceWorkspace(task, inPlaceManifest);
         VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
         Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
 
@@ -564,13 +589,14 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         TaskItem task,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(task);
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
             return await _snapshotEngine.ComputeWorkspaceFingerprintAsync(task, cancellationToken).ConfigureAwait(false);
         }
 
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        string repoRoot = RequireActiveSvnInPlaceWorkspace(task, inPlaceManifest);
         VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
         Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
         VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
@@ -591,11 +617,14 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(task);
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
             return await _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, options, cancellationToken).ConfigureAwait(false);
         }
+
+        string repoRoot = RequireActiveSvnInPlaceWorkspace(task, inPlaceManifest);
 
         if (string.IsNullOrWhiteSpace(checkpointId))
         {
@@ -645,7 +674,6 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             };
         }
 
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
 
         // 回滚前人工分叉核验（零写入）：在执行任何 svn revert 或写盘前检测并保护手工编辑。
@@ -929,6 +957,87 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             DeletedFiles = deletedFiles,
             UnchangedFiles = unchangedFiles
         };
+    }
+
+    private string RequireActiveSvnInPlaceWorkspace(TaskItem task, SvnInPlaceManifest inPlaceManifest)
+    {
+        if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task?.Id} 尚未绑定有效 SVN 原地工作区。");
+        }
+
+        if (inPlaceManifest.IsDelivered || inPlaceManifest.IsRolledBack)
+        {
+            string stateDesc = inPlaceManifest.IsDelivered ? "已交付" : "已回滚";
+            throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 的 SVN 原地工作区{stateDesc}，已不再处于活跃隔离状态。");
+        }
+
+        if (!_leaseLockStore.HasActiveLease(task.Id, ResolveInPlaceManifestState))
+        {
+            throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 未持有活跃的 SVN 原地工作区租约。");
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        string normWorktree = NormalizeComparableDirectoryPath(task.WorktreePath);
+        string normRepoRoot = NormalizeComparableDirectoryPath(repoRoot);
+        StringComparison pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!string.Equals(normWorktree, normRepoRoot, pathCmp))
+        {
+            throw new InvalidOperationException(
+                $"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 的工作区路径 '{task.WorktreePath}' 与 SVN 原地仓库根目录 '{repoRoot}' 不一致。");
+        }
+
+        return repoRoot;
+    }
+
+    private static bool IsUnchangedPreExistingDirtyEntry(
+        string repoRoot,
+        SvnInPlaceManifest manifest,
+        SvnStatusEntry entry)
+    {
+        if (!manifest.PreExistingDirty.TryGetValue(entry.RelativePath, out SvnPreDirtyEntry? pre))
+        {
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = ResolveSafeTargetPath(repoRoot, entry.RelativePath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        bool existsOnDisk = File.Exists(fullPath);
+        if (!existsOnDisk && !pre.ExistedOnDisk)
+        {
+            return true;
+        }
+
+        if (!existsOnDisk || !pre.ExistedOnDisk)
+        {
+            return false;
+        }
+
+        FileInfo fi = new(fullPath);
+        if (fi.Length != pre.SizeBytes || string.IsNullOrWhiteSpace(pre.Sha256))
+        {
+            return false;
+        }
+
+        string currentSha = TaskGovernanceService.ComputeFileSha256(fullPath);
+        return string.Equals(currentSha, pre.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeComparableDirectoryPath(string path)
+    {
+        string full = Path.GetFullPath(path);
+        string root = Path.GetPathRoot(full) ?? string.Empty;
+        return full.Length > root.Length
+            ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            : full;
     }
 
     private static Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> BuildSvnCheckpointDeltaMap(

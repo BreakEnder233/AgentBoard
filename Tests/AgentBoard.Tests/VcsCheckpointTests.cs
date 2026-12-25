@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -606,6 +608,256 @@ public sealed class VcsCheckpointTests : IDisposable
 
         await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
         Assert.False(Directory.Exists(cpRoot));
+    }
+
+    // 行为: SvnWorkspaceProvider InPlaceBackup 检查点系列方法（Save/Diff/ComputeFingerprint/Rollback）必须校验
+    // 活跃租约、未交付/未回滚状态与 task.WorktreePath == repoRoot 一致性，任意违规均拒绝执行并抛出 CHECKPOINT_WORKSPACE_INVALID
+    [Fact]
+    public async Task Svn_InPlaceBackup_Checkpoints_EnforceActiveLeaseManifestStateAndWorktreePathConsistency()
+    {
+        string repoDir = Path.Combine(_rootDir, "svn-inplace-active-repo");
+        string dataDir = Path.Combine(_rootDir, "svn-inplace-active-data");
+        string otherDir = Path.Combine(_rootDir, "svn-inplace-other-dir");
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        Directory.CreateDirectory(otherDir);
+
+        string filePath = Path.Combine(repoDir, "src", "app.txt");
+        File.WriteAllText(filePath, "app-v0\n", TestGitHelper.Utf8NoBom);
+
+        FakeSvnCliRunner fakeSvn = new();
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "SvnInPlaceActiveGuard",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            VcsKind = Enum_VcsKind.Svn,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        };
+
+        using SvnWorkspaceProvider provider = new(config, fakeSvn);
+        TaskItem task1 = new()
+        {
+            Id = 303,
+            Title = "SVN InPlace Active Guard 1",
+            AllowedScopes = ["src/"]
+        };
+        VcsWorkspaceLease lease1 = await provider.IsolateAsync(task1, CancellationToken.None);
+        Assert.True(lease1.IsInPlace);
+        task1.WorktreePath = lease1.WorkspacePath;
+        task1.BaselineCommitHash = lease1.BaselineId;
+
+        File.WriteAllText(filePath, "app-v1\n", TestGitHelper.Utf8NoBom);
+        fakeSvn.DirtyStatuses["src/app.txt"] = 'M';
+        VcsCheckpointInfo cp1 = await provider.SaveCheckpointAsync(task1, "cp-1", CancellationToken.None);
+
+        // 1) task.WorktreePath 与 repoRoot 不一致（含其他目录及 repoRoot 父目录）-> 全部拒绝
+        foreach (string badPath in new[] { otherDir, _rootDir })
+        {
+            task1.WorktreePath = badPath;
+            InvalidOperationException saveEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                provider.SaveCheckpointAsync(task1, "bad-path", CancellationToken.None));
+            Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", saveEx.Message);
+
+            InvalidOperationException diffEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                provider.DiffCheckpointAsync(task1, cp1.CheckpointId, 4096, CancellationToken.None));
+            Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", diffEx.Message);
+
+            InvalidOperationException fpEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                provider.ComputeWorkspaceFingerprintAsync(task1, CancellationToken.None));
+            Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", fpEx.Message);
+
+            InvalidOperationException rbEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                provider.RollbackToCheckpointAsync(task1, cp1.CheckpointId, new VcsCheckpointRollbackOptions { Force = true }, CancellationToken.None));
+            Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", rbEx.Message);
+        }
+
+        // 2) 已交付（IsDelivered=true 且已释放租约，检查点尚未清盘）-> 全部拒绝
+        task1.WorktreePath = lease1.WorkspacePath;
+        VcsApplyResult applyRes = await provider.ApplyToBaselineAsync(task1, expectedSubmittedCandidate: null, preCommitGuard: null, CancellationToken.None);
+        Assert.True(applyRes.Succeeded, applyRes.FailureReason);
+
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.SaveCheckpointAsync(task1, "after-deliver", CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.DiffCheckpointAsync(task1, cp1.CheckpointId, 4096, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.ComputeWorkspaceFingerprintAsync(task1, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.RollbackToCheckpointAsync(task1, cp1.CheckpointId, new VcsCheckpointRollbackOptions { Force = true }, CancellationToken.None))).Message);
+
+        task1.Status = Enum_TaskStatus.Done;
+        await provider.ReleaseIsolationAsync(task1, deleteBranch: false, CancellationToken.None);
+
+        // 3) 已回滚（IsRolledBack=true 且已释放租约）-> 全部拒绝
+        TaskItem task2 = new()
+        {
+            Id = 304,
+            Title = "SVN InPlace Active Guard 2",
+            AllowedScopes = ["src/"]
+        };
+        VcsWorkspaceLease lease2 = await provider.IsolateAsync(task2, CancellationToken.None);
+        task2.WorktreePath = lease2.WorkspacePath;
+        task2.BaselineCommitHash = lease2.BaselineId;
+        task2.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task2, deleteBranch: false, CancellationToken.None);
+
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.SaveCheckpointAsync(task2, "after-rollback", CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.DiffCheckpointAsync(task2, null, 4096, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.ComputeWorkspaceFingerprintAsync(task2, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.RollbackToCheckpointAsync(task2, "cp-missing", new VcsCheckpointRollbackOptions { Force = true }, CancellationToken.None))).Message);
+
+        // 4) 清单未终态但租约丢失（active-svn-inplace.json 被移除/易主）-> 使用新实例模拟重启后缺租约，全部拒绝
+        TaskItem task3 = new()
+        {
+            Id = 305,
+            Title = "SVN InPlace Active Guard 3",
+            AllowedScopes = ["src/"]
+        };
+        VcsWorkspaceLease lease3 = await provider.IsolateAsync(task3, CancellationToken.None);
+        task3.WorktreePath = lease3.WorkspacePath;
+        task3.BaselineCommitHash = lease3.BaselineId;
+        VcsCheckpointInfo cp3 = await provider.SaveCheckpointAsync(task3, "cp-3", CancellationToken.None);
+
+        string leaseFile = Path.Combine(dataDir, "vcs-snapshots", "active-svn-inplace.json");
+        Assert.True(File.Exists(leaseFile));
+        File.Delete(leaseFile);
+
+        using SvnWorkspaceProvider restartedProvider = new(config, fakeSvn);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            restartedProvider.SaveCheckpointAsync(task3, "no-lease", CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            restartedProvider.DiffCheckpointAsync(task3, cp3.CheckpointId, 4096, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            restartedProvider.ComputeWorkspaceFingerprintAsync(task3, CancellationToken.None))).Message);
+        Assert.Contains("CHECKPOINT_WORKSPACE_INVALID", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            restartedProvider.RollbackToCheckpointAsync(task3, cp3.CheckpointId, new VcsCheckpointRollbackOptions { Force = true }, CancellationToken.None))).Message);
+
+        task3.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task3, deleteBranch: false, CancellationToken.None);
+    }
+
+    // 行为: Git 检查点回滚前对 cp.GitHeadCommit 与 baselineCommit 做可达性 Dry-Run 预检，
+    // 当目标提交或基线提交不可达时返回 CHECKPOINT_BASELINE_UNAVAILABLE 且零写入（不静默跳过 git reset 留下半回滚状态，并保护 PreExistingUntracked）
+    [Theory]
+    [InlineData(Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    public async Task Git_CheckpointRollback_PreflightBlocksUnreachableGitHeadOrBaselineWithZeroWrites(
+        Enum_WorkspaceIsolationMode mode)
+    {
+        string repoDir = Path.Combine(_rootDir, $"git-preflight-repo-{mode}");
+        string dataDir = Path.Combine(_rootDir, $"git-preflight-data-{mode}");
+        string wtDir = Path.Combine(_rootDir, $"git-preflight-wt-{mode}");
+        await TestGitHelper.InitRepoAsync(_processRunner, repoDir);
+
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        File.WriteAllText(Path.Combine(repoDir, "src", "base.txt"), "base-v0\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.CommitAllAsync(_processRunner, repoDir, "initial");
+
+        string preUntrackedPath = Path.Combine(repoDir, "user-keep.txt");
+        if (mode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+        {
+            File.WriteAllText(preUntrackedPath, "keep-pre-untracked\n", TestGitHelper.Utf8NoBom);
+        }
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = $"GitPreflight-{mode}",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            BaseBranch = "main",
+            VcsKind = Enum_VcsKind.Git,
+            WorkspaceIsolationMode = mode
+        };
+
+        GitVcsWorkspaceProvider provider = new(new GitWorkspaceManager(config, _processRunner), config, _processRunner);
+        TaskItem task = new() { Id = 150 + (int)mode, Title = $"Git Preflight {mode}" };
+        VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+        task.BranchName = lease.BranchName;
+        task.WorktreePath = lease.WorkspacePath;
+        task.BaselineCommitHash = lease.BaselineId;
+
+        // Round 1 提交并保存 cp1
+        string baseFile = Path.Combine(task.WorktreePath, "src", "base.txt");
+        File.WriteAllText(baseFile, "base-v1\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["add", "src/base.txt"]);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["commit", "-m", "round1"]);
+        VcsCheckpointInfo cp1 = await provider.SaveCheckpointAsync(task, "cp-1", CancellationToken.None);
+
+        // Round 2 提交与新建文件
+        string afterFile = Path.Combine(task.WorktreePath, "src", "after.txt");
+        File.WriteAllText(baseFile, "base-v2-must-stay\n", TestGitHelper.Utf8NoBom);
+        File.WriteAllText(afterFile, "after-v2-must-stay\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["add", "src/base.txt", "src/after.txt"]);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["commit", "-m", "round2"]);
+        string headBefore = (await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["rev-parse", "HEAD"])).StandardOutput.Trim();
+
+        string manifestPath = Path.Combine(
+            dataDir,
+            "vcs-snapshots",
+            $"git-task-{task.Id}",
+            "checkpoints",
+            "manifests",
+            $"{cp1.CheckpointId}.json");
+        string originalManifestJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+
+        // 1) 破坏 cp.GitHeadCommit 为不可达提交哈希 -> Dry-Run 拦截且零写入（HEAD 与工作区文件均保持原样）
+        JsonNode corruptedHeadNode = JsonNode.Parse(originalManifestJson)!;
+        corruptedHeadNode["gitHeadCommit"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        File.WriteAllText(manifestPath, corruptedHeadNode.ToJsonString(), TestGitHelper.Utf8NoBom);
+
+        VcsCheckpointRollbackResult unreachableHeadRes = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
+        Assert.False(unreachableHeadRes.Succeeded);
+        Assert.Equal("CHECKPOINT_BASELINE_UNAVAILABLE", unreachableHeadRes.ErrorCode);
+        Assert.Equal(headBefore, (await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["rev-parse", "HEAD"])).StandardOutput.Trim());
+        Assert.Equal("base-v2-must-stay\n", File.ReadAllText(baseFile, Encoding.UTF8));
+        Assert.Equal("after-v2-must-stay\n", File.ReadAllText(afterFile, Encoding.UTF8));
+        if (mode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+        {
+            Assert.Equal("keep-pre-untracked\n", File.ReadAllText(preUntrackedPath, Encoding.UTF8));
+        }
+
+        // 2) 恢复 gitHeadCommit 但破坏 cp.BaselineId 为不可达提交哈希 -> 同样零写入拦截
+        JsonNode corruptedBaseNode = JsonNode.Parse(originalManifestJson)!;
+        corruptedBaseNode["baselineId"] = "cafebabecafebabecafebabecafebabecafebabe";
+        File.WriteAllText(manifestPath, corruptedBaseNode.ToJsonString(), TestGitHelper.Utf8NoBom);
+
+        VcsCheckpointRollbackResult unreachableBaseRes = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
+        Assert.False(unreachableBaseRes.Succeeded);
+        Assert.Equal("CHECKPOINT_BASELINE_UNAVAILABLE", unreachableBaseRes.ErrorCode);
+        Assert.Equal(headBefore, (await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["rev-parse", "HEAD"])).StandardOutput.Trim());
+        Assert.Equal("base-v2-must-stay\n", File.ReadAllText(baseFile, Encoding.UTF8));
+        Assert.Equal("after-v2-must-stay\n", File.ReadAllText(afterFile, Encoding.UTF8));
+
+        // 3) 恢复完整 manifest 后可正常回滚，且 PreExistingUntracked 仍完好
+        File.WriteAllText(manifestPath, originalManifestJson, TestGitHelper.Utf8NoBom);
+        VcsCheckpointRollbackResult okRes = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
+        Assert.True(okRes.Succeeded, okRes.ErrorMessage);
+        Assert.Equal("base-v1\n", File.ReadAllText(baseFile, Encoding.UTF8));
+        Assert.False(File.Exists(afterFile));
+        if (mode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+        {
+            Assert.Equal("keep-pre-untracked\n", File.ReadAllText(preUntrackedPath, Encoding.UTF8));
+        }
+
+        task.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task, deleteBranch: true, CancellationToken.None);
     }
 
     [Fact]

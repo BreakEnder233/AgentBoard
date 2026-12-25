@@ -362,7 +362,7 @@ internal static class WaitClient
             string? branch = GetString(root, "branchName");
             if (!string.IsNullOrWhiteSpace(worktree))
             {
-                Console.WriteLine($"[AgentBoard] 专属 Worktree：{worktree}（分支：{branch}）");
+                Console.WriteLine(FormatDispatchWorkspaceLine(worktree, branch));
             }
 
             string? prompt = GetString(root, "prompt");
@@ -413,6 +413,13 @@ internal static class WaitClient
         {
             Console.WriteLine($"[AgentBoard] 错误：{error}");
         }
+    }
+
+    internal static string FormatDispatchWorkspaceLine(string worktree, string? branch)
+    {
+        return string.IsNullOrWhiteSpace(branch)
+            ? $"[AgentBoard] 专属工作区：{worktree}"
+            : $"[AgentBoard] 专属 Worktree：{worktree}（分支：{branch.Trim()}）";
     }
 
     private static string? GetString(JsonElement el, string prop)

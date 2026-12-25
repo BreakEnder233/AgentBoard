@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
@@ -454,6 +455,89 @@ public sealed class VcsCheckpointDivergenceGuardTests : IDisposable
             userHome);
         Assert.Equal(CliExitCodes.Success, cliExpectedOk.ExitCode);
         Assert.Equal("manual-v0\n", File.ReadAllText(manualFile, Encoding.UTF8).Replace("\r\n", "\n"));
+    }
+
+    // 行为: Git 回滚可达性预检与诚实回滚契约分层协同：存在未保存人工分叉时（即便检查点提交已不可达），
+    // 默认 Force=false 仍先触发 WORKSPACE_DIVERGED 并 100% 保留人工字节；显式 Force=true 后由 Dry-Run 可达性预检返回 CHECKPOINT_BASELINE_UNAVAILABLE 且零写入
+    [Theory]
+    [InlineData(Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    public async Task Git_HonestRollbackDivergenceGuard_PrecedesUnreachableCommitPreflight_WithZeroWrites(
+        Enum_WorkspaceIsolationMode isolationMode)
+    {
+        string repoDir = Path.Combine(_rootDir, $"git-div-preflight-repo-{isolationMode}");
+        string dataDir = Path.Combine(_rootDir, $"git-div-preflight-data-{isolationMode}");
+        string wtDir = Path.Combine(_rootDir, $"git-div-preflight-wt-{isolationMode}");
+
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        await TestGitHelper.InitRepoAsync(_processRunner, repoDir, defaultBranch: "main");
+        File.WriteAllText(Path.Combine(repoDir, "src", "app.txt"), "v0\n", TestGitHelper.Utf8NoBom);
+        File.WriteAllText(Path.Combine(repoDir, "src", "human.txt"), "human-v0\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.CommitAllAsync(_processRunner, repoDir, "initial");
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = $"GitDivPreflight-{isolationMode}",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            BaseBranch = "main",
+            VcsKind = Enum_VcsKind.Git,
+            WorkspaceIsolationMode = isolationMode
+        };
+
+        GitVcsWorkspaceProvider provider = new(new GitWorkspaceManager(config, _processRunner), config, _processRunner);
+        TaskItem task = new() { Id = 620 + (int)isolationMode, Title = $"Git Div Preflight {isolationMode}" };
+        VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+        task.BranchName = lease.BranchName;
+        task.WorktreePath = lease.WorkspacePath;
+        task.BaselineCommitHash = lease.BaselineId;
+
+        string appPath = Path.Combine(task.WorktreePath, "src", "app.txt");
+        string humanPath = Path.Combine(task.WorktreePath, "src", "human.txt");
+
+        File.WriteAllText(appPath, "v1\n", TestGitHelper.Utf8NoBom);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["add", "src/app.txt"]);
+        await TestGitHelper.RunGitOrThrowAsync(_processRunner, task.WorktreePath, ["commit", "-m", "cp1 commit"]);
+        VcsCheckpointInfo cp1 = await provider.SaveCheckpointAsync(task, "cp-1", CancellationToken.None);
+
+        // 模拟人工分叉修改
+        byte[] humanBytes = Encoding.UTF8.GetBytes("precious-human-edit-不可丢失\n");
+        File.WriteAllBytes(humanPath, humanBytes);
+
+        // 将 cp1 manifest 中的 gitHeadCommit 改为不可达提交
+        string manifestPath = Path.Combine(
+            dataDir,
+            "vcs-snapshots",
+            $"git-task-{task.Id}",
+            "checkpoints",
+            "manifests",
+            $"{cp1.CheckpointId}.json");
+        JsonNode node = JsonNode.Parse(File.ReadAllText(manifestPath, Encoding.UTF8))!;
+        node["gitHeadCommit"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        File.WriteAllText(manifestPath, node.ToJsonString(), TestGitHelper.Utf8NoBom);
+
+        // 1) 默认回滚（Force=false）-> 必须先触发 WORKSPACE_DIVERGED 且人工字节 100% 保留
+        VcsCheckpointRollbackResult divBlocked = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(divBlocked.Succeeded);
+        Assert.True(divBlocked.DivergenceBlocked);
+        Assert.Equal(CliErrorCodes.WORKSPACE_DIVERGED, divBlocked.ErrorCode);
+        Assert.Contains("src/human.txt", divBlocked.DivergedFiles);
+        Assert.Equal(humanBytes, File.ReadAllBytes(humanPath));
+
+        // 2) Force=true -> 仍由可达性预检拦截并返回 CHECKPOINT_BASELINE_UNAVAILABLE，且人工字节与文件均零写入
+        VcsCheckpointRollbackResult preflightBlocked = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
+        Assert.False(preflightBlocked.Succeeded);
+        Assert.False(preflightBlocked.DivergenceBlocked);
+        Assert.Equal("CHECKPOINT_BASELINE_UNAVAILABLE", preflightBlocked.ErrorCode);
+        Assert.Equal(humanBytes, File.ReadAllBytes(humanPath));
+
+        task.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task, deleteBranch: true, CancellationToken.None);
     }
 
     private static void ClearAllReadOnly(string rootPath)

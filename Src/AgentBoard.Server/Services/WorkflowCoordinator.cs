@@ -4059,7 +4059,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             VcsCandidateSnapshot preSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
             if (!preSnap.IsClean)
             {
-                string dirtyList = preSnap.DirtyFiles.Count > 0 ? string.Join(", ", preSnap.DirtyFiles.Take(8)) : "存在未提交变更";
+                string dirtyList = preSnap.DirtyFiles.Count > 0
+                    ? string.Join(", ", preSnap.DirtyFiles.Take(8))
+                    : (_vcsProvider.Capabilities.SupportsLocalCommit ? "存在未提交变更" : "存在未清理变更");
+                string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
+                    ? $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。"
+                    : $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先清理或确认工作区改动后再重测。";
                 await AdvanceServerStepAndNotifyAsync(
                     taskId,
                     run.RunId,
@@ -4068,7 +4073,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     graph,
                     succeeded: false,
                     verdict: "fail",
-                    summary: $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。",
+                    summary: dirtySummary,
                     error: "WORKSPACE_DIRTY_BEFORE_TEST",
                     candidateFingerprint: null,
                     testRunId: null,
@@ -4946,6 +4951,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         if (!candidate.IsClean)
         {
             string dirtyList = string.Join(", ", candidate.DirtyFiles.Take(10));
+            string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
+                ? $"执行 publish 前工作区存在未提交改动：{dirtyList}，请先 git commit 后再试。"
+                : $"执行 publish 前工作区存在未清理改动：{dirtyList}，请先清理或确认工作区状态后再试。";
             return await AdvanceServerStepAndNotifyAsync(
                 taskId,
                 run.RunId,
@@ -4954,7 +4962,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 graph,
                 succeeded: false,
                 verdict: "publish_failed",
-                summary: $"执行 publish 前工作区存在未提交改动：{dirtyList}，请先 git commit 后再试。",
+                summary: dirtySummary,
                 error: "WORKSPACE_DIRTY_BEFORE_PUBLISH",
                 candidateFingerprint: candidate.Fingerprint,
                 testRunId: null,

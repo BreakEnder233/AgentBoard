@@ -2838,14 +2838,20 @@ public sealed class TaskBoardService
                 _repository.ExecuteInTransaction(() =>
                 {
                     _repository.UpdateTask(task);
-                    _repository.RecordStageTransition(task.Id, task.Status, now, "分支独立交付完成");
+                    bool hasBranch = !string.IsNullOrWhiteSpace(task.BranchName);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, hasBranch ? "分支独立交付完成" : "工作区独立交付完成");
                     string shortHash = task.DeliveredBranchHash[..Math.Min(12, task.DeliveredBranchHash.Length)];
+                    string deliveredMessage = hasBranch
+                        ? $"已完成开发并保留在分支 {task.BranchName!.Trim()}（提交：{shortHash}），等待母单或人工验收。"
+                        : $"已完成开发并保留在独立隔离工作区（快照：{shortHash}），等待母单或人工验收。";
                     _repository.AppendEvent(
                         task.Id,
                         Enum_EventKind.BranchDelivered,
-                        $"已完成开发并保留在分支 {task.BranchName ?? "(未知)"}（提交：{shortHash}），等待母单或人工验收。",
+                        deliveredMessage,
                         task.CompletionSummary);
-                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(task.Id, "工单已分支交付完成（Done）");
+                    _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(
+                        task.Id,
+                        hasBranch ? "工单已分支交付完成（Done）" : "工单已独立交付完成（Done）");
                     UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
                 });
                 updated = task;
@@ -2866,7 +2872,9 @@ public sealed class TaskBoardService
             "task_delivered",
             BoardActivityTargetTypes.TASK,
             $"task-{updated.Id}",
-            $"工单 #{updated.Id} 已完成分支交付",
+            !string.IsNullOrWhiteSpace(updated.BranchName)
+                ? $"工单 #{updated.Id} 已完成分支交付"
+                : $"工单 #{updated.Id} 已完成独立交付",
             $"task_done:{updated.Id}");
         return updated;
     }

@@ -1,11 +1,13 @@
 using System.Text;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Server.Services;
 
@@ -158,14 +160,15 @@ public static class BoundedVcsDiffBuilder
                 ?? task.BaselineCommitHash
                 ?? config.BaseBranch;
 
-            BoundedGitDiffResult gitDiff = await BuildGitDiffAsync(
+            BoundedGitDiffResult gitDiff = await BuildGitCandidateDiffAsync(
+                vcsProvider,
                 processRunner,
-                task.WorktreePath,
-                $"{baseRef}...HEAD",
-                pathFilters: null,
+                config,
+                task,
+                candidate,
+                baseRef,
                 timeout,
                 maxBytes,
-                appendInlineNotice: false,
                 cancellationToken).ConfigureAwait(false);
 
             if (!string.IsNullOrWhiteSpace(gitDiff.DiffText))
@@ -455,5 +458,259 @@ public static class BoundedVcsDiffBuilder
         }
 
         return declaredKind;
+    }
+
+    private static async Task<BoundedGitDiffResult> BuildGitCandidateDiffAsync(
+        IVcsWorkspaceProvider vcsProvider,
+        IProcessRunner processRunner,
+        BoardProjectConfig config,
+        TaskItem task,
+        VcsCandidateSnapshot candidate,
+        string? baseRef,
+        TimeSpan timeout,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        string workDir = task.WorktreePath!;
+        CommandExecutionResult statusRes = await processRunner.RunAsync(
+            GitConsts.GIT_EXECUTABLE,
+            ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+            workDir,
+            timeout,
+            cancellationToken).ConfigureAwait(false);
+
+        string effectiveStatus = string.Empty;
+        if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+        {
+            effectiveStatus = vcsProvider is GitVcsWorkspaceProvider gitProvider
+                ? gitProvider.FilterInPlacePorcelainStatus(task.Id, statusRes.StandardOutput)
+                : statusRes.StandardOutput;
+        }
+        else if (!candidate.IsClean && candidate.DirtyFiles.Count > 0)
+        {
+            effectiveStatus = string.Join(Environment.NewLine, candidate.DirtyFiles);
+        }
+
+        bool isInPlace = vcsProvider.Capabilities.EffectiveIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup;
+        bool hasWorkingTreeChanges = !candidate.IsClean || !string.IsNullOrWhiteSpace(effectiveStatus);
+        if (!isInPlace && !hasWorkingTreeChanges)
+        {
+            return await BuildGitDiffAsync(
+                processRunner,
+                workDir,
+                $"{baseRef}...HEAD",
+                pathFilters: null,
+                timeout,
+                maxBytes,
+                appendInlineNotice: false,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        string? diffBase = null;
+        if (!string.IsNullOrWhiteSpace(baseRef))
+        {
+            CommandExecutionResult mbRes = await processRunner.RunAsync(
+                GitConsts.GIT_EXECUTABLE,
+                ["merge-base", baseRef, "HEAD"],
+                workDir,
+                timeout,
+                cancellationToken).ConfigureAwait(false);
+            if (mbRes.Succeeded && !string.IsNullOrWhiteSpace(mbRes.StandardOutput))
+            {
+                diffBase = mbRes.StandardOutput.Trim();
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(diffBase) && !string.IsNullOrWhiteSpace(task.BaselineCommitHash))
+        {
+            diffBase = task.BaselineCommitHash.Trim();
+        }
+
+        diffBase ??= baseRef;
+
+        string trackedRawDiff = string.Empty;
+        if (!string.IsNullOrWhiteSpace(diffBase))
+        {
+            CommandExecutionResult wtDiffRes = await processRunner.RunAsync(
+                GitConsts.GIT_EXECUTABLE,
+                ["-c", "core.quotepath=false", "diff", "--no-color", diffBase],
+                workDir,
+                timeout,
+                cancellationToken).ConfigureAwait(false);
+            if (wtDiffRes.Succeeded)
+            {
+                trackedRawDiff = wtDiffRes.StandardOutput ?? string.Empty;
+            }
+            else if (!string.IsNullOrWhiteSpace(baseRef))
+            {
+                CommandExecutionResult fallbackRes = await processRunner.RunAsync(
+                    GitConsts.GIT_EXECUTABLE,
+                    ["-c", "core.quotepath=false", "diff", "--no-color", $"{baseRef}...HEAD"],
+                    workDir,
+                    timeout,
+                    cancellationToken).ConfigureAwait(false);
+                if (fallbackRes.Succeeded)
+                {
+                    trackedRawDiff = fallbackRes.StandardOutput ?? string.Empty;
+                }
+            }
+        }
+
+        string untrackedRawDiff = await BuildUntrackedFilesUnifiedDiffAsync(
+            workDir,
+            config,
+            effectiveStatus,
+            maxBytes,
+            cancellationToken).ConfigureAwait(false);
+
+        string combined;
+        if (string.IsNullOrWhiteSpace(trackedRawDiff))
+        {
+            combined = untrackedRawDiff;
+        }
+        else if (string.IsNullOrWhiteSpace(untrackedRawDiff))
+        {
+            combined = trackedRawDiff;
+        }
+        else
+        {
+            combined = $"{trackedRawDiff.TrimEnd()}\n{untrackedRawDiff}";
+        }
+
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return new BoundedGitDiffResult(string.Empty, 0, false);
+        }
+
+        string bounded = TruncateDiffText(
+            combined,
+            maxBytes,
+            out int totalBytes,
+            out bool wasTruncated,
+            appendNotice: false);
+        return new BoundedGitDiffResult(bounded, totalBytes, wasTruncated);
+    }
+
+    private static async Task<string> BuildUntrackedFilesUnifiedDiffAsync(
+        string workDir,
+        BoardProjectConfig config,
+        string effectivePorcelainStatus,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(effectivePorcelainStatus))
+        {
+            return string.Empty;
+        }
+
+        string fullWorkDir = Path.GetFullPath(workDir);
+        string workDirPrefix = fullWorkDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        StringComparison pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        string? dataDirRelPrefix = null;
+        string dataDirFull = Path.GetFullPath(config.ResolveDataDirectoryPath());
+        if (dataDirFull.StartsWith(workDirPrefix, pathCmp))
+        {
+            string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullWorkDir, dataDirFull), allowTrailingSlash: false);
+            if (!string.IsNullOrEmpty(rel))
+            {
+                dataDirRelPrefix = rel;
+            }
+        }
+
+        HashSet<string> untrackedPaths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawLine in effectivePorcelainStatus.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.Length <= 3 || !rawLine.StartsWith("?? ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string unquoted = UnquotePorcelainPath(rawLine[3..]);
+            string norm = ScopePathMatcher.NormalizePath(unquoted, allowTrailingSlash: false);
+            if (string.IsNullOrEmpty(norm) ||
+                ScopePathMatcher.HasParentTraversalSegment(norm) ||
+                IsIgnoredInternalGitPath(norm, dataDirRelPrefix))
+            {
+                continue;
+            }
+
+            untrackedPaths.Add(norm);
+        }
+
+        if (untrackedPaths.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
+        long totalReadBytes = 0;
+        int inspected = 0;
+        foreach (string relPath in untrackedPaths.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (inspected >= DefaultMaxFilesToInspect || totalReadBytes >= DefaultTotalReadMaxBytes)
+            {
+                break;
+            }
+
+            string fullPath = Path.GetFullPath(Path.Combine(fullWorkDir, relPath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!fullPath.StartsWith(workDirPrefix, pathCmp) || !File.Exists(fullPath))
+            {
+                continue;
+            }
+
+            FileInfo fi = new(fullPath);
+            if (fi.Length > DefaultSingleFileMaxBytes)
+            {
+                continue;
+            }
+
+            inspected++;
+            byte[] bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            totalReadBytes += bytes.Length;
+            if (!VcsTextDiffBuilder.TryDecodeUtf8Text(bytes, out string? text))
+            {
+                continue;
+            }
+
+            diffInputs.Add((relPath, null, text, VcsFileChangeKind.Added));
+        }
+
+        if (diffInputs.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        int untrackedBudget = maxBytes > 0 ? Math.Max(maxBytes * 2, 128 * 1024) : int.MaxValue / 4;
+        return VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, untrackedBudget);
+    }
+
+    private static string UnquotePorcelainPath(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            trimmed = trimmed[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+        return trimmed;
+    }
+
+    private static bool IsIgnoredInternalGitPath(string normalizedPath, string? dataDirRelPrefix)
+    {
+        if (string.Equals(normalizedPath, ".git", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(dataDirRelPrefix) &&
+            (string.Equals(normalizedPath, dataDirRelPrefix, StringComparison.OrdinalIgnoreCase) ||
+             normalizedPath.StartsWith(dataDirRelPrefix + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
     }
 }
