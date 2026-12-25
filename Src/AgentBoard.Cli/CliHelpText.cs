@@ -51,6 +51,8 @@ internal static class CliHelpText
             Console.WriteLine("  gov get|check-scope|request-expand|record-review     治理门禁查询/扩范围/自审（别名 scope expand）");
             Console.WriteLine("  checkpoint save|list|diff|rollback [taskId]          管理工单仓外检查点（保存/列表/Diff/回滚）");
             Console.WriteLine("  msg send <targetTaskId> -m <c|@file>                 向工单发送消息或附件");
+            Console.WriteLine("  msg steer [taskId] -m <c|@file> [--live] [--if-revision N]  追加运行中补充指令（下一步生效/支持即时追发）");
+            Console.WriteLine("  msg steering [taskId] [--pending]                    查看运行中补充指令队列与消费状态");
             Console.WriteLine("  msg list [taskId] [--unread] [--no-mark-read]        读取工单信箱消息");
             Console.WriteLine("  file list|import|upload|write|edit|read|download|delete|open-folder  管理工单存储文件");
             Console.WriteLine("  collab wait [taskId] [--targets ...] [--block]       进入等待并释放执行槽（--block 同进程阻塞）");

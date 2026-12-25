@@ -160,6 +160,21 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS TaskSteeringNotes (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    WorkflowRunId TEXT NULL,
+                    Author TEXT NOT NULL DEFAULT 'human',
+                    Content TEXT NOT NULL,
+                    DeliveryMode TEXT NOT NULL DEFAULT 'NextStepBoundary',
+                    BaseRevision INTEGER NOT NULL DEFAULT 1,
+                    DeliveryChannel TEXT NOT NULL DEFAULT 'queued',
+                    CreatedAtUtc TEXT NOT NULL,
+                    ConsumedAtUtc TEXT NULL,
+                    ConsumedByStepExecutionId TEXT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS AdapterModels (
                     AdapterName TEXT NOT NULL,
                     ModelId TEXT NOT NULL,
@@ -244,6 +259,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                 CREATE INDEX IF NOT EXISTS IX_TestRunSpans_TaskId ON TestRunSpans(TaskId, StartedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_TaskId_Id ON TaskMessages(TaskId, Id ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_Unread ON TaskMessages(TaskId, ReadAtUtc);
+                CREATE INDEX IF NOT EXISTS IX_TaskSteeringNotes_TaskId_Pending ON TaskSteeringNotes(TaskId, ConsumedAtUtc, Id ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskAttachments_TaskId ON TaskAttachments(TaskId, OwnerKind, CreatedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskAttachments_MessageId ON TaskAttachments(MessageId, CreatedAtUtc ASC);
 

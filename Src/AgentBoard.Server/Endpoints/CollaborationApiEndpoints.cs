@@ -77,6 +77,80 @@ public static class CollaborationApiEndpoints
                 return Results.Ok(new { taskId, acked });
             }));
 
+        app.MapGet("/api/tasks/{taskId:long}/steering", (
+            long taskId,
+            bool? pendingOnly,
+            string? workflowRunId,
+            int? limit,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IReadOnlyList<TaskSteeringNote> notes = ctx.SteeringService.GetNotes(
+                    taskId,
+                    pendingOnly ?? false,
+                    workflowRunId,
+                    limit ?? 200);
+                int pendingCount = ctx.SteeringService.GetPendingCount(taskId, workflowRunId);
+                (string adapterName, bool supportsLiveSteering, string? steeringDegradationReason) =
+                    ctx.Coordinator.GetTaskSteeringCapabilities(taskId);
+                return Results.Ok(new
+                {
+                    taskId,
+                    adapterName,
+                    supportsLiveSteering,
+                    steeringDegradationReason,
+                    pendingCount,
+                    totalCount = notes.Count,
+                    notes
+                });
+            }));
+
+        app.MapPost("/api/tasks/{taskId:long}/steer", async (
+            long taskId,
+            SteerTaskApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                try
+                {
+                    BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                    long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedRevision);
+                    Enum_SteeringDeliveryMode deliveryMode = request.Live == true
+                        ? Enum_SteeringDeliveryMode.LiveIfSupported
+                        : ParseSteeringDeliveryMode(request.DeliveryMode);
+                    SteeringEnqueueResult result = await ctx.Coordinator.SteerTaskAsync(
+                        taskId,
+                        new EnqueueSteeringNoteRequest
+                        {
+                            Content = request.Content,
+                            Author = request.Author,
+                            DeliveryMode = deliveryMode,
+                            WorkflowRunId = request.WorkflowRunId,
+                            ExpectedRevision = expectedRevision
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                    return Results.Created($"/api/tasks/{taskId}/steering/{result.Note.Id}", new
+                    {
+                        note = result.Note,
+                        revisionBefore = result.RevisionBefore,
+                        revisionAfter = result.RevisionAfter,
+                        liveDelivered = result.LiveDelivered,
+                        degradedToQueue = result.DegradedToQueue,
+                        degradationReason = result.DegradationReason,
+                        adapterName = result.AdapterName,
+                        supportsLiveSteering = result.SupportsLiveSteering
+                    });
+                }
+                catch (SteeringRejectedException ex)
+                {
+                    return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
+                }
+            }).ConfigureAwait(false));
+
         app.MapPost("/api/tasks/{taskId:long}/start-wait", (
             long taskId,
             StartWaitApiRequest request,
@@ -195,4 +269,37 @@ public static class CollaborationApiEndpoints
                     : Results.BadRequest(new { error = result.Message, result });
             }).ConfigureAwait(false));
     }
+
+    private static Enum_SteeringDeliveryMode ParseSteeringDeliveryMode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return Enum_SteeringDeliveryMode.NextStepBoundary;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "live", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "live_if_supported", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "LiveIfSupported", StringComparison.OrdinalIgnoreCase))
+        {
+            return Enum_SteeringDeliveryMode.LiveIfSupported;
+        }
+
+        if (string.Equals(trimmed, "next_step_boundary", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "NextStepBoundary", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "queue", StringComparison.OrdinalIgnoreCase))
+        {
+            return Enum_SteeringDeliveryMode.NextStepBoundary;
+        }
+
+        throw new ArgumentException($"不支持的补充指令投递模式：{raw}（仅支持 NextStepBoundary | LiveIfSupported）。");
+    }
 }
+
+public sealed record SteerTaskApiRequest(
+    string Content,
+    string? Author = null,
+    string? DeliveryMode = null,
+    bool? Live = null,
+    string? WorkflowRunId = null,
+    long? ExpectedRevision = null);

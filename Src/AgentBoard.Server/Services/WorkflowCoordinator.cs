@@ -80,6 +80,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskLedgerService? _taskLedgerService;
     private readonly RepoKnowledgeService? _knowledgeService;
+    private readonly TaskSteeringService? _steeringService;
     private readonly WorkflowResourceLockManager _resourceLockManager;
     private readonly IProcessRunner _processRunner;
     private readonly string _globalWorkflowsRoot;
@@ -121,7 +122,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         MergeWaitHub? mergeWaitHub = null,
         TaskLedgerService? taskLedgerService = null,
         RepoKnowledgeService? knowledgeService = null,
-        WorkflowResourceLockManager? resourceLockManager = null)
+        WorkflowResourceLockManager? resourceLockManager = null,
+        TaskSteeringService? steeringService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
@@ -140,6 +142,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _mergeWaitHub = mergeWaitHub;
         _taskLedgerService = taskLedgerService;
         _knowledgeService = knowledgeService;
+        _steeringService = steeringService;
         _resourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager();
 
         StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore, _resourceLockManager);
@@ -2431,9 +2434,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
 
                     string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
-                    string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
-                        ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}"
-                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}";
+                    IReadOnlyList<TaskSteeringNote>? resumeSteeringNotes = _steeringService?.ConsumePendingForStep(
+                        restoredTask.Id,
+                        run.RunId,
+                        $"{exec.ExecutionId}:resume");
+                    string steeringMarkdown = TaskSteeringService.FormatSteeringUpdatesMarkdown(resumeSteeringNotes);
+                    string resumeBody = string.IsNullOrWhiteSpace(checkpointSummary)
+                        ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。"
+                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。";
+                    string inPlacePrompt = string.IsNullOrWhiteSpace(steeringMarkdown)
+                        ? $"{resumeBody}\n\n{stepAdvanceFooter}"
+                        : $"{resumeBody}\n\n{steeringMarkdown}\n\n{stepAdvanceFooter}";
 
                     try
                     {
@@ -2452,6 +2463,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         _logger.LogWarning(ex, "工作流工单 #{TaskId} 步骤 '{StepId}' 原地续跑失败，将降级为同工作区新会话续跑", restoredTask.Id, step.Id);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(steeringMarkdown))
+                    {
+                        checkpointSummary = string.IsNullOrWhiteSpace(checkpointSummary)
+                            ? steeringMarkdown
+                            : $"{checkpointSummary}\n\n{steeringMarkdown}";
                     }
                 }
 
@@ -3063,6 +3081,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ResolveStepAdapterAndModel(task, renderedStepAdapter, renderedStepModel);
 
             HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(targetAdapterName);
+            IReadOnlyList<TaskSteeringNote>? consumedSteeringNotes = _steeringService?.ConsumePendingForStep(
+                task.Id,
+                run.RunId,
+                exec.ExecutionId);
             ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
                 run,
                 graph,
@@ -3072,7 +3094,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 worktreePathOverride: worktreePath,
                 branchNameOverride: branchName,
                 promptProfileOverride: promptProfile,
-                diffMarkdownOverride: diffMarkdown);
+                diffMarkdownOverride: diffMarkdown,
+                steeringNotesOverride: consumedSteeringNotes);
 
             // read_only 有活跃隔离工作区时直接观察 task.WorktreePath，否则观察 RepositoryRoot
             string effectiveWorkingDir = step.Workspace switch
@@ -3548,6 +3571,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _boardService.Config.RepositoryRoot,
                 detail.StorageDirPath);
 
+            IReadOnlyList<TaskSteeringNote>? consumedSteeringNotes = _steeringService?.ConsumePendingForStep(
+                task.Id,
+                run.RunId,
+                parentExec.ExecutionId);
+
             List<ParallelBranchLaunchPlan> plans = new(resolvedBranches.Count);
             foreach (var rb in resolvedBranches)
             {
@@ -3568,7 +3596,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     promptProfileOverride: promptProfile,
                     contextPrefixMarkdownOverride: sharedContextPrefix,
                     diffMarkdownOverride: branchDiffMarkdown,
-                    stepTokenOverride: rb.ActiveBranch.StepToken);
+                    stepTokenOverride: rb.ActiveBranch.StepToken,
+                    steeringNotesOverride: consumedSteeringNotes);
 
                 string branchActionFooter = BuildStepAdvanceInstruction(run, rb.SyntheticStep, promptProfile, rb.ActiveBranch.StepToken);
                 string volatileBranchPrompt = string.IsNullOrWhiteSpace(resumeContextFooter)
@@ -6487,7 +6516,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         HarnessPromptProfile? promptProfileOverride = null,
         string? contextPrefixMarkdownOverride = null,
         string? diffMarkdownOverride = null,
-        string? stepTokenOverride = null)
+        string? stepTokenOverride = null,
+        IReadOnlyList<TaskSteeringNote>? steeringNotesOverride = null)
     {
         HarnessPromptProfile effectiveProfile = promptProfileOverride
             ?? ResolvePromptProfileForStep(run, graph, step, task);
@@ -6520,7 +6550,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             KnowledgeMaxBytes = step.Knowledge?.MaxBytes,
             ContextPrefixMarkdown = contextPrefixMarkdown,
             DiffMarkdown = diffMarkdownOverride,
-            StepTokenOverride = stepTokenOverride
+            StepTokenOverride = stepTokenOverride,
+            SteeringNotes = steeringNotesOverride
         };
 
         return WorkflowPromptComposer.Compose(

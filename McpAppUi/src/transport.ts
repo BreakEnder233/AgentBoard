@@ -33,6 +33,7 @@ import type {
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
   SmartTestPreviewResult,
+  SteerTaskResult,
   StructuredApiError,
   SystemControlResult,
   SystemStatusPayload,
@@ -43,6 +44,7 @@ import type {
   TaskDetailPayload,
   TaskGovernanceDetailPayload,
   TaskLedgerSummaryReport,
+  TaskSteeringListPayload,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
   TimelineReport,
@@ -160,6 +162,18 @@ export interface BoardTransport {
   inspectCommits(taskId: number): Promise<TaskCommitInspection>;
   sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown>;
   ackMessages(taskId: number): Promise<unknown>;
+  listSteeringNotes(taskId: number, pendingOnly?: boolean): Promise<TaskSteeringListPayload>;
+  steerTask(
+    taskId: number,
+    payload: {
+      content: string;
+      live?: boolean;
+      deliveryMode?: 'NextStepBoundary' | 'LiveIfSupported';
+      author?: string;
+      workflowRunId?: string;
+      expectedRevision?: number;
+    }
+  ): Promise<SteerTaskResult>;
   uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment>;
   deleteAttachment(attachmentId: string): Promise<unknown>;
   getCachedAttachmentPreviewUrl(attachment: TaskAttachment): string | null;
@@ -761,6 +775,28 @@ export class WebBoardTransport implements BoardTransport {
 
   ackMessages(taskId: number): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/messages/ack`, { method: 'POST', body: '{}' });
+  }
+
+  listSteeringNotes(taskId: number, pendingOnly = false): Promise<TaskSteeringListPayload> {
+    const qs = pendingOnly ? '?pendingOnly=true' : '';
+    return apiJson<TaskSteeringListPayload>(`/api/tasks/${taskId}/steering${qs}`);
+  }
+
+  steerTask(
+    taskId: number,
+    payload: {
+      content: string;
+      live?: boolean;
+      deliveryMode?: 'NextStepBoundary' | 'LiveIfSupported';
+      author?: string;
+      workflowRunId?: string;
+      expectedRevision?: number;
+    }
+  ): Promise<SteerTaskResult> {
+    return apiJson<SteerTaskResult>(`/api/tasks/${taskId}/steer`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
   }
 
   async uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment> {

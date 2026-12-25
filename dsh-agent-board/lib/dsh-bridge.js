@@ -851,11 +851,26 @@ export function createDshBridge(ctx, options = {}) {
   }
 
   /**
-   * 向已有 DSH 会话追发一条文本指令（例如父单设计师仲裁）。
+   * 声明当前 DSH 桥接能力（含运行中原地追发 SupportsLiveSteering 与降级说明）。
+   */
+  function getCapabilities() {
+    const controller = getService(ctx, 'sessionController');
+    const supportsLiveSteering = Boolean(controller && typeof controller.prompt === 'function');
+    return {
+      supportsLiveSteering,
+      steeringDegradationReason: supportsLiveSteering
+        ? null
+        : '当前 DeepSeek Harness sessionController 未暴露原地追发接口，补充指令将安全降级至下一步骤边界队列。',
+    };
+  }
+
+  /**
+   * 向已有 DSH 会话追发一条文本指令（例如父单设计师仲裁或运行中补充指令）。
    * @param {string} sessionId
    * @param {string} prompt
+   * @param {{ liveSteering?: boolean }} [options]
    */
-  async function sendPromptToSession(sessionId, prompt) {
+  async function sendPromptToSession(sessionId, prompt, options = {}) {
     const controller = requireSessionController();
     const id = String(sessionId || '').trim();
     const text = typeof prompt === 'string' ? prompt.trim() : '';
@@ -868,7 +883,30 @@ export function createDshBridge(ctx, options = {}) {
     if (typeof controller.prompt !== 'function') {
       const err = new Error('当前 DSH sessionController 不支持向已有会话发送消息');
       err.statusCode = 501;
+      err.code = 'STEERING_UNSUPPORTED';
       throw err;
+    }
+
+    if (options?.liveSteering) {
+      let currentState = null;
+      try {
+        currentState = await readSessionState(controller, id);
+      } catch (err) {
+        if (isSessionNotFoundError(err)) {
+          const notFound = new Error(`会话不存在：${id}`);
+          notFound.statusCode = 404;
+          notFound.code = 'STEERING_SESSION_NOT_FOUND';
+          throw notFound;
+        }
+      }
+      const cached = sessionMeta.get(id);
+      const runState = currentState ? resolveSessionRunState(currentState, cached) : (cached?.archived ? 'Exited' : 'Running');
+      if (runState === 'Exited' || runState === 'Cancelling') {
+        const err = new Error(`会话 ${id} 当前状态为 ${runState}，无法即时追发，请降级至下一步骤边界队列`);
+        err.statusCode = 409;
+        err.code = 'STEERING_DEGRADED';
+        throw err;
+      }
     }
 
     const meta = sessionMeta.get(id);
@@ -886,6 +924,7 @@ export function createDshBridge(ctx, options = {}) {
       if (isSessionNotFoundError(err)) {
         const notFound = new Error(`会话不存在：${id}`);
         notFound.statusCode = 404;
+        notFound.code = 'STEERING_SESSION_NOT_FOUND';
         throw notFound;
       }
       throw err;
@@ -895,7 +934,12 @@ export function createDshBridge(ctx, options = {}) {
       archived: false,
       cancelling: false,
     });
-    return { accepted: true, sessionId: id };
+    return {
+      accepted: true,
+      delivered: true,
+      deliveryChannel: 'live_delivered',
+      sessionId: id,
+    };
   }
 
   /**
@@ -995,6 +1039,7 @@ export function createDshBridge(ctx, options = {}) {
   }
 
   return {
+    getCapabilities,
     listModels,
     createSession,
     sendPromptToSession,

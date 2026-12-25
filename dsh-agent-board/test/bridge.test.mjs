@@ -221,7 +221,12 @@ test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async
       body: JSON.stringify({ prompt: '请评估子工单 #391 的扩范围申请' }),
     });
     assert.equal(sendMsgResp.status, 200);
-    assert.deepEqual(await sendMsgResp.json(), { accepted: true, sessionId: 'sess-1' });
+    assert.deepEqual(await sendMsgResp.json(), {
+      accepted: true,
+      delivered: true,
+      deliveryChannel: 'live_delivered',
+      sessionId: 'sess-1',
+    });
     assert.equal(calls.prompt.length, 2);
     assert.equal(calls.prompt[1].sessionId, 'sess-1');
     assert.equal(calls.prompt[1].mode, 'queue');
@@ -1287,6 +1292,98 @@ test('dsh-bridge: getSessionUsage 归一化 Anthropic 互斥字段并恒守 0 <=
   assert.equal(inclusive.inputTokens, 2000);
   assert.equal(inclusive.cachedTokens, 1500);
   assert.equal(inclusive.inputTokensIncludesCached, true);
+});
+
+test('dsh-bridge & bridge-routes: /health 暴露 SupportsLiveSteering 能力声明，活跃/非活跃会话原地追发返回准确状态码', async () => {
+  const { ctx, sessions, calls } = createMockDshContext();
+  const bridge = createDshBridge(ctx, { persist: false });
+  const token = 'steer-secret-token';
+  const handler = createBridgeRouteHandler({ bridge, authToken: token });
+  const server = await startServer(handler);
+  const authHeaders = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+  };
+
+  try {
+    // 1) /health 声明 supportsLiveSteering: true
+    const healthResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(healthResp.status, 200);
+    const health = await healthResp.json();
+    assert.equal(health.supportsLiveSteering, true);
+    assert.equal(health.capabilities.supportsLiveSteering, true);
+    assert.equal(health.capabilities.steeringDegradationReason, null);
+
+    // 2) 创建活跃会话并发送 liveSteering 追发 → 200 live_delivered
+    const createResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ taskId: 65, title: 'Steer Test', prompt: 'init' }),
+    });
+    const created = await createResp.json();
+    const steerOk = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/${created.sessionId}/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: '补充指令：请保留原接口签名', mode: 'steer', liveSteering: true }),
+    });
+    assert.equal(steerOk.status, 200);
+    const steerOkBody = await steerOk.json();
+    assert.equal(steerOkBody.accepted, true);
+    assert.equal(steerOkBody.delivered, true);
+    assert.equal(steerOkBody.deliveryChannel, 'live_delivered');
+    assert.equal(calls.prompt.length, 2);
+
+    // 3) 归档/退出会话执行 liveSteering → 409 STEERING_DEGRADED (accepted: false)
+    await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/${created.sessionId}/archive`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ archived: true }),
+    });
+    const sessItem = sessions.get(created.sessionId);
+    if (sessItem) sessItem.running = false;
+    const steerDegraded = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/${created.sessionId}/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: '已退出会话追发应返回 409', mode: 'steer', liveSteering: true }),
+    });
+    assert.equal(steerDegraded.status, 409);
+    const degradedBody = await steerDegraded.json();
+    assert.equal(degradedBody.accepted, false);
+    assert.equal(degradedBody.code, 'STEERING_DEGRADED');
+  } finally {
+    await server.close();
+  }
+
+  // 4) 缺少 controller.prompt 时 /health 声明 supportsLiveSteering: false 并返回 501 STEERING_UNSUPPORTED
+  const noPromptCtx = {
+    get: (k) => (k === 'sessionController' ? { async modelCatalog() { return { groups: [] }; } } : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const noPromptBridge = createDshBridge(noPromptCtx, { persist: false });
+  assert.equal(noPromptBridge.getCapabilities().supportsLiveSteering, false);
+  assert.ok(noPromptBridge.getCapabilities().steeringDegradationReason);
+  const noPromptServer = await startServer(createBridgeRouteHandler({ bridge: noPromptBridge, authToken: token }));
+  try {
+    const h = await (await fetch(`${noPromptServer.baseUrl}/api/agent-board/bridge/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    })).json();
+    assert.equal(h.supportsLiveSteering, false);
+    assert.equal(h.capabilities.supportsLiveSteering, false);
+
+    const unsupResp = await fetch(`${noPromptServer.baseUrl}/api/agent-board/bridge/sessions/s-1/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: 'test', liveSteering: true }),
+    });
+    assert.equal(unsupResp.status, 501);
+    const unsupBody = await unsupResp.json();
+    assert.equal(unsupBody.accepted, false);
+    assert.equal(unsupBody.code, 'STEERING_UNSUPPORTED');
+  } finally {
+    await noPromptServer.close();
+  }
 });
 
 

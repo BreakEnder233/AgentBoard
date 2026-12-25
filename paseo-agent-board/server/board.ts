@@ -40,6 +40,8 @@ import type {
   TaskEvent,
   TaskMessage,
   TaskStageSpan,
+  TaskSteeringList,
+  TaskSteeringNote,
   TaskStorageFile,
   TestQueueSnapshot,
   TestRunRecord,
@@ -2480,6 +2482,47 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         return { ok: true, error: null, checkpoints };
       }
 
+      case "steering": {
+        if (!input.taskId) return { ok: false, error: "缺少 taskId" };
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/tasks/${input.taskId}/steering`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取补充指令列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        const rawNotes = Array.isArray(raw?.notes) ? raw.notes : [];
+        const notes: TaskSteeringNote[] = rawNotes
+          .map((item): TaskSteeringNote | null => {
+            const rec = asRecord(item);
+            if (!rec) return null;
+            return {
+              id: Number(rec.id ?? 0),
+              taskId: Number(rec.taskId ?? input.taskId),
+              workflowRunId: asNullableString(rec.workflowRunId),
+              author: asString(rec.author, "human"),
+              content: asString(rec.content, ""),
+              deliveryMode: asString(rec.deliveryMode, "NextStepBoundary"),
+              baseRevision: Number(rec.baseRevision ?? 1),
+              deliveryChannel: asString(rec.deliveryChannel, "queued"),
+              createdAtUtc: asString(rec.createdAtUtc, ""),
+              consumedAtUtc: asNullableString(rec.consumedAtUtc),
+              consumedByStepExecutionId: asNullableString(rec.consumedByStepExecutionId),
+            };
+          })
+          .filter((n): n is TaskSteeringNote => n !== null);
+        const steering: TaskSteeringList = {
+          taskId: Number(raw?.taskId ?? input.taskId),
+          adapterName: asNullableString(raw?.adapterName) ?? undefined,
+          supportsLiveSteering: typeof raw?.supportsLiveSteering === "boolean" ? raw.supportsLiveSteering : undefined,
+          steeringDegradationReason: asNullableString(raw?.steeringDegradationReason),
+          pendingCount: Number(raw?.pendingCount ?? notes.filter((n) => !n.consumedAtUtc).length),
+          totalCount: Number(raw?.totalCount ?? notes.length),
+          notes,
+        };
+        return { ok: true, error: null, steering };
+      }
+
       case "checkpoint-diff": {
         if (!input.taskId) return { ok: false, error: "缺少 taskId" };
         const qs = toQueryString({
@@ -2978,6 +3021,25 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           attachmentIds: [],
         });
         defaultOkMessage = "消息已发送。";
+        break;
+      }
+
+      case "steer-task": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        const content = input.messageContent?.trim() ?? "";
+        if (!content) return { ok: false, message: "请输入补充指令内容。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/steer`;
+        method = "POST";
+        body = JSON.stringify({
+          content,
+          author: input.steerAuthor || "human",
+          live: Boolean(input.steerLive),
+          deliveryMode: input.steerDeliveryMode || (input.steerLive ? "LiveIfSupported" : "NextStepBoundary"),
+          expectedRevision: input.expectedRevision,
+        });
+        defaultOkMessage = input.steerLive
+          ? "已提交补充指令（若当前 Harness 不支持即时追发将自动安全降级入队）。"
+          : "补充指令已排队，将在下一步骤边界生效。";
         break;
       }
 

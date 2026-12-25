@@ -38,6 +38,8 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         SupportsDynamicModelSync = true,
         SupportsInterruptWithoutArchive = false,
         SupportsSessionResume = false,
+        SupportsLiveSteering = true,
+        SteeringDegradationReason = null,
         PromptProfile = HarnessPromptProfile.Antigravity
     };
 
@@ -237,6 +239,38 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             SessionTitle = request.SessionTitle,
             OpenHint = BuildSessionOpenHint(conversationId)
         };
+    }
+
+    public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["conversationId"] = sessionId.Trim(),
+            ["prompt"] = new[]
+            {
+                new Dictionary<string, string> { ["text"] = prompt }
+            }
+        };
+
+        try
+        {
+            (System.Net.HttpStatusCode statusCode, _) = await PostConnectRawAsync(
+                info,
+                AdapterConsts.PATH_SEND_CONVERSATION_MESSAGE,
+                payload,
+                cancellationToken).ConfigureAwait(false);
+            return (int)statusCode >= 200 && (int)statusCode < 300;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)

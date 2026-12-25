@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 
@@ -37,6 +39,10 @@ public sealed class WorkflowPromptComposeOptions
     public string? ContextPrefixMarkdown { get; init; }
     public string? DiffMarkdown { get; init; }
     public string? StepTokenOverride { get; init; }
+    /// <summary>
+    /// 运行中人类补充指令（Mid-flight Steering）：严格追加在动态尾部 VolatileStepPrompt，严禁写入 StablePrefix 破坏 Prefix Cache。
+    /// </summary>
+    public IReadOnlyList<TaskSteeringNote>? SteeringNotes { get; init; }
 }
 
 public sealed record RenderedWorkflowArtifact(
@@ -72,7 +78,8 @@ public sealed record ComposedWorkflowStepPrompt(
     string StablePrefix = "",
     string VolatileStepPrompt = "",
     string? RenderedResourceLock = null,
-    string? RenderedCheckpointLabel = null);
+    string? RenderedCheckpointLabel = null,
+    int SteeringNoteCount = 0);
 
 /// <summary>
 /// 工作流步骤提示词与上下文组装器：
@@ -747,6 +754,19 @@ public static class WorkflowPromptComposer
             volatileSb.AppendLine(options.DiffMarkdown.Trim());
         }
 
+        // 运行中人类补充指令（严格置于动态尾部，绝不触碰 StablePrefix / contextPrefix 以保护 Prefix Cache）
+        int steeringNoteCount = 0;
+        if (options.SteeringNotes is { Count: > 0 })
+        {
+            string steeringMarkdown = TaskSteeringService.FormatSteeringUpdatesMarkdown(options.SteeringNotes);
+            if (!string.IsNullOrWhiteSpace(steeringMarkdown))
+            {
+                steeringNoteCount = options.SteeringNotes.Count;
+                volatileSb.AppendLine();
+                volatileSb.AppendLine(steeringMarkdown);
+            }
+        }
+
         string volatilePrompt = volatileSb.ToString().TrimEnd();
         string fullPrompt = string.IsNullOrEmpty(stablePrefix)
             ? volatilePrompt
@@ -779,7 +799,8 @@ public static class WorkflowPromptComposer
             stablePrefix,
             volatilePrompt,
             renderedResourceLock,
-            renderedCheckpointLabel);
+            renderedCheckpointLabel,
+            steeringNoteCount);
     }
 
     public static (string Markdown, int IncludedCount) FormatKnowledgeWithinBudget(

@@ -1413,6 +1413,34 @@ export const getTaskDetailRpc = defineRpc({
   output: taskDetailOutputSchema,
 });
 
+export const taskSteeringNoteSchema = z.object({
+  id: z.number(),
+  taskId: z.number(),
+  workflowRunId: z.string().nullable().optional(),
+  author: z.string(),
+  content: z.string(),
+  deliveryMode: z.string(),
+  baseRevision: z.number(),
+  deliveryChannel: z.string(),
+  createdAtUtc: z.string(),
+  consumedAtUtc: z.string().nullable().optional(),
+  consumedByStepExecutionId: z.string().nullable().optional(),
+});
+
+export type TaskSteeringNote = z.infer<typeof taskSteeringNoteSchema>;
+
+export const taskSteeringListSchema = z.object({
+  taskId: z.number(),
+  adapterName: z.string().optional(),
+  supportsLiveSteering: z.boolean().optional(),
+  steeringDegradationReason: z.string().nullable().optional(),
+  pendingCount: z.number(),
+  totalCount: z.number(),
+  notes: z.array(taskSteeringNoteSchema),
+});
+
+export type TaskSteeringList = z.infer<typeof taskSteeringListSchema>;
+
 export const queryBoardDataRpc = defineRpc({
   name: "board.query",
   input: z.object({
@@ -1438,6 +1466,7 @@ export const queryBoardDataRpc = defineRpc({
       "workflow-analytics",
       "checkpoints",
       "checkpoint-diff",
+      "steering",
       "recent-events",
     ]),
     taskId: z.number().optional(),
@@ -1490,6 +1519,7 @@ export const queryBoardDataRpc = defineRpc({
     workflowAnalytics: workflowAnalyticsResultSchema.nullable().optional(),
     checkpoints: z.array(vcsCheckpointInfoSchema).optional(),
     checkpointDiff: vcsCheckpointDiffResultSchema.nullable().optional(),
+    steering: taskSteeringListSchema.nullable().optional(),
     activityEvents: z.array(boardActivityEventSchema).optional(),
     latestActivitySeq: z.number().optional(),
     resyncRequired: z.boolean().optional(),
@@ -1521,6 +1551,7 @@ export const runBoardActionRpc = defineRpc({
       "checkpoint-save",
       "checkpoint-rollback",
       "send-message",
+      "steer-task",
       "ack-messages",
       "write-task-file",
       "toggle-dispatch",
@@ -1587,6 +1618,9 @@ export const runBoardActionRpc = defineRpc({
     cleanupWorktree: z.boolean().optional(),
     messageContent: z.string().optional(),
     messageKind: z.string().optional(),
+    steerLive: z.boolean().optional(),
+    steerAuthor: z.string().optional(),
+    steerDeliveryMode: z.enum(["NextStepBoundary", "LiveIfSupported"]).optional(),
     relativePath: z.string().optional(),
     fileContent: z.string().optional(),
     markAsPlan: z.boolean().optional(),

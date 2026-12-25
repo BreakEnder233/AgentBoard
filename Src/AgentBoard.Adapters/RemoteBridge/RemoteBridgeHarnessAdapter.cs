@@ -29,6 +29,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     private Dictionary<string, string> _cachedTierModels;
     private bool _isAvailable;
     private string _statusSummary;
+    private bool _supportsLiveSteering = true;
+    private string? _steeringDegradationReason;
 
     public RemoteBridgeHarnessAdapter(
         RemoteBridgeRegistration registration,
@@ -95,9 +97,13 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         get
         {
             string displayName;
+            bool supportsLiveSteering;
+            string? steeringDegradationReason;
             lock (_stateLock)
             {
                 displayName = _registration.DisplayName;
+                supportsLiveSteering = _supportsLiveSteering;
+                steeringDegradationReason = _steeringDegradationReason;
             }
 
             return new HarnessCapabilities
@@ -109,6 +115,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 SupportsDynamicModelSync = true,
                 SupportsInterruptWithoutArchive = true,
                 SupportsSessionResume = true,
+                SupportsLiveSteering = supportsLiveSteering,
+                SteeringDegradationReason = steeringDegradationReason,
                 PromptProfile = HarnessPromptProfile.RemoteBridge
             };
         }
@@ -241,6 +249,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             string? remoteCodeHash = NormalizeOptional(TryReadStringProperty(body, "pluginCodeHash"));
             string? remoteLoadedAt = NormalizeOptional(TryReadStringProperty(body, "pluginLoadedAt"));
             string? remoteBuildTime = NormalizeOptional(TryReadStringProperty(body, "pluginBuildTime"));
+            (bool? remoteSupportsLiveSteering, string? remoteSteeringDegradationReason) = TryReadSteeringCapabilities(body);
 
             string okSummary;
             int modelCount;
@@ -255,6 +264,18 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 if (parsedTierModels is not null)
                 {
                     _cachedTierModels = parsedTierModels;
+                }
+
+                if (remoteSupportsLiveSteering.HasValue)
+                {
+                    _supportsLiveSteering = remoteSupportsLiveSteering.Value;
+                    _steeringDegradationReason = remoteSupportsLiveSteering.Value
+                        ? null
+                        : (remoteSteeringDegradationReason ?? "远程桥接插件当前未声明支持运行中原地追发，补充指令已降级至下一步骤边界队列。");
+                }
+                else if (remoteSteeringDegradationReason is not null)
+                {
+                    _steeringDegradationReason = remoteSteeringDegradationReason;
                 }
 
                 _isAvailable = true;
@@ -406,7 +427,36 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, payload);
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode)
+            {
+                return false;
+            }
+
+            string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(responseBody))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(responseBody);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        if (doc.RootElement.TryGetProperty("accepted", out JsonElement accEl) && accEl.ValueKind == JsonValueKind.False)
+                        {
+                            return false;
+                        }
+                        if (doc.RootElement.TryGetProperty("delivered", out JsonElement delEl) && delEl.ValueKind == JsonValueKind.False)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                catch
+                {
+                    // 非 JSON 2xx 响应按兼容成功处理。
+                }
+            }
+
+            return true;
         }
         catch
         {
@@ -879,6 +929,51 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             "notfound" or "not_found" => Enum_SessionRunState.NotFound,
             _ => Enum_SessionRunState.Unknown
         };
+    }
+
+    private static (bool? SupportsLiveSteering, string? DegradationReason) TryReadSteeringCapabilities(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return (null, null);
+            }
+
+            bool? supports = null;
+            string? reason = null;
+
+            if (root.TryGetProperty("capabilities", out JsonElement capsEl) && capsEl.ValueKind == JsonValueKind.Object)
+            {
+                if (capsEl.TryGetProperty("supportsLiveSteering", out JsonElement sEl) &&
+                    (sEl.ValueKind == JsonValueKind.True || sEl.ValueKind == JsonValueKind.False))
+                {
+                    supports = sEl.GetBoolean();
+                }
+                reason = NormalizeOptional(TryGetString(capsEl, "steeringDegradationReason"));
+            }
+
+            if (!supports.HasValue &&
+                root.TryGetProperty("supportsLiveSteering", out JsonElement topS) &&
+                (topS.ValueKind == JsonValueKind.True || topS.ValueKind == JsonValueKind.False))
+            {
+                supports = topS.GetBoolean();
+            }
+
+            reason ??= NormalizeOptional(TryReadStringProperty(body, "steeringDegradationReason"));
+            return (supports, reason);
+        }
+        catch
+        {
+            return (null, null);
+        }
     }
 
     private static string? TryReadStringProperty(string body, string propertyName)

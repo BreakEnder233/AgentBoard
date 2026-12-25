@@ -34,6 +34,7 @@ import type {
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
   SmartTestPreviewResult,
+  SteerTaskResult,
   StructuredApiError,
   SystemControlResult,
   SystemStatusPayload,
@@ -44,6 +45,7 @@ import type {
   TaskDetailPayload,
   TaskGovernanceDetailPayload,
   TaskLedgerSummaryReport,
+  TaskSteeringListPayload,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
   TimelineReport,
@@ -681,6 +683,38 @@ export class McpBoardTransport implements BoardTransport {
 
   ackMessages(taskId: number): Promise<unknown> {
     return this.callTool('board_list_messages', { taskId, markRead: true, ackAll: true });
+  }
+
+  listSteeringNotes(taskId: number, pendingOnly = false): Promise<TaskSteeringListPayload> {
+    return this.callTool<TaskSteeringListPayload>('board_list_messages', {
+      taskId,
+      steeringOnly: true,
+      pendingOnly
+    });
+  }
+
+  steerTask(
+    taskId: number,
+    payload: {
+      content: string;
+      live?: boolean;
+      deliveryMode?: 'NextStepBoundary' | 'LiveIfSupported';
+      author?: string;
+      workflowRunId?: string;
+      expectedRevision?: number;
+    }
+  ): Promise<SteerTaskResult> {
+    return this.callTool<SteerTaskResult>('board_send_message', {
+      targetTaskId: taskId,
+      senderRole: 'User',
+      kind: 'Steering',
+      content: payload.content,
+      live: payload.live,
+      deliveryMode: payload.deliveryMode,
+      author: payload.author ?? 'human',
+      workflowRunId: payload.workflowRunId,
+      expectedRevision: payload.expectedRevision
+    });
   }
 
   async uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment> {

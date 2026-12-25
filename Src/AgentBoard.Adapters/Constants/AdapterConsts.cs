@@ -55,6 +55,7 @@ public static class AdapterConsts
     public const string PATH_LIST_CONVERSATIONS = "/product.v1.ConversationService/ListConversations";
     public const string PATH_GET_CONVERSATION = "/product.v1.ConversationService/GetConversation";
     public const string PATH_UPDATE_CONVERSATION = "/product.v1.ConversationService/UpdateConversation";
+    public const string PATH_SEND_CONVERSATION_MESSAGE = "/product.v1.ConversationService/SendMessage";
     public const int LIST_CONVERSATIONS_PAGE_SIZE = 100;
     public const int LIST_CONVERSATIONS_MAX_PAGES = 5;
     public const int LIST_SUBAGENTS_PAGE_SIZE = 50;

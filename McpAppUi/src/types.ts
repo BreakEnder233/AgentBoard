@@ -27,6 +27,8 @@ export interface AdapterCapabilities {
   supportsLiveProbe: boolean;
   supportsConnectionConfig: boolean;
   supportsDynamicModelSync: boolean;
+  supportsLiveSteering?: boolean;
+  steeringDegradationReason?: string | null;
 }
 
 export interface AdapterStatusItem {
@@ -158,6 +160,44 @@ export interface TaskMessage {
   createdAtUtc: string;
   readAtUtc?: string | null;
   ackedAtUtc?: string | null;
+}
+
+export type SteeringDeliveryMode = 'NextStepBoundary' | 'LiveIfSupported';
+
+export interface TaskSteeringNote {
+  id: number;
+  taskId: number;
+  workflowRunId?: string | null;
+  author: string;
+  content: string;
+  deliveryMode: SteeringDeliveryMode;
+  baseRevision: number;
+  deliveryChannel: string;
+  createdAtUtc: string;
+  consumedAtUtc?: string | null;
+  consumedByStepExecutionId?: string | null;
+}
+
+export interface TaskSteeringListPayload {
+  taskId: number;
+  adapterName?: string;
+  supportsLiveSteering?: boolean;
+  steeringDegradationReason?: string | null;
+  pendingCount: number;
+  totalCount: number;
+  notes: TaskSteeringNote[];
+}
+
+export interface SteerTaskResult {
+  note: TaskSteeringNote;
+  revisionBefore: number;
+  revisionAfter: number;
+  liveDelivered?: boolean;
+  degradedToQueue?: boolean;
+  degradationReason?: string | null;
+  adapterName?: string;
+  supportsLiveSteering?: boolean;
+  deliveryNote?: string;
 }
 
 export type PrecheckOutcome = 'None' | 'Healthy' | 'Triggered' | 'Failed';

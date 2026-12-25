@@ -51,6 +51,9 @@ export function createBridgeRouteHandler(options) {
         const models = await bridge.listModels();
         const pluginInfo = getPluginInfo() || {};
         const tag = formatPluginTag(pluginInfo);
+        const capabilities = typeof bridge.getCapabilities === 'function'
+          ? bridge.getCapabilities()
+          : { supportsLiveSteering: true, steeringDegradationReason: null };
         sendJson(res, 200, {
           ok: true,
           statusSummary: `已连接 DeepSeek Harness Desktop（${getOrigin()}，${models.length} 个模型，${tag}）`,
@@ -59,6 +62,9 @@ export function createBridgeRouteHandler(options) {
           pluginLoadedAt: pluginInfo.loadedAt ?? null,
           pluginBuildTime: pluginInfo.buildTime ?? null,
           pendingRestart: Boolean(pluginInfo.pendingRestart),
+          supportsLiveSteering: Boolean(capabilities.supportsLiveSteering),
+          steeringDegradationReason: capabilities.steeringDegradationReason ?? null,
+          capabilities,
           models,
         });
         return;
@@ -138,7 +144,12 @@ export function createBridgeRouteHandler(options) {
         // 8. POST /sessions/<sessionId>/messages
         if (method === 'POST' && segments.length === 2 && segments[1] === 'messages') {
           const body = await readJsonBody(req);
-          const result = await bridge.sendPromptToSession(sessionId, body?.prompt ?? body?.text ?? '');
+          const liveSteering = Boolean(body?.liveSteering || body?.mode === 'steer');
+          const result = await bridge.sendPromptToSession(
+            sessionId,
+            body?.prompt ?? body?.text ?? '',
+            { liveSteering },
+          );
           sendJson(res, 200, result);
           return;
         }
@@ -147,9 +158,16 @@ export function createBridgeRouteHandler(options) {
       sendJson(res, 404, { error: `未找到桥接路由：${method} ${subPath}` });
     } catch (err) {
       const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
-      sendJson(res, statusCode, {
+      const errPayload = {
         error: err?.message || '桥接请求执行失败',
-      });
+      };
+      if (err?.code) {
+        errPayload.code = err.code;
+        if (statusCode === 409 || statusCode === 501 || statusCode === 404) {
+          errPayload.accepted = false;
+        }
+      }
+      sendJson(res, statusCode, errPayload);
     }
   };
 }

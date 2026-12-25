@@ -25,6 +25,17 @@ public sealed class HarnessCapabilities
         init => _supportsSessionResume = value;
     }
 
+    /// <summary>
+    /// 标识当前运行环境是否支持在活跃会话运行期间原地追发补充指令（Mid-flight Live Steering）。
+    /// 不支持时（如 Claude Code / Codex 一次性 CLI 子进程），服务端安全降级为 NextStepBoundary 队列。
+    /// </summary>
+    public bool SupportsLiveSteering { get; init; }
+
+    /// <summary>
+    /// 当不支持原地追发（SupportsLiveSteering = false）时向用户与审计事件展示的显式降级原因。
+    /// </summary>
+    public string? SteeringDegradationReason { get; init; }
+
     public HarnessPromptProfile PromptProfile { get; init; } = HarnessPromptProfile.Generic;
     public bool SupportsPerSessionMcpBinding => PromptProfile.SupportsPerSessionMcpBinding;
     public bool SupportsPerSessionContextBinding => PromptProfile.SupportsPerSessionContextBinding;
@@ -41,6 +52,8 @@ public sealed class HarnessCapabilities
             SupportsDynamicModelSync = false,
             SupportsInterruptWithoutArchive = false,
             SupportsSessionResume = false,
+            SupportsLiveSteering = false,
+            SteeringDegradationReason = "当前运行环境未声明支持运行中原地追发，补充指令将在下一安全步骤边界注入。",
             PromptProfile = HarnessPromptProfile.Generic
         };
     }

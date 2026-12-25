@@ -127,7 +127,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         TaskReportExportService? reportExportService = null,
         ParentEscalationCoordinator? parentEscalationCoordinator = null,
         RepoKnowledgeService? knowledgeService = null,
-        ParentIndependentAuditService? parentAuditService = null)
+        ParentIndependentAuditService? parentAuditService = null,
+        TaskSteeringService? steeringService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -168,7 +169,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             scheduledTaskService,
             testQueueService,
             _promptProfileResolver,
-            parentEscalationCoordinator);
+            parentEscalationCoordinator,
+            steeringService);
         _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService, boardService);
         _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver, boardService.Config.RepositoryId);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
@@ -315,7 +317,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_list_models" => _collabHandler.HandleListModels(args),
                 "board_wait_tasks" => _collabHandler.HandleWaitTasks(args, defaultTaskId),
                 "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_send_message" => _collabHandler.HandleSendMessage(args, defaultTaskId),
+                "board_send_message" => await _collabHandler.HandleSendMessageAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_steer_task" => await _collabHandler.HandleSteerTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_list_steering" => _collabHandler.HandleListSteering(args, defaultTaskId),
                 "board_list_messages" => HandleListMessagesWithRevision(args, defaultTaskId),
                 "board_manage_attachments" => HandleManageAttachmentsWithRevision(args, defaultTaskId),
                 "board_force_wake" => await _collabHandler.HandleForceWakeAsync(args, cancellationToken).ConfigureAwait(false),
@@ -354,6 +358,22 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 errorPayload,
                 IsError: true,
                 ErrorCode: CliErrorCodes.STALE_REVISION,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
+        }
+        catch (SteeringRejectedException steex)
+        {
+            sw.Stop();
+            _logger.LogWarning(
+                "MCP 工具 {ToolName} 拒绝运行中补充指令：Task #{TaskId} ({Reason})",
+                toolName,
+                steex.TaskId,
+                steex.Reason);
+            object errorPayload = steex.ToPayload();
+            return new McpToolExecutionResult(
+                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
+                errorPayload,
+                IsError: true,
+                ErrorCode: CliErrorCodes.STEERING_REJECTED,
                 SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
         catch (WorkspaceDivergedException wdex)

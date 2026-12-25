@@ -122,6 +122,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         SupportsDynamicModelSync = _profile.DynamicModelDiscoverer is not null,
         SupportsInterruptWithoutArchive = _profile.PromptProfile?.SupportsInterruptWithoutArchive ?? true,
         SupportsSessionResume = _profile.SupportsSessionResume,
+        SupportsLiveSteering = _profile.SupportsLiveSteering,
+        SteeringDegradationReason = _profile.SteeringDegradationReason
+            ?? (_profile.SupportsLiveSteering ? null : $"{_profile.Name} CLI 为一次性无交互子进程，运行中无法安全中插输入；补充指令将在下一步骤边界注入。"),
         PromptProfile = _profile.PromptProfile ?? HarnessPromptProfile.Generic
     };
 

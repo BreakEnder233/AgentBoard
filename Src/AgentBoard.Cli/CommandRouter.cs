@@ -690,7 +690,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard msg <send|list> ...");
+            throw new CliUsageException("用法：agentboard msg <send|list|steer|steering> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -703,7 +703,7 @@ internal static class CommandRouter
                 long? targetTaskId = args.GetLong("target-task-id", "to") ?? args.TryParsePositionalLong(2);
                 if (targetTaskId is null or <= 0 && !payload.ContainsKey("targetTaskId"))
                 {
-                    throw new CliUsageException("用法：agentboard msg send <targetTaskId> -m <content|@file> [--kind Instruction|Question|Reply|Notice]");
+                    throw new CliUsageException("用法：agentboard msg send <targetTaskId> -m <content|@file> [--kind Instruction|Question|Reply|Notice|Steering]");
                 }
 
                 ParsedCommandArgs.SetIfNotNull(payload, "targetTaskId", targetTaskId);
@@ -714,7 +714,45 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "fromSessionId", args.GetRawString("from-session-id"));
                 ParsedCommandArgs.SetIfNotNull(payload, "senderRole", args.GetRawString("sender-role"));
                 ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
-                return PrintInvokeResult(await client.InvokeToolAsync("board_send_message", payload, ct).ConfigureAwait(false), context);
+                ParsedCommandArgs.SetIfNotNull(payload, "live", args.GetBool("live"));
+                ParsedCommandArgs.SetIfNotNull(payload, "deliveryMode", args.GetRawString("delivery-mode"));
+                ParsedCommandArgs.SetIfNotNull(payload, "author", args.GetRawString("author"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowRunId", args.GetRawString("workflow-run-id", "run-id"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_send_message", payload, ct, taskIdOverride: targetTaskId).ConfigureAwait(false), context);
+            }
+
+            case "steer":
+            {
+                long? targetTaskId = args.GetLong("target-task-id", "to") ?? args.OptionalTaskId(2, context);
+                string? content = args.GetText("content", "summary", "message");
+                if (string.IsNullOrWhiteSpace(content) && !payload.ContainsKey("content"))
+                {
+                    throw new CliUsageException("用法：agentboard msg steer [taskId] -m <text|@file> [--live] [--author <name>] [--if-revision N]");
+                }
+
+                bool? live = args.GetBool("live");
+                string? deliveryMode = args.GetRawString("delivery-mode")
+                    ?? (live == true ? "LiveIfSupported" : "NextStepBoundary");
+                ParsedCommandArgs.SetIfNotNull(payload, "targetTaskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "kind", "Steering");
+                ParsedCommandArgs.SetIfNotNull(payload, "content", content);
+                ParsedCommandArgs.SetIfNotNull(payload, "live", live);
+                ParsedCommandArgs.SetIfNotNull(payload, "deliveryMode", deliveryMode);
+                ParsedCommandArgs.SetIfNotNull(payload, "author", args.GetRawString("author") ?? "human");
+                ParsedCommandArgs.SetIfNotNull(payload, "senderRole", args.GetRawString("sender-role") ?? "User");
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowRunId", args.GetRawString("workflow-run-id", "run-id"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_send_message", payload, ct, taskIdOverride: targetTaskId).ConfigureAwait(false), context);
+            }
+
+            case "steering":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "steeringOnly", true);
+                ParsedCommandArgs.SetIfNotNull(payload, "pendingOnly", args.GetBool("pending", "pending-only"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowRunId", args.GetRawString("workflow-run-id", "run-id"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_list_messages", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
             }
 
             case "list":
@@ -728,7 +766,7 @@ internal static class CommandRouter
             }
 
             default:
-                throw new CliUsageException($"不支持的 msg 子命令：'{sub}'（支持 send | list）。");
+                throw new CliUsageException($"不支持的 msg 子命令：'{sub}'（支持 send | list | steer | steering）。");
         }
     }
 

@@ -74,6 +74,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         TagRepository = new SqliteTagRepository(databasePath, taskRepo);
         TimelineRepository = new SqliteTaskTimelineRepository(databasePath, taskRepo);
         MessageRepository = new SqliteTaskMessageRepository(databasePath, taskRepo);
+        SteeringNoteRepository = new SqliteSteeringNoteRepository(databasePath, taskRepo);
         AttachmentRepository = new SqliteTaskAttachmentRepository(databasePath, taskRepo);
         AdapterModelRepository = new SqliteAdapterModelRepository(databasePath, taskRepo);
         ScheduledTaskRepository = new SqliteScheduledTaskRepository(databasePath, taskRepo);
@@ -86,6 +87,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         AttachmentService = new TaskAttachmentService(AttachmentRepository, TaskRepository, config, notifier);
         StorageService = new TaskStorageService(TaskRepository, config, notifier, AttachmentService);
         MessageService = new TaskMessageService(TaskRepository, MessageRepository, notifier);
+        SteeringService = new TaskSteeringService(TaskRepository, SteeringNoteRepository, notifier, RepoId);
         TimelineService = new TimelineAnalyticsService(TaskRepository, TimelineRepository, TagService, RuntimeController);
 
         GovernanceRepository = new SqliteTaskGovernanceRepository(taskRepo);
@@ -220,7 +222,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MergeWaitHub,
             TaskLedgerService,
             KnowledgeService,
-            ResourceLockManager);
+            ResourceLockManager,
+            SteeringService);
         WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
             BoardService,
             WorkflowRunRepository,
@@ -290,7 +293,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             DeliveryGateService,
             IndependentDiffReviewService,
             TaskLedgerService,
-            TestQueueService);
+            TestQueueService,
+            SteeringService);
         Coordinator.AttachWorkflowCoordinator(WorkflowCoordinator);
         WorkflowCoordinator.AttachTaskCoordinator(Coordinator);
 
@@ -320,7 +324,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             ReportExportService,
             ParentEscalationCoordinator,
             KnowledgeService,
-            ParentIndependentAuditService);
+            ParentIndependentAuditService,
+            SteeringService);
 
         _workers =
         [
@@ -374,6 +379,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public ITagRepository TagRepository { get; }
     public ITaskTimelineRepository TimelineRepository { get; }
     public ITaskMessageRepository MessageRepository { get; }
+    public ISteeringNoteRepository SteeringNoteRepository { get; }
     public ITaskAttachmentRepository AttachmentRepository { get; }
     public IAdapterModelRepository AdapterModelRepository { get; }
     public IScheduledTaskRepository ScheduledTaskRepository { get; }
@@ -382,6 +388,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public TaskAttachmentService AttachmentService { get; }
     public TaskStorageService StorageService { get; }
     public TaskMessageService MessageService { get; }
+    public TaskSteeringService SteeringService { get; }
     public TimelineAnalyticsService TimelineService { get; }
     public TaskBoardService BoardService { get; }
     public IScheduledPrecheckRunner PrecheckRunner { get; }

@@ -26,6 +26,8 @@ public sealed class CliHarnessProfile
     public Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? DynamicModelDiscoverer { get; init; }
     public bool UseGuidSessionId { get; init; }
     public bool CaptureNativeSessionIdFromOutput { get; init; }
+    public bool SupportsLiveSteering { get; init; }
+    public string? SteeringDegradationReason { get; init; }
     public string? SessionIdStorePath { get; init; }
     public string OpenHintTemplate { get; init; } = string.Empty;
     public HarnessPromptProfile? PromptProfile { get; init; }
@@ -81,6 +83,8 @@ public sealed class CliHarnessProfile
         BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
         UseGuidSessionId = true,
+        SupportsLiveSteering = false,
+        SteeringDegradationReason = "Claude Code CLI 为一次性无交互子进程，运行中无法安全中插输入；补充指令已安全排队至下一步骤边界注入。",
         SessionIdStorePath = sessionIdStorePath,
         OpenHintTemplate = "claude --resume {sessionId}",
         PromptProfile = HarnessPromptProfile.ClaudeCode
@@ -108,6 +112,8 @@ public sealed class CliHarnessProfile
         BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
         CaptureNativeSessionIdFromOutput = true,
+        SupportsLiveSteering = false,
+        SteeringDegradationReason = "Codex CLI 为一次性无交互子进程，运行中无法安全中插输入；补充指令已安全排队至下一步骤边界注入。",
         SessionIdStorePath = sessionIdStorePath,
         OpenHintTemplate = "codex resume {sessionId}",
         PromptProfile = HarnessPromptProfile.Codex

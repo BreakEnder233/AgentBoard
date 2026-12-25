@@ -40,6 +40,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly IndependentDiffReviewService? _independentDiffReviewService;
     private readonly TaskLedgerService? _ledgerService;
     private readonly TestExecutionQueueService? _testQueueService;
+    private readonly TaskSteeringService? _steeringService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -85,7 +86,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskDeliveryGateService? deliveryGateService = null,
         IndependentDiffReviewService? independentDiffReviewService = null,
         TaskLedgerService? ledgerService = null,
-        TestExecutionQueueService? testQueueService = null)
+        TestExecutionQueueService? testQueueService = null,
+        TaskSteeringService? steeringService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -98,6 +100,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _independentDiffReviewService = independentDiffReviewService;
         _ledgerService = ledgerService;
         _testQueueService = testQueueService;
+        _steeringService = steeringService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -456,6 +459,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 promptProfile,
                 hydratedContext,
                 _vcsProvider.Capabilities);
+            IReadOnlyList<TaskSteeringNote>? consumedLaunchSteering = _steeringService?.ConsumePendingForStep(
+                task.Id,
+                task.WorkflowRunId,
+                $"task-launch:{task.Id}:{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+            string launchSteeringMd = TaskSteeringService.FormatSteeringUpdatesMarkdown(consumedLaunchSteering);
+            if (!string.IsNullOrWhiteSpace(launchSteeringMd))
+            {
+                prompt = $"{prompt}\n\n{launchSteeringMd}";
+            }
 
             if (hydratedContext.HasContent || !string.IsNullOrWhiteSpace(detail.ParentContext?.SharedContextInlineContent))
             {
@@ -2882,6 +2894,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 }
 
                 string inPlacePrompt = BuildInPlaceResumePrompt(restored, effectiveReason, checkpointSummary);
+                IReadOnlyList<TaskSteeringNote>? resumeInPlaceSteering = _steeringService?.ConsumePendingForStep(
+                    restored.Id,
+                    restored.WorkflowRunId,
+                    $"task-resume-inplace:{restored.Id}:{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+                string resumeInPlaceSteeringMd = TaskSteeringService.FormatSteeringUpdatesMarkdown(resumeInPlaceSteering);
+                if (!string.IsNullOrWhiteSpace(resumeInPlaceSteeringMd))
+                {
+                    inPlacePrompt = $"{inPlacePrompt}\n\n{resumeInPlaceSteeringMd}";
+                }
                 try
                 {
                     bool sent = await adapter
@@ -2916,6 +2937,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         restored.Id,
                         restored.SessionId,
                         adapter.Name);
+                }
+
+                if (!string.IsNullOrWhiteSpace(resumeInPlaceSteeringMd))
+                {
+                    checkpointSummary = string.IsNullOrWhiteSpace(checkpointSummary)
+                        ? resumeInPlaceSteeringMd
+                        : $"{checkpointSummary}\n\n{resumeInPlaceSteeringMd}";
                 }
             }
 
@@ -2957,7 +2985,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 promptProfile,
                 hydratedContext,
                 _vcsProvider.Capabilities);
-            string resumePrompt = $"{basePrompt}\n\n## 休眠断点续跑摘要\n{checkpointSummary}";
+            IReadOnlyList<TaskSteeringNote>? consumedFallbackSteering = _steeringService?.ConsumePendingForStep(
+                restored.Id,
+                restored.WorkflowRunId,
+                $"task-resume-fresh:{restored.Id}:{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+            string fallbackSteeringMd = TaskSteeringService.FormatSteeringUpdatesMarkdown(consumedFallbackSteering);
+            string resumePrompt = string.IsNullOrWhiteSpace(fallbackSteeringMd)
+                ? $"{basePrompt}\n\n## 休眠断点续跑摘要\n{checkpointSummary}"
+                : $"{basePrompt}\n\n## 休眠断点续跑摘要\n{checkpointSummary}\n\n{fallbackSteeringMd}";
 
             (bool isPlanOnlyLeaf, bool launchReadOnly, Enum_ReadOnlyModeKind readOnlyModeKind) =
                 ResolvePlanOnlyLaunchPolicy(restored, latestDetail.Subtasks.Count, adapter);
@@ -3167,6 +3202,178 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             {checkpointSummary}
             """;
+    }
+
+    public (string AdapterName, bool SupportsLiveSteering, string? SteeringDegradationReason) GetTaskSteeringCapabilities(long taskId)
+    {
+        TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
+        string adapterName = task is not null
+            ? TaskBoardService.ResolveCurrentSessionAdapter(task)
+            : _boardService.Config.DefaultAdapter;
+        if (_adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) && adapter is not null)
+        {
+            HarnessCapabilities caps = adapter.Capabilities;
+            return (adapter.Name, caps.SupportsLiveSteering, caps.SteeringDegradationReason);
+        }
+
+        return (adapterName, false, $"未找到运行环境适配器 {adapterName}，补充指令将在下一步骤边界注入。");
+    }
+
+    /// <summary>
+    /// 登记运行中补充指令（Mid-flight Steering）：
+    /// - 持久化入队、校验 ExpectedRevision 并原子递增工单 Revision；
+    /// - 若 DeliveryMode=LiveIfSupported：校验适配器 SupportsLiveSteering 与活跃会话状态，支持则即时追发并标记已投递；
+    ///   不支持、会话非活跃或投递失败时自动安全降级至 NextStepBoundary 队列并记录降级审计事件。
+    /// </summary>
+    public async Task<SteeringEnqueueResult> SteerTaskAsync(
+        long taskId,
+        EnqueueSteeringNoteRequest request,
+        CancellationToken cancellationToken)
+    {
+        TaskSteeringService steeringService = _steeringService
+            ?? throw new InvalidOperationException("运行中补充指令服务未启用。");
+        SteeringEnqueueResult enqueued = steeringService.EnqueueNote(taskId, request);
+
+        TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
+        string adapterName = task is not null
+            ? TaskBoardService.ResolveCurrentSessionAdapter(task)
+            : _boardService.Config.DefaultAdapter;
+        bool hasAdapter = _adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) && adapter is not null;
+        HarnessCapabilities? caps = hasAdapter ? adapter!.Capabilities : null;
+        bool supportsLive = caps?.SupportsLiveSteering ?? false;
+        string? capReason = caps?.SteeringDegradationReason;
+
+        if (request.DeliveryMode != Enum_SteeringDeliveryMode.LiveIfSupported)
+        {
+            return enqueued with
+            {
+                AdapterName = hasAdapter ? adapter!.Name : adapterName,
+                SupportsLiveSteering = supportsLive,
+                DegradationReason = supportsLive ? null : capReason
+            };
+        }
+
+        if (!hasAdapter)
+        {
+            string reason = $"未找到运行环境适配器 {adapterName}，补充指令已安全降级至下一步骤边界队列。";
+            TaskSteeringNote degraded = steeringService.MarkDegradedToStepBoundary(taskId, enqueued.Note.Id, reason);
+            return enqueued with
+            {
+                Note = degraded,
+                LiveDelivered = false,
+                DegradedToQueue = true,
+                DegradationReason = reason,
+                AdapterName = adapterName,
+                SupportsLiveSteering = false
+            };
+        }
+
+        if (!supportsLive)
+        {
+            string reason = !string.IsNullOrWhiteSpace(capReason)
+                ? capReason
+                : $"{adapter!.Name} 不支持运行中原地追发，补充指令已安全降级至下一步骤边界队列。";
+            TaskSteeringNote degraded = steeringService.MarkDegradedToStepBoundary(taskId, enqueued.Note.Id, reason);
+            return enqueued with
+            {
+                Note = degraded,
+                LiveDelivered = false,
+                DegradedToQueue = true,
+                DegradationReason = reason,
+                AdapterName = adapter!.Name,
+                SupportsLiveSteering = false
+            };
+        }
+
+        if (task is null || string.IsNullOrWhiteSpace(task.SessionId) || !adapter!.IsAvailable || task.Status != Enum_TaskStatus.Running)
+        {
+            string reason = !adapter!.IsAvailable
+                ? $"适配器 {adapter.Name} 当前不可用，补充指令已安全降级至下一步骤边界队列。"
+                : string.IsNullOrWhiteSpace(task?.SessionId)
+                    ? "工单当前尚未持有活跃会话，补充指令已安全降级至下一步骤边界队列。"
+                    : $"工单当前状态为 {task.Status}（非活跃运行态），补充指令已安全降级至下一步骤边界队列。";
+            TaskSteeringNote degraded = steeringService.MarkDegradedToStepBoundary(taskId, enqueued.Note.Id, reason);
+            return enqueued with
+            {
+                Note = degraded,
+                LiveDelivered = false,
+                DegradedToQueue = true,
+                DegradationReason = reason,
+                AdapterName = adapter.Name,
+                SupportsLiveSteering = true
+            };
+        }
+
+        try
+        {
+            AdapterSessionStatus liveStatus = await adapter
+                .GetSessionStatusAsync(task.SessionId, cancellationToken)
+                .ConfigureAwait(false);
+            if (liveStatus.RunState is Enum_SessionRunState.Exited or Enum_SessionRunState.NotFound or Enum_SessionRunState.Cancelling)
+            {
+                string reason = $"会话 {task.SessionId} 当前状态为 {liveStatus.RunState}（非活跃会话），补充指令已安全降级至下一步骤边界队列。";
+                TaskSteeringNote degraded = steeringService.MarkDegradedToStepBoundary(taskId, enqueued.Note.Id, reason);
+                return enqueued with
+                {
+                    Note = degraded,
+                    LiveDelivered = false,
+                    DegradedToQueue = true,
+                    DegradationReason = reason,
+                    AdapterName = adapter.Name,
+                    SupportsLiveSteering = true
+                };
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // 状态探查异常时仍尝试一次原地追发，失败则安全降级。
+        }
+
+        try
+        {
+            string livePrompt = TaskSteeringService.FormatLiveSteeringPrompt(enqueued.Note);
+            bool sent = await adapter
+                .SendPromptToSessionAsync(task.SessionId, livePrompt, cancellationToken)
+                .ConfigureAwait(false);
+            if (sent)
+            {
+                TaskSteeringNote delivered = steeringService.MarkLiveDelivered(taskId, enqueued.Note.Id, adapter.Name, task.SessionId);
+                return enqueued with
+                {
+                    Note = delivered,
+                    LiveDelivered = true,
+                    DegradedToQueue = false,
+                    DegradationReason = null,
+                    AdapterName = adapter.Name,
+                    SupportsLiveSteering = true
+                };
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "工单 #{TaskId} 通过 {Adapter} 向会话 {SessionId} 即时追发补充指令异常，安全降级至步骤边界队列",
+                taskId, adapter.Name, task.SessionId);
+        }
+
+        string fallbackReason = $"向 {adapter.Name} 活跃会话 {task.SessionId} 即时追发失败，补充指令已安全降级至下一步骤边界队列。";
+        TaskSteeringNote fallbackNote = steeringService.MarkDegradedToStepBoundary(taskId, enqueued.Note.Id, fallbackReason);
+        return enqueued with
+        {
+            Note = fallbackNote,
+            LiveDelivered = false,
+            DegradedToQueue = true,
+            DegradationReason = fallbackReason,
+            AdapterName = adapter.Name,
+            SupportsLiveSteering = true
+        };
     }
 }
 

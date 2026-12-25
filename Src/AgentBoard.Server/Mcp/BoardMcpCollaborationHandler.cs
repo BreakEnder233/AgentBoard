@@ -24,6 +24,7 @@ internal sealed class BoardMcpCollaborationHandler
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly AdapterPromptProfileResolver? _promptProfileResolver;
     private readonly ParentEscalationCoordinator? _parentEscalationCoordinator;
+    private readonly TaskSteeringService? _steeringService;
 
     public BoardMcpCollaborationHandler(
         TaskBoardService boardService,
@@ -36,7 +37,8 @@ internal sealed class BoardMcpCollaborationHandler
         ScheduledTaskService? scheduledTaskService = null,
         TestExecutionQueueService? testQueueService = null,
         AdapterPromptProfileResolver? promptProfileResolver = null,
-        ParentEscalationCoordinator? parentEscalationCoordinator = null)
+        ParentEscalationCoordinator? parentEscalationCoordinator = null,
+        TaskSteeringService? steeringService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -49,6 +51,7 @@ internal sealed class BoardMcpCollaborationHandler
         _testQueueService = testQueueService;
         _promptProfileResolver = promptProfileResolver;
         _parentEscalationCoordinator = parentEscalationCoordinator;
+        _steeringService = steeringService;
     }
 
     public object HandleManageTags(JsonElement args)
@@ -180,8 +183,16 @@ internal sealed class BoardMcpCollaborationHandler
         return inspection;
     }
 
-    public object HandleSendMessage(JsonElement args, long? defaultTaskId = null)
+    public async Task<object> HandleSendMessageAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
+        string? rawKind = McpJsonArgReader.GetString(args, "kind");
+        bool isSteering = string.Equals(rawKind?.Trim(), "Steering", StringComparison.OrdinalIgnoreCase)
+            || (McpJsonArgReader.GetBool(args, "steering") ?? false);
+        if (isSteering)
+        {
+            return await HandleSteerTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false);
+        }
+
         TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
         long targetTaskId = McpJsonArgReader.RequireLong(args, "targetTaskId");
         long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
@@ -191,7 +202,7 @@ internal sealed class BoardMcpCollaborationHandler
             FromTaskId = fromTaskId,
             FromSessionId = McpJsonArgReader.GetString(args, "fromSessionId"),
             SenderRole = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "senderRole"), Enum_MessageSenderRole.Agent),
-            Kind = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "kind"), Enum_MessageKind.Instruction),
+            Kind = McpJsonArgReader.ParseEnum(rawKind, Enum_MessageKind.Instruction),
             Content = McpJsonArgReader.GetString(args, "content") ?? string.Empty,
             AttachmentIds = McpJsonArgReader.GetStringList(args, "attachmentIds"),
             AttachmentPaths = McpJsonArgReader.GetStringList(args, "attachmentPaths")
@@ -231,8 +242,92 @@ internal sealed class BoardMcpCollaborationHandler
         };
     }
 
+    public async Task<object> HandleSteerTaskAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
+    {
+        long targetTaskId = McpJsonArgReader.GetLong(args, "targetTaskId")
+            ?? McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
+        string content = McpJsonArgReader.RequireString(args, "content");
+        bool live = McpJsonArgReader.GetBool(args, "live") ?? false;
+        string? rawDeliveryMode = McpJsonArgReader.GetString(args, "deliveryMode");
+        Enum_SteeringDeliveryMode deliveryMode = live
+            ? Enum_SteeringDeliveryMode.LiveIfSupported
+            : ParseSteeringDeliveryMode(rawDeliveryMode);
+        string? author = McpJsonArgReader.GetString(args, "author");
+        if (string.IsNullOrWhiteSpace(author))
+        {
+            long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+            string? senderRole = McpJsonArgReader.GetString(args, "senderRole");
+            author = string.Equals(senderRole, "User", StringComparison.OrdinalIgnoreCase)
+                ? "human"
+                : fromTaskId is > 0 ? $"task#{fromTaskId.Value}" : "human";
+        }
+
+        long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);
+        SteeringEnqueueResult result = await _coordinator.SteerTaskAsync(
+            targetTaskId,
+            new EnqueueSteeringNoteRequest
+            {
+                Content = content,
+                Author = author,
+                DeliveryMode = deliveryMode,
+                WorkflowRunId = McpJsonArgReader.GetString(args, "workflowRunId"),
+                ExpectedRevision = expectedRevision
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        string deliveryNote = result.LiveDelivered
+            ? $"补充指令 #{result.Note.Id} 已通过 {result.AdapterName} 即时追发至活跃会话。"
+            : result.DegradedToQueue
+                ? $"补充指令 #{result.Note.Id} 即时追发已安全降级至下一步骤边界队列：{result.DegradationReason}"
+                : $"补充指令 #{result.Note.Id} 已排队（r{result.RevisionAfter}），将在下一工作流步骤边界或续跑时自动注入动态尾部。";
+
+        return new
+        {
+            note = result.Note,
+            revisionBefore = result.RevisionBefore,
+            revisionAfter = result.RevisionAfter,
+            liveDelivered = result.LiveDelivered,
+            degradedToQueue = result.DegradedToQueue,
+            degradationReason = result.DegradationReason,
+            adapterName = result.AdapterName,
+            supportsLiveSteering = result.SupportsLiveSteering,
+            deliveryNote
+        };
+    }
+
+    public object HandleListSteering(JsonElement args, long? defaultTaskId = null)
+    {
+        TaskSteeringService steeringService = _steeringService ?? throw new InvalidOperationException("运行中补充指令服务未启用。");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
+        bool pendingOnly = McpJsonArgReader.GetBool(args, "pendingOnly") ?? false;
+        string? workflowRunId = McpJsonArgReader.GetString(args, "workflowRunId");
+        int limit = McpJsonArgReader.GetInt(args, "limit") ?? 200;
+
+        IReadOnlyList<TaskSteeringNote> notes = steeringService.GetNotes(taskId, pendingOnly, workflowRunId, limit);
+        int pendingCount = steeringService.GetPendingCount(taskId, workflowRunId);
+        (string adapterName, bool supportsLiveSteering, string? steeringDegradationReason) =
+            _coordinator.GetTaskSteeringCapabilities(taskId);
+        return new
+        {
+            taskId,
+            adapterName,
+            supportsLiveSteering,
+            steeringDegradationReason,
+            pendingCount,
+            totalCount = notes.Count,
+            notes
+        };
+    }
+
     public object HandleListMessages(JsonElement args, long? defaultTaskId = null)
     {
+        bool steeringOnly = (McpJsonArgReader.GetBool(args, "steeringOnly") ?? false)
+            || string.Equals(McpJsonArgReader.GetString(args, "kind")?.Trim(), "Steering", StringComparison.OrdinalIgnoreCase);
+        if (steeringOnly)
+        {
+            return HandleListSteering(args, defaultTaskId);
+        }
+
         TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
         long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         bool unreadOnly = McpJsonArgReader.GetBool(args, "unreadOnly") ?? false;
@@ -255,6 +350,31 @@ internal sealed class BoardMcpCollaborationHandler
             count = messages.Count,
             messages
         };
+    }
+
+    private static Enum_SteeringDeliveryMode ParseSteeringDeliveryMode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return Enum_SteeringDeliveryMode.NextStepBoundary;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "live", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "live_if_supported", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "LiveIfSupported", StringComparison.OrdinalIgnoreCase))
+        {
+            return Enum_SteeringDeliveryMode.LiveIfSupported;
+        }
+
+        if (string.Equals(trimmed, "next_step_boundary", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "NextStepBoundary", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "queue", StringComparison.OrdinalIgnoreCase))
+        {
+            return Enum_SteeringDeliveryMode.NextStepBoundary;
+        }
+
+        throw new ArgumentException($"不支持的补充指令投递模式：{raw}（仅支持 NextStepBoundary | LiveIfSupported）。");
     }
 
     public async Task<object> HandleForceWakeAsync(JsonElement args, CancellationToken cancellationToken)

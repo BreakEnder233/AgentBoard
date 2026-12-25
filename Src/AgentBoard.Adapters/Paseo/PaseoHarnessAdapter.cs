@@ -39,6 +39,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         SupportsDynamicModelSync = true,
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
+        SupportsLiveSteering = true,
+        SteeringDegradationReason = null,
         PromptProfile = HarnessPromptProfile.Paseo
     };
 

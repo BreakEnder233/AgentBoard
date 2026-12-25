@@ -589,3 +589,113 @@ test("paseo-agent-board supports task revision, recent-events, expectedRevision 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("paseo-agent-board supports mid-flight steering query, steer-task action and revision guard", async () => {
+  const parsedList = shared.taskSteeringListSchema.parse({
+    taskId: 65,
+    adapterName: "paseo",
+    supportsLiveSteering: true,
+    steeringDegradationReason: null,
+    pendingCount: 1,
+    totalCount: 2,
+    notes: [
+      {
+        id: 1,
+        taskId: 65,
+        workflowRunId: "wft_65",
+        author: "human",
+        content: "保持向后兼容",
+        deliveryMode: "NextStepBoundary",
+        baseRevision: 4,
+        deliveryChannel: "step_boundary",
+        createdAtUtc: "2026-12-25T10:00:00Z",
+        consumedAtUtc: "2026-12-25T10:02:00Z",
+        consumedByStepExecutionId: "exec_1",
+      },
+      {
+        id: 2,
+        taskId: 65,
+        workflowRunId: "wft_65",
+        author: "human",
+        content: "补充边界测试",
+        deliveryMode: "LiveIfSupported",
+        baseRevision: 5,
+        deliveryChannel: "degraded_to_step_boundary",
+        createdAtUtc: "2026-12-25T10:05:00Z",
+        consumedAtUtc: null,
+        consumedByStepExecutionId: null,
+      },
+    ],
+  });
+  assert.equal(parsedList.pendingCount, 1);
+  assert.equal(parsedList.notes.length, 2);
+
+  const originalFetch = globalThis.fetch;
+  const captured = [];
+  globalThis.fetch = async (url, init = {}) => {
+    captured.push({ url: String(url), method: init.method || "GET", body: init.body });
+    if (String(url).includes("/api/tasks/65/steering")) {
+      return new Response(JSON.stringify(parsedList), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (String(url).includes("/api/tasks/65/steer")) {
+      const parsedBody = JSON.parse(String(init.body || "{}"));
+      if (parsedBody.expectedRevision === 2) {
+        return new Response(
+          JSON.stringify({
+            code: "STALE_REVISION",
+            error: "修订号冲突",
+            expectedRevision: 2,
+            currentRevision: 5,
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          note: parsedList.notes[1],
+          revisionBefore: 4,
+          revisionAfter: 5,
+          liveDelivered: false,
+          degradedToQueue: true,
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const queryRes = await server.queryBoardData({ kind: "steering", taskId: 65 });
+    assert.equal(queryRes.ok, true);
+    assert.equal(queryRes.steering?.pendingCount, 1);
+    assert.equal(queryRes.steering?.supportsLiveSteering, true);
+    assert.equal(queryRes.steering?.notes.length, 2);
+
+    const okSteer = await server.runBoardAction({
+      action: "steer-task",
+      taskId: 65,
+      messageContent: "补充边界测试",
+      steerLive: true,
+      expectedRevision: 4,
+    });
+    assert.equal(okSteer.ok, true);
+    const steerPayload = JSON.parse(String(captured.find((r) => r.url.endsWith("/steer"))?.body));
+    assert.equal(steerPayload.content, "补充边界测试");
+    assert.equal(steerPayload.live, true);
+    assert.equal(steerPayload.expectedRevision, 4);
+
+    const staleSteer = await server.runBoardAction({
+      action: "steer-task",
+      taskId: 65,
+      messageContent: "过期提交",
+      expectedRevision: 2,
+    });
+    assert.equal(staleSteer.ok, false);
+    assert.equal(staleSteer.errorCode, "STALE_REVISION");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

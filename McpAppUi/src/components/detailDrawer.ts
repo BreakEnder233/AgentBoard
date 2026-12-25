@@ -10,6 +10,8 @@ import type {
   TaskDetailPayload,
   TaskGovernanceDetailPayload,
   TaskItem,
+  TaskSteeringListPayload,
+  TaskSteeringNote,
   TaskStorageFileInfo,
   VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
@@ -107,6 +109,10 @@ const governanceFetchInFlight = new Set<number>();
 const checkpointsCache = new Map<number, VcsCheckpointInfo[]>();
 const checkpointsFetchInFlight = new Set<number>();
 const checkpointsOpenByTask = new Set<number>();
+const steeringCache = new Map<number, TaskSteeringListPayload>();
+const steeringFetchInFlight = new Set<number>();
+const steeringLastFetchAt = new Map<number, number>();
+let currentTaskRevisionById = new Map<number, number>();
 let lastRenderedHumanSlotKey = '';
 
 export function openDetailCheckpointsForTask(taskId: number): void {
@@ -158,6 +164,9 @@ export function clearDetailDrawerCaches(): void {
   pendingMsgAttachmentsByTask.clear();
   workflowRunCache.clear();
   workflowRunLastFetchAt.clear();
+  steeringCache.clear();
+  steeringFetchInFlight.clear();
+  steeringLastFetchAt.clear();
   workflowAnalyticsCache.clear();
   workflowAnalyticsError.clear();
   workflowAnalyticsLastFetchAt.clear();
@@ -233,6 +242,24 @@ export function renderDetailDrawer(
       <div id="detailSlotTop" class="stack-sm"></div>
       <div id="detailSlotHuman" class="stack-sm"></div>
       <div id="detailSlotWorkflow" class="stack-sm"></div>
+      <div id="detailSteeringSection" class="section">
+        <div class="section-head">
+          <h3 id="detailSteeringHeading">补充指令（下一步生效）</h3>
+          <span id="detailSteeringMeta" class="text-muted"></span>
+        </div>
+        <div id="detailSteeringCapHint" class="text-muted" style="font-size:12px;margin-bottom:6px;"></div>
+        <div id="detailSteeringList" class="msg-list" style="margin-bottom:8px;"></div>
+        <form id="steerTaskForm" class="msg-form" style="flex-direction:column;align-items:stretch;gap:6px;">
+          <input id="steerContent" type="text" placeholder="运行中追加纠偏或补充指令（不中断当前会话，默认在下一步骤边界注入）..." />
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+              <input id="steerLiveCheck" type="checkbox" />
+              <span>尝试即时追发（若当前 Harness 支持，失败自动降级入队）</span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm" id="steerSendBtn">发送补充指令</button>
+          </div>
+        </form>
+      </div>
       <div id="detailSlotGovernance" class="stack-sm"></div>
       <div id="detailSlotCheckpoints" class="stack-sm"></div>
       <div id="detailSlotInfo" class="stack-sm"></div>
@@ -808,6 +835,8 @@ function updateDynamicSlots(
   `;
 
   // 信箱动态槽（不碰底部表单输入框！）
+  currentTaskRevisionById.set(t.id, t.revision ?? 1);
+  renderSteeringSlot(t, transport);
   document.getElementById('detailMsgHeading')!.textContent = `工单信箱 / 紧急协调消息（${messages.length}）`;
   document.getElementById('detailMsgAckWrap')!.innerHTML = messages.some(m => !m.ackedAtUtc)
     ? '<button type="button" class="btn btn-sm" id="actAckMsgs">全部标为已确认</button>'
@@ -1175,6 +1204,53 @@ function bindStaticShellEvents(
         void uploadMsgFiles(pasted);
       }
     });
+  }
+
+  const steerForm = document.getElementById('steerTaskForm') as HTMLFormElement | null;
+  if (steerForm) {
+    steerForm.onsubmit = (ev) => {
+      ev.preventDefault();
+      void (async () => {
+        const input = document.getElementById('steerContent') as HTMLInputElement | null;
+        const liveCheck = document.getElementById('steerLiveCheck') as HTMLInputElement | null;
+        const content = input?.value.trim() || '';
+        if (!content) {
+          showToast('请输入补充指令内容');
+          return;
+        }
+        try {
+          const live = Boolean(liveCheck?.checked);
+          const expectedRevision = currentTaskRevisionById.get(taskId);
+          const res = await transport.steerTask(taskId, {
+            content,
+            live,
+            deliveryMode: live ? 'LiveIfSupported' : 'NextStepBoundary',
+            author: 'human',
+            expectedRevision
+          });
+          if (input) input.value = '';
+          steeringCache.delete(taskId);
+          steeringLastFetchAt.delete(taskId);
+          if (res.liveDelivered) {
+            showToast(`补充指令 #${res.note.id} 已即时追发至活跃会话`);
+          } else if (res.degradedToQueue) {
+            showToast(`即时追发已安全降级排队：${res.degradationReason || '将在下一步骤边界注入'}`);
+          } else {
+            showToast(`补充指令 #${res.note.id} 已排队（r${res.revisionAfter}），将在下一步生效`);
+          }
+          await callbacks.onRefresh();
+        } catch (err) {
+          const handledStale = await handleStaleRevisionConflict(err, {
+            actionLabel: `向工单 #${taskId} 追加补充指令`,
+            onRefresh: () => callbacks.onRefresh()
+          });
+          if (handledStale) {
+            return;
+          }
+          showToast(`发送补充指令失败：${(err as Error).message}`);
+        }
+      })();
+    };
   }
 
   if (msgForm) {
@@ -2828,4 +2904,89 @@ function renderCheckpointsSlot(
       })();
     });
   });
+}
+
+function renderSteeringStatusBadge(note: TaskSteeringNote): string {
+  if (note.consumedAtUtc) {
+    if (note.deliveryChannel === 'live_delivered') {
+      return '<span class="tag tag-hash">已即时投递</span>';
+    }
+    const execHint = note.consumedByStepExecutionId ? ` · ${esc(note.consumedByStepExecutionId)}` : '';
+    return `<span class="tag tag-hash">已消费${execHint}</span>`;
+  }
+  if (note.deliveryChannel === 'degraded_to_step_boundary') {
+    return '<span class="tag tag-warn">已降级排队（下一步生效）</span>';
+  }
+  return '<span class="tag tag-warn">已排队（下一步生效）</span>';
+}
+
+function renderSteeringSlot(task: TaskItem, transport: BoardTransport): void {
+  const section = document.getElementById('detailSteeringSection');
+  const heading = document.getElementById('detailSteeringHeading');
+  const metaEl = document.getElementById('detailSteeringMeta');
+  const capHintEl = document.getElementById('detailSteeringCapHint');
+  const listEl = document.getElementById('detailSteeringList');
+  const formEl = document.getElementById('steerTaskForm') as HTMLFormElement | null;
+  if (!section || !heading || !metaEl || !capHintEl || !listEl) return;
+
+  const isTerminal = task.status === 'Done' || task.status === 'Cancelled' || Boolean(task.isArchived);
+  const cached = steeringCache.get(task.id);
+  const now = Date.now();
+  const lastFetched = steeringLastFetchAt.get(task.id) ?? 0;
+
+  if (!steeringFetchInFlight.has(task.id) && (!cached || now - lastFetched >= 5000)) {
+    steeringFetchInFlight.add(task.id);
+    steeringLastFetchAt.set(task.id, now);
+    void transport.listSteeringNotes(task.id).then(res => {
+      steeringCache.set(task.id, res);
+      if (mountedTaskId === task.id) {
+        renderSteeringSlot(task, transport);
+      }
+    }).catch(() => {
+      // 忽略暂态刷新失败，保留缓存。
+    }).finally(() => {
+      steeringFetchInFlight.delete(task.id);
+    });
+  }
+
+  const notes = cached?.notes ?? [];
+  const pendingCount = cached?.pendingCount ?? notes.filter(n => !n.consumedAtUtc).length;
+
+  // 终态且无历史补充指令时隐藏；运行中/排队/等待/规划态或已有记录时始终展示。
+  if (isTerminal && notes.length === 0) {
+    section.classList.add('hidden');
+    return;
+  }
+  section.classList.remove('hidden');
+
+  heading.textContent = pendingCount > 0
+    ? `补充指令（下一步生效 · 待消费 ${pendingCount}）`
+    : `补充指令（下一步生效 · 共 ${notes.length}）`;
+  metaEl.textContent = cached?.adapterName
+    ? `${cached.adapterName}${cached.supportsLiveSteering ? ' · 支持即时追发' : ' · 仅步骤边界安全排队'}`
+    : '';
+
+  if (cached && cached.supportsLiveSteering === false && cached.steeringDegradationReason) {
+    capHintEl.textContent = `ℹ ${cached.steeringDegradationReason}`;
+  } else if (cached && cached.supportsLiveSteering) {
+    capHintEl.textContent = '默认在下一步骤边界注入动态尾部（不破坏 Prefix Cache）；勾选即时追发可尝试原地投递活跃会话。';
+  } else {
+    capHintEl.textContent = '追加的纠偏指令默认在下一步骤边界自动注入动态尾部，无需取消或重启当前步骤。';
+  }
+
+  if (formEl) {
+    formEl.classList.toggle('hidden', isTerminal);
+  }
+
+  listEl.innerHTML = notes.length > 0
+    ? notes.map(n => `
+        <div class="msg-item ${n.consumedAtUtc ? '' : 'msg-unread'}">
+          <div class="msg-head">
+            <span><strong>${esc(n.author || 'human')}</strong> · <span class="tag">#${n.id} · r${n.baseRevision}</span> ${renderSteeringStatusBadge(n)}</span>
+            <span class="text-muted">${formatTime(n.createdAtUtc)}</span>
+          </div>
+          <div class="msg-body">${esc(n.content)}</div>
+        </div>
+      `).join('')
+    : '<div class="text-muted">暂无运行中补充指令</div>';
 }
