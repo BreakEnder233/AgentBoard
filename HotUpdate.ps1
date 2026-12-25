@@ -19,6 +19,9 @@ param(
     [switch]$SkipPathUpdate
 )
 
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
 $forward = @{
     Harness = $Harness
     AntigravityPluginDir = $PluginTargetDir
