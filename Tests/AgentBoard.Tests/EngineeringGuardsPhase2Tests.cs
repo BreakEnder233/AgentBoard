@@ -7,6 +7,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -20,6 +21,8 @@ using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -1295,5 +1298,343 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             Assert.False(doc.RootElement.GetProperty("readyToSubmit").GetBoolean());
             Assert.True(doc.RootElement.GetProperty("needsManualCommit").GetBoolean());
         }
+    }
+
+    // 行为: 数据库中 AllowedScopesJson / ExcludedScopesJson 损坏时，看板列表与详情保持可读且标记 ScopeConfigCorrupted=true，治理层范围预检/开工/扩范围/审批/驳回/交付门禁无条件 Fail-Closed 阻断
+    [Fact]
+    public void CorruptedScopeConfig_GovernanceGatesFailClosedUnconditionally_WhileBoardRemainsReadable()
+    {
+        string repoDir = Path.Combine(_rootDir, "repo-corrupted-scope");
+        string dataDir = Path.Combine(_rootDir, "data-corrupted-scope");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        string dbPath = Path.Combine(dataDir, "board.db");
+
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = "corrupted-scope-repo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            ScopeEnforcement = Enum_ScopeEnforcementMode.Off,
+            AllowAgentSelfExpandScope = true
+        };
+        BoardChangeNotifier notifier = new();
+        TaskStorageService storage = new(taskRepo, config, notifier);
+        TaskGovernanceService gov = new(taskRepo, govRepo, config, storage, notifier);
+        TaskBoardService board = new(taskRepo, config, notifier, storageService: storage, governanceService: gov);
+
+        TaskItem created = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "CorruptedScopeTask",
+            AllowedScopes = ["Src/**"],
+            ExcludedScopes = ["Secrets/**"],
+            PublishImmediately = true
+        });
+        // 先插入一条待审批记录，以验证 Approve/Reject 均会在写库前 Fail-Closed 阻断
+        govRepo.InsertScopeRevision(new TaskScopeRevision
+        {
+            TaskId = created.Id,
+            Revision = 0,
+            AddedPaths = ["Docs/**"],
+            CumulativePaths = ["Src/**"],
+            ApprovedBy = "agent",
+            ApprovalSource = "pending_request",
+            Reason = "need docs",
+            Status = Enum_ScopeRevisionStatus.Pending,
+            CreatedAtUtc = DateTimeOffset.UtcNow
+        });
+
+        // 直接破坏数据库中的 ExcludedScopesJson
+        using (SqliteConnection conn = new($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE Tasks SET ExcludedScopesJson = $bad WHERE Id = $id;";
+            cmd.Parameters.AddWithValue("$bad", "{not-valid-json");
+            cmd.Parameters.AddWithValue("$id", created.Id);
+            cmd.ExecuteNonQuery();
+            SqliteConnection.ClearPool(conn);
+        }
+
+        // 1) 看板列表与治理详情仍可读，且显式标记 ScopeConfigCorrupted=true
+        IReadOnlyList<TaskItem> allTasks = taskRepo.GetAllTasks();
+        TaskItem corrupted = Assert.Single(allTasks, t => t.Id == created.Id);
+        Assert.True(corrupted.ScopeConfigCorrupted);
+        Assert.False(string.IsNullOrWhiteSpace(corrupted.ScopeCorruptionError));
+        TaskGovernanceDetail govDetail = gov.GetGovernanceDetail(created.Id);
+        Assert.Equal(created.Id, govDetail.TaskId);
+
+        // 2) 即使 ScopeEnforcement=Off 且 AllowAgentSelfExpandScope=true，全部治理范围入口仍无条件 Fail-Closed
+        GovernanceGateException exEval = Assert.Throws<GovernanceGateException>(() => gov.EvaluateChangedPaths(corrupted, ["Src/a.cs"]));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exEval.Code);
+
+        GovernanceGateException exPreview = Assert.Throws<GovernanceGateException>(() => gov.CheckPathsPreview(created.Id, ["Src/a.cs"]));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exPreview.Code);
+
+        GovernanceGateException exDelivery = Assert.Throws<GovernanceGateException>(() => gov.EnsureScopeAllowedForDelivery(corrupted, ["Src/a.cs"]));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exDelivery.Code);
+
+        GovernanceGateException exStart = Assert.Throws<GovernanceGateException>(() => gov.ValidatePlanAndResolveStartScope(corrupted, ["Src/**"]));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exStart.Code);
+
+        GovernanceGateException exExpand = Assert.Throws<GovernanceGateException>(() => gov.RequestExpandScope(created.Id, ["Docs/a.md"], "expand corrupted"));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exExpand.Code);
+
+        GovernanceGateException exApprove = Assert.Throws<GovernanceGateException>(() => gov.ApproveExpandScope(created.Id, approvalText: "approve corrupted"));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exApprove.Code);
+
+        GovernanceGateException exReject = Assert.Throws<GovernanceGateException>(() => gov.RejectExpandScope(created.Id, pendingRevisionId: null, reason: "reject corrupted"));
+        Assert.Equal("SCOPE_CONFIG_CORRUPTED", exReject.Code);
+
+        // 确认损坏字段未被 Reject/Approve 静默覆写为 []
+        TaskItem reloaded = taskRepo.GetTask(created.Id)!;
+        Assert.True(reloaded.ScopeConfigCorrupted);
+    }
+
+    // 行为: TaskGovernanceService 注入可选 ILogger 后，父单升级消息发送失败、父单唤醒回调异常、子单审批通知投递失败均输出 Warning 日志且不阻断主流程
+    [Fact]
+    public void GovernanceEscalationAndScopeDecisionNotificationFailures_LogWarningsWithoutBlocking()
+    {
+        string repoDir = Path.Combine(_rootDir, "repo-gov-warn-log");
+        string dataDir = Path.Combine(_rootDir, "data-gov-warn-log");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        string dbPath = Path.Combine(dataDir, "board.db");
+
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = "gov-warn-log-repo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            AllowAgentSelfExpandScope = false
+        };
+        BoardChangeNotifier notifier = new();
+        TaskStorageService storage = new(taskRepo, config, notifier);
+
+        // 1) 父单消息发送失败 + 父单唤醒事件异常 -> 均记 Warning 且不抛出
+        CapturingWarningLogger logger = new();
+        TaskMessageService realMsgSvc = new(taskRepo, new SqliteTaskMessageRepository(dbPath), notifier);
+        TaskGovernanceService govWithRealMsg = new(taskRepo, govRepo, config, storage, notifier, realMsgSvc, logger: logger);
+        TaskBoardService board = new(taskRepo, config, notifier, messageService: realMsgSvc, storageService: storage, governanceService: govWithRealMsg);
+
+        TaskItem orphanChild = new()
+        {
+            Id = 9001,
+            ParentTaskId = 999999, // 不存在的父单，触发 SendMessage 抛出 KeyNotFoundException
+            Title = "OrphanChild"
+        };
+        govWithRealMsg.NotifyParentEscalation(orphanChild, "escalation to missing parent");
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("999999", StringComparison.Ordinal));
+
+        TaskItem parent = board.CreateTask(new CreateTaskRequest { Title = "ParentForWarn", PublishImmediately = true });
+        TaskItem child = board.CreateTask(new CreateTaskRequest { Title = "ChildForWarn", ParentTaskId = parent.Id, AllowedScopes = ["Src/**"], PublishImmediately = true });
+        govWithRealMsg.ParentEscalationRaised += _ => throw new InvalidOperationException("simulated wake failure");
+        govWithRealMsg.NotifyParentEscalation(child, "escalation with throwing event handler");
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Exception is InvalidOperationException && e.Message.Contains("唤醒", StringComparison.Ordinal));
+
+        // 2) 子单审批通知投递失败 -> ApproveExpandScope 仍成功落库，并记录 Warning 日志
+        CapturingWarningLogger childNotifyLogger = new();
+        TaskMessageService throwingMsgSvc = new(taskRepo, new ThrowingTaskMessageRepository(), notifier);
+        TaskGovernanceService govWithThrowingMsg = new(taskRepo, govRepo, config, storage, notifier, throwingMsgSvc, logger: childNotifyLogger);
+
+        (TaskScopeRevision rev, IReadOnlyList<string> added) = govWithThrowingMsg.ApproveExpandScope(
+            child.Id,
+            paths: ["Docs/plan.md"],
+            reason: "approve despite message failure",
+            approvalText: "user approved");
+        Assert.Equal(Enum_ScopeRevisionStatus.Approved, rev.Status);
+        Assert.Contains("Docs/plan.md", added);
+        Assert.Contains(childNotifyLogger.Entries, e => e.Level == LogLevel.Warning && e.Exception is IOException && e.Message.Contains("投递范围审批通知失败", StringComparison.Ordinal));
+    }
+
+    // 行为: 拆出的 ReadOnlyWorkspaceGuardService 完整保留 Git status --porcelain -z R/C 双 NUL 路径消费与非 Git 目录扫描回退及基线刷新/清理能力
+    [Fact]
+    public async Task ReadOnlyWorkspaceGuardService_PreservesGitRenameDualNulAndNonGitFallback()
+    {
+        // 1) Git 快路径：git mv 产生 `R  new\0old\0` 紧跟新文件，验证双 NUL 消费不串行错解
+        string gitRepo = Path.Combine(_rootDir, "ro-guard-git");
+        string gitData = Path.Combine(_rootDir, "ro-guard-git-data");
+        Directory.CreateDirectory(gitRepo);
+        Directory.CreateDirectory(gitData);
+        await InitGitRepoAsync(gitRepo);
+        File.WriteAllText(Path.Combine(gitRepo, "alpha.txt"), "alpha-v0\n");
+        File.WriteAllText(Path.Combine(gitRepo, "keep.txt"), "keep-v0\n");
+        await RequireGitAsync(gitRepo, ["add", "."]);
+        await RequireGitAsync(gitRepo, ["commit", "-m", "init"]);
+
+        ReadOnlyWorkspaceGuardService gitGuard = new(new BoardProjectConfig
+        {
+            RepositoryId = "ro-git",
+            RepositoryRoot = gitRepo,
+            DataDirectory = gitData,
+            VcsKind = Enum_VcsKind.Git,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated
+        });
+        gitGuard.RecordReadOnlyWorkspaceBaseline(101, "plan:101", gitRepo);
+        ReadOnlyWorkspaceVerificationResult cleanGit = gitGuard.VerifyReadOnlyWorkspaceUntampered(101, "plan:101", throwOnViolation: false);
+        Assert.True(cleanGit.Passed);
+
+        await RequireGitAsync(gitRepo, ["mv", "alpha.txt", "beta.txt"]);
+        File.WriteAllText(Path.Combine(gitRepo, "zebra.txt"), "untracked-after-rename\n");
+
+        ReadOnlyWorkspaceVerificationResult mutatedGit = gitGuard.VerifyReadOnlyWorkspaceUntampered(101, "plan:101", throwOnViolation: false);
+        Assert.False(mutatedGit.Passed);
+        Assert.Contains("alpha.txt", mutatedGit.DeletedPaths);
+        Assert.Contains("beta.txt", mutatedGit.ModifiedPaths);
+        Assert.Contains("zebra.txt", mutatedGit.AddedPaths);
+        GovernanceGateException gitEx = Assert.Throws<GovernanceGateException>(() => gitGuard.EnsureReadOnlyWorkspaceUntampered(101, "plan:101"));
+        Assert.Equal("READ_ONLY_WORKSPACE_MUTATED", gitEx.Code);
+
+        // 2) 非 Git Directory 回退路径：基线采集、篡改检出、共享主干刷新与按工单清理
+        string dirRepo = Path.Combine(_rootDir, "ro-guard-dir");
+        string dirData = Path.Combine(_rootDir, "ro-guard-dir-data");
+        Directory.CreateDirectory(dirRepo);
+        Directory.CreateDirectory(dirData);
+        File.WriteAllText(Path.Combine(dirRepo, "file.txt"), "v0\n");
+
+        ReadOnlyWorkspaceGuardService dirGuard = new(new BoardProjectConfig
+        {
+            RepositoryId = "ro-dir",
+            RepositoryRoot = dirRepo,
+            DataDirectory = dirData,
+            VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        });
+        dirGuard.RecordReadOnlyWorkspaceBaseline(202, "plan:202", dirRepo);
+        Assert.True(dirGuard.VerifyReadOnlyWorkspaceUntampered(202, "plan:202", throwOnViolation: false).Passed);
+
+        File.WriteAllText(Path.Combine(dirRepo, "file.txt"), "v1-mutated\n");
+        ReadOnlyWorkspaceVerificationResult mutatedDir = dirGuard.VerifyReadOnlyWorkspaceUntampered(202, "plan:202", throwOnViolation: false);
+        Assert.False(mutatedDir.Passed);
+        Assert.Contains("file.txt", mutatedDir.ModifiedPaths);
+
+        int refreshed = dirGuard.RefreshSharedMainReadOnlyBaselines(dirRepo);
+        Assert.Equal(1, refreshed);
+        Assert.True(dirGuard.VerifyReadOnlyWorkspaceUntampered(202, "plan:202", throwOnViolation: false).Passed);
+
+        dirGuard.ClearTaskReadOnlyBaselines(202);
+        ReadOnlyWorkspaceVerificationResult afterClear = dirGuard.VerifyReadOnlyWorkspaceUntampered(202, "plan:202", throwOnViolation: false);
+        Assert.True(afterClear.Passed);
+        Assert.False(afterClear.HadBaseline);
+    }
+
+    // 行为: TaskModelSourceHelper 统一收口建单、单条更新、批量更新与默认/档位配置同步的 ModelSource 推导且保持完全一致语义
+    [Fact]
+    public void TaskModelSourceHelper_DeduplicatesCreateUpdateBatchUpdateAndDefaultSync()
+    {
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_DEFAULT, TaskModelSourceHelper.ResolveModelSource(null, null));
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}pro", TaskModelSourceHelper.ResolveModelSource("auto", "pro"));
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}lite", TaskModelSourceHelper.ResolveModelSource("tier", "flash_lite"));
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}flash", TaskModelSourceHelper.ResolveModelSource(null, null, inheritedTagModel: "flash"));
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_EXPLICIT, TaskModelSourceHelper.ResolveModelSource(null, null, inheritedTagModel: "custom-model"));
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_EXPLICIT, TaskModelSourceHelper.ResolveModelSource("claude", "pro"));
+
+        string repoDir = Path.Combine(_rootDir, "repo-model-source");
+        string dataDir = Path.Combine(_rootDir, "data-model-source");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        SqliteTaskRepository taskRepo = new(Path.Combine(dataDir, "board.db"));
+        taskRepo.Initialize();
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = "model-source-repo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            DefaultAdapter = "codex",
+            DefaultModel = "gpt-5",
+            UserModelTiers = new UserModelTiersConfig
+            {
+                Pro = new UserModelTierConfig { AdapterName = "claude", Model = "claude-opus" },
+                Flash = new UserModelTierConfig { AdapterName = "antigravity", Model = "gemini-flash" }
+            }
+        };
+        TaskBoardService board = new(taskRepo, config, new BoardChangeNotifier());
+
+        TaskItem tDefault = board.CreateTask(new CreateTaskRequest { Title = "DefaultTask" });
+        TaskItem tTier = board.CreateTask(new CreateTaskRequest { Title = "TierTask", AdapterName = "auto", Model = "pro" });
+        TaskItem tExplicit = board.CreateTask(new CreateTaskRequest { Title = "ExplicitTask", AdapterName = "codex", Model = "o3" });
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_DEFAULT, tDefault.ModelSource);
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}pro", tTier.ModelSource);
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_EXPLICIT, tExplicit.ModelSource);
+
+        // 单条更新：切到 tier:flash 再重置回 default
+        TaskItem updatedToFlash = board.UpdateTask(tDefault.Id, new UpdateTaskRequest { Model = "flash" });
+        Assert.Equal("antigravity", updatedToFlash.AdapterName);
+        Assert.Equal("gemini-flash", updatedToFlash.Model);
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}flash", updatedToFlash.ModelSource);
+
+        TaskItem resetDefault = board.UpdateTask(tDefault.Id, new UpdateTaskRequest { UseDefaultModel = true });
+        Assert.Equal("codex", resetDefault.AdapterName);
+        Assert.Equal("gpt-5", resetDefault.Model);
+        Assert.Equal(BoardCoreConsts.MODEL_SOURCE_DEFAULT, resetDefault.ModelSource);
+
+        // 批量更新：与单条更新保持完全一致语义
+        BatchUpdateTasksResult batchRes = board.BatchUpdateTasks(new BatchUpdateTasksRequest
+        {
+            TaskIds = [tExplicit.Id],
+            AdapterName = "auto",
+            Model = "flash"
+        });
+        Assert.Equal(1, batchRes.UpdatedCount);
+        Assert.Equal($"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}flash", batchRes.UpdatedTasks[0].ModelSource);
+
+        // 默认/档位配置变更同步：default 与 tier 均自动同步，explicit 保持不变
+        TaskItem tExplicitStay = board.CreateTask(new CreateTaskRequest { Title = "StayExplicit", AdapterName = "codex", Model = "pinned-model" });
+        EffectiveModelDefaultsSnapshot oldSnap = new()
+        {
+            DefaultAdapter = "codex",
+            DefaultModel = "gpt-5",
+            TierResolutions = new Dictionary<string, (string AdapterName, string Model)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["pro"] = ("claude", "claude-opus"),
+                ["flash"] = ("antigravity", "gemini-flash")
+            }
+        };
+        EffectiveModelDefaultsSnapshot newSnap = new()
+        {
+            DefaultAdapter = "paseo",
+            DefaultModel = "gpt-5.4",
+            TierResolutions = new Dictionary<string, (string AdapterName, string Model)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["pro"] = ("claude", "claude-opus-next"),
+                ["flash"] = ("antigravity", "gemini-flash-next")
+            }
+        };
+
+        int synced = board.SyncUnstartedTaskModelsForDefaultChange(oldSnap, newSnap);
+        Assert.Equal(3, synced);
+        Assert.Equal("gpt-5.4", taskRepo.GetTask(tDefault.Id)!.Model);
+        Assert.Equal("claude-opus-next", taskRepo.GetTask(tTier.Id)!.Model);
+        Assert.Equal("gemini-flash-next", taskRepo.GetTask(tExplicit.Id)!.Model);
+        Assert.Equal("pinned-model", taskRepo.GetTask(tExplicitStay.Id)!.Model);
+    }
+
+    private sealed record CapturedLogEntry(LogLevel Level, string Message, Exception? Exception);
+
+    private sealed class CapturingWarningLogger : ILogger
+    {
+        public ConcurrentQueue<CapturedLogEntry> Entries { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Entries.Enqueue(new CapturedLogEntry(logLevel, formatter(state, exception), exception));
+        }
+    }
+
+    private sealed class ThrowingTaskMessageRepository : ITaskMessageRepository
+    {
+        public long InsertMessage(TaskMessage message) => throw new IOException("simulated db message write failure");
+        public IReadOnlyList<TaskMessage> GetMessages(long taskId, bool unreadOnly = false, int limit = 200) => [];
+        public IReadOnlyDictionary<long, int> GetUnreadCountsByTask() => new Dictionary<long, int>();
+        public int MarkMessagesRead(long taskId, IReadOnlyList<long>? messageIds, DateTimeOffset atUtc) => 0;
+        public int MarkMessagesAcked(long taskId, IReadOnlyList<long>? messageIds, DateTimeOffset atUtc) => 0;
+        public IReadOnlyList<TaskMessage> GetUnreadByKind(long taskId, Enum_MessageKind kind) => [];
     }
 }

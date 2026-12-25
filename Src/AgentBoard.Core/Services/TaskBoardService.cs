@@ -748,54 +748,12 @@ public sealed class TaskBoardService
                 }
             }
 
-            if (request.UseDefaultModel)
-            {
-                (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
-                    requestedAdapter: null,
-                    requestedModel: null,
-                    inheritedTagModel: null,
-                    _config.DefaultAdapter,
-                    _config.DefaultModel);
-                task.AdapterName = resolvedAdapter;
-                task.Model = resolvedModel;
-                task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-            }
-            else if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
-            {
-                bool requestedAutoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(request.AdapterName);
-                bool hasRequestAdapter = !string.IsNullOrWhiteSpace(request.AdapterName);
-                bool hasRequestModel = !string.IsNullOrWhiteSpace(request.Model);
-
-                string? targetAdapter = hasRequestAdapter
-                    ? request.AdapterName!.Trim()
-                    : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) && UserModelTiersConfig.IsAutoOrTierAdapter(task.AdapterName)
-                        ? null
-                        : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) ? null : task.AdapterName));
-                string targetModel = hasRequestModel
-                    ? request.Model!.Trim()
-                    : task.Model;
-                (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
-                    targetAdapter,
-                    targetModel,
-                    inheritedTagModel: null,
-                    _config.DefaultAdapter,
-                    _config.DefaultModel);
-                task.AdapterName = resolvedAdapter;
-                task.Model = resolvedModel;
-
-                if (requestedAutoAdapter && hasRequestModel && UserModelTiersConfig.TryNormalizeTierKey(request.Model, out string tierKey))
-                {
-                    task.ModelSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
-                }
-                else if (requestedAutoAdapter && !hasRequestModel)
-                {
-                    task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-                }
-                else
-                {
-                    task.ModelSource = BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
-                }
-            }
+            TaskModelSourceHelper.TryApplyModelUpdate(
+                task,
+                _config,
+                request.UseDefaultModel,
+                request.AdapterName,
+                request.Model);
 
             if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
             {
@@ -1210,52 +1168,12 @@ public sealed class TaskBoardService
                         task.RequireWalkthrough = request.RequireWalkthrough.Value;
                     }
 
-                    if (request.UseDefaultModel)
-                    {
-                        (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
-                            requestedAdapter: null,
-                            requestedModel: null,
-                            inheritedTagModel: null,
-                            _config.DefaultAdapter,
-                            _config.DefaultModel);
-                        task.AdapterName = resolvedAdapter;
-                        task.Model = resolvedModel;
-                        task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-                    }
-                    else if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
-                    {
-                        bool requestedAutoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(request.AdapterName);
-                        bool hasRequestAdapter = !string.IsNullOrWhiteSpace(request.AdapterName);
-                        bool hasRequestModel = !string.IsNullOrWhiteSpace(request.Model);
-
-                        string? targetAdapter = hasRequestAdapter
-                            ? request.AdapterName!.Trim()
-                            : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) ? null : task.AdapterName);
-                        string targetModel = hasRequestModel
-                            ? request.Model!.Trim()
-                            : task.Model;
-                        (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
-                            targetAdapter,
-                            targetModel,
-                            inheritedTagModel: null,
-                            _config.DefaultAdapter,
-                            _config.DefaultModel);
-                        task.AdapterName = resolvedAdapter;
-                        task.Model = resolvedModel;
-
-                        if (requestedAutoAdapter && hasRequestModel && UserModelTiersConfig.TryNormalizeTierKey(request.Model, out string tierKey))
-                        {
-                            task.ModelSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
-                        }
-                        else if (requestedAutoAdapter && !hasRequestModel)
-                        {
-                            task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-                        }
-                        else
-                        {
-                            task.ModelSource = BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
-                        }
-                    }
+                    TaskModelSourceHelper.TryApplyModelUpdate(
+                        task,
+                        _config,
+                        request.UseDefaultModel,
+                        request.AdapterName,
+                        request.Model);
 
                     if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
                     {
@@ -1416,17 +1334,7 @@ public sealed class TaskBoardService
             !string.Equals(oldDefaults.DefaultAdapter, newDefaults.DefaultAdapter, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(oldDefaults.DefaultModel, newDefaults.DefaultModel, StringComparison.OrdinalIgnoreCase);
 
-        HashSet<string> changedTiers = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string tierKey in new[] { UserConfigConsts.MODEL_TIER_PRO, UserConfigConsts.MODEL_TIER_FLASH, UserConfigConsts.MODEL_TIER_LITE })
-        {
-            oldDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) oldTier);
-            newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier);
-            if (!string.Equals(oldTier.AdapterName, newTier.AdapterName, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(oldTier.Model, newTier.Model, StringComparison.OrdinalIgnoreCase))
-            {
-                changedTiers.Add(tierKey);
-            }
-        }
+        HashSet<string> changedTiers = TaskModelSourceHelper.ComputeChangedTiers(oldDefaults, newDefaults);
 
         int updatedCount = 0;
         lock (_mutationLock)
@@ -1446,83 +1354,16 @@ public sealed class TaskBoardService
 
                 string oldAdapter = task.AdapterName;
                 string oldModel = task.Model;
-                string? targetAdapter = null;
-                string? targetModel = null;
-                string? nextSource = task.ModelSource;
-                string? reason = null;
-
-                if (string.Equals(task.ModelSource, BoardCoreConsts.MODEL_SOURCE_DEFAULT, StringComparison.OrdinalIgnoreCase))
-                {
-                    targetAdapter = newDefaults.DefaultAdapter;
-                    targetModel = newDefaults.DefaultModel;
-                    reason = "默认模型配置变更";
-                }
-                else if (!string.IsNullOrWhiteSpace(task.ModelSource) &&
-                         task.ModelSource.StartsWith(BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX, StringComparison.OrdinalIgnoreCase))
-                {
-                    string tierKey = task.ModelSource[BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX.Length..].Trim();
-                    if (newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier) &&
-                        !string.IsNullOrWhiteSpace(newTier.AdapterName) &&
-                        !string.IsNullOrWhiteSpace(newTier.Model))
-                    {
-                        targetAdapter = newTier.AdapterName;
-                        targetModel = newTier.Model;
-                        reason = $"模型档位 ({tierKey}) 配置变更";
-                    }
-                }
-                else if (string.Equals(task.ModelSource, BoardCoreConsts.MODEL_SOURCE_EXPLICIT, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                else
-                {
-                    // 兼容旧版未记录 ModelSource 的未开始工单：按原默认解析值或档位解析值匹配。
-                    if (defaultChanged &&
-                        string.Equals(task.AdapterName, oldDefaults.DefaultAdapter, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(task.Model, oldDefaults.DefaultModel, StringComparison.OrdinalIgnoreCase))
-                    {
-                        targetAdapter = newDefaults.DefaultAdapter;
-                        targetModel = newDefaults.DefaultModel;
-                        nextSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-                        reason = "默认模型配置变更";
-                    }
-                    else
-                    {
-                        foreach (string tierKey in changedTiers)
-                        {
-                            if (!oldDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) oldTier) ||
-                                !newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier))
-                            {
-                                continue;
-                            }
-
-                            bool matchesResolvedTier =
-                                string.Equals(task.AdapterName, oldTier.AdapterName, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(task.Model, oldTier.Model, StringComparison.OrdinalIgnoreCase);
-                            bool matchesRawTierAlias =
-                                UserModelTiersConfig.TryNormalizeTierKey(task.Model, out string rawTier) &&
-                                string.Equals(rawTier, tierKey, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(task.AdapterName, oldTier.AdapterName, StringComparison.OrdinalIgnoreCase);
-
-                            if (matchesResolvedTier || matchesRawTierAlias)
-                            {
-                                targetAdapter = newTier.AdapterName;
-                                targetModel = newTier.Model;
-                                nextSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
-                                reason = $"模型档位 ({tierKey}) 配置变更";
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(targetAdapter) || string.IsNullOrWhiteSpace(targetModel))
-                {
-                    continue;
-                }
-
-                if (string.Equals(task.AdapterName, targetAdapter, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(task.Model, targetModel, StringComparison.OrdinalIgnoreCase))
+                if (!TaskModelSourceHelper.TryResolveDefaultSyncTarget(
+                        task,
+                        oldDefaults,
+                        newDefaults,
+                        defaultChanged,
+                        changedTiers,
+                        out string targetAdapter,
+                        out string targetModel,
+                        out string? nextSource,
+                        out string reason))
                 {
                     continue;
                 }
@@ -1531,7 +1372,7 @@ public sealed class TaskBoardService
                 task.Model = targetModel;
                 task.ModelSource = nextSource;
                 task.UpdatedAtUtc = now;
-                toUpdate.Add((task, oldAdapter, oldModel, reason ?? "默认模型配置变更"));
+                toUpdate.Add((task, oldAdapter, oldModel, reason));
             }
 
             if (toUpdate.Count > 0)
@@ -4383,7 +4224,7 @@ public sealed class TaskBoardService
             inheritedModel,
             _config.DefaultAdapter,
             _config.DefaultModel);
-        string resolvedModelSource = ResolveCreatedModelSource(request.AdapterName, request.Model, inheritedModel);
+        string resolvedModelSource = TaskModelSourceHelper.ResolveModelSource(request.AdapterName, request.Model, inheritedModel);
         string resolvedPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset)
             ? request.VerifyPreset.Trim()
             : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT;
@@ -5230,32 +5071,6 @@ public sealed class TaskBoardService
         {
             return ScopePathMatcher.NormalizePath(rawScope, allowTrailingSlash: true);
         }
-    }
-
-    private static string ResolveCreatedModelSource(
-        string? requestedAdapter,
-        string? requestedModel,
-        string? inheritedTagModel)
-    {
-        bool autoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(requestedAdapter);
-        if (autoAdapter && string.IsNullOrWhiteSpace(requestedModel))
-        {
-            if (!string.IsNullOrWhiteSpace(inheritedTagModel))
-            {
-                return UserModelTiersConfig.TryNormalizeTierKey(inheritedTagModel, out string tagTier)
-                    ? $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tagTier}"
-                    : BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
-            }
-
-            return BoardCoreConsts.MODEL_SOURCE_DEFAULT;
-        }
-
-        if (autoAdapter && UserModelTiersConfig.TryNormalizeTierKey(requestedModel, out string reqTier))
-        {
-            return $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{reqTier}";
-        }
-
-        return BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
     }
 
     private static bool AreAllDependenciesDone(IReadOnlyList<long> dependencyIds, Dictionary<long, TaskItem> taskById)

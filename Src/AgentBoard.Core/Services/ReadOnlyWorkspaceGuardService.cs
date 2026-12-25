@@ -1,0 +1,957 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Vcs;
+
+namespace AgentBoard.Core.Services;
+
+public sealed class ReadOnlyWorkspaceBaseline
+{
+    public string ScopeKey { get; set; } = string.Empty;
+    public long TaskId { get; set; }
+    public string TargetDirectory { get; set; } = string.Empty;
+    public Enum_VcsKind VcsKind { get; set; }
+    public Enum_WorkspaceIsolationMode IsolationMode { get; set; }
+    public string GitHeadSignature { get; set; } = string.Empty;
+    public string TreeFingerprint { get; set; } = string.Empty;
+    public Dictionary<string, string> FileHashes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset CapturedAtUtc { get; set; }
+}
+
+public sealed record ReadOnlyWorkspaceVerificationResult(
+    bool Passed,
+    bool HadBaseline,
+    string? BaselineFingerprint,
+    string? CurrentFingerprint,
+    bool GitHeadChanged,
+    IReadOnlyList<string> AddedPaths,
+    IReadOnlyList<string> ModifiedPaths,
+    IReadOnlyList<string> DeletedPaths,
+    string? ViolationMessage);
+
+/// <summary>
+/// 只读工作区零篡改防线服务：
+/// 负责只读基线采集/持久化/清理/共享主干刷新与防篡改校验，覆盖 Git 快路径（含 R/C 双 NUL 与 worktree commondir/packed-refs）及全 6-VCS 目录扫描回退。
+/// </summary>
+public sealed class ReadOnlyWorkspaceGuardService
+{
+    private static readonly JsonSerializerOptions ReadOnlyBaselineJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly string[] DefaultReadOnlyScanIgnorePatterns =
+    [
+        "**/.git/**",
+        "**/.svn/**",
+        "**/.hg/**",
+        ".agentboard/**",
+        ".agentboard-worktrees/**",
+        "**/bin/**",
+        "**/obj/**",
+        "**/node_modules/**",
+        "**/.vs/**",
+        "Temp/**",
+        "Library/**",
+        "**/TestResults/**",
+        "**/__pycache__/**",
+        "**/.pytest_cache/**",
+        "**/.mypy_cache/**",
+        "**/.cache/**",
+        "**/.idea/**",
+        "**/.venv/**",
+        "**/.next/**",
+        "**/.nuxt/**",
+        "**/.gradle/**"
+    ];
+
+    private readonly BoardProjectConfig _config;
+    private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
+
+    public ReadOnlyWorkspaceGuardService(BoardProjectConfig config)
+    {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+    }
+
+    public ReadOnlyWorkspaceBaseline RecordReadOnlyWorkspaceBaseline(
+        long taskId,
+        string scopeKey,
+        string targetDirectory,
+        Enum_VcsKind? vcsKindOverride = null,
+        Enum_WorkspaceIsolationMode? isolationModeOverride = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scopeKey);
+        string resolvedDir = !string.IsNullOrWhiteSpace(targetDirectory)
+            ? Path.GetFullPath(targetDirectory.Trim())
+            : Path.GetFullPath(_config.RepositoryRoot);
+        Enum_VcsKind vcsKind = vcsKindOverride ?? _config.VcsKind;
+        Enum_WorkspaceIsolationMode isolationMode = isolationModeOverride ?? _config.WorkspaceIsolationMode;
+
+        (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
+            CaptureReadOnlyDirectorySnapshot(resolvedDir);
+
+        ReadOnlyWorkspaceBaseline baseline = new()
+        {
+            ScopeKey = scopeKey.Trim(),
+            TaskId = taskId,
+            TargetDirectory = resolvedDir,
+            VcsKind = vcsKind,
+            IsolationMode = isolationMode,
+            GitHeadSignature = gitHeadSig,
+            TreeFingerprint = fingerprint,
+            FileHashes = fileHashes,
+            CapturedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        _readOnlyBaselines[baseline.ScopeKey] = baseline;
+        TryPersistReadOnlyBaseline(baseline);
+        return baseline;
+    }
+
+    public ReadOnlyWorkspaceVerificationResult VerifyReadOnlyWorkspaceUntampered(
+        long taskId,
+        string scopeKey,
+        bool throwOnViolation = true)
+    {
+        if (string.IsNullOrWhiteSpace(scopeKey))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(true, false, null, null, false, [], [], [], null);
+        }
+
+        string normalizedKey = scopeKey.Trim();
+        ReadOnlyWorkspaceBaseline? baseline = TryLoadReadOnlyBaseline(normalizedKey);
+        if (baseline is null || string.IsNullOrWhiteSpace(baseline.TargetDirectory) || !Directory.Exists(baseline.TargetDirectory))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(true, false, null, null, false, [], [], [], null);
+        }
+
+        (string currentGitHead, Dictionary<string, string> currentHashes, string currentFingerprint) =
+            CaptureReadOnlyDirectorySnapshot(baseline.TargetDirectory);
+
+        if (string.Equals(baseline.TreeFingerprint, currentFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(
+                Passed: true,
+                HadBaseline: true,
+                BaselineFingerprint: baseline.TreeFingerprint,
+                CurrentFingerprint: currentFingerprint,
+                GitHeadChanged: false,
+                AddedPaths: [],
+                ModifiedPaths: [],
+                DeletedPaths: [],
+                ViolationMessage: null);
+        }
+
+        List<string> added = [];
+        List<string> modified = [];
+        List<string> deleted = [];
+        foreach ((string path, string curHash) in currentHashes)
+        {
+            if (!baseline.FileHashes.TryGetValue(path, out string? baseHash))
+            {
+                if (curHash.EndsWith(":<deleted>", StringComparison.Ordinal))
+                {
+                    deleted.Add(path);
+                }
+                else if (IsGitFastTrackedModifyHash(curHash))
+                {
+                    modified.Add(path);
+                }
+                else
+                {
+                    added.Add(path);
+                }
+            }
+            else if (!string.Equals(baseHash, curHash, StringComparison.OrdinalIgnoreCase))
+            {
+                if (curHash.EndsWith(":<deleted>", StringComparison.Ordinal))
+                {
+                    deleted.Add(path);
+                }
+                else
+                {
+                    modified.Add(path);
+                }
+            }
+        }
+
+        foreach (string basePath in baseline.FileHashes.Keys)
+        {
+            if (!currentHashes.ContainsKey(basePath))
+            {
+                deleted.Add(basePath);
+            }
+        }
+
+        added.Sort(StringComparer.OrdinalIgnoreCase);
+        modified.Sort(StringComparer.OrdinalIgnoreCase);
+        deleted.Sort(StringComparer.OrdinalIgnoreCase);
+
+        bool gitHeadChanged = !string.Equals(baseline.GitHeadSignature, currentGitHead, StringComparison.Ordinal);
+        List<string> details = [];
+        if (added.Count > 0)
+        {
+            details.Add($"新增({added.Count}): {string.Join("、", added.Take(8))}");
+        }
+        if (modified.Count > 0)
+        {
+            details.Add($"修改({modified.Count}): {string.Join("、", modified.Take(8))}");
+        }
+        if (deleted.Count > 0)
+        {
+            details.Add($"删除({deleted.Count}): {string.Join("、", deleted.Take(8))}");
+        }
+        if (gitHeadChanged)
+        {
+            details.Add("Git HEAD 引用发生变更");
+        }
+
+        string baseShort = baseline.TreeFingerprint[..Math.Min(12, baseline.TreeFingerprint.Length)];
+        string curShort = currentFingerprint[..Math.Min(12, currentFingerprint.Length)];
+        string detailSummary = details.Count > 0 ? string.Join("；", details) : "目录指纹不一致";
+        string message =
+            $"只读工作区零篡改门禁拦截（READ_ONLY_WORKSPACE_MUTATED）：工单 #{taskId} 在只读规划/步骤期间检测到源码树发生未授权改动" +
+            $"（VCS={baseline.VcsKind}/{baseline.IsolationMode}，基线指纹={baseShort} -> 当前指纹={curShort}；{detailSummary}）。" +
+            "严禁在只读阶段修改代码仓库文件，请还原工作区改动（仅在工单存储空间保留方案/报告文档）后重试。";
+
+        if (throwOnViolation)
+        {
+            List<string> violatedPaths = added.Concat(modified).Concat(deleted).Take(32).ToList();
+            throw new GovernanceGateException(
+                "READ_ONLY_WORKSPACE_MUTATED",
+                taskId,
+                message,
+                outOfScopeFiles: violatedPaths,
+                candidateFingerprint: currentFingerprint,
+                suggestedActions: ["还原工作区中所有未授权源码改动（保留工单存储空间中的方案/报告文档）后重试提交"]);
+        }
+
+        return new ReadOnlyWorkspaceVerificationResult(
+            Passed: false,
+            HadBaseline: true,
+            BaselineFingerprint: baseline.TreeFingerprint,
+            CurrentFingerprint: currentFingerprint,
+            GitHeadChanged: gitHeadChanged,
+            AddedPaths: added,
+            ModifiedPaths: modified,
+            DeletedPaths: deleted,
+            ViolationMessage: message);
+    }
+
+    public void EnsureReadOnlyWorkspaceUntampered(long taskId, string scopeKey)
+    {
+        _ = VerifyReadOnlyWorkspaceUntampered(taskId, scopeKey, throwOnViolation: true);
+    }
+
+    public void ClearReadOnlyWorkspaceBaseline(string scopeKey)
+    {
+        if (string.IsNullOrWhiteSpace(scopeKey))
+        {
+            return;
+        }
+
+        string normalizedKey = scopeKey.Trim();
+        _readOnlyBaselines.TryRemove(normalizedKey, out _);
+        string? filePath = ResolveReadOnlyBaselineFilePath(normalizedKey);
+        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+        {
+            try
+            {
+                File.Delete(filePath);
+            }
+            catch
+            {
+                // 忽略清理异常
+            }
+        }
+    }
+
+    /// <summary>
+    /// 清理指定工单名下的全部只读基线缓存与磁盘文件（工单取消/终结时调用，防止 readonly-baselines 残留）。
+    /// </summary>
+    public void ClearTaskReadOnlyBaselines(long taskId)
+    {
+        ClearReadOnlyWorkspaceBaseline($"plan:{taskId}");
+        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        {
+            if (kv.Value.TaskId == taskId)
+            {
+                ClearReadOnlyWorkspaceBaseline(kv.Key);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            return;
+        }
+
+        string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+        if (!Directory.Exists(dir))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+            {
+                try
+                {
+                    string json = File.ReadAllText(file, Encoding.UTF8);
+                    ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                    if (loaded is not null && loaded.TaskId == taskId)
+                    {
+                        _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
+                        File.Delete(file);
+                    }
+                }
+                catch
+                {
+                    // 忽略单个损坏或锁定文件
+                }
+            }
+        }
+        catch
+        {
+            // 忽略目录枚举异常
+        }
+    }
+
+    /// <summary>
+    /// 当其他合法工单合入主干并推进主仓库工作树后，刷新共享主仓上的活跃只读基线，
+    /// 避免并发 PlanOnly / Workflow(read_only) 会话被误拦 READ_ONLY_WORKSPACE_MUTATED。
+    /// </summary>
+    public int RefreshSharedMainReadOnlyBaselines(string mainDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(mainDirectory) || !Directory.Exists(mainDirectory))
+        {
+            return 0;
+        }
+
+        string fullMain = Path.GetFullPath(mainDirectory.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        // 合并内存与磁盘上的活跃只读基线（覆盖服务端重启场景）
+        Dictionary<string, ReadOnlyWorkspaceBaseline> targets = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        {
+            string baseDir = Path.GetFullPath(kv.Value.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(baseDir, fullMain, cmp))
+            {
+                targets[kv.Key] = kv.Value;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+            if (Directory.Exists(dir))
+            {
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+                    {
+                        try
+                        {
+                            string json = File.ReadAllText(file, Encoding.UTF8);
+                            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                            if (loaded is null || string.IsNullOrWhiteSpace(loaded.TargetDirectory))
+                            {
+                                continue;
+                            }
+
+                            string baseDir = Path.GetFullPath(loaded.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                            if (string.Equals(baseDir, fullMain, cmp))
+                            {
+                                targets.TryAdd(loaded.ScopeKey, loaded);
+                            }
+                        }
+                        catch
+                        {
+                            // 忽略损坏基线文件
+                        }
+                    }
+                }
+                catch
+                {
+                    // 忽略枚举异常
+                }
+            }
+        }
+
+        if (targets.Count == 0)
+        {
+            return 0;
+        }
+
+        (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
+            CaptureReadOnlyDirectorySnapshot(fullMain);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        foreach ((string scopeKey, ReadOnlyWorkspaceBaseline existing) in targets)
+        {
+            ReadOnlyWorkspaceBaseline refreshed = new()
+            {
+                ScopeKey = scopeKey,
+                TaskId = existing.TaskId,
+                TargetDirectory = existing.TargetDirectory,
+                VcsKind = existing.VcsKind,
+                IsolationMode = existing.IsolationMode,
+                GitHeadSignature = gitHeadSig,
+                TreeFingerprint = fingerprint,
+                FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
+                CapturedAtUtc = now
+            };
+            _readOnlyBaselines[scopeKey] = refreshed;
+            TryPersistReadOnlyBaseline(refreshed);
+        }
+
+        return targets.Count;
+    }
+
+    private (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) CaptureReadOnlyDirectorySnapshot(string targetDir)
+    {
+        if (!Directory.Exists(targetDir))
+        {
+            return (string.Empty, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), "missing-dir");
+        }
+
+        string fullRoot = Path.GetFullPath(targetDir);
+        string gitHeadSig = ReadGitHeadSignature(fullRoot);
+        List<string> ignorePatterns = [.. DefaultReadOnlyScanIgnorePatterns];
+        if (_config.VcsIgnorePatterns is { Count: > 0 })
+        {
+            ignorePatterns.AddRange(_config.VcsIgnorePatterns);
+        }
+
+        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.DataDirectory);
+        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.WorktreeRoot);
+        ScopePathMatcher.ScopeRuleSet ignoreRules = ScopePathMatcher.Compile(ignorePatterns);
+
+        // Git 只读快路径：仅跑 git rev-parse HEAD + git status --porcelain -z -uall 并只对脏/未跟踪文件算 SHA-256；异常自动回退目录全扫。
+        if (TryCaptureGitReadOnlySnapshot(fullRoot, gitHeadSig, ignoreRules, out (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) fastSnapshot))
+        {
+            return fastSnapshot;
+        }
+
+        List<(string RelPath, string FullPath)> files = [];
+        int maxFiles = Math.Max(5_000, _config.SnapshotMaxFiles);
+        Stack<string> pendingDirs = new();
+        pendingDirs.Push(fullRoot);
+
+        while (pendingDirs.Count > 0 && files.Count < maxFiles)
+        {
+            string currentDir = pendingDirs.Pop();
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(currentDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string subDir in subDirs)
+            {
+                string relDir = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, subDir), allowTrailingSlash: true);
+                if (string.IsNullOrEmpty(relDir))
+                {
+                    continue;
+                }
+
+                string dirProbe = relDir.EndsWith('/') ? relDir : relDir + "/";
+                if (ignoreRules.IsMatch(dirProbe) || ignoreRules.IsMatch(dirProbe + "_"))
+                {
+                    continue;
+                }
+
+                pendingDirs.Push(subDir);
+            }
+
+            IEnumerable<string> dirFiles;
+            try
+            {
+                dirFiles = Directory.EnumerateFiles(currentDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string file in dirFiles)
+            {
+                if (files.Count >= maxFiles)
+                {
+                    break;
+                }
+
+                string relFile = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, file), allowTrailingSlash: false);
+                if (string.IsNullOrEmpty(relFile) || ignoreRules.IsMatch(relFile))
+                {
+                    continue;
+                }
+
+                files.Add((relFile, file));
+            }
+        }
+
+        files.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RelPath, b.RelPath));
+        string[] hashes = new string[files.Count];
+        if (files.Count > 0)
+        {
+            Parallel.For(
+                0,
+                files.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                i =>
+                {
+                    try
+                    {
+                        hashes[i] = TaskGovernanceService.ComputeFileSha256(files[i].FullPath);
+                    }
+                    catch
+                    {
+                        hashes[i] = "<unreadable>";
+                    }
+                });
+        }
+
+        Dictionary<string, string> map = new(files.Count, StringComparer.OrdinalIgnoreCase);
+        StringBuilder sb = new();
+        sb.Append("HEAD:").Append(gitHeadSig).Append('\n');
+        for (int i = 0; i < files.Count; i++)
+        {
+            map[files[i].RelPath] = hashes[i];
+            sb.Append(files[i].RelPath).Append(':').Append(hashes[i]).Append('\n');
+        }
+
+        string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
+        return (gitHeadSig, map, fingerprint);
+    }
+
+    private static bool IsGitFastTrackedModifyHash(string hashValue)
+    {
+        if (hashValue.Length < 4 || hashValue[2] != ':')
+        {
+            return false;
+        }
+
+        char x = hashValue[0];
+        char y = hashValue[1];
+        return x is 'M' or 'T' or 'R' or 'C' or 'U'
+            || y is 'M' or 'T' or 'U';
+    }
+
+    private static bool TryCaptureGitReadOnlySnapshot(
+        string fullRoot,
+        string fileGitHeadSig,
+        ScopePathMatcher.ScopeRuleSet ignoreRules,
+        out (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) snapshot)
+    {
+        snapshot = default;
+
+        string dotGitPath = Path.Combine(fullRoot, ".git");
+        if (!Directory.Exists(dotGitPath) && !File.Exists(dotGitPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryRunGitUtf8(fullRoot, ["rev-parse", "HEAD"], timeoutMs: 8_000, out string headOut))
+            {
+                return false;
+            }
+
+            string headCommit = headOut.Trim();
+            if (string.IsNullOrWhiteSpace(headCommit))
+            {
+                return false;
+            }
+
+            if (!TryRunGitUtf8(fullRoot, ["-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"], timeoutMs: 15_000, out string statusOut))
+            {
+                return false;
+            }
+
+            string effectiveHeadSig = string.IsNullOrWhiteSpace(fileGitHeadSig)
+                ? headCommit
+                : (fileGitHeadSig.Contains(headCommit, StringComparison.OrdinalIgnoreCase)
+                    ? fileGitHeadSig
+                    : $"{fileGitHeadSig}|{headCommit}");
+
+            List<(string StatusXY, string RelPath)> dirtyEntries = [];
+            int pos = 0;
+            while (pos < statusOut.Length)
+            {
+                int nul = statusOut.IndexOf('\0', pos);
+                if (nul < 0)
+                {
+                    break;
+                }
+
+                string record = statusOut[pos..nul];
+                pos = nul + 1;
+
+                if (record.Length < 4)
+                {
+                    continue;
+                }
+
+                string statusXY = record[..2];
+                char x = statusXY[0];
+                char y = statusXY[1];
+                string rawPath = record[3..];
+
+                // R (rename) / C (copy) entries emit TWO NUL-terminated paths: `XY NEW_PATH\0OLD_PATH\0`.
+                // Consume the second path immediately so it is never misparsed as a status record!
+                string? oldRenamePath = null;
+                if (x is 'R' or 'C' || y is 'R' or 'C')
+                {
+                    int oldNul = statusOut.IndexOf('\0', pos);
+                    if (oldNul >= 0)
+                    {
+                        oldRenamePath = statusOut[pos..oldNul];
+                        pos = oldNul + 1;
+                    }
+                    else
+                    {
+                        pos = statusOut.Length;
+                    }
+                }
+
+                string normPath = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(normPath) && !ignoreRules.IsMatch(normPath))
+                {
+                    dirtyEntries.Add((statusXY, normPath));
+                }
+
+                if (!string.IsNullOrEmpty(oldRenamePath) && (x == 'R' || y == 'R'))
+                {
+                    string normOld = ScopePathMatcher.NormalizePath(oldRenamePath, allowTrailingSlash: false);
+                    if (!string.IsNullOrEmpty(normOld) && !ignoreRules.IsMatch(normOld))
+                    {
+                        dirtyEntries.Add(("R-", normOld));
+                    }
+                }
+            }
+
+            dirtyEntries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RelPath, b.RelPath));
+
+            Dictionary<string, string> map = new(dirtyEntries.Count, StringComparer.OrdinalIgnoreCase);
+            foreach ((string statusXY, string relPath) in dirtyEntries)
+            {
+                if (statusXY == "R-")
+                {
+                    map[relPath] = "R-:<deleted>";
+                    continue;
+                }
+
+                string fullPath = Path.Combine(fullRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(fullPath))
+                {
+                    try
+                    {
+                        map[relPath] = $"{statusXY}:{TaskGovernanceService.ComputeFileSha256(fullPath)}";
+                    }
+                    catch
+                    {
+                        map[relPath] = $"{statusXY}:<unreadable>";
+                    }
+                }
+                else if (Directory.Exists(fullPath))
+                {
+                    map[relPath] = $"{statusXY}:<dir>";
+                }
+                else
+                {
+                    map[relPath] = $"{statusXY}:<deleted>";
+                }
+            }
+
+            StringBuilder sb = new();
+            sb.Append("MODE:git-fast\n");
+            sb.Append("HEAD:").Append(effectiveHeadSig).Append('\n');
+            foreach (string key in map.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                sb.Append(key).Append(':').Append(map[key]).Append('\n');
+            }
+
+            string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
+            snapshot = (effectiveHeadSig, map, fingerprint);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryRunGitUtf8(string workingDir, IReadOnlyList<string> args, int timeoutMs, out string stdout)
+    {
+        stdout = string.Empty;
+        ProcessStartInfo psi = new()
+        {
+            FileName = "git",
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            CreateNoWindow = true
+        };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using Process? process = Process.Start(psi);
+        if (process is null)
+        {
+            return false;
+        }
+
+        Task<string> outTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> errTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // 忽略超时进程清理异常
+            }
+            return false;
+        }
+
+        stdout = outTask.GetAwaiter().GetResult();
+        _ = errTask.GetAwaiter().GetResult();
+        return process.ExitCode == 0;
+    }
+
+    private static string ReadGitHeadSignature(string rootDir)
+    {
+        try
+        {
+            string dotGitPath = Path.Combine(rootDir, ".git");
+            string? gitDir = null;
+            if (Directory.Exists(dotGitPath))
+            {
+                gitDir = dotGitPath;
+            }
+            else if (File.Exists(dotGitPath))
+            {
+                string pointer = File.ReadAllText(dotGitPath, Encoding.UTF8).Trim();
+                if (pointer.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawTarget = pointer["gitdir:".Length..].Trim();
+                    gitDir = Path.IsPathRooted(rawTarget)
+                        ? rawTarget
+                        : Path.GetFullPath(Path.Combine(rootDir, rawTarget));
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(gitDir) || !Directory.Exists(gitDir))
+            {
+                return string.Empty;
+            }
+
+            string headFile = Path.Combine(gitDir, "HEAD");
+            if (!File.Exists(headFile))
+            {
+                return string.Empty;
+            }
+
+            string headContent = File.ReadAllText(headFile, Encoding.UTF8).Trim();
+            if (!headContent.StartsWith("ref:", StringComparison.OrdinalIgnoreCase))
+            {
+                return headContent;
+            }
+
+            string refRel = headContent["ref:".Length..].Trim();
+            string? refVal = TryResolveGitRefValue(gitDir, refRel);
+            return $"{headContent}={refVal ?? "<unborn>"}";
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string? TryResolveGitRefValue(string gitDir, string refRel)
+    {
+        string normalizedRel = refRel.Replace('/', Path.DirectorySeparatorChar);
+        string directRefPath = Path.Combine(gitDir, normalizedRel);
+        if (File.Exists(directRefPath))
+        {
+            return File.ReadAllText(directRefPath, Encoding.UTF8).Trim();
+        }
+
+        // Git Worktree 场景：通过 commondir 定位公共 .git 目录（含 refs/ 与 packed-refs）
+        string commonDir = gitDir;
+        string commonDirFile = Path.Combine(gitDir, "commondir");
+        if (File.Exists(commonDirFile))
+        {
+            string rawCommon = File.ReadAllText(commonDirFile, Encoding.UTF8).Trim();
+            if (!string.IsNullOrWhiteSpace(rawCommon))
+            {
+                string candidate = Path.IsPathRooted(rawCommon)
+                    ? rawCommon
+                    : Path.GetFullPath(Path.Combine(gitDir, rawCommon));
+                if (Directory.Exists(candidate))
+                {
+                    commonDir = candidate;
+                }
+            }
+        }
+
+        if (!string.Equals(commonDir, gitDir, StringComparison.OrdinalIgnoreCase))
+        {
+            string commonRefPath = Path.Combine(commonDir, normalizedRel);
+            if (File.Exists(commonRefPath))
+            {
+                return File.ReadAllText(commonRefPath, Encoding.UTF8).Trim();
+            }
+        }
+
+        // packed-refs 场景（git gc / git pack-refs 后引用存放在 packed-refs 中）
+        string packedRefsPath = Path.Combine(commonDir, "packed-refs");
+        if (File.Exists(packedRefsPath))
+        {
+            string expectedRef = refRel.Replace('\\', '/');
+            foreach (string rawLine in File.ReadLines(packedRefsPath, Encoding.UTF8))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == '^')
+                {
+                    continue;
+                }
+
+                int spIdx = line.IndexOf(' ');
+                if (spIdx <= 0 || spIdx + 1 >= line.Length)
+                {
+                    continue;
+                }
+
+                string sha = line[..spIdx].Trim();
+                string name = line[(spIdx + 1)..].Trim();
+                if (string.Equals(name, expectedRef, StringComparison.Ordinal))
+                {
+                    return sha;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static void AddRelativeSubdirIgnore(List<string> patterns, string rootDir, string? candidateDir)
+    {
+        if (string.IsNullOrWhiteSpace(candidateDir))
+        {
+            return;
+        }
+
+        try
+        {
+            string fullCandidate = Path.GetFullPath(candidateDir.Trim());
+            string normalizedRoot = rootDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!fullCandidate.StartsWith(normalizedRoot, cmp))
+            {
+                return;
+            }
+
+            string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(rootDir, fullCandidate), allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(rel) && !rel.StartsWith("..", StringComparison.Ordinal))
+            {
+                patterns.Add($"{rel}/**");
+            }
+        }
+        catch
+        {
+            // 忽略无效路径
+        }
+    }
+
+    private ReadOnlyWorkspaceBaseline? TryLoadReadOnlyBaseline(string scopeKey)
+    {
+        if (_readOnlyBaselines.TryGetValue(scopeKey, out ReadOnlyWorkspaceBaseline? cached))
+        {
+            return cached;
+        }
+
+        string? filePath = ResolveReadOnlyBaselineFilePath(scopeKey);
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(filePath, Encoding.UTF8);
+            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+            if (loaded is not null)
+            {
+                loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
+                _readOnlyBaselines[scopeKey] = loaded;
+            }
+            return loaded;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryPersistReadOnlyBaseline(ReadOnlyWorkspaceBaseline baseline)
+    {
+        string? filePath = ResolveReadOnlyBaselineFilePath(baseline.ScopeKey);
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string? dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string json = JsonSerializer.Serialize(baseline, ReadOnlyBaselineJsonOptions);
+            File.WriteAllText(filePath, json, Encoding.UTF8);
+        }
+        catch
+        {
+            // 内存缓存已生效，磁盘落盘失败不阻塞派发。
+        }
+    }
+
+    private string? ResolveReadOnlyBaselineFilePath(string scopeKey)
+    {
+        if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            return null;
+        }
+
+        string safeName = Regex.Replace(scopeKey, @"[^A-Za-z0-9._-]+", "_");
+        if (safeName.Length > 96)
+        {
+            safeName = $"{safeName[..64]}_{TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(scopeKey))[..12]}";
+        }
+
+        return Path.Combine(_config.DataDirectory, "readonly-baselines", $"{safeName}.json");
+    }
+}
