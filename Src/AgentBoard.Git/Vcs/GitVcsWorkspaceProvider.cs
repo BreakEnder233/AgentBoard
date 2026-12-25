@@ -818,9 +818,29 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<string> ComputeWorkspaceFingerprintAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        string workDir = RequireActiveGitWorkDir(task);
+        var (_, headCommit, _, deltaFiles, _) =
+            await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
+        VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(headCommit, deltaFiles, cancellationToken)
+            .ConfigureAwait(false);
+        return state.Fingerprint;
+    }
+
+    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        CancellationToken cancellationToken)
+        => RollbackToCheckpointAsync(task, checkpointId, options: null, cancellationToken);
+
     public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
+        VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(checkpointId))
@@ -872,8 +892,30 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         string workDir = RequireActiveGitWorkDir(task);
-        var (baselineCommit, _, _, currentDelta, inPlaceManifest) =
+        var (baselineCommit, headCommit, _, currentDelta, inPlaceManifest) =
             await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
+
+        // 回滚前人工分叉核验（零写入）：若检测到未受控修改且 Force==false，立即中止并保留全部手工改动。
+        VcsCheckpointStore.WorkspaceStateSnapshot currentState = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(headCommit, currentDelta, cancellationToken)
+            .ConfigureAwait(false);
+        VcsCheckpointStore.RollbackDivergenceEvaluation divergence = await _checkpointStore
+            .EvaluateRollbackDivergenceAsync(task.Id, cp, currentState, options, cancellationToken)
+            .ConfigureAwait(false);
+        if (divergence.Blocked)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "WORKSPACE_DIVERGED",
+                ErrorMessage = divergence.ErrorMessage,
+                ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+                CurrentWorkspaceFingerprint = divergence.CurrentFingerprint,
+                DivergedFiles = divergence.DivergedFiles,
+                DivergenceBlocked = true
+            };
+        }
 
         HashSet<string> protectedUntracked = inPlaceManifest is not null
             ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
@@ -1080,11 +1122,39 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             restoredFiles.Add(rel);
         }
 
+        string postFingerprint = cp.Fingerprint;
+        string? postGitHead = cp.GitHeadCommit;
+        IReadOnlyDictionary<string, string> postTrackedFiles = VcsCheckpointStore.BuildTrackedFilesFromManifest(cp);
+        bool hasModifiedProtectedUntracked = protectedUntracked.Count > 0 && currentDelta.Keys.Any(protectedUntracked.Contains);
+        if ((!string.IsNullOrWhiteSpace(cp.GitHeadCommit) && !resetHeadSucceeded) || hasModifiedProtectedUntracked)
+        {
+            var (_, afterHead, _, afterDelta, _) =
+                await CollectGitCheckpointDeltaAsync(task, workDir, cancellationToken).ConfigureAwait(false);
+            VcsCheckpointStore.WorkspaceStateSnapshot afterState = await VcsCheckpointStore
+                .ComputeWorkspaceStateAsync(afterHead, afterDelta, cancellationToken)
+                .ConfigureAwait(false);
+            postFingerprint = afterState.Fingerprint;
+            postGitHead = afterState.GitHeadCommit;
+            postTrackedFiles = afterState.Files;
+        }
+
+        await _checkpointStore.RecordTrackedStateAfterRollbackAsync(
+            task.Id,
+            cp.CheckpointId,
+            postFingerprint,
+            postGitHead,
+            postTrackedFiles,
+            cancellationToken).ConfigureAwait(false);
+
         return new VcsCheckpointRollbackResult
         {
             Succeeded = true,
             CheckpointId = trimmedId,
             RestoredGitHeadCommit = restoredGitHead,
+            ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+            CurrentWorkspaceFingerprint = postFingerprint,
+            DivergedFiles = divergence.DivergedFiles,
+            DivergenceBlocked = false,
             RestoredFiles = restoredFiles,
             DeletedFiles = deletedFiles,
             UnchangedFiles = unchangedFiles

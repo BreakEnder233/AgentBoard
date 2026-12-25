@@ -356,6 +356,23 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 ErrorCode: CliErrorCodes.STALE_REVISION,
                 SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
+        catch (WorkspaceDivergedException wdex)
+        {
+            sw.Stop();
+            _logger.LogWarning(
+                "MCP 工具 {ToolName} 命中工作区人工分叉拦截：Task #{TaskId} checkpoint={CheckpointId} diverged={Count}",
+                toolName,
+                wdex.TaskId,
+                wdex.CheckpointId,
+                wdex.DivergedFiles.Count);
+            object errorPayload = wdex.ToPayload();
+            return new McpToolExecutionResult(
+                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
+                errorPayload,
+                IsError: true,
+                ErrorCode: CliErrorCodes.WORKSPACE_DIVERGED,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
+        }
         catch (GovernanceGateException gex)
         {
             sw.Stop();
@@ -1757,7 +1774,15 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 _vcsProvider,
                 _boardService,
                 _coordinator.WorkflowStateProbe,
-                cancellationToken).ConfigureAwait(false),
+                cancellationToken,
+                options: new VcsCheckpointRollbackOptions
+                {
+                    Force = McpJsonArgReader.GetBool(args, "force") ?? false,
+                    ExpectedWorkspaceFingerprint = McpJsonArgReader.GetString(args, "expectedWorkspaceFingerprint")
+                        ?? McpJsonArgReader.GetString(args, "expectedFingerprint")
+                },
+                expectedRevision: ResolveExpectedRevision(args),
+                actorChannel: context.Channel.ToString()).ConfigureAwait(false),
 
             _ => throw new ArgumentException($"不支持的检查点操作：'{action}'（支持 save / list / diff / rollback）。")
         };
@@ -1796,27 +1821,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     internal static void EnsureCheckpointRollbackAllowed(
         TaskItem task,
         WorkflowRuntimeStateProbe? workflowStateProbe)
-    {
-        if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
-        {
-            throw new GovernanceGateException(
-                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
-                task.Id,
-                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 工单 #{task.Id} 为 PlanOnly（只读方案）模式，严禁执行检查点回滚。");
-        }
-
-        WorkflowRuntimeStateProbe.TaskWorkflowProbeSnapshot? snapshot = workflowStateProbe?.GetSnapshot(task.Id);
-        if (snapshot is not null
-            && snapshot.RunStatus is not (WorkflowRunStatus.Completed or WorkflowRunStatus.Failed or WorkflowRunStatus.Cancelled or WorkflowRunStatus.Escalated)
-            && (snapshot.CurrentWorkspaceMode == WorkflowWorkspaceMode.ReadOnly
-                || snapshot.CurrentStepKind == WorkflowStepKind.Parallel))
-        {
-            throw new GovernanceGateException(
-                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
-                task.Id,
-                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 工单 #{task.Id} 当前活跃工作流步骤 '{snapshot.CurrentStepId}' 处于只读模式（{snapshot.CurrentStepKind}/{snapshot.CurrentWorkspaceMode}），严禁执行检查点回滚。");
-        }
-    }
+        => CheckpointRollbackGuard.EnsureRollbackAllowed(task, workflowStateProbe);
 
     internal static async Task<object> ExecuteCheckpointSaveAsync(
         TaskItem task,
@@ -1905,61 +1910,26 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         }
     }
 
-    internal static async Task<object> ExecuteCheckpointRollbackAsync(
+    internal static Task<object> ExecuteCheckpointRollbackAsync(
         TaskItem task,
         string checkpointId,
         IVcsWorkspaceProvider vcsProvider,
         TaskBoardService boardService,
         WorkflowRuntimeStateProbe? workflowStateProbe,
-        CancellationToken cancellationToken)
-    {
-        string trimmedId = (checkpointId ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(trimmedId))
-        {
-            throw new ArgumentException("缺少必填参数：checkpointId。");
-        }
-
-        EnsureCheckpointRollbackAllowed(task, workflowStateProbe);
-
-        if (vcsProvider.Capabilities.UsesInPlaceWorkspace
-            && boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
-        {
-            throw new GovernanceGateException(
-                CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
-                task.Id,
-                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 严禁执行检查点回滚。");
-        }
-
-        VcsCheckpointRollbackResult result = await vcsProvider
-            .RollbackToCheckpointAsync(task, trimmedId, cancellationToken)
-            .ConfigureAwait(false);
-        if (!result.Succeeded)
-        {
-            if (string.Equals(result.ErrorCode, "CHECKPOINT_NOT_FOUND", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new KeyNotFoundException(
-                    result.ErrorMessage ?? $"[CHECKPOINT_NOT_FOUND] 未找到工单 #{task.Id} 的检查点 '{trimmedId}'。");
-            }
-
-            throw new GovernanceGateException(
-                string.IsNullOrWhiteSpace(result.ErrorCode) ? "CHECKPOINT_ROLLBACK_FAILED" : result.ErrorCode,
-                task.Id,
-                result.ErrorMessage ?? $"工单 #{task.Id} 回滚检查点 '{trimmedId}' 失败。");
-        }
-
-        return new
-        {
-            taskId = task.Id,
-            succeeded = result.Succeeded,
-            checkpointId = result.CheckpointId,
-            restoredGitHeadCommit = result.RestoredGitHeadCommit,
-            restoredFiles = result.RestoredFiles,
-            deletedFiles = result.DeletedFiles,
-            unchangedFiles = result.UnchangedFiles,
-            missingBaselineFiles = result.MissingBaselineFiles,
-            rollback = result
-        };
-    }
+        CancellationToken cancellationToken,
+        VcsCheckpointRollbackOptions? options = null,
+        long? expectedRevision = null,
+        string? actorChannel = null)
+        => CheckpointRollbackGuard.ExecuteRollbackAsync(
+            task,
+            checkpointId,
+            options,
+            expectedRevision,
+            vcsProvider,
+            boardService,
+            workflowStateProbe,
+            actorChannel,
+            cancellationToken);
 
     private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {

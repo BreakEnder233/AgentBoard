@@ -392,6 +392,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapRepositoryApi();
 app.MapBoardApi();
+app.MapCheckpointApi();
 app.MapAdapterApi();
 app.MapTagAndModelApi();
 app.MapScheduledTaskApi();

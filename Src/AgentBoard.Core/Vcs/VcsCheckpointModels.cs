@@ -52,7 +52,16 @@ public sealed class VcsCheckpointDiffResult
 }
 
 /// <summary>
-/// 检查点回滚结果：包含结构化错误码（如 <c>CHECKPOINT_BASELINE_UNAVAILABLE</c>）及受影响路径明细。
+/// 检查点回滚选项：支持显式强制覆盖人工分叉修改（<see cref="Force"/>）与调用方预期工作区指纹（<see cref="ExpectedWorkspaceFingerprint"/>）。
+/// </summary>
+public sealed class VcsCheckpointRollbackOptions
+{
+    public bool Force { get; init; }
+    public string? ExpectedWorkspaceFingerprint { get; init; }
+}
+
+/// <summary>
+/// 检查点回滚结果：包含结构化错误码（如 <c>WORKSPACE_DIVERGED</c>、<c>CHECKPOINT_BASELINE_UNAVAILABLE</c>）、分叉诊断与受影响路径明细。
 /// </summary>
 public sealed class VcsCheckpointRollbackResult
 {
@@ -61,6 +70,10 @@ public sealed class VcsCheckpointRollbackResult
     public string? ErrorCode { get; init; }
     public string? ErrorMessage { get; init; }
     public string? RestoredGitHeadCommit { get; init; }
+    public string? ExpectedWorkspaceFingerprint { get; init; }
+    public string? CurrentWorkspaceFingerprint { get; init; }
+    public IReadOnlyList<string> DivergedFiles { get; init; } = [];
+    public bool DivergenceBlocked { get; init; }
     public IReadOnlyList<string> RestoredFiles { get; init; } = [];
     public IReadOnlyList<string> DeletedFiles { get; init; } = [];
     public IReadOnlyList<string> UnchangedFiles { get; init; } = [];

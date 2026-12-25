@@ -168,6 +168,7 @@ internal sealed class VcsCheckpointStore
             Directory.CreateDirectory(manifestsDir);
 
             Dictionary<string, VcsCheckpointDeltaEntry> manifestDelta = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> trackedFiles = new(StringComparer.OrdinalIgnoreCase);
             StringBuilder fpBuilder = new();
             if (!string.IsNullOrWhiteSpace(gitHeadCommit))
             {
@@ -180,6 +181,9 @@ internal sealed class VcsCheckpointStore
                 {
                     await WriteBlobIfMissingAsync(blobsDir, sha256, bytes, cancellationToken).ConfigureAwait(false);
                 }
+
+                string trackedValue = file.ChangeKind == VcsFileChangeKind.Deleted ? "DELETED" : (sha256 ?? "DELETED");
+                trackedFiles[file.RelativePath] = trackedValue;
 
                 manifestDelta[file.RelativePath] = new VcsCheckpointDeltaEntry
                 {
@@ -195,7 +199,7 @@ internal sealed class VcsCheckpointStore
                     .Append('|')
                     .Append(file.ChangeKind)
                     .Append('|')
-                    .Append(sha256 ?? "DELETED")
+                    .Append(trackedValue)
                     .Append('\n');
             }
 
@@ -243,6 +247,10 @@ internal sealed class VcsCheckpointStore
             };
 
             index.Checkpoints.Add(info);
+            index.LastTrackedCheckpointId = checkpointId;
+            index.LastTrackedWorkspaceFingerprint = fingerprint;
+            index.LastTrackedGitHeadCommit = manifest.GitHeadCommit;
+            index.LastTrackedFiles = trackedFiles;
 
             bool evictedAny = false;
             while (index.Checkpoints.Count > _maxCheckpoints)
@@ -270,6 +278,286 @@ internal sealed class VcsCheckpointStore
         {
             gate.Release();
         }
+    }
+
+    public static async Task<WorkspaceStateSnapshot> ComputeWorkspaceStateAsync(
+        string? gitHeadCommit,
+        IReadOnlyDictionary<string, CheckpointCaptureFile> deltaFiles,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string? normalizedHead = string.IsNullOrWhiteSpace(gitHeadCommit) ? null : gitHeadCommit.Trim();
+
+        List<CheckpointCaptureFile> ordered = deltaFiles.Values
+            .OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        Dictionary<string, string> files = new(StringComparer.OrdinalIgnoreCase);
+        StringBuilder fpBuilder = new();
+        if (!string.IsNullOrWhiteSpace(normalizedHead))
+        {
+            fpBuilder.Append("HEAD|").Append(normalizedHead).Append('\n');
+        }
+
+        foreach (CheckpointCaptureFile item in ordered)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            VcsFileChangeKind effectiveKind = item.ChangeKind;
+            string? sha256 = null;
+
+            if (effectiveKind != VcsFileChangeKind.Deleted)
+            {
+                if (!string.IsNullOrWhiteSpace(item.PrecomputedSha256))
+                {
+                    sha256 = item.PrecomputedSha256;
+                }
+                else if (string.IsNullOrWhiteSpace(item.FullPathOnDisk) || !File.Exists(item.FullPathOnDisk))
+                {
+                    effectiveKind = VcsFileChangeKind.Deleted;
+                    sha256 = null;
+                }
+                else
+                {
+                    byte[] bytes = await File.ReadAllBytesAsync(item.FullPathOnDisk, cancellationToken).ConfigureAwait(false);
+                    sha256 = TaskGovernanceService.ComputeBytesSha256(bytes);
+                }
+            }
+
+            string trackedValue = effectiveKind == VcsFileChangeKind.Deleted ? "DELETED" : (sha256 ?? "DELETED");
+            files[item.RelativePath] = trackedValue;
+            fpBuilder.Append(item.RelativePath)
+                .Append('|')
+                .Append(effectiveKind)
+                .Append('|')
+                .Append(trackedValue)
+                .Append('\n');
+        }
+
+        string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(fpBuilder.ToString()));
+        return new WorkspaceStateSnapshot(fingerprint, normalizedHead, files);
+    }
+
+    public static Dictionary<string, string> BuildTrackedFilesFromManifest(VcsCheckpointManifest manifest)
+    {
+        Dictionary<string, string> map = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string rel, VcsCheckpointDeltaEntry entry) in manifest.DeltaFromBaseline)
+        {
+            map[rel] = entry.ChangeKind == VcsFileChangeKind.Deleted
+                ? "DELETED"
+                : (entry.BlobSha256 ?? "DELETED");
+        }
+
+        return map;
+    }
+
+    public async Task RecordTrackedStateAfterRollbackAsync(
+        long taskId,
+        string checkpointId,
+        string workspaceFingerprint,
+        string? gitHeadCommit,
+        IReadOnlyDictionary<string, string> trackedFiles,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string root = GetCheckpointsRootPath(taskId);
+        string indexPath = Path.Combine(root, "index.json");
+
+        SemaphoreSlim gate = GetLockForPath(root);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(root);
+            VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
+            index.LastTrackedCheckpointId = checkpointId;
+            index.LastTrackedWorkspaceFingerprint = workspaceFingerprint;
+            index.LastTrackedGitHeadCommit = string.IsNullOrWhiteSpace(gitHeadCommit) ? null : gitHeadCommit.Trim();
+            index.LastTrackedFiles = new Dictionary<string, string>(trackedFiles, StringComparer.OrdinalIgnoreCase);
+
+            InPlaceLeaseLockStore.WriteTextAtomic(
+                indexPath,
+                JsonSerializer.Serialize(index, BoardJsonOptions.McpCompact));
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task<RollbackDivergenceEvaluation> EvaluateRollbackDivergenceAsync(
+        long taskId,
+        VcsCheckpointManifest targetCheckpoint,
+        WorkspaceStateSnapshot currentState,
+        VcsCheckpointRollbackOptions? options,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string root = GetCheckpointsRootPath(taskId);
+        string indexPath = Path.Combine(root, "index.json");
+        string manifestsDir = Path.Combine(root, "manifests");
+
+        string? trackedFingerprint = null;
+        Dictionary<string, string>? trackedFiles = null;
+        string? explicitMatchFingerprint = null;
+        Dictionary<string, string>? explicitMatchFiles = null;
+
+        string? explicitExpected = string.IsNullOrWhiteSpace(options?.ExpectedWorkspaceFingerprint)
+            ? null
+            : options!.ExpectedWorkspaceFingerprint!.Trim();
+
+        SemaphoreSlim gate = GetLockForPath(root);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
+            if (!string.IsNullOrWhiteSpace(index.LastTrackedWorkspaceFingerprint))
+            {
+                trackedFingerprint = index.LastTrackedWorkspaceFingerprint.Trim();
+                trackedFiles = new Dictionary<string, string>(index.LastTrackedFiles, StringComparer.OrdinalIgnoreCase);
+            }
+            else if (index.Checkpoints.Count > 0)
+            {
+                VcsCheckpointInfo latestInfo = index.Checkpoints[^1];
+                VcsCheckpointManifest? latestManifest = LoadManifestFileUnsafe(
+                    Path.Combine(manifestsDir, $"{latestInfo.CheckpointId}.json"));
+                if (latestManifest is not null)
+                {
+                    trackedFingerprint = latestManifest.Fingerprint;
+                    trackedFiles = BuildTrackedFilesFromManifest(latestManifest);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(explicitExpected))
+            {
+                explicitMatchFingerprint = explicitExpected;
+                if (!string.IsNullOrWhiteSpace(trackedFingerprint) &&
+                    string.Equals(explicitExpected, trackedFingerprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    explicitMatchFiles = trackedFiles;
+                }
+                else if (string.Equals(explicitExpected, targetCheckpoint.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    explicitMatchFiles = BuildTrackedFilesFromManifest(targetCheckpoint);
+                }
+                else
+                {
+                    VcsCheckpointInfo? matchingCp = index.Checkpoints.LastOrDefault(
+                        c => string.Equals(c.Fingerprint, explicitExpected, StringComparison.OrdinalIgnoreCase));
+                    if (matchingCp is not null)
+                    {
+                        VcsCheckpointManifest? matchedManifest = LoadManifestFileUnsafe(
+                            Path.Combine(manifestsDir, $"{matchingCp.CheckpointId}.json"));
+                        if (matchedManifest is not null)
+                        {
+                            explicitMatchFiles = BuildTrackedFilesFromManifest(matchedManifest);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        if (string.IsNullOrWhiteSpace(trackedFingerprint))
+        {
+            trackedFingerprint = targetCheckpoint.Fingerprint;
+            trackedFiles = BuildTrackedFilesFromManifest(targetCheckpoint);
+        }
+
+        string expectedFingerprint = explicitMatchFingerprint ?? trackedFingerprint;
+        Dictionary<string, string> referenceFiles = explicitMatchFiles
+            ?? trackedFiles
+            ?? BuildTrackedFilesFromManifest(targetCheckpoint);
+
+        bool matched = string.Equals(
+            currentState.Fingerprint,
+            expectedFingerprint,
+            StringComparison.OrdinalIgnoreCase);
+
+        if (matched)
+        {
+            return new RollbackDivergenceEvaluation(
+                Blocked: false,
+                ExpectedFingerprint: expectedFingerprint,
+                CurrentFingerprint: currentState.Fingerprint,
+                DivergedFiles: [],
+                ErrorMessage: null);
+        }
+
+        List<string> divergedFiles = ComputeDivergedFiles(referenceFiles, currentState.Files);
+        if (divergedFiles.Count == 0 &&
+            explicitMatchFingerprint is not null &&
+            explicitMatchFiles is null &&
+            currentState.Files.Count > 0)
+        {
+            divergedFiles = currentState.Files.Keys
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (options?.Force == true)
+        {
+            return new RollbackDivergenceEvaluation(
+                Blocked: false,
+                ExpectedFingerprint: expectedFingerprint,
+                CurrentFingerprint: currentState.Fingerprint,
+                DivergedFiles: divergedFiles,
+                ErrorMessage: null);
+        }
+
+        string filesSummary = divergedFiles.Count > 0
+            ? $"分叉文件（{divergedFiles.Count} 个）：{string.Join("、", divergedFiles.Take(12))}{(divergedFiles.Count > 12 ? " 等" : string.Empty)}"
+            : "当前工作区指纹与预期不一致（可能存在外部 HEAD 变更或未纳入检查点的修改）";
+        string errorMessage =
+            $"[WORKSPACE_DIVERGED] 拒绝自动回滚检查点 '{targetCheckpoint.CheckpointId}'：检测到工作区存在人工分叉修改（预期指纹 {ShortHash(expectedFingerprint)}，实测 {ShortHash(currentState.Fingerprint)}），{filesSummary}。为避免误伤人工代码，已中止且零写入；请先保存检查点，或确认后使用 --force / force=true 强制回滚。";
+
+        return new RollbackDivergenceEvaluation(
+            Blocked: true,
+            ExpectedFingerprint: expectedFingerprint,
+            CurrentFingerprint: currentState.Fingerprint,
+            DivergedFiles: divergedFiles,
+            ErrorMessage: errorMessage);
+    }
+
+    private static List<string> ComputeDivergedFiles(
+        IReadOnlyDictionary<string, string> expectedFiles,
+        IReadOnlyDictionary<string, string> currentFiles)
+    {
+        HashSet<string> allPaths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in expectedFiles.Keys)
+        {
+            allPaths.Add(path);
+        }
+        foreach (string path in currentFiles.Keys)
+        {
+            allPaths.Add(path);
+        }
+
+        List<string> diverged = [];
+        foreach (string path in allPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasExpected = expectedFiles.TryGetValue(path, out string? expHash);
+            bool hasCurrent = currentFiles.TryGetValue(path, out string? curHash);
+            if (!hasExpected || !hasCurrent || !string.Equals(expHash, curHash, StringComparison.OrdinalIgnoreCase))
+            {
+                diverged.Add(path);
+            }
+        }
+
+        return diverged;
+    }
+
+    private static string ShortHash(string? hash)
+    {
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            return "<none>";
+        }
+
+        string trimmed = hash.Trim();
+        return trimmed.Length <= 12 ? trimmed : trimmed[..12];
     }
 
     public async Task<IReadOnlyList<VcsCheckpointInfo>> ListAsync(long taskId, CancellationToken cancellationToken)
@@ -611,7 +899,14 @@ internal sealed class VcsCheckpointStore
             VcsCheckpointIndex? parsed = JsonSerializer.Deserialize<VcsCheckpointIndex>(
                 File.ReadAllText(indexPath),
                 BoardJsonOptions.McpCompact);
-            return parsed ?? new VcsCheckpointIndex();
+            if (parsed is not null)
+            {
+                parsed.LastTrackedFiles = parsed.LastTrackedFiles is null
+                    ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(parsed.LastTrackedFiles, StringComparer.OrdinalIgnoreCase);
+                return parsed;
+            }
+            return new VcsCheckpointIndex();
         }
         catch
         {
@@ -736,9 +1031,25 @@ internal sealed class VcsCheckpointStore
         string? BaselineSha256,
         string? PrecomputedSha256 = null);
 
+    internal sealed record WorkspaceStateSnapshot(
+        string Fingerprint,
+        string? GitHeadCommit,
+        Dictionary<string, string> Files);
+
+    internal sealed record RollbackDivergenceEvaluation(
+        bool Blocked,
+        string? ExpectedFingerprint,
+        string CurrentFingerprint,
+        IReadOnlyList<string> DivergedFiles,
+        string? ErrorMessage);
+
     internal sealed class VcsCheckpointIndex
     {
         public int NextSequence { get; set; } = 1;
+        public string? LastTrackedCheckpointId { get; set; }
+        public string? LastTrackedWorkspaceFingerprint { get; set; }
+        public string? LastTrackedGitHeadCommit { get; set; }
+        public Dictionary<string, string> LastTrackedFiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<VcsCheckpointInfo> Checkpoints { get; set; } = [];
     }
 

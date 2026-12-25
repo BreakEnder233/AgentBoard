@@ -132,7 +132,7 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard checkpoint save [taskId] [--label <text>] [--task-id <id>]");
                 Console.WriteLine("  agentboard checkpoint list [taskId] [--task-id <id>]");
                 Console.WriteLine("  agentboard checkpoint diff [taskId] [--from <cpId>] [--id <cpId>] [--max-bytes <N>] [--task-id <id>]");
-                Console.WriteLine("  agentboard checkpoint rollback [taskId] <cpId> | --id <cpId> [--task-id <id>]");
+                Console.WriteLine("  agentboard checkpoint rollback [taskId] <cpId> | --id <cpId> [--force] [--expected-fingerprint <hash>] [--if-revision <N>] [--task-id <id>]");
                 break;
 
             case "wf":

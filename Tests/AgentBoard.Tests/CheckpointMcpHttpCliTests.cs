@@ -220,9 +220,20 @@ public sealed class CheckpointMcpHttpCliTests : IDisposable
             Assert.Contains("v4", diffJson, StringComparison.Ordinal);
         }
 
-        using (HttpResponseMessage httpRollback = await host.Client.PostAsync(
+        using (HttpResponseMessage httpRollbackBlocked = await host.Client.PostAsync(
             $"/api/tasks/{task.Id}/checkpoints/rollback?repoId={Uri.EscapeDataString(repo.Id)}",
             new StringContent(JsonSerializer.Serialize(new { checkpointId = cp1 }), Encoding.UTF8, "application/json")))
+        {
+            string blockedBody = await httpRollbackBlocked.Content.ReadAsStringAsync();
+            Assert.True(httpRollbackBlocked.StatusCode == HttpStatusCode.Conflict, $"Expected 409 WORKSPACE_DIVERGED but got {(int)httpRollbackBlocked.StatusCode}: {blockedBody}");
+            Assert.Contains(CliErrorCodes.WORKSPACE_DIVERGED, blockedBody, StringComparison.Ordinal);
+            Assert.Contains("src/app.txt", blockedBody, StringComparison.Ordinal);
+        }
+        Assert.Equal("v1\nv2\nv4\n", File.ReadAllText(targetFile, Encoding.UTF8).Replace("\r\n", "\n"));
+
+        using (HttpResponseMessage httpRollback = await host.Client.PostAsync(
+            $"/api/tasks/{task.Id}/checkpoints/rollback?repoId={Uri.EscapeDataString(repo.Id)}",
+            new StringContent(JsonSerializer.Serialize(new { checkpointId = cp1, force = true }), Encoding.UTF8, "application/json")))
         {
             Assert.Equal(HttpStatusCode.OK, httpRollback.StatusCode);
         }
@@ -842,6 +853,7 @@ public sealed class CheckpointMcpHttpCliTests : IDisposable
 
         WebApplication app = builder.Build();
         app.MapBoardApi();
+        app.MapCheckpointApi();
         app.MapWorkflowApi();
         app.MapCliApi();
         app.MapMcpEndpoints();

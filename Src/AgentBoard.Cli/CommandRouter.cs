@@ -1129,7 +1129,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard checkpoint <save|list|diff|rollback> [taskId] [--id <cpId>] [--from <cpId>] [--label <text>] [--task-id <id>] [--max-bytes <N>]");
+            throw new CliUsageException("用法：agentboard checkpoint <save|list|diff|rollback> [taskId] [--id <cpId>] [--from <cpId>] [--label <text>] [--force] [--expected-fingerprint <hash>] [--task-id <id>] [--max-bytes <N>]");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -1219,7 +1219,11 @@ internal static class CommandRouter
                     throw new CliUsageException("checkpoint rollback 缺少检查点 ID（可传位置参数或 --id <checkpointId>）。");
                 }
 
+                bool? force = args.GetBool("force");
+                string? expectedFingerprint = args.GetRawString("expected-fingerprint", "expected-workspace-fingerprint");
                 ParsedCommandArgs.SetIfNotNull(payload, "checkpointId", checkpointId);
+                ParsedCommandArgs.SetIfNotNull(payload, "force", force);
+                ParsedCommandArgs.SetIfNotNull(payload, "expectedWorkspaceFingerprint", expectedFingerprint);
                 break;
             }
         }

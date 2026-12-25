@@ -741,104 +741,6 @@ public static class BoardApiEndpoints
                 return Results.Ok(summary);
             }).ConfigureAwait(false));
 
-        app.MapGet("/api/tasks/{taskId:long}/checkpoints", async (
-            long taskId,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
-            {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointListAsync(task, ctx.VcsProvider, cancellationToken)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }).ConfigureAwait(false));
-
-        app.MapPost("/api/tasks/{taskId:long}/checkpoints", async (
-            long taskId,
-            SaveCheckpointApiRequest? request,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
-            {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointSaveAsync(task, request?.Label, ctx.VcsProvider, ctx.BoardService, cancellationToken)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }).ConfigureAwait(false));
-
-        app.MapGet("/api/tasks/{taskId:long}/checkpoints/diff", async (
-            long taskId,
-            string? fromCheckpointId,
-            string? from,
-            int? maxBytes,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
-            {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointDiffAsync(task, fromCheckpointId ?? from, maxBytes, ctx.VcsProvider, cancellationToken)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }).ConfigureAwait(false));
-
-        app.MapPost("/api/tasks/{taskId:long}/checkpoints/rollback", async (
-            long taskId,
-            RollbackCheckpointApiRequest request,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
-            {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointRollbackAsync(
-                        task,
-                        request?.CheckpointId ?? string.Empty,
-                        ctx.VcsProvider,
-                        ctx.BoardService,
-                        ctx.Coordinator.WorkflowStateProbe,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }).ConfigureAwait(false));
-
-        app.MapPost("/api/tasks/{taskId:long}/checkpoints/{checkpointId}/rollback", async (
-            long taskId,
-            string checkpointId,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
-            {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointRollbackAsync(
-                        task,
-                        checkpointId,
-                        ctx.VcsProvider,
-                        ctx.BoardService,
-                        ctx.Coordinator.WorkflowStateProbe,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }).ConfigureAwait(false));
-
         app.MapGet("/api/knowledge/search", (
             string? q,
             string? query,
@@ -1167,14 +1069,4 @@ public static class BoardApiEndpoints
             return Results.BadRequest(new { error = ex.Message });
         }
     }
-}
-
-public sealed class SaveCheckpointApiRequest
-{
-    public string? Label { get; set; }
-}
-
-public sealed class RollbackCheckpointApiRequest
-{
-    public string? CheckpointId { get; set; }
 }

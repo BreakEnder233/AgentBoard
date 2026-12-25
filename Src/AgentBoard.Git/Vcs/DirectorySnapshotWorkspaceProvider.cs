@@ -1037,9 +1037,29 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<string> ComputeWorkspaceFingerprintAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        (_, string workDir) = RequireActiveDirectoryWorkspace(task);
+        VcsCandidateSnapshot current = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildCheckpointDeltaMap(current, workDir);
+        VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(gitHeadCommit: null, delta, cancellationToken)
+            .ConfigureAwait(false);
+        return state.Fingerprint;
+    }
+
+    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        CancellationToken cancellationToken)
+        => RollbackToCheckpointAsync(task, checkpointId, options: null, cancellationToken);
+
     public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
+        VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(checkpointId))
@@ -1091,6 +1111,29 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 ErrorCode = "CHECKPOINT_BLOB_MISSING",
                 ErrorMessage = $"[CHECKPOINT_BLOB_MISSING] 检查点 '{trimmedId}' 缺少以下文件的 CAS 内容对象：{string.Join("、", missingBlobs.Take(8))}",
                 MissingBaselineFiles = missingBlobs
+            };
+        }
+
+        // 回滚前人工分叉核验（零写入）：在任何文件改动前拦截未纳入受控检查点的手工编辑。
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> currentDelta = BuildCheckpointDeltaMap(current, workDir);
+        VcsCheckpointStore.WorkspaceStateSnapshot currentState = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(gitHeadCommit: null, currentDelta, cancellationToken)
+            .ConfigureAwait(false);
+        VcsCheckpointStore.RollbackDivergenceEvaluation divergence = await _checkpointStore
+            .EvaluateRollbackDivergenceAsync(task.Id, cp, currentState, options, cancellationToken)
+            .ConfigureAwait(false);
+        if (divergence.Blocked)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "WORKSPACE_DIVERGED",
+                ErrorMessage = divergence.ErrorMessage,
+                ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+                CurrentWorkspaceFingerprint = divergence.CurrentFingerprint,
+                DivergedFiles = divergence.DivergedFiles,
+                DivergenceBlocked = true
             };
         }
 
@@ -1295,10 +1338,22 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             }
         }
 
+        await _checkpointStore.RecordTrackedStateAfterRollbackAsync(
+            task.Id,
+            cp.CheckpointId,
+            cp.Fingerprint,
+            gitHeadCommit: null,
+            VcsCheckpointStore.BuildTrackedFilesFromManifest(cp),
+            cancellationToken).ConfigureAwait(false);
+
         return new VcsCheckpointRollbackResult
         {
             Succeeded = true,
             CheckpointId = trimmedId,
+            ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+            CurrentWorkspaceFingerprint = cp.Fingerprint,
+            DivergedFiles = divergence.DivergedFiles,
+            DivergenceBlocked = false,
             RestoredFiles = restoredFiles,
             DeletedFiles = deletedFiles,
             UnchangedFiles = unchangedFiles

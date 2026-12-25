@@ -136,8 +136,21 @@ public sealed class VcsCheckpointTests : IDisposable
         Assert.Contains(roundDiff.Files, f => f.RelativePath == "src/other.txt");
         Assert.Contains(roundDiff.Files, f => f.RelativePath == "src/after-cp1.txt");
 
-        // 4) 回滚到 cp1：无条件 git reset --mixed 到 c1Head，基线文件还原，cp1 delta 字节写回，后新建文件删除
-        VcsCheckpointRollbackResult rollback = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        // 4) 回滚到 cp1：先校验未受控改动默认被诚实回滚拦截（409 WORKSPACE_DIVERGED，零写入），再传 Force=true 正常回滚
+        VcsCheckpointRollbackResult blocked = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(blocked.Succeeded);
+        Assert.True(blocked.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", blocked.ErrorCode);
+        Assert.Contains("src/base.txt", blocked.DivergedFiles);
+        Assert.Contains("src/other.txt", blocked.DivergedFiles);
+        Assert.Contains("src/after-cp1.txt", blocked.DivergedFiles);
+        Assert.Equal("new-in-round-2\n", File.ReadAllText(Path.Combine(task.WorktreePath, "src", "after-cp1.txt")));
+
+        VcsCheckpointRollbackResult rollback = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rollback.Succeeded, rollback.ErrorMessage);
         Assert.Equal(c1Head, rollback.RestoredGitHeadCommit);
 
@@ -208,7 +221,19 @@ public sealed class VcsCheckpointTests : IDisposable
         await TestGitHelper.RunGitOrThrowAsync(_processRunner, repoDir, ["add", "src/app.txt"]);
         await TestGitHelper.RunGitOrThrowAsync(_processRunner, repoDir, ["commit", "-m", "round2"]);
 
-        VcsCheckpointRollbackResult rollback = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult blocked = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(blocked.Succeeded);
+        Assert.True(blocked.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", blocked.ErrorCode);
+        Assert.Contains("src/app.txt", blocked.DivergedFiles);
+        Assert.Contains("src/task-new.txt", blocked.DivergedFiles);
+        Assert.Equal("app-v2\n", File.ReadAllText(Path.Combine(repoDir, "src", "app.txt")));
+
+        VcsCheckpointRollbackResult rollback = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rollback.Succeeded, rollback.ErrorMessage);
         Assert.Equal("app-v1\n", File.ReadAllText(Path.Combine(repoDir, "src", "app.txt")));
         Assert.False(File.Exists(Path.Combine(repoDir, "src", "task-new.txt")));
@@ -276,7 +301,19 @@ public sealed class VcsCheckpointTests : IDisposable
         Assert.Equal(3, roundDiff.Files.Count);
         Assert.DoesNotContain(roundDiff.Files, f => f.RelativePath == "src/c.txt");
 
-        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult blockedDirIso = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(blockedDirIso.Succeeded);
+        Assert.True(blockedDirIso.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", blockedDirIso.ErrorCode);
+        Assert.Contains("src/a.txt", blockedDirIso.DivergedFiles);
+        Assert.Contains("src/b.txt", blockedDirIso.DivergedFiles);
+        Assert.Contains("src/extra.txt", blockedDirIso.DivergedFiles);
+
+        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rb.Succeeded, rb.ErrorMessage);
         Assert.Equal("a-v1\nline2\n", File.ReadAllText(Path.Combine(task.WorktreePath, "src", "a.txt")));
         Assert.Equal("b-v0\n", File.ReadAllText(Path.Combine(task.WorktreePath, "src", "b.txt")));
@@ -340,7 +377,19 @@ public sealed class VcsCheckpointTests : IDisposable
         string tempFile = Path.Combine(repoDir, "src", "temp.txt");
         File.WriteAllText(tempFile, "temp\n", TestGitHelper.Utf8NoBom);
 
-        VcsCheckpointRollbackResult rbOk = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult rbDiverged = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(rbDiverged.Succeeded);
+        Assert.True(rbDiverged.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", rbDiverged.ErrorCode);
+        Assert.Contains("src/app.txt", rbDiverged.DivergedFiles);
+        Assert.Contains("src/other.txt", rbDiverged.DivergedFiles);
+        Assert.Contains("src/temp.txt", rbDiverged.DivergedFiles);
+
+        VcsCheckpointRollbackResult rbOk = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rbOk.Succeeded, rbOk.ErrorMessage);
         Assert.Equal("app-v1\n", File.ReadAllText(srcApp));
         Assert.Equal("other-v0\n", File.ReadAllText(srcOther));
@@ -352,11 +401,24 @@ public sealed class VcsCheckpointTests : IDisposable
         Assert.DoesNotContain("src/other.txt", snapAfterOk.ChangedPaths);
         Assert.Contains("src/app.txt", snapAfterOk.ChangedPaths);
 
-        // 3) Dry-Run 预检：同时修改 src/app.txt 与未在 manifest.Entries 备份的 docs/guide.md，回滚必须零写入返回 CHECKPOINT_BASELINE_UNAVAILABLE
+        // 3) Dry-Run 预检：同时修改 src/app.txt 与未在 manifest.Entries 备份的 docs/guide.md：
+        //    默认回滚先触发 WORKSPACE_DIVERGED（零写入），传入 Force=true 后仍由 Dry-Run 预检拦截并返回 CHECKPOINT_BASELINE_UNAVAILABLE（零写入）
         File.WriteAllText(srcApp, "app-v3-must-stay\n", TestGitHelper.Utf8NoBom);
         File.WriteAllText(docsGuide, "guide-modified-without-backup\n", TestGitHelper.Utf8NoBom);
 
-        VcsCheckpointRollbackResult rbBlocked = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult rbDivergedBeforeDryRun = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(rbDivergedBeforeDryRun.Succeeded);
+        Assert.True(rbDivergedBeforeDryRun.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", rbDivergedBeforeDryRun.ErrorCode);
+        Assert.Contains("docs/guide.md", rbDivergedBeforeDryRun.DivergedFiles);
+        Assert.Equal("app-v3-must-stay\n", File.ReadAllText(srcApp));
+        Assert.Equal("guide-modified-without-backup\n", File.ReadAllText(docsGuide));
+
+        VcsCheckpointRollbackResult rbBlocked = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.False(rbBlocked.Succeeded);
         Assert.Equal("CHECKPOINT_BASELINE_UNAVAILABLE", rbBlocked.ErrorCode);
         Assert.Contains("docs/guide.md", rbBlocked.MissingBaselineFiles);
@@ -414,7 +476,18 @@ public sealed class VcsCheckpointTests : IDisposable
         Assert.Equal("round", roundDiff.Mode);
         Assert.Equal(2, roundDiff.Files.Count);
 
-        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult rbBlockedSvnIso = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(rbBlockedSvnIso.Succeeded);
+        Assert.True(rbBlockedSvnIso.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", rbBlockedSvnIso.ErrorCode);
+        Assert.Contains("src/mod.cs", rbBlockedSvnIso.DivergedFiles);
+        Assert.Contains("src/added.cs", rbBlockedSvnIso.DivergedFiles);
+
+        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rb.Succeeded, rb.ErrorMessage);
         Assert.Equal("class A { int X; }\n", File.ReadAllText(Path.Combine(task.WorktreePath, "src", "mod.cs")));
         Assert.False(File.Exists(Path.Combine(task.WorktreePath, "src", "added.cs")));
@@ -490,9 +563,25 @@ public sealed class VcsCheckpointTests : IDisposable
         Assert.Contains(roundDiff.Files, f => f.RelativePath == "src/clean2.txt");
         Assert.Contains(roundDiff.Files, f => f.RelativePath == "src/after-cp1.txt");
 
-        // 3) 回滚到 cp1
+        // 3) 回滚到 cp1：先校验未保存检查点的分叉编辑默认被 WORKSPACE_DIVERGED 零写入拦截，再传 Force=true 正常回滚
         fakeSvn.Commands.Clear();
-        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        VcsCheckpointRollbackResult rbBlockedSvnInPlace = await provider.RollbackToCheckpointAsync(task, cp1.CheckpointId, CancellationToken.None);
+        Assert.False(rbBlockedSvnInPlace.Succeeded);
+        Assert.True(rbBlockedSvnInPlace.DivergenceBlocked);
+        Assert.Equal("WORKSPACE_DIVERGED", rbBlockedSvnInPlace.ErrorCode);
+        Assert.Contains("src/predirty.txt", rbBlockedSvnInPlace.DivergedFiles);
+        Assert.Contains("src/clean1.txt", rbBlockedSvnInPlace.DivergedFiles);
+        Assert.Contains("src/clean2.txt", rbBlockedSvnInPlace.DivergedFiles);
+        Assert.Contains("src/after-cp1.txt", rbBlockedSvnInPlace.DivergedFiles);
+        Assert.DoesNotContain(fakeSvn.Commands, c => c.StartsWith("revert", StringComparison.Ordinal));
+        Assert.Equal("predirty-touched-in-round2\n", File.ReadAllText(preDirtyPath));
+
+        fakeSvn.Commands.Clear();
+        VcsCheckpointRollbackResult rb = await provider.RollbackToCheckpointAsync(
+            task,
+            cp1.CheckpointId,
+            new VcsCheckpointRollbackOptions { Force = true },
+            CancellationToken.None);
         Assert.True(rb.Succeeded, rb.ErrorMessage);
 
         // PreExistingDirty 严禁 svn revert，必须由 PreExistingBackupRootPath 还原并恢复 ticks

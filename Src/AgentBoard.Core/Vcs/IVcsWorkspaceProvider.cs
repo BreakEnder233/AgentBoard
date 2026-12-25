@@ -120,6 +120,19 @@ public interface IVcsWorkspaceProvider
         CancellationToken cancellationToken)
         => throw new NotSupportedException($"[CHECKPOINT_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）未实现检查点 Diff 能力。");
 
+    Task<string> ComputeWorkspaceFingerprintAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+        => ComputeWorkspaceFingerprintDefaultAsync(task, cancellationToken);
+
+    private async Task<string> ComputeWorkspaceFingerprintDefaultAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        VcsCandidateSnapshot snap = await CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+        return snap.Fingerprint ?? string.Empty;
+    }
+
     Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
@@ -131,4 +144,11 @@ public interface IVcsWorkspaceProvider
             ErrorCode = "CHECKPOINT_UNSUPPORTED",
             ErrorMessage = $"[CHECKPOINT_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）未实现检查点回滚能力。"
         });
+
+    Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        VcsCheckpointRollbackOptions? options,
+        CancellationToken cancellationToken)
+        => RollbackToCheckpointAsync(task, checkpointId, cancellationToken);
 }

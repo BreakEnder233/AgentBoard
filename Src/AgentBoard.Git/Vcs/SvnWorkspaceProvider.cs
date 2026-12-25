@@ -557,15 +557,41 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+    public async Task<string> ComputeWorkspaceFingerprintAsync(
         TaskItem task,
-        string checkpointId,
         CancellationToken cancellationToken)
     {
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is null)
         {
-            return await _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, cancellationToken).ConfigureAwait(false);
+            return await _snapshotEngine.ComputeWorkspaceFingerprintAsync(task, cancellationToken).ConfigureAwait(false);
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> delta = BuildSvnCheckpointDeltaMap(current, repoRoot);
+        VcsCheckpointStore.WorkspaceStateSnapshot state = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(gitHeadCommit: null, delta, cancellationToken)
+            .ConfigureAwait(false);
+        return state.Fingerprint;
+    }
+
+    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        CancellationToken cancellationToken)
+        => RollbackToCheckpointAsync(task, checkpointId, options: null, cancellationToken);
+
+    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+        TaskItem task,
+        string checkpointId,
+        VcsCheckpointRollbackOptions? options,
+        CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, options, cancellationToken).ConfigureAwait(false);
         }
 
         if (string.IsNullOrWhiteSpace(checkpointId))
@@ -618,6 +644,29 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
         string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(inPlaceManifest, cancellationToken).ConfigureAwait(false);
+
+        // 回滚前人工分叉核验（零写入）：在执行任何 svn revert 或写盘前检测并保护手工编辑。
+        Dictionary<string, VcsCheckpointStore.CheckpointCaptureFile> currentDelta = BuildSvnCheckpointDeltaMap(current, repoRoot);
+        VcsCheckpointStore.WorkspaceStateSnapshot currentState = await VcsCheckpointStore
+            .ComputeWorkspaceStateAsync(gitHeadCommit: null, currentDelta, cancellationToken)
+            .ConfigureAwait(false);
+        VcsCheckpointStore.RollbackDivergenceEvaluation divergence = await _checkpointStore
+            .EvaluateRollbackDivergenceAsync(task.Id, cp, currentState, options, cancellationToken)
+            .ConfigureAwait(false);
+        if (divergence.Blocked)
+        {
+            return new VcsCheckpointRollbackResult
+            {
+                Succeeded = false,
+                CheckpointId = trimmedId,
+                ErrorCode = "WORKSPACE_DIVERGED",
+                ErrorMessage = divergence.ErrorMessage,
+                ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+                CurrentWorkspaceFingerprint = divergence.CurrentFingerprint,
+                DivergedFiles = divergence.DivergedFiles,
+                DivergenceBlocked = true
+            };
+        }
 
         List<string> missingBaselineFiles = [];
         foreach (string rel in current.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
@@ -857,10 +906,22 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             _watcherRegistry.Start(task.Id, repoRoot, ignoreRules, clearExistingDirty: false);
         }
 
+        await _checkpointStore.RecordTrackedStateAfterRollbackAsync(
+            task.Id,
+            cp.CheckpointId,
+            cp.Fingerprint,
+            gitHeadCommit: null,
+            VcsCheckpointStore.BuildTrackedFilesFromManifest(cp),
+            cancellationToken).ConfigureAwait(false);
+
         return new VcsCheckpointRollbackResult
         {
             Succeeded = true,
             CheckpointId = trimmedId,
+            ExpectedWorkspaceFingerprint = divergence.ExpectedFingerprint,
+            CurrentWorkspaceFingerprint = cp.Fingerprint,
+            DivergedFiles = divergence.DivergedFiles,
+            DivergenceBlocked = false,
             RestoredFiles = restoredFiles,
             DeletedFiles = deletedFiles,
             UnchangedFiles = unchangedFiles
