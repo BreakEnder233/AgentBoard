@@ -24,6 +24,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
     private readonly HashSet<long> _missingSessionNotifiedTaskIds = [];
     private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
+    private readonly Dictionary<long, (string SessionId, DateTimeOffset SinceUtc)> _managedNoTimestampRunningSinceUtc = [];
     private readonly Dictionary<long, RemoteActivityCacheEntry> _remoteActivityCache = [];
 
     public ExternalSessionMonitorBackgroundService(
@@ -173,6 +174,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         if (_boardService.Runtime.HibernateActive)
         {
             _managedIdleSinceUtc.Clear();
+            _managedNoTimestampRunningSinceUtc.Clear();
             _remoteActivityCache.Clear();
             _missingSessionNotifiedTaskIds.Clear();
             _boardService.Runtime.ReplaceSessionActivities([]);
@@ -185,6 +187,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         foreach (long trackedId in _managedIdleSinceUtc.Keys.Where(id => !activeIds.Contains(id)).ToList())
         {
             _managedIdleSinceUtc.Remove(trackedId);
+        }
+
+        foreach (long trackedId in _managedNoTimestampRunningSinceUtc.Keys.Where(id => !activeIds.Contains(id)).ToList())
+        {
+            _managedNoTimestampRunningSinceUtc.Remove(trackedId);
         }
 
         foreach (long cachedId in _remoteActivityCache.Keys.Where(id => !activeIds.Contains(id)).ToList())
@@ -210,6 +217,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
             {
                 _managedIdleSinceUtc.Remove(task.Id);
+                _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
                 continue;
@@ -219,6 +227,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (_boardService.WorkflowStateProbe?.IsServerSideStepActive(task.Id) == true)
             {
                 _managedIdleSinceUtc.Remove(task.Id);
+                _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
                 bool waitingVerify = _boardService.WorkflowStateProbe.IsWaitingVerify(task.Id);
@@ -235,6 +244,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             IReadOnlyList<string> activeParallelSessions = _boardService.WorkflowStateProbe?.GetActiveParallelSessions(task.Id) ?? [];
             if (activeParallelSessions.Count > 0)
             {
+                _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 SessionActivityStatus parallelActivity = await EvaluateParallelSessionsActivityAsync(
                     task,
@@ -249,6 +259,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (string.IsNullOrWhiteSpace(task.SessionId))
             {
                 _managedIdleSinceUtc.Remove(task.Id);
+                _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
 
@@ -284,6 +295,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (waitingKind.HasValue)
             {
                 _managedIdleSinceUtc.Remove(task.Id);
+                _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
                 activities.Add(new SessionActivityStatus
                 {
@@ -369,6 +381,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         if (liveStatus.RunState == Enum_SessionRunState.NotFound)
         {
             _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
             if (_missingSessionNotifiedTaskIds.Add(task.Id))
             {
                 _boardService.AppendTaskNotice(
@@ -390,6 +403,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         if (mainUpdateUtc.HasValue && (now - mainUpdateUtc.Value).TotalSeconds < staleThresholdSeconds)
         {
             _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
             return new SessionActivityStatus
             {
                 TaskId = task.Id,
@@ -412,6 +426,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         if (subagentRecentlyActive)
         {
             _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
             return new SessionActivityStatus
             {
                 TaskId = task.Id,
@@ -428,6 +443,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         if (mainUpdateUtc.HasValue)
         {
             _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
             return new SessionActivityStatus
             {
                 TaskId = task.Id,
@@ -441,6 +457,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
         if (liveStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
         {
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
             if (!_managedIdleSinceUtc.TryGetValue(task.Id, out DateTimeOffset idleSince))
             {
                 idleSince = now;
@@ -460,9 +477,34 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 };
             }
         }
+        else if (liveStatus.RunState == Enum_SessionRunState.Running)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            string currentSessionId = task.SessionId ?? string.Empty;
+            if (!_managedNoTimestampRunningSinceUtc.TryGetValue(task.Id, out (string SessionId, DateTimeOffset SinceUtc) runningEntry) ||
+                !string.Equals(runningEntry.SessionId, currentSessionId, StringComparison.Ordinal))
+            {
+                runningEntry = (currentSessionId, now);
+                _managedNoTimestampRunningSinceUtc[task.Id] = runningEntry;
+            }
+
+            if ((now - runningEntry.SinceUtc).TotalSeconds >= staleThresholdSeconds)
+            {
+                return new SessionActivityStatus
+                {
+                    TaskId = task.Id,
+                    Kind = Enum_SessionActivityKind.SuspectedStale,
+                    LastUpdateTimeUtc = latestUpdateUtc,
+                    SubagentCount = subagentCount,
+                    RunningSubagentCount = runningSubagents,
+                    Detail = $"会话处于 Running 但连续超过 {staleThresholdSeconds} 秒未返回活动时间戳"
+                };
+            }
+        }
         else
         {
             _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
         }
 
         return new SessionActivityStatus

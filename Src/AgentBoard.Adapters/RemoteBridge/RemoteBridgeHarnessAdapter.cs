@@ -8,6 +8,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
+using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Adapters.RemoteBridge;
 
@@ -23,6 +24,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     };
 
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger? _logger;
     private readonly Lock _stateLock = new();
     private RemoteBridgeRegistration _registration;
     private IReadOnlyList<AdapterModelOption> _cachedModels;
@@ -35,7 +37,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     public RemoteBridgeHarnessAdapter(
         RemoteBridgeRegistration registration,
         IHttpClientFactory httpClientFactory,
-        bool initiallyAvailable = false)
+        bool initiallyAvailable = false,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(registration);
         ArgumentNullException.ThrowIfNull(httpClientFactory);
@@ -44,6 +47,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         string normalizedUrl = RemoteBridgeUrlValidator.NormalizeAndValidate(registration.BaseUrl);
 
         _httpClientFactory = httpClientFactory;
+        _logger = logger;
         _registration = new RemoteBridgeRegistration
         {
             AdapterName = normalizedName,
@@ -230,6 +234,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             if (!response.IsSuccessStatusCode)
             {
                 string failSummary = $"远程插件探活失败（HTTP {(int)response.StatusCode}，{snapshot.BaseUrl}）";
+                _logger?.LogWarning("远程插件 {AdapterName} 探活失败（HTTP {StatusCode}，{BaseUrl}）。", Name, (int)response.StatusCode, snapshot.BaseUrl);
                 MarkOffline(failSummary);
                 return new HarnessProbeResult
                 {
@@ -330,6 +335,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             string timeoutMsg = $"连接远程插件 {snapshot.BaseUrl} 超时（{AdapterConsts.REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS} 秒内未响应）。";
+            _logger?.LogWarning("远程插件 {AdapterName} 探活超时（{BaseUrl}）。", Name, snapshot.BaseUrl);
             MarkOffline(timeoutMsg);
             return new HarnessProbeResult
             {
@@ -344,6 +350,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         catch (Exception ex)
         {
             string errMsg = $"无法连接到远程插件 {snapshot.BaseUrl}：{ex.Message}";
+            _logger?.LogWarning(ex, "远程插件 {AdapterName} 探活异常（{BaseUrl}）。", Name, snapshot.BaseUrl);
             MarkOffline(errMsg);
             return new HarnessProbeResult
             {
@@ -409,19 +416,34 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         };
     }
 
-    public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken) =>
+        SendPromptInternalAsync(sessionId, prompt, liveSteering: false, cancellationToken);
+
+    public Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default) =>
+        SendPromptInternalAsync(sessionId, prompt, liveSteering: true, cancellationToken);
+
+    private async Task<bool> SendPromptInternalAsync(
+        string sessionId,
+        string prompt,
+        bool liveSteering,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(prompt))
         {
             return false;
         }
 
+        string trimmedId = sessionId.Trim();
         RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
-        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}/messages";
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(trimmedId)}/messages";
         Dictionary<string, object?> payload = new()
         {
             ["prompt"] = prompt
         };
+        if (liveSteering)
+        {
+            payload["liveSteering"] = true;
+        }
 
         try
         {
@@ -429,6 +451,12 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                _logger?.LogWarning(
+                    "向远程插件 {AdapterName} 会话 {SessionId} 发送指令失败（HTTP {StatusCode}，liveSteering={LiveSteering}）。",
+                    Name,
+                    trimmedId,
+                    (int)response.StatusCode,
+                    liveSteering);
                 return false;
             }
 
@@ -458,8 +486,18 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
 
             return true;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(
+                ex,
+                "向远程插件 {AdapterName} 会话 {SessionId} 发送指令异常（liveSteering={LiveSteering}）。",
+                Name,
+                trimmedId,
+                liveSteering);
             return false;
         }
     }
@@ -538,14 +576,29 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, timeoutCts.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                _logger?.LogDebug(
+                    "查询远程插件 {AdapterName} 会话 {SessionId} 用量失败（HTTP {StatusCode}）。",
+                    Name,
+                    trimmedId,
+                    (int)response.StatusCode);
                 return null;
             }
 
             string body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             return AdapterUsageParser.TryParseFromJsonString(trimmedId, Name, body, "remote-bridge:usage");
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            _logger?.LogWarning(ex, "查询远程插件 {AdapterName} 会话 {SessionId} 用量超时（5s）。", Name, trimmedId);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "查询远程插件 {AdapterName} 会话 {SessionId} 用量异常。", Name, trimmedId);
             return null;
         }
     }
@@ -563,10 +616,19 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Post, snapshot, path);
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger?.LogWarning("取消远程插件 {AdapterName} 会话 {SessionId} 失败（HTTP {StatusCode}）。", Name, sessionId.Trim(), (int)response.StatusCode);
+            }
             return response.IsSuccessStatusCode;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "取消远程插件 {AdapterName} 会话 {SessionId} 异常。", Name, sessionId.Trim());
             return false;
         }
     }
@@ -584,10 +646,19 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, new { archived });
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger?.LogWarning("归档远程插件 {AdapterName} 会话 {SessionId}（archived={Archived}）失败（HTTP {StatusCode}）。", Name, sessionId.Trim(), archived, (int)response.StatusCode);
+            }
             return response.IsSuccessStatusCode;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "归档远程插件 {AdapterName} 会话 {SessionId}（archived={Archived}）异常。", Name, sessionId.Trim(), archived);
             return false;
         }
     }
@@ -602,14 +673,20 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                _logger?.LogWarning("查询远程插件 {AdapterName} 工单 #{TaskId} 会话列表失败（HTTP {StatusCode}）。", Name, taskId, (int)response.StatusCode);
                 return [];
             }
 
             string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             return ParseSessionIdList(body);
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "查询远程插件 {AdapterName} 工单 #{TaskId} 会话列表异常。", Name, taskId);
             return [];
         }
     }
@@ -633,10 +710,19 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             object payload = new { taskId, currentTitle, mergedCommitHash };
             using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, payload);
             using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger?.LogWarning("标记远程插件 {AdapterName} 会话 {SessionId} 已合入失败（HTTP {StatusCode}）。", Name, sessionId.Trim(), (int)response.StatusCode);
+            }
             return response.IsSuccessStatusCode;
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "标记远程插件 {AdapterName} 会话 {SessionId} 已合入异常。", Name, sessionId.Trim());
             return false;
         }
     }

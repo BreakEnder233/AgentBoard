@@ -15,6 +15,8 @@ public interface IHarnessAdapter
     Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken);
     Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken) =>
         Task.FromResult(false);
+    Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default) =>
+        SendPromptToSessionAsync(sessionId, prompt, cancellationToken);
     Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);

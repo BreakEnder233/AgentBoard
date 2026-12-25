@@ -11,8 +11,12 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Protocol;
+using AgentBoard.Server.Endpoints;
+using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using Microsoft.AspNetCore.Http;
 
 namespace AgentBoard.Tests;
 
@@ -153,6 +157,55 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.True(capsEl.GetProperty("supportsLiveProbe").GetBoolean());
         Assert.True(capsEl.GetProperty("supportsConnectionConfig").GetBoolean());
         Assert.True(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
+        Assert.True(capsEl.TryGetProperty("supportsInterruptWithoutArchive", out _));
+        Assert.True(capsEl.TryGetProperty("supportsSessionResume", out _));
+        Assert.True(capsEl.TryGetProperty("supportsLiveSteering", out _));
+        Assert.True(capsEl.TryGetProperty("steeringDegradationReason", out _));
+
+        // 同时验证 AdapterApiEndpoints.BuildAdapterItemPayload 与快照能力字段完全对齐
+        object apiAdapterPayload = AdapterApiEndpoints.BuildAdapterItemPayload(agAdapter, registry);
+        using JsonDocument apiDoc = ToJsonDoc(apiAdapterPayload);
+        JsonElement apiCaps = apiDoc.RootElement.GetProperty("capabilities");
+        Assert.Equal(capsEl.GetProperty("supportsInterruptWithoutArchive").GetBoolean(), apiCaps.GetProperty("supportsInterruptWithoutArchive").GetBoolean());
+        Assert.Equal(capsEl.GetProperty("supportsSessionResume").GetBoolean(), apiCaps.GetProperty("supportsSessionResume").GetBoolean());
+        Assert.Equal(capsEl.GetProperty("supportsLiveSteering").GetBoolean(), apiCaps.GetProperty("supportsLiveSteering").GetBoolean());
+        Assert.Equal(capsEl.GetProperty("steeringDegradationReason").GetString(), apiCaps.GetProperty("steeringDegradationReason").GetString());
+    }
+
+    // 行为: AgentBoard/远程注册请求完整映射模型 Tier 与 TierModels，且 AdapterApiEndpoints 异常分类统一走 BoardExceptionClassifier
+    [Fact]
+    public void AdapterApiEndpoints_MapsRegistrationTiers_AndClassifiesExceptionsViaBoardExceptionClassifier()
+    {
+        RegisterRemoteAdapterApiRequest request = new()
+        {
+            DisplayName = "DeepSeek Harness",
+            BaseUrl = "http://127.0.0.1:4321/",
+            Models =
+            [
+                new RegisterRemoteAdapterModelItem { ModelId = "deepseek/deepseek-reasoner", DisplayName = "Reasoner", Tier = "pro" },
+                new RegisterRemoteAdapterModelItem { ModelId = "deepseek/deepseek-chat", DisplayName = "Chat", Tier = "flash" },
+                new RegisterRemoteAdapterModelItem { ModelId = "deepseek/deepseek-lite", DisplayName = "Lite", ModelTier = "flash_lite" }
+            ],
+            TierModels = new Dictionary<string, string>
+            {
+                ["flash"] = "deepseek/deepseek-chat-override"
+            }
+        };
+
+        RemoteBridgeRegistration reg = AdapterApiEndpoints.BuildRegistrationFromRequest("deepseek-harness", request);
+        Assert.Equal(3, reg.Models.Count);
+        Assert.NotNull(reg.TierModels);
+        Assert.Equal("deepseek/deepseek-reasoner", reg.TierModels!["pro"]);
+        Assert.Equal("deepseek/deepseek-chat-override", reg.TierModels["flash"]);
+        Assert.Equal("deepseek/deepseek-lite", reg.TierModels["lite"]);
+
+        IResult noRepoRes = AdapterApiEndpoints.ExecuteSafe(() => throw new NoActiveRepositoryException("当前无活跃仓库"));
+        IStatusCodeHttpResult statusResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(noRepoRes);
+        Assert.Equal(StatusCodes.Status409Conflict, statusResult.StatusCode);
+
+        IValueHttpResult valueResult = Assert.IsAssignableFrom<IValueHttpResult>(noRepoRes);
+        using JsonDocument errDoc = ToJsonDoc(valueResult.Value!);
+        Assert.Equal(CliErrorCodes.NO_ACTIVE_REPOSITORY, errDoc.RootElement.GetProperty("code").GetString());
     }
 
     // 行为: AgentBoard/Antigravity MCP 插件配置应为高频核心 Eager 工具显式开启 eager 直载，其余低频工具转为按需 Lazy 且始终排除 app-only 工具

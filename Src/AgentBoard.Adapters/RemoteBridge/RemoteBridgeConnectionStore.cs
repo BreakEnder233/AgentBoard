@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AgentBoard.Core.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Adapters.RemoteBridge;
 
@@ -15,12 +17,14 @@ public sealed class RemoteBridgeConnectionStore
     };
 
     private readonly string _filePath;
+    private readonly ILogger? _logger;
     private readonly Lock _syncLock = new();
     private readonly Dictionary<string, RemoteBridgeRegistration> _registrations = new(StringComparer.OrdinalIgnoreCase);
 
-    public RemoteBridgeConnectionStore(string filePath)
+    public RemoteBridgeConnectionStore(string filePath, ILogger? logger = null)
     {
         _filePath = filePath;
+        _logger = logger;
         LoadFromDisk();
     }
 
@@ -116,6 +120,7 @@ public sealed class RemoteBridgeConnectionStore
                         AuthToken = string.IsNullOrWhiteSpace(item.AuthToken) ? null : item.AuthToken.Trim(),
                         OpenHintTemplate = string.IsNullOrWhiteSpace(item.OpenHintTemplate) ? null : item.OpenHintTemplate.Trim(),
                         Models = item.Models ?? [],
+                        TierModels = NormalizeTierModels(item.TierModels),
                         PluginVersion = string.IsNullOrWhiteSpace(item.PluginVersion) ? null : item.PluginVersion.Trim(),
                         PluginCodeHash = string.IsNullOrWhiteSpace(item.PluginCodeHash) ? null : item.PluginCodeHash.Trim(),
                         PluginLoadedAt = string.IsNullOrWhiteSpace(item.PluginLoadedAt) ? null : item.PluginLoadedAt.Trim(),
@@ -125,9 +130,10 @@ public sealed class RemoteBridgeConnectionStore
                     };
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // 磁盘文件损坏时忽略并保持空表，不阻断服务启动。
+                _logger?.LogWarning(ex, "读取远程桥接注册表失败（{FilePath}），已降级为空注册表。", _filePath);
             }
         }
     }
@@ -148,9 +154,29 @@ public sealed class RemoteBridgeConnectionStore
             string json = JsonSerializer.Serialize(ordered, JsonOptions);
             File.WriteAllText(_filePath, json);
         }
-        catch
+        catch (Exception ex)
         {
             // 持久化失败不崩溃内存状态。
+            _logger?.LogWarning(ex, "保存远程桥接注册表失败（{FilePath}），已保留内存状态。", _filePath);
         }
+    }
+
+    private static Dictionary<string, string> NormalizeTierModels(IReadOnlyDictionary<string, string>? tierModels)
+    {
+        Dictionary<string, string> result = new(StringComparer.OrdinalIgnoreCase);
+        if (tierModels is null)
+        {
+            return result;
+        }
+
+        foreach ((string key, string value) in tierModels)
+        {
+            if (UserModelTiersConfig.TryNormalizeTierKey(key, out string normalizedTier) && !string.IsNullOrWhiteSpace(value))
+            {
+                result[normalizedTier] = value.Trim();
+            }
+        }
+
+        return result;
     }
 }

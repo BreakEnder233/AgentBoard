@@ -367,7 +367,7 @@ export function createDshBridge(ctx, options = {}) {
   const stateFilePath = resolveStateFilePath(options);
   /** @type {Map<string, Set<string>>} */
   const taskSessions = new Map();
-  /** @type {Map<string, { taskId?: string, title?: string, updatedAt: string, readOnlyMode?: boolean, archived?: boolean, cancelling?: boolean }>} */
+  /** @type {Map<string, { taskId?: string, title?: string, sourceUpdatedAt: string | null, lastSeenAt: string, readOnlyMode?: boolean, readOnlyModeKind?: string, archived?: boolean, cancelling?: boolean }>} */
   const sessionMeta = new Map();
 
   function addTaskSessionLink(taskKey, sessionId) {
@@ -413,8 +413,12 @@ export function createDshBridge(ctx, options = {}) {
           const normalizedMeta = {
             taskId: taskKey,
             title: typeof meta.title === 'string' ? meta.title : '',
-            updatedAt: normalizeTimestamp(meta.updatedAt) || new Date().toISOString(),
+            sourceUpdatedAt: normalizeTimestamp(meta.sourceUpdatedAt) || null,
+            lastSeenAt: normalizeTimestamp(meta.lastSeenAt) || normalizeTimestamp(meta.updatedAt) || new Date().toISOString(),
             readOnlyMode: Boolean(meta.readOnlyMode),
+            ...(typeof meta.readOnlyModeKind === 'string' && meta.readOnlyModeKind.trim()
+              ? { readOnlyModeKind: meta.readOnlyModeKind.trim() }
+              : {}),
             archived: Boolean(meta.archived),
             cancelling: Boolean(meta.cancelling),
           };
@@ -440,7 +444,8 @@ export function createDshBridge(ctx, options = {}) {
     try {
       if (sessionMeta.size > MAX_PERSISTED_SESSIONS) {
         const sortedEntries = Array.from(sessionMeta.entries())
-          .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
+          .reverse()
+          .sort((a, b) => String(b[1]?.lastSeenAt || '').localeCompare(String(a[1]?.lastSeenAt || '')));
         const keepIds = new Set(sortedEntries.slice(0, MAX_PERSISTED_SESSIONS).map(([sid]) => sid));
         for (const sid of Array.from(sessionMeta.keys())) {
           if (!keepIds.has(sid)) {
@@ -523,13 +528,24 @@ export function createDshBridge(ctx, options = {}) {
       addTaskSessionLink(key, sid);
     }
     const prev = sessionMeta.get(sid);
-    sessionMeta.set(sid, {
+    const hasExplicitSourceUpdatedAt = Object.prototype.hasOwnProperty.call(extraMeta, 'sourceUpdatedAt');
+    const nextSourceUpdatedAt = hasExplicitSourceUpdatedAt
+      ? (normalizeTimestamp(extraMeta.sourceUpdatedAt) || null)
+      : (normalizeTimestamp(prev?.sourceUpdatedAt) || null);
+    const nextLastSeenAt = Object.prototype.hasOwnProperty.call(extraMeta, 'lastSeenAt')
+      ? (normalizeTimestamp(extraMeta.lastSeenAt) || new Date().toISOString())
+      : new Date().toISOString();
+    const nextMeta = {
       ...prev,
       ...extraMeta,
       taskId: key ?? prev?.taskId,
       title: title || prev?.title || '',
-      updatedAt: new Date().toISOString(),
-    });
+      sourceUpdatedAt: nextSourceUpdatedAt,
+      lastSeenAt: nextLastSeenAt,
+    };
+    delete nextMeta.updatedAt;
+    sessionMeta.delete(sid);
+    sessionMeta.set(sid, nextMeta);
     persistState();
   }
 
@@ -694,11 +710,17 @@ export function createDshBridge(ctx, options = {}) {
 
     const cached = sessionMeta.get(id);
     const runState = resolveSessionRunState(state, cached);
+    const sourceUpdatedAt = normalizeTimestamp(state.updatedAt)
+      || normalizeTimestamp(state.updateTimeUtc)
+      || null;
     if (cached && cached.cancelling && runState !== 'Cancelling') {
-      recordTaskSession(cached.taskId, id, cached.title, { cancelling: false });
+      recordTaskSession(cached.taskId, id, cached.title, { cancelling: false, sourceUpdatedAt });
     }
     if (cached && runState === 'Exited' && !cached.archived && (state.archived === true || Boolean(state.archivedAt))) {
-      recordTaskSession(cached.taskId, id, cached.title, { archived: true, cancelling: false });
+      recordTaskSession(cached.taskId, id, cached.title, { archived: true, cancelling: false, sourceUpdatedAt });
+    }
+    if (cached && sourceUpdatedAt && cached.sourceUpdatedAt !== sourceUpdatedAt) {
+      recordTaskSession(cached.taskId, id, cached.title, { sourceUpdatedAt });
     }
 
     const title = state.title
@@ -706,10 +728,7 @@ export function createDshBridge(ctx, options = {}) {
       || cached?.title
       || id;
     const summary = state.summary || defaultSummaryForRunState(runState);
-    const updateTimeUtc = normalizeTimestamp(state.updatedAt)
-      || normalizeTimestamp(state.updateTimeUtc)
-      || cached?.updatedAt
-      || new Date().toISOString();
+    const updateTimeUtc = sourceUpdatedAt;
 
     return {
       runState,

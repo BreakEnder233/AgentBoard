@@ -370,6 +370,55 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         Assert.Equal(2, _adapter.StatusQueryCount);
     }
 
+    // 行为: AgentBoard/Running 且 UpdateTimeUtc 为 null 的会话连续超时后自动转为 SuspectedStale，恢复有效时间戳后清除僵死标记
+    [Fact]
+    public async Task HealthMonitor_MarksRunningSessionWithoutTimestampSuspectedStaleAfterThreshold_AndRecoversWhenTimestampReturns()
+    {
+        _config.StaleSessionIdleSeconds = 60;
+        DateTimeOffset t0 = new(2026, 12, 4, 15, 0, 0, TimeSpan.Zero);
+
+        TaskItem task = _boardService.CreateTask(new CreateTaskRequest { Title = "无时间戳Running超时测试", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(task.Id, "conv-no-ts-running", "无时间戳会话", "task/t-1", _tempDir);
+
+        _adapter.SessionStatusBySessionId["conv-no-ts-running"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Running,
+            UpdateTimeUtc = null,
+            OpenHint = "conv-no-ts-running"
+        };
+
+        // 首次巡检开始计时，尚未超时 -> Active
+        await _monitor.PollManagedSessionHealthAsync(t0, CancellationToken.None);
+        BoardSnapshot snap0 = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.Active, snap0.SessionActivities[task.Id].Kind);
+        Assert.DoesNotContain(task.Id, snap0.StaleSessionTaskIds);
+
+        // 尚未达到 60 秒阈值 -> 仍为 Active
+        await _monitor.PollManagedSessionHealthAsync(t0.AddSeconds(35), CancellationToken.None);
+        BoardSnapshot snap35 = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.Active, snap35.SessionActivities[task.Id].Kind);
+        Assert.DoesNotContain(task.Id, snap35.StaleSessionTaskIds);
+
+        // 达到/超过 60 秒阈值 -> 转为 SuspectedStale
+        await _monitor.PollManagedSessionHealthAsync(t0.AddSeconds(70), CancellationToken.None);
+        BoardSnapshot snap70 = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.SuspectedStale, snap70.SessionActivities[task.Id].Kind);
+        Assert.Contains(task.Id, snap70.StaleSessionTaskIds);
+
+        // 后续远端恢复返回近期时间戳 -> 恢复 Active 并解除僵死标记
+        _adapter.SessionStatusBySessionId["conv-no-ts-running"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Running,
+            UpdateTimeUtc = t0.AddSeconds(100),
+            OpenHint = "conv-no-ts-running"
+        };
+        await _monitor.PollManagedSessionHealthAsync(t0.AddSeconds(105), CancellationToken.None);
+        BoardSnapshot snap105 = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.Active, snap105.SessionActivities[task.Id].Kind);
+        Assert.DoesNotContain(task.Id, snap105.StaleSessionTaskIds);
+    }
+
     private async Task<JsonDocument> CallMcpToolAsync(string toolName, object arguments)
     {
         string requestJson = JsonSerializer.Serialize(new

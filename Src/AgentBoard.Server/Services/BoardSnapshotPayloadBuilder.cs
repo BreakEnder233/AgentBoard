@@ -178,7 +178,9 @@ public sealed class BoardSnapshotPayloadBuilder
                     supportsConnectionConfig = caps.SupportsConnectionConfig,
                     supportsDynamicModelSync = caps.SupportsDynamicModelSync,
                     supportsInterruptWithoutArchive = caps.SupportsInterruptWithoutArchive,
-                    supportsSessionResume = caps.SupportsSessionResume
+                    supportsSessionResume = caps.SupportsSessionResume,
+                    supportsLiveSteering = caps.SupportsLiveSteering,
+                    steeringDegradationReason = caps.SteeringDegradationReason
                 }
             };
         }).ToList();

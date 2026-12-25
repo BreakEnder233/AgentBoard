@@ -1386,5 +1386,139 @@ test('dsh-bridge & bridge-routes: /health 暴露 SupportsLiveSteering 能力声�
   }
 });
 
+test('dsh-bridge: 缺失 updatedAt 时 updateTimeUtc 返回 null（不假在线）、按 lastSeenAt 保持 1000 条 LRU 顺序并区分普通追发与 liveSteering', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-t77-'));
+  try {
+    const stateFilePath = path.join(tempDir, 'session-state.json');
+
+    // 1) 缺失 updatedAt / updateTimeUtc 时严禁伪造当前时间，即使存在本地缓存或旧版持久化 updatedAt 也必须返回 null
+    const sessions = new Map();
+    const prompts = [];
+    const sessionController = {
+      async create() {
+        const sid = `no-ts-${sessions.size + 1}`;
+        sessions.set(sid, {
+          sessionId: sid,
+          title: '[#77] 无时间戳会话',
+          running: true,
+          archived: false,
+        });
+        return { sessionId: sid };
+      },
+      async prompt(req) {
+        prompts.push(req);
+      },
+      async state({ sessionId }) {
+        const item = sessions.get(sessionId);
+        if (!item) {
+          const err = new Error('session/not-found');
+          err.code = 'session/not-found';
+          throw err;
+        }
+        return {
+          running: item.running,
+          archived: item.archived,
+          title: item.title,
+          updatedAt: item.updatedAt,
+          updateTimeUtc: item.updateTimeUtc,
+        };
+      },
+    };
+    const workspaceRegistry = {
+      async archiveSession(sessionId) {
+        const item = sessions.get(sessionId);
+        if (item) {
+          item.running = false;
+          item.archived = true;
+        }
+      },
+      async unarchiveSession(sessionId) {
+        const item = sessions.get(sessionId);
+        if (item) item.archived = false;
+      },
+    };
+    const ctx = {
+      get: (k) => (k === 'sessionController' ? sessionController : k === 'workspaceRegistry' ? workspaceRegistry : null),
+      logger: { info() {}, warn() {}, error() {} },
+    };
+
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+    const created = await bridge.createSession({ taskId: 77, sessionTitle: '[#77] 无时间戳会话', prompt: 'start' });
+    const statusMissingTs = await bridge.getSessionStatus(created.sessionId);
+    assert.equal(statusMissingTs.runState, 'Running');
+    assert.equal(statusMissingTs.updateTimeUtc, null, '缺失 state.updatedAt/updateTimeUtc 时必须返回 null 避免假在线');
+
+    // 验证落盘结构拆分为 sourceUpdatedAt(null) 与 lastSeenAt(ISO 字符串)
+    const persistedAfterCreate = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+    const savedMeta = persistedAfterCreate.sessionMeta[created.sessionId];
+    assert.equal(savedMeta.sourceUpdatedAt, null);
+    assert.equal(typeof savedMeta.lastSeenAt, 'string');
+    assert.equal('updatedAt' in savedMeta, false);
+
+    // DSH 后续返回真实 state.updateTimeUtc 时透出真实值；再度缺失时仍返回 null
+    sessions.get(created.sessionId).updateTimeUtc = '2026-05-01T12:00:00.000Z';
+    assert.equal((await bridge.getSessionStatus(created.sessionId)).updateTimeUtc, '2026-05-01T12:00:00.000Z');
+    sessions.get(created.sessionId).updateTimeUtc = undefined;
+    assert.equal((await bridge.getSessionStatus(created.sessionId)).updateTimeUtc, null);
+
+    // 2) 归档/退出会话区分：liveSteering=true 返回 409 STEERING_DEGRADED，普通追发（不带 liveSteering）正常透传
+    await bridge.archiveSession(created.sessionId, true);
+    await assert.rejects(
+      () => bridge.sendPromptToSession(created.sessionId, '即时纠偏', { liveSteering: true }),
+      (err) => err?.statusCode === 409 && err?.code === 'STEERING_DEGRADED',
+    );
+    const normalFollowUp = await bridge.sendPromptToSession(created.sessionId, '普通追发续跑');
+    assert.equal(normalFollowUp.accepted, true);
+    assert.equal(normalFollowUp.delivered, true);
+    assert.equal(prompts.at(-1).content[0].text, '普通追发续跑');
+
+    // 3) 兼容旧版仅含 updatedAt 的持久化文件：恢复 lastSeenAt 保序 LRU，且不把旧 updatedAt 误当 sourceUpdatedAt
+    const lruDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-lru-'));
+    try {
+      const lruFile = path.join(lruDir, 'session-state.json');
+      const seededMeta = {};
+      const seededTasks = {};
+      const baseMs = Date.parse('2026-01-01T00:00:00.000Z');
+      for (let i = 0; i < 1002; i += 1) {
+        const sid = `sess-${String(i).padStart(4, '0')}`;
+        const iso = new Date(baseMs + i * 1000).toISOString();
+        // 混合旧版 updatedAt 与新版 lastSeenAt（sourceUpdatedAt 全部缺失/null）
+        seededMeta[sid] = i < 500
+          ? { taskId: String(i), title: sid, updatedAt: iso, archived: false, cancelling: false }
+          : { taskId: String(i), title: sid, sourceUpdatedAt: null, lastSeenAt: iso, archived: false, cancelling: false };
+        seededTasks[String(i)] = [sid];
+      }
+      fs.writeFileSync(lruFile, JSON.stringify({
+        version: 1,
+        updatedAt: new Date(baseMs + 2_000_000).toISOString(),
+        taskSessions: seededTasks,
+        sessionMeta: seededMeta,
+      }), 'utf8');
+
+      sessions.set('sess-0999', { sessionId: 'sess-0999', title: 'sess-0999', running: true, archived: false });
+      const lruBridge = createDshBridge(ctx, { stateDir: lruDir });
+
+      // 旧版加载的 sess-0999 无真实 state.updatedAt 时仍返回 null
+      assert.equal((await lruBridge.getSessionStatus('sess-0999')).updateTimeUtc, null);
+
+      // 新增第 1003 条触发 1000 条 LRU 裁剪：应按 lastSeenAt 淘汰最旧的 sess-0000..sess-0002，保留最新的 sess-1001 与新建会话
+      const newest = await lruBridge.createSession({ taskId: 9999, sessionTitle: 'newest', prompt: 'hi' });
+      const afterPrune = JSON.parse(fs.readFileSync(lruFile, 'utf8'));
+      const remainingIds = Object.keys(afterPrune.sessionMeta);
+      assert.equal(remainingIds.length, 1000);
+      assert.equal('sess-0000' in afterPrune.sessionMeta, false);
+      assert.equal('sess-0001' in afterPrune.sessionMeta, false);
+      assert.equal('sess-0002' in afterPrune.sessionMeta, false);
+      assert.equal('sess-0003' in afterPrune.sessionMeta, true);
+      assert.equal('sess-1001' in afterPrune.sessionMeta, true);
+      assert.equal(newest.sessionId in afterPrune.sessionMeta, true);
+    } finally {
+      fs.rmSync(lruDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 
 

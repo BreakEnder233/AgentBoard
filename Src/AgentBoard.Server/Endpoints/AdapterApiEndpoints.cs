@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.RemoteBridge;
 using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
@@ -106,6 +107,7 @@ public static class AdapterApiEndpoints
             HarnessAdapterRegistry adapterRegistry,
             RemoteBridgeConnectionStore connectionStore,
             IHttpClientFactory httpClientFactory,
+            ILogger<RemoteBridgeHarnessAdapter> bridgeLogger,
             BoardChangeNotifier notifier) =>
             ExecuteSafe(() =>
             {
@@ -115,25 +117,7 @@ public static class AdapterApiEndpoints
                     return Results.BadRequest(new { error = $"适配器名称 \"{normalizedName}\" 为内置保留名称，禁止通过动态注册覆盖。" });
                 }
 
-                string normalizedUrl = RemoteBridgeUrlValidator.NormalizeAndValidate(request.BaseUrl);
-                List<AdapterModelOption> models = MapSubmittedModels(normalizedName, request.Models);
-                DateTimeOffset now = DateTimeOffset.UtcNow;
-
-                RemoteBridgeRegistration registration = new()
-                {
-                    AdapterName = normalizedName,
-                    DisplayName = string.IsNullOrWhiteSpace(request.DisplayName) ? normalizedName : request.DisplayName.Trim(),
-                    BaseUrl = normalizedUrl,
-                    AuthToken = string.IsNullOrWhiteSpace(request.AuthToken) ? null : request.AuthToken.Trim(),
-                    OpenHintTemplate = string.IsNullOrWhiteSpace(request.OpenHintTemplate) ? null : request.OpenHintTemplate.Trim(),
-                    Models = models,
-                    PluginVersion = NormalizeOptional(request.PluginVersion),
-                    PluginCodeHash = NormalizeOptional(request.PluginCodeHash),
-                    PluginLoadedAt = NormalizeOptional(request.PluginLoadedAt),
-                    PluginBuildTime = NormalizeOptional(request.PluginBuildTime),
-                    RegisteredAtUtc = now,
-                    LastSeenAtUtc = now
-                };
+                RemoteBridgeRegistration registration = BuildRegistrationFromRequest(normalizedName, request);
 
                 RemoteBridgeHarnessAdapter bridgeAdapter;
                 if (adapterRegistry.TryResolve(normalizedName, out IHarnessAdapter? existing) &&
@@ -144,7 +128,7 @@ public static class AdapterApiEndpoints
                 }
                 else
                 {
-                    bridgeAdapter = new RemoteBridgeHarnessAdapter(registration, httpClientFactory, initiallyAvailable: true);
+                    bridgeAdapter = new RemoteBridgeHarnessAdapter(registration, httpClientFactory, initiallyAvailable: true, logger: bridgeLogger);
                     adapterRegistry.RegisterOrUpdateDynamic(bridgeAdapter);
                 }
 
@@ -239,86 +223,132 @@ public static class AdapterApiEndpoints
             {
                 supportsLiveProbe = caps.SupportsLiveProbe,
                 supportsConnectionConfig = caps.SupportsConnectionConfig,
-                supportsDynamicModelSync = caps.SupportsDynamicModelSync
+                supportsDynamicModelSync = caps.SupportsDynamicModelSync,
+                supportsInterruptWithoutArchive = caps.SupportsInterruptWithoutArchive,
+                supportsSessionResume = caps.SupportsSessionResume,
+                supportsLiveSteering = caps.SupportsLiveSteering,
+                steeringDegradationReason = caps.SteeringDegradationReason
             }
+        };
+    }
+
+    public static RemoteBridgeRegistration BuildRegistrationFromRequest(
+        string normalizedName,
+        RegisterRemoteAdapterApiRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string normalizedUrl = RemoteBridgeUrlValidator.NormalizeAndValidate(request.BaseUrl);
+        (List<AdapterModelOption> models, Dictionary<string, string> tierModels) =
+            MapSubmittedModelsAndTiers(normalizedName, request.Models, request.Tiers, request.TierModels);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        return new RemoteBridgeRegistration
+        {
+            AdapterName = normalizedName,
+            DisplayName = string.IsNullOrWhiteSpace(request.DisplayName) ? normalizedName : request.DisplayName.Trim(),
+            BaseUrl = normalizedUrl,
+            AuthToken = string.IsNullOrWhiteSpace(request.AuthToken) ? null : request.AuthToken.Trim(),
+            OpenHintTemplate = string.IsNullOrWhiteSpace(request.OpenHintTemplate) ? null : request.OpenHintTemplate.Trim(),
+            Models = models,
+            TierModels = tierModels,
+            PluginVersion = NormalizeOptional(request.PluginVersion),
+            PluginCodeHash = NormalizeOptional(request.PluginCodeHash),
+            PluginLoadedAt = NormalizeOptional(request.PluginLoadedAt),
+            PluginBuildTime = NormalizeOptional(request.PluginBuildTime),
+            RegisteredAtUtc = now,
+            LastSeenAtUtc = now
         };
     }
 
     private static string? NormalizeOptional(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    private static List<AdapterModelOption> MapSubmittedModels(
+    internal static (List<AdapterModelOption> Models, Dictionary<string, string> TierModels) MapSubmittedModelsAndTiers(
         string adapterName,
-        List<RegisterRemoteAdapterModelItem>? items)
+        List<RegisterRemoteAdapterModelItem>? items,
+        IReadOnlyDictionary<string, string>? tiers = null,
+        IReadOnlyDictionary<string, string>? tierModels = null)
     {
         List<AdapterModelOption> result = [];
-        if (items is null)
-        {
-            return result;
-        }
+        Dictionary<string, string> mappedTiers = new(StringComparer.OrdinalIgnoreCase);
 
-        int order = 0;
-        foreach (RegisterRemoteAdapterModelItem item in items)
+        if (items is not null)
         {
-            string? rawId = !string.IsNullOrWhiteSpace(item.ModelId) ? item.ModelId : item.Id;
-            if (string.IsNullOrWhiteSpace(rawId))
+            int order = 0;
+            foreach (RegisterRemoteAdapterModelItem item in items)
             {
-                continue;
+                string? rawId = !string.IsNullOrWhiteSpace(item.ModelId) ? item.ModelId : item.Id;
+                if (string.IsNullOrWhiteSpace(rawId))
+                {
+                    continue;
+                }
+
+                string id = rawId.Trim();
+                result.Add(new AdapterModelOption
+                {
+                    AdapterName = adapterName,
+                    ModelId = id,
+                    DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? id : item.DisplayName.Trim(),
+                    Description = item.Description?.Trim() ?? string.Empty,
+                    Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
+                    IsCustom = false,
+                    SortOrder = item.SortOrder > 0 ? item.SortOrder : order++
+                });
+
+                string? rawTier = !string.IsNullOrWhiteSpace(item.Tier) ? item.Tier : item.ModelTier;
+                if (!string.IsNullOrWhiteSpace(rawTier) &&
+                    UserModelTiersConfig.TryNormalizeTierKey(rawTier, out string normalizedTier) &&
+                    !mappedTiers.ContainsKey(normalizedTier))
+                {
+                    mappedTiers[normalizedTier] = id;
+                }
             }
-
-            string id = rawId.Trim();
-            result.Add(new AdapterModelOption
-            {
-                AdapterName = adapterName,
-                ModelId = id,
-                DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? id : item.DisplayName.Trim(),
-                Description = item.Description?.Trim() ?? string.Empty,
-                Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
-                IsCustom = false,
-                SortOrder = item.SortOrder > 0 ? item.SortOrder : order++
-            });
         }
 
-        return result;
+        MergeTierMap(mappedTiers, tiers);
+        MergeTierMap(mappedTiers, tierModels);
+        return (result, mappedTiers);
     }
 
-    private static IResult ExecuteSafe(Func<IResult> action)
+    private static void MergeTierMap(
+        Dictionary<string, string> target,
+        IReadOnlyDictionary<string, string>? source)
+    {
+        if (source is null)
+        {
+            return;
+        }
+
+        foreach ((string key, string value) in source)
+        {
+            if (UserModelTiersConfig.TryNormalizeTierKey(key, out string normalizedTier) && !string.IsNullOrWhiteSpace(value))
+            {
+                target[normalizedTier] = value.Trim();
+            }
+        }
+    }
+
+    public static IResult ExecuteSafe(Func<IResult> action)
     {
         try
         {
             return action();
         }
-        catch (KeyNotFoundException ex)
+        catch (Exception ex) when (BoardExceptionClassifier.TryToRestResult(ex, BoardExceptionSurface.RestApi, out IResult result))
         {
-            return Results.NotFound(new { error = ex.Message });
-        }
-        catch (ArgumentException ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
-        }
-        catch (InvalidOperationException ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
+            return result;
         }
     }
 
-    private static async Task<IResult> ExecuteSafeAsync(Func<Task<IResult>> action)
+    public static async Task<IResult> ExecuteSafeAsync(Func<Task<IResult>> action)
     {
         try
         {
             return await action().ConfigureAwait(false);
         }
-        catch (KeyNotFoundException ex)
+        catch (Exception ex) when (BoardExceptionClassifier.TryToRestResult(ex, BoardExceptionSurface.RestApi, out IResult result))
         {
-            return Results.NotFound(new { error = ex.Message });
-        }
-        catch (ArgumentException ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
-        }
-        catch (InvalidOperationException ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
+            return result;
         }
     }
 }

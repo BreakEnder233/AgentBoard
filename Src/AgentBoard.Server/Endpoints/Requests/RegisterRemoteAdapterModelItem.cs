@@ -9,5 +9,7 @@ public sealed class RegisterRemoteAdapterModelItem
     public string? Id { get; init; }
     public string? DisplayName { get; init; }
     public string? Description { get; init; }
+    public string? Tier { get; init; }
+    public string? ModelTier { get; init; }
     public int SortOrder { get; init; }
 }
