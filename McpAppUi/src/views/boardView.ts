@@ -169,6 +169,19 @@ export function scrollBoardToSection(container: HTMLElement, section: BoardSecti
   container.scrollTo({ top: targetTop, behavior: 'smooth' });
 }
 
+export function scrollBoardToTask(container: HTMLElement, taskId: number): boolean {
+  const state = activeBoardState;
+  if (!state || state.container !== container) return false;
+  const idx = state.items.findIndex(item => item.kind === 'task-row' && item.task.id === taskId);
+  if (idx < 0) return false;
+  const itemTop = state.offsets[idx] ?? 0;
+  const viewH = container.clientHeight || window.innerHeight || 640;
+  const targetTop = Math.max(0, itemTop - Math.round(viewH * 0.25));
+  container.scrollTo({ top: targetTop, behavior: 'smooth' });
+  renderVirtualWindow(state, false);
+  return true;
+}
+
 export function renderBoardView(
   container: HTMLElement,
   boardState: BoardPayload,
@@ -1281,6 +1294,7 @@ function renderHorizontalCard(
         </label>
         ${toggleHtml}
         <span class="task-key ${keyExtraCls}">#${t.id}</span>
+        <span class="tag tag-rev mono" title="工单乐观并发修订号 r${t.revision ?? 1}">r${t.revision ?? 1}</span>
         <span class="status-badge st-${esc(isUserPaused ? 'UserPaused' : isHumanAction ? 'HumanAction' : t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
         <div class="row-title-wrap">
           <div class="row-title" title="${esc(t.title)}">${esc(t.title)}</div>

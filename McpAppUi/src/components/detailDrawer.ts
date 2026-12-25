@@ -8,8 +8,10 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskGovernanceDetailPayload,
   TaskItem,
   TaskStorageFileInfo,
+  VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
   WorkflowGraphPreviewNode,
   WorkflowPendingApprovalPayload,
@@ -55,6 +57,7 @@ import { renderDetailMergeProgressSection, renderDetailTestProgressSection } fro
 import { createWorkflowDagCanvas, type WorkflowDagCanvasController } from './workflowDagCanvas';
 import { buildDagFromPreview } from '../utils/dagLayout';
 import { openModal } from '../utils/modalManager';
+import { handleStaleRevisionConflict, handleWorkspaceDivergedConflict } from '../utils/conflictGuard';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
@@ -99,7 +102,17 @@ const manualCommitHashDraftByTask = new Map<number, string>();
 const manualAssistInstructionDraftByTask = new Map<number, string>();
 const manualAssistAdapterByTask = new Map<number, string>();
 const manualAssistExpandedByTask = new Set<number>();
+const governanceDetailCache = new Map<number, TaskGovernanceDetailPayload>();
+const governanceFetchInFlight = new Set<number>();
+const checkpointsCache = new Map<number, VcsCheckpointInfo[]>();
+const checkpointsFetchInFlight = new Set<number>();
+const checkpointsOpenByTask = new Set<number>();
 let lastRenderedHumanSlotKey = '';
+
+export function openDetailCheckpointsForTask(taskId: number): void {
+  checkpointsOpenByTask.add(taskId);
+  checkpointsCache.delete(taskId);
+}
 let detailRuntimeCanvas: WorkflowDagCanvasController | null = null;
 let detailWfViewMode: 'graph' | 'strip' = 'graph';
 
@@ -158,6 +171,11 @@ export function clearDetailDrawerCaches(): void {
   manualAssistInstructionDraftByTask.clear();
   manualAssistAdapterByTask.clear();
   manualAssistExpandedByTask.clear();
+  governanceDetailCache.clear();
+  governanceFetchInFlight.clear();
+  checkpointsCache.clear();
+  checkpointsFetchInFlight.clear();
+  checkpointsOpenByTask.clear();
   lastRenderedHumanSlotKey = '';
 }
 
@@ -192,6 +210,13 @@ export function renderDetailDrawer(
   detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApprovalHeader || isHumanActionHeader) ? 'task-key-warn' : ''}`;
   detailIdEl.onclick = () => copyTextWithToast(`#${t.id}`, '已复制工单编号');
 
+  const detailRevEl = document.getElementById('detailRevision');
+  if (detailRevEl) {
+    const rev = t.revision ?? 1;
+    detailRevEl.textContent = `r${rev}`;
+    detailRevEl.title = `工单乐观并发修订号 r${rev}`;
+  }
+
   const st = document.getElementById('detailStatus')!;
   st.textContent = getTaskStatusLabel(t.status, t.waitKind);
   st.className = `status-badge st-${isUserPausedHeader ? 'UserPaused' : isHumanActionHeader ? 'HumanAction' : t.status}`;
@@ -208,6 +233,8 @@ export function renderDetailDrawer(
       <div id="detailSlotTop" class="stack-sm"></div>
       <div id="detailSlotHuman" class="stack-sm"></div>
       <div id="detailSlotWorkflow" class="stack-sm"></div>
+      <div id="detailSlotGovernance" class="stack-sm"></div>
+      <div id="detailSlotCheckpoints" class="stack-sm"></div>
       <div id="detailSlotInfo" class="stack-sm"></div>
       <div class="section">
         <div class="section-head">
@@ -466,6 +493,8 @@ function updateDynamicSlots(
 
   renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
   renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+  renderGovernanceScopeSlot(payload, transport, callbacks);
+  renderCheckpointsSlot(payload, transport, callbacks);
 
   // 基本与 Git 信息槽
   const tagsHtml = tags.length
@@ -1527,9 +1556,20 @@ function bindDynamicSlotEvents(
   });
 
   wire('actApprove', async () => {
-    await transport.approvePlan(task.id, true);
-    showToast(`工单 #${task.id} 已批准并开工`);
-    await callbacks.onRefresh();
+    try {
+      await transport.approvePlan(task.id, true, {
+        expectedRevision: task.revision,
+        expectedPlanSha256: task.currentPlanSha256 ?? undefined
+      });
+      showToast(`工单 #${task.id} 已批准并开工`);
+      await callbacks.onRefresh();
+    } catch (err) {
+      const handled = await handleStaleRevisionConflict(err, {
+        actionLabel: `批准工单 #${task.id} 方案`,
+        onRefresh: () => callbacks.onRefresh()
+      });
+      if (!handled) throw err;
+    }
   });
 
   wire('actMerge', async () => {
@@ -2392,7 +2432,8 @@ function renderWorkflowDetailSlot(
         await transport.resolveWorkflowApproval(runId, {
           approved,
           approvalNonce: nonce,
-          note
+          note,
+          expectedTaskRevision: task.revision
         });
         workflowApprovalDraftByRun.delete(runId);
         clearWorkflowApprovalCacheForRun(runId);
@@ -2400,7 +2441,13 @@ function renderWorkflowDetailSlot(
         showToast(approved ? '已批准工作流审批，工作流将继续推进' : '已驳回当前工作流步骤');
         await callbacks.onRefresh();
       } catch (err) {
-        showToast(`工作流审批操作失败：${(err as Error).message}`);
+        const handled = await handleStaleRevisionConflict(err, {
+          actionLabel: `工作流审批（工单 #${task.id}）`,
+          onRefresh: () => callbacks.onRefresh()
+        });
+        if (!handled) {
+          showToast(`工作流审批操作失败：${(err as Error).message}`);
+        }
         clearWorkflowApprovalCacheForRun(runId);
         workflowRunLastFetchAt.delete(runId);
         refreshApprovalMetadata();
@@ -2541,9 +2588,244 @@ async function hydrateWorkflowData(
       } else {
         renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
   renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+  renderGovernanceScopeSlot(payload, transport, callbacks);
+  renderCheckpointsSlot(payload, transport, callbacks);
       }
     }
   } catch (err) {
     showToast(`同步工作流详情失败：${(err as Error).message}`);
   }
+}
+
+
+function renderGovernanceScopeSlot(
+  payload: TaskDetailPayload,
+  transport: BoardTransport,
+  callbacks: DetailDrawerCallbacks
+): void {
+  const host = document.getElementById('detailSlotGovernance');
+  if (!host) return;
+  const task = payload.detail.task;
+  const gov = payload.detail.governance;
+  const pendingCount = gov?.pendingExpandCount ?? 0;
+
+  if (pendingCount <= 0) {
+    governanceDetailCache.delete(task.id);
+    host.innerHTML = '';
+    return;
+  }
+
+  const cached = governanceDetailCache.get(task.id);
+  if (!cached && !governanceFetchInFlight.has(task.id)) {
+    governanceFetchInFlight.add(task.id);
+    void transport.getTaskGovernance(task.id)
+      .then(res => {
+        governanceDetailCache.set(task.id, res);
+        if (mountedTaskId === task.id) {
+          renderGovernanceScopeSlot(payload, transport, callbacks);
+        }
+      })
+      .catch(() => {
+        // ignore transient governance fetch failure
+      })
+      .finally(() => {
+        governanceFetchInFlight.delete(task.id);
+      });
+  }
+
+  const pendingList = cached
+    ? (cached.pendingScopeRevisions && cached.pendingScopeRevisions.length > 0
+      ? cached.pendingScopeRevisions
+      : (cached.scopeRevisions || []).filter(r => r.status === 'Pending'))
+    : [];
+
+  host.innerHTML = `
+    <div class="section" style="border-color:color-mix(in srgb, var(--warn) 60%, var(--border));">
+      <div class="section-head">
+        <h3>⚠ 待审批扩范围申请（${pendingCount} · r${task.revision ?? 1}）</h3>
+        <button type="button" class="btn btn-xs" id="actRefreshGovScope">刷新申请</button>
+      </div>
+      ${pendingList.length === 0
+        ? '<div class="text-muted" style="font-size:12px;">正在加载待审批扩范围明细…</div>'
+        : pendingList.map(req => `
+            <div class="checkpoint-row" style="margin-top:4px;">
+              <div style="min-width:0;flex:1;">
+                <div><strong>申请 #${req.id}</strong> · <span class="mono">${esc((req.addedPaths || []).join(', '))}</span></div>
+                ${req.reason ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">理由：${esc(req.reason)}</div>` : ''}
+              </div>
+              <button type="button" class="btn btn-success btn-xs" data-approve-scope-id="${req.id}">✓ 批准扩范围</button>
+            </div>
+          `).join('')}
+    </div>
+  `;
+
+  host.querySelector<HTMLButtonElement>('#actRefreshGovScope')?.addEventListener('click', () => {
+    governanceDetailCache.delete(task.id);
+    renderGovernanceScopeSlot(payload, transport, callbacks);
+  });
+
+  host.querySelectorAll<HTMLButtonElement>('[data-approve-scope-id]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const pendingRevisionId = Number(btn.dataset.approveScopeId);
+      btn.disabled = true;
+      void (async () => {
+        try {
+          await transport.approveExpandScope(task.id, {
+            pendingRevisionId,
+            expectedRevision: task.revision
+          });
+          governanceDetailCache.delete(task.id);
+          showToast(`工单 #${task.id} 扩范围申请 #${pendingRevisionId} 已批准`);
+          await callbacks.onRefresh();
+        } catch (err) {
+          const handled = await handleStaleRevisionConflict(err, {
+            actionLabel: `批准工单 #${task.id} 扩范围申请 #${pendingRevisionId}`,
+            onRefresh: async () => {
+              governanceDetailCache.delete(task.id);
+              await callbacks.onRefresh();
+            }
+          });
+          if (!handled) {
+            showToast(`批准扩范围失败：${(err as Error).message}`);
+          }
+          btn.disabled = false;
+        }
+      })();
+    });
+  });
+}
+
+function renderCheckpointsSlot(
+  payload: TaskDetailPayload,
+  transport: BoardTransport,
+  callbacks: DetailDrawerCallbacks
+): void {
+  const host = document.getElementById('detailSlotCheckpoints');
+  if (!host) return;
+  const task = payload.detail.task;
+  const isOpen = checkpointsOpenByTask.has(task.id);
+  const cached = checkpointsCache.get(task.id);
+
+  if (isOpen && !cached && !checkpointsFetchInFlight.has(task.id)) {
+    checkpointsFetchInFlight.add(task.id);
+    void transport.listCheckpoints(task.id)
+      .then(res => {
+        checkpointsCache.set(task.id, Array.isArray(res?.checkpoints) ? res.checkpoints : []);
+        if (mountedTaskId === task.id) {
+          renderCheckpointsSlot(payload, transport, callbacks);
+        }
+      })
+      .catch(() => {
+        checkpointsCache.set(task.id, []);
+        if (mountedTaskId === task.id) {
+          renderCheckpointsSlot(payload, transport, callbacks);
+        }
+      })
+      .finally(() => {
+        checkpointsFetchInFlight.delete(task.id);
+      });
+  }
+
+  const list = cached || [];
+  const rollbackForbidden = task.executionMode === 'PlanOnly';
+
+  host.innerHTML = `
+    <div class="section">
+      <div class="section-head">
+        <h3>📍 检查点（Checkpoints${cached ? ` · ${list.length}` : ''}）</h3>
+        <div class="action-bar" style="gap:5px;">
+          ${isOpen ? '<button type="button" class="btn btn-xs" id="actRefreshCheckpoints">刷新</button>' : ''}
+          <button type="button" class="btn btn-xs" id="actToggleCheckpoints">${isOpen ? '收起' : '展开管理 / 回滚'}</button>
+        </div>
+      </div>
+      ${isOpen ? `
+        <div class="action-bar" style="margin-bottom:6px;">
+          <input id="detailCheckpointLabelInput" type="text" placeholder="可选检查点标签（如 before-fix）" style="flex:1;min-width:160px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;" />
+          <button type="button" class="btn btn-primary btn-xs" id="actSaveCheckpoint">+ 保存检查点</button>
+        </div>
+        ${rollbackForbidden ? '<div class="banner banner-warn" style="margin-bottom:6px;font-size:11.5px;">🔒 PlanOnly 只读方案模式下禁止执行检查点回滚。</div>' : ''}
+        ${!cached
+          ? '<div class="text-muted" style="font-size:12px;">正在读取检查点列表…</div>'
+          : list.length === 0
+            ? '<div class="text-muted" style="font-size:12px;">暂无检查点记录。</div>'
+            : `<div class="stack-sm">
+                ${list.map(cp => `
+                  <div class="checkpoint-row">
+                    <div style="min-width:0;flex:1;">
+                      <strong class="mono">${esc(cp.checkpointId)}</strong>
+                      ${cp.label ? ` · ${esc(cp.label)}` : ''}
+                      <div class="text-muted" style="font-size:11px;">${cp.changedFileCount} 文件 · ${esc(formatTime(cp.createdAtUtc))}</div>
+                    </div>
+                    <button type="button" class="btn btn-warn btn-xs" data-rollback-cp="${esc(cp.checkpointId)}" ${rollbackForbidden ? 'disabled' : ''}>↺ 回滚到此检查点</button>
+                  </div>
+                `).join('')}
+              </div>`}
+      ` : '<div class="text-muted" style="font-size:11.5px;">支持全 VCS 检查点保存与带人工分叉保护（409 WORKSPACE_DIVERGED）的安全回滚。</div>'}
+    </div>
+  `;
+
+  host.querySelector<HTMLButtonElement>('#actToggleCheckpoints')?.addEventListener('click', () => {
+    if (checkpointsOpenByTask.has(task.id)) {
+      checkpointsOpenByTask.delete(task.id);
+    } else {
+      checkpointsOpenByTask.add(task.id);
+    }
+    renderCheckpointsSlot(payload, transport, callbacks);
+  });
+
+  host.querySelector<HTMLButtonElement>('#actRefreshCheckpoints')?.addEventListener('click', () => {
+    checkpointsCache.delete(task.id);
+    renderCheckpointsSlot(payload, transport, callbacks);
+  });
+
+  host.querySelector<HTMLButtonElement>('#actSaveCheckpoint')?.addEventListener('click', () => {
+    const inputEl = document.getElementById('detailCheckpointLabelInput') as HTMLInputElement | null;
+    const label = inputEl?.value.trim() || undefined;
+    void (async () => {
+      try {
+        await transport.saveCheckpoint(task.id, label);
+        checkpointsCache.delete(task.id);
+        showToast(`工单 #${task.id} 已保存检查点`);
+        renderCheckpointsSlot(payload, transport, callbacks);
+      } catch (err) {
+        showToast(`保存检查点失败：${(err as Error).message}`);
+      }
+    })();
+  });
+
+  host.querySelectorAll<HTMLButtonElement>('[data-rollback-cp]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const checkpointId = btn.dataset.rollbackCp || '';
+      if (!checkpointId) return;
+      btn.disabled = true;
+      void (async () => {
+        try {
+          await transport.rollbackCheckpoint(task.id, checkpointId, false);
+          checkpointsCache.delete(task.id);
+          showToast(`工单 #${task.id} 已回滚至检查点 ${checkpointId}`);
+          await callbacks.onRefresh();
+        } catch (err) {
+          const handledDiverged = await handleWorkspaceDivergedConflict(err, {
+            checkpointId,
+            onForceRollback: async () => {
+              await transport.rollbackCheckpoint(task.id, checkpointId, true);
+              checkpointsCache.delete(task.id);
+              showToast(`工单 #${task.id} 已强制回滚至检查点 ${checkpointId}`);
+              await callbacks.onRefresh();
+            }
+          });
+          if (!handledDiverged) {
+            const handledStale = await handleStaleRevisionConflict(err, {
+              actionLabel: `回滚工单 #${task.id} 检查点 ${checkpointId}`,
+              onRefresh: () => callbacks.onRefresh()
+            });
+            if (!handledStale) {
+              showToast(`回滚检查点失败：${(err as Error).message}`);
+            }
+          }
+          btn.disabled = false;
+        }
+      })();
+    });
+  });
 }

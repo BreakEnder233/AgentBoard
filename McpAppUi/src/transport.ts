@@ -6,6 +6,7 @@ import type {
   ArchivedTasksPage,
   BatchUpdateTasksPayload,
   BatchUpdateTasksResult,
+  BoardActivityEvent,
   BoardLogFileContentResult,
   BoardLogFilesResult,
   BoardLogsQueryResult,
@@ -13,6 +14,7 @@ import type {
   BoardRepositorySummary,
   FastForwardMainResult,
   FileSystemBrowseResult,
+  FollowConnectionState,
   HarnessProbeResult,
   HibernateActionOptions,
   HibernateOperationReport,
@@ -31,6 +33,7 @@ import type {
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
   SmartTestPreviewResult,
+  StructuredApiError,
   SystemControlResult,
   SystemStatusPayload,
   TagItem,
@@ -38,6 +41,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskGovernanceDetailPayload,
   TaskLedgerSummaryReport,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
@@ -46,6 +50,7 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
   WorkflowAnalyticsQueryParams,
   WorkflowDefinition,
@@ -74,9 +79,18 @@ export interface SubmitForMergeOptions {
   unresolved?: string[];
 }
 
+export interface LiveEventCallbacks {
+  onConnectionState?: (state: 'Connecting' | 'Connected' | 'Reconnecting' | 'Disconnected') => void;
+  onActivity?: (event: BoardActivityEvent) => void;
+  onResyncRequired?: (info: { reason?: string; sinceSeq?: number; oldestBufferedSeq?: number; latestSeq?: number }) => void;
+  onConnectedMeta?: (meta: { latestSeq?: number; protocol?: string }) => void;
+}
+
 export interface BoardTransport {
   readonly mode: 'web' | 'mcp';
   connect(onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void, onStatusText: (text: string) => void): Promise<void>;
+  setLiveEventCallbacks?(callbacks: LiveEventCallbacks | null): void;
+  reconnectLiveStream?(): void;
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload>;
   listArchivedTasks(params: { search?: string; limit: number; offset: number }): Promise<ArchivedTasksPage>;
   getTask(taskId: number): Promise<TaskDetailPayload>;
@@ -86,7 +100,15 @@ export interface BoardTransport {
   attachSession(payload: Record<string, unknown>): Promise<{ id: number }>;
   publishTask(taskId: number): Promise<unknown>;
   switchToNewSession(taskId: number): Promise<unknown>;
-  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown>;
+  approvePlan(taskId: number, launchNewSession: boolean, options?: { expectedRevision?: number; expectedPlanSha256?: string }): Promise<unknown>;
+  getTaskGovernance(taskId: number): Promise<TaskGovernanceDetailPayload>;
+  approveExpandScope(
+    taskId: number,
+    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+  ): Promise<unknown>;
+  listCheckpoints(taskId: number): Promise<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>;
+  saveCheckpoint(taskId: number, label?: string): Promise<unknown>;
+  rollbackCheckpoint(taskId: number, checkpointId: string, force?: boolean): Promise<unknown>;
   submitForMerge(
     taskId: number,
     summary: string,
@@ -130,7 +152,7 @@ export interface BoardTransport {
   getWorkflowApproval(runId: string): Promise<WorkflowPendingApprovalPayload>;
   resolveWorkflowApproval(
     runId: string,
-    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[]; expectedTaskRevision?: number }
   ): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
@@ -254,14 +276,35 @@ async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!response.ok) {
-    const err = new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`) as Error & {
-      status?: number;
-      code?: string;
-      actualSourceSha256?: string;
-    };
+    const details = (data.details && typeof data.details === 'object' ? data.details : undefined) as Record<string, unknown> | undefined;
+    const err = new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`) as StructuredApiError;
     err.status = response.status;
     if (typeof data.code === 'string') err.code = data.code;
     if (typeof data.actualSourceSha256 === 'string') err.actualSourceSha256 = data.actualSourceSha256;
+    if (typeof data.taskId === 'number') err.taskId = data.taskId;
+    else if (typeof details?.taskId === 'number') err.taskId = details.taskId;
+    if (typeof data.expectedRevision === 'number') err.expectedRevision = data.expectedRevision;
+    else if (typeof details?.expectedRevision === 'number') err.expectedRevision = details.expectedRevision;
+    if (typeof data.currentRevision === 'number') err.currentRevision = data.currentRevision;
+    else if (typeof details?.currentRevision === 'number') err.currentRevision = details.currentRevision;
+    if (typeof data.lastReason === 'string') err.lastReason = data.lastReason;
+    if (typeof data.retryable === 'boolean') err.retryable = data.retryable;
+    else if (typeof details?.retryable === 'boolean') err.retryable = details.retryable;
+    if (typeof data.checkpointId === 'string') err.checkpointId = data.checkpointId;
+    else if (typeof details?.checkpointId === 'string') err.checkpointId = details.checkpointId;
+    if (typeof data.expectedFingerprint === 'string') err.expectedFingerprint = data.expectedFingerprint;
+    else if (typeof details?.expectedFingerprint === 'string') err.expectedFingerprint = details.expectedFingerprint;
+    if (typeof data.currentFingerprint === 'string') err.currentFingerprint = data.currentFingerprint;
+    else if (typeof details?.currentFingerprint === 'string') err.currentFingerprint = details.currentFingerprint;
+    const rawDiverged = Array.isArray(data.divergedFiles)
+      ? data.divergedFiles
+      : Array.isArray(details?.divergedFiles)
+        ? details.divergedFiles
+        : undefined;
+    if (rawDiverged) {
+      err.divergedFiles = rawDiverged.map(String);
+    }
+    if (details) err.details = details;
     throw err;
   }
   return data as T;
@@ -272,7 +315,21 @@ export class WebBoardTransport implements BoardTransport {
   private eventSource: EventSource | null = null;
   private sseReconnectTimer: number | undefined;
   private liveChangeHandler: (() => void) | null = null;
+  private liveCallbacks: LiveEventCallbacks | null = null;
+  private lastEventSeq: number | null = null;
+  private hasConnectedOnce = false;
   private autoSyncStopped = false;
+
+  setLiveEventCallbacks(callbacks: LiveEventCallbacks | null): void {
+    this.liveCallbacks = callbacks;
+  }
+
+  reconnectLiveStream(): void {
+    if (this.autoSyncStopped) {
+      this.autoSyncStopped = false;
+    }
+    this.openSse();
+  }
 
   private openSse(): void {
     if (this.autoSyncStopped || !this.liveChangeHandler) return;
@@ -284,8 +341,61 @@ export class WebBoardTransport implements BoardTransport {
       this.eventSource.close();
       this.eventSource = null;
     }
-    const source = new EventSource('/api/events');
+    this.liveCallbacks?.onConnectionState?.(this.hasConnectedOnce ? 'Reconnecting' : 'Connecting');
+    const url = this.lastEventSeq !== null && this.lastEventSeq > 0
+      ? `/api/events?since=${encodeURIComponent(String(this.lastEventSeq))}`
+      : '/api/events';
+    const source = new EventSource(url);
     this.eventSource = source;
+    source.addEventListener('connected', (ev: Event) => {
+      this.hasConnectedOnce = true;
+      this.liveCallbacks?.onConnectionState?.('Connected');
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data || '{}') as { latestSeq?: number; protocol?: string };
+        if (typeof parsed.latestSeq === 'number' && parsed.latestSeq > 0 && (this.lastEventSeq === null || parsed.latestSeq > this.lastEventSeq)) {
+          this.lastEventSeq = parsed.latestSeq;
+        }
+        this.liveCallbacks?.onConnectedMeta?.(parsed);
+      } catch {
+        // ignore malformed metadata
+      }
+    });
+    source.addEventListener('board_activity', (ev: Event) => {
+      if (this.autoSyncStopped) return;
+      try {
+        const msgEv = ev as MessageEvent;
+        const parsed = JSON.parse(msgEv.data || '{}') as BoardActivityEvent;
+        const seq = typeof parsed.seq === 'number' ? parsed.seq : Number(msgEv.lastEventId || 0);
+        if (Number.isFinite(seq) && seq > 0) {
+          if (this.lastEventSeq !== null && seq <= this.lastEventSeq) {
+            return;
+          }
+          this.lastEventSeq = seq;
+          parsed.seq = seq;
+        }
+        this.liveCallbacks?.onActivity?.(parsed);
+      } catch {
+        // ignore malformed activity payload
+      }
+    });
+    source.addEventListener('resync_required', (ev: Event) => {
+      if (this.autoSyncStopped) return;
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data || '{}') as {
+          reason?: string;
+          sinceSeq?: number;
+          oldestBufferedSeq?: number;
+          latestSeq?: number;
+        };
+        if (typeof parsed.latestSeq === 'number' && parsed.latestSeq >= 0) {
+          this.lastEventSeq = parsed.latestSeq;
+        }
+        this.liveCallbacks?.onResyncRequired?.(parsed);
+      } catch {
+        this.liveCallbacks?.onResyncRequired?.({ reason: 'cursor_out_of_range' });
+      }
+      this.liveChangeHandler?.();
+    });
     source.addEventListener('board_changed', () => {
       if (!this.autoSyncStopped) this.liveChangeHandler?.();
     });
@@ -295,7 +405,10 @@ export class WebBoardTransport implements BoardTransport {
         this.eventSource = null;
       }
       if (!this.autoSyncStopped) {
+        this.liveCallbacks?.onConnectionState?.('Reconnecting');
         this.sseReconnectTimer = window.setTimeout(() => this.openSse(), 3000);
+      } else {
+        this.liveCallbacks?.onConnectionState?.('Disconnected');
       }
     };
   }
@@ -316,6 +429,7 @@ export class WebBoardTransport implements BoardTransport {
       this.eventSource.close();
       this.eventSource = null;
     }
+    this.liveCallbacks?.onConnectionState?.('Disconnected');
   }
 
   resumeAutoSync(): void {
@@ -362,10 +476,49 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/switch-new-session`, { method: 'POST' });
   }
 
-  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown> {
+  approvePlan(
+    taskId: number,
+    launchNewSession: boolean,
+    options?: { expectedRevision?: number; expectedPlanSha256?: string }
+  ): Promise<unknown> {
+    const body: Record<string, unknown> = { launchNewSession };
+    if (options?.expectedRevision !== undefined) body.expectedRevision = options.expectedRevision;
+    if (options?.expectedPlanSha256) body.expectedPlanSha256 = options.expectedPlanSha256;
     return apiJson(`/api/tasks/${taskId}/approve-plan`, {
       method: 'POST',
-      body: JSON.stringify({ launchNewSession })
+      body: JSON.stringify(body)
+    });
+  }
+
+  getTaskGovernance(taskId: number): Promise<TaskGovernanceDetailPayload> {
+    return apiJson<TaskGovernanceDetailPayload>(`/api/tasks/${taskId}/governance`);
+  }
+
+  approveExpandScope(
+    taskId: number,
+    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+  ): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/governance/expand-scope`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  listCheckpoints(taskId: number): Promise<{ taskId: number; checkpoints: VcsCheckpointInfo[] }> {
+    return apiJson<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>(`/api/tasks/${taskId}/checkpoints`);
+  }
+
+  saveCheckpoint(taskId: number, label?: string): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/checkpoints`, {
+      method: 'POST',
+      body: JSON.stringify(label ? { label } : {})
+    });
+  }
+
+  rollbackCheckpoint(taskId: number, checkpointId: string, force = false): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/checkpoints/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ checkpointId, ...(force ? { force: true } : {}) })
     });
   }
 
@@ -567,7 +720,7 @@ export class WebBoardTransport implements BoardTransport {
 
   resolveWorkflowApproval(
     runId: string,
-    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[]; expectedTaskRevision?: number }
   ): Promise<unknown> {
     return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/approval`, {
       method: 'POST',

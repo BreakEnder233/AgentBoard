@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
+  type BoardActivityEvent,
   type BoardTag,
   type BoardTask,
   type HibernateOperationReport,
@@ -121,7 +122,19 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const [archiveIncludeCancelled, setArchiveIncludeCancelled] = useState(true);
   const [ffCleanUntracked, setFfCleanUntracked] = useState(false);
 
-  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    isError: boolean;
+    errorCode?: string | null;
+    divergedFiles?: string[];
+  } | null>(null);
+  const [followAgentEnabled, setFollowAgentEnabled] = useState(false);
+  const [followAgentPaused, setFollowAgentPaused] = useState(false);
+  const [latestFollowActivity, setLatestFollowActivity] = useState<BoardActivityEvent | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<number | null>(null);
+  const lastActivitySeqRef = useRef<number>(0);
+  const activitySeqInitRef = useRef(false);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lastHibernateReport, setLastHibernateReport] = useState<HibernateOperationReport | null>(null);
   const lastPerfEventIdRef = useRef<string | null>(null);
   const perfEventInitRef = useRef(false);
@@ -163,7 +176,12 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const actionMutation = useMutation({
     mutationFn: executeAction,
     onSuccess: (res, variables) => {
-      setFeedback({ text: res.message, isError: !res.ok });
+      setFeedback({
+        text: res.message,
+        isError: !res.ok,
+        errorCode: res.errorCode ?? null,
+        divergedFiles: res.divergedFiles,
+      });
       if (res.ok && (variables.action === "create-task" || variables.action === "update-task")) {
         setActiveTool(null);
         setEditingTask(null);
@@ -198,10 +216,13 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
     },
   });
 
-  const runAction = (payload: ActionPayload, onDone?: () => void) => {
+  const runAction = (
+    payload: ActionPayload,
+    onDone?: (res?: { ok: boolean; errorCode?: string | null; divergedFiles?: string[]; message?: string }) => void,
+  ) => {
     actionMutation.mutate(payload, {
       onSuccess: (res) => {
-        if (res.ok && onDone) onDone();
+        if (onDone) onDone(res);
       },
     });
   };
@@ -257,6 +278,60 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
       }
     }
   }, [data?.performancePlan]);
+
+  useEffect(() => {
+    const recent = data?.recentActivities ?? [];
+    const latestSeq = data?.latestActivitySeq ?? 0;
+    if (!activitySeqInitRef.current) {
+      if (data?.online) {
+        activitySeqInitRef.current = true;
+        lastActivitySeqRef.current = Math.max(latestSeq, ...recent.map((e) => e.seq));
+      }
+      return;
+    }
+
+    const fresh = recent
+      .filter((e) => e.seq > lastActivitySeqRef.current)
+      .sort((a, b) => a.seq - b.seq);
+    if (fresh.length === 0) {
+      if (latestSeq > lastActivitySeqRef.current) {
+        lastActivitySeqRef.current = latestSeq;
+      }
+      return;
+    }
+
+    lastActivitySeqRef.current = Math.max(lastActivitySeqRef.current, latestSeq, fresh[fresh.length - 1].seq);
+    const agentEvents = fresh.filter((e) =>
+      ["agent", "cli", "workflow"].includes((e.actorKind || "").toLowerCase()),
+    );
+    if (agentEvents.length === 0) return;
+
+    const latest = agentEvents[agentEvents.length - 1];
+    setLatestFollowActivity(latest);
+    if (followAgentEnabled && !followAgentPaused && latest.taskId) {
+      setHighlightedTaskId(latest.taskId);
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedTaskId(null);
+      }, 2400);
+    }
+  }, [data?.online, data?.latestActivitySeq, data?.recentActivities, followAgentEnabled, followAgentPaused]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const pauseFollowOnHumanAction = () => {
+    if (followAgentEnabled && !followAgentPaused) {
+      setFollowAgentPaused(true);
+    }
+  };
 
   const isAttentionTask = (t: BoardTask) =>
     !t.isArchived &&
@@ -451,10 +526,39 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
             ) : null}
           </View>
 
-          {/* 右侧：槽位状态 + 队列状态 + 暂停 + 新建 + 更多 */}
+          {/* 右侧：Follow Agent + 槽位状态 + 队列状态 + 暂停 + 新建 + 更多 */}
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
             {data?.online && data.hasActiveRepository ? (
               <>
+                <ChipButton
+                  label={
+                    followAgentEnabled
+                      ? followAgentPaused
+                        ? "⏸ 跟随暂停"
+                        : "📡 跟随中"
+                      : "📡 跟随关"
+                  }
+                  active={followAgentEnabled}
+                  accentColor={
+                    followAgentEnabled
+                      ? followAgentPaused
+                        ? "#f59e0b"
+                        : "#22c55e"
+                      : undefined
+                  }
+                  theme={theme}
+                  onPress={() => {
+                    if (!followAgentEnabled) {
+                      setFollowAgentEnabled(true);
+                      setFollowAgentPaused(false);
+                    } else if (followAgentPaused) {
+                      setFollowAgentPaused(false);
+                    } else {
+                      setFollowAgentEnabled(false);
+                      setFollowAgentPaused(false);
+                    }
+                  }}
+                />
                 <ChipButton
                   label={`槽位 ${data.activeSlotCount}/${data.maxConcurrency}`}
                   active={activeTool === "resource"}
@@ -740,6 +844,60 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
         </View>
       ) : null}
 
+      {followAgentEnabled && latestFollowActivity ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: followAgentPaused ? "#f59e0b16" : "#22c55e16",
+            borderWidth: 1,
+            borderColor: followAgentPaused ? "#f59e0b88" : "#22c55e88",
+            flexDirection: "row",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+            <Text style={{ color: followAgentPaused ? "#d97706" : "#16a34a", fontSize: 11.5, fontWeight: "700" }}>
+              📡 Follow Agent{followAgentPaused ? "（已暂停，人工操作中）" : " · 实时活动"} ·{" "}
+              {latestFollowActivity.actorKind}
+              {latestFollowActivity.taskId ? ` · #${latestFollowActivity.taskId}` : ""}
+              {latestFollowActivity.revision ? ` · r${latestFollowActivity.revision}` : ""}
+            </Text>
+            <Text style={{ color: colors.foreground, fontSize: 12 }} numberOfLines={2}>
+              {latestFollowActivity.summary || latestFollowActivity.eventKind}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {followAgentPaused ? (
+              <BoardButton
+                label="▶ 继续跟随"
+                variant="primary"
+                size="xs"
+                theme={theme}
+                onPress={() => setFollowAgentPaused(false)}
+              />
+            ) : null}
+            {latestFollowActivity.taskId ? (
+              <BoardButton
+                label="查看详情"
+                size="xs"
+                theme={theme}
+                onPress={() => setSelectedTaskId(latestFollowActivity.taskId!)}
+              />
+            ) : null}
+            <BoardButton
+              label="关闭"
+              size="xs"
+              theme={theme}
+              onPress={() => setLatestFollowActivity(null)}
+            />
+          </View>
+        </View>
+      ) : null}
+
       {feedback ? (
         <View
           style={{
@@ -754,7 +912,23 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
             gap: 8,
           }}
         >
-          <Text style={{ color: colors.foreground, fontSize: 12, flex: 1 }}>{feedback.text}</Text>
+          <View style={{ flex: 1, gap: 4 }}>
+            <Text style={{ color: colors.foreground, fontSize: 12 }}>{feedback.text}</Text>
+            {feedback.errorCode === "STALE_REVISION" ? (
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <BoardButton
+                  label="↻ 刷新最新状态"
+                  variant="primary"
+                  size="xs"
+                  theme={theme}
+                  onPress={() => {
+                    setFeedback(null);
+                    void queryClient.invalidateQueries({ queryKey: ["agentboard"] });
+                  }}
+                />
+              </View>
+            ) : null}
+          </View>
           <Pressable accessibilityRole="button" onPress={() => setFeedback(null)}>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>关闭</Text>
           </Pressable>
@@ -900,7 +1074,12 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
           }}
           onSubmit={(input, editId) => {
             if (editId) {
-              runAction({ action: "update-task", taskId: editId, updateTask: input });
+              runAction({
+                action: "update-task",
+                taskId: editId,
+                updateTask: input,
+                expectedRevision: editingTask?.revision,
+              });
             } else {
               runAction({ action: "create-task", createTask: input });
             }
@@ -1162,9 +1341,25 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                   canStartNow={false}
                   theme={theme}
                   busy={actionMutation.isPending}
-                  onPress={() => setSelectedTaskId(task.id)}
+                  highlighted={highlightedTaskId === task.id}
+                  onPress={() => {
+                    pauseFollowOnHumanAction();
+                    setSelectedTaskId(task.id);
+                  }}
                   onToggleExpand={() => {}}
-                  onAction={(action) => runAction({ action, taskId: task.id })}
+                  onAction={(action) => {
+                    pauseFollowOnHumanAction();
+                    runAction(
+                      action === "approve-plan"
+                        ? {
+                            action,
+                            taskId: task.id,
+                            expectedRevision: task.revision,
+                            expectedPlanSha256: task.currentPlanSha256 ?? undefined,
+                          }
+                        : { action, taskId: task.id },
+                    );
+                  }}
                 />
               ))}
             </View>
@@ -1250,11 +1445,30 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                       isTestingNow={testingTaskIds.has(t.id)}
                       subtaskProgress={data.subtaskProgressByTaskId[String(t.id)]}
                       canStartNow={canStartNow}
+                      highlighted={highlightedTaskId === t.id}
                       theme={theme}
                       busy={actionMutation.isPending}
-                      onPress={() => setSelectedTaskId(t.id)}
-                      onToggleExpand={() => toggleTreeNode(t.id)}
-                      onAction={(action) => runAction({ action, taskId: t.id })}
+                      onPress={() => {
+                        pauseFollowOnHumanAction();
+                        setSelectedTaskId(t.id);
+                      }}
+                      onToggleExpand={() => {
+                        pauseFollowOnHumanAction();
+                        toggleTreeNode(t.id);
+                      }}
+                      onAction={(action) => {
+                        pauseFollowOnHumanAction();
+                        runAction(
+                          action === "approve-plan"
+                            ? {
+                                action,
+                                taskId: t.id,
+                                expectedRevision: t.revision,
+                                expectedPlanSha256: t.currentPlanSha256 ?? undefined,
+                              }
+                            : { action, taskId: t.id },
+                        );
+                      }}
                     />
                   );
                 })}
@@ -1338,6 +1552,7 @@ function TaskCard({
   isTestingNow,
   subtaskProgress,
   canStartNow,
+  highlighted,
   theme,
   busy,
   onPress,
@@ -1355,6 +1570,7 @@ function TaskCard({
   isTestingNow?: boolean;
   subtaskProgress?: SubtaskProgress;
   canStartNow: boolean;
+  highlighted?: boolean;
   theme: PluginScreenProps["theme"];
   busy: boolean;
   onPress: () => void;
@@ -1387,11 +1603,11 @@ function TaskCard({
         marginLeft: Math.min(depth, 4) * 14,
         padding: 10,
         borderRadius: 8,
-        backgroundColor: colors.surface0,
-        borderWidth: 1,
-        borderColor: colors.border,
+        backgroundColor: highlighted ? "#22c55e18" : colors.surface0,
+        borderWidth: highlighted ? 1.5 : 1,
+        borderColor: highlighted ? "#22c55e" : colors.border,
         borderLeftWidth: 3,
-        borderLeftColor: accent,
+        borderLeftColor: highlighted ? "#22c55e" : accent,
         gap: 6,
       }}
     >
@@ -1425,7 +1641,14 @@ function TaskCard({
             #{task.id} {task.title}
           </Text>
         </View>
-        <StatusBadge status={task.status} waitKind={task.waitKind} theme={theme} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+              r{task.revision ?? 1}
+            </Text>
+          </View>
+          <StatusBadge status={task.status} waitKind={task.waitKind} theme={theme} />
+        </View>
       </View>
 
       {/* 标签 & 告警徽标 */}

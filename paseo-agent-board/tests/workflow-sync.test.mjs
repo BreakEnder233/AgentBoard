@@ -503,3 +503,89 @@ test("client/workflow-helpers.ts resolves parallel nodes, branch states and roun
   assert.equal(helpers.formatMetricGainPerMillion(400), "+400.00/1M");
   assert.match(helpers.formatBudgetsSummary(graph.budgets), /Token≤100\.0k/);
 });
+
+
+test("paseo-agent-board supports task revision, recent-events, expectedRevision and 409 conflict metadata", async () => {
+  const parsedEvent = shared.boardActivityEventSchema.parse({
+    seq: 42,
+    repoId: "repo-1",
+    taskId: 63,
+    revision: 7,
+    actorKind: "agent",
+    eventKind: "plan_submitted",
+    targetType: "plan",
+    targetId: "plan.md",
+    summary: "工单 #63 已提交方案",
+    atUtc: "2026-12-25T10:00:00Z",
+  });
+  assert.equal(parsedEvent.seq, 42);
+  assert.equal(parsedEvent.revision, 7);
+
+  const originalFetch = globalThis.fetch;
+  const capturedRequests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    capturedRequests.push({ url: String(url), method: init.method || "GET", body: init.body });
+    if (String(url).includes("/api/events/recent")) {
+      return new Response(
+        JSON.stringify({
+          latestSeq: 42,
+          resyncRequired: false,
+          events: [parsedEvent],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (String(url).includes("/approve-plan")) {
+      return new Response(
+        JSON.stringify({
+          code: "STALE_REVISION",
+          error: "工单修订号已过期",
+          expectedRevision: 3,
+          currentRevision: 5,
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (String(url).includes("/checkpoints/rollback")) {
+      return new Response(
+        JSON.stringify({
+          code: "WORKSPACE_DIVERGED",
+          error: "工作区存在人工分叉修改",
+          details: { divergedFiles: ["Src/A.cs", "Src/B.cs"] },
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const recent = await server.queryBoardData({ kind: "recent-events", sinceSeq: 40, limit: 10 });
+    assert.equal(recent.ok, true);
+    assert.equal(recent.latestActivitySeq, 42);
+    assert.equal(recent.activityEvents?.length, 1);
+
+    const staleRes = await server.runBoardAction({
+      action: "approve-plan",
+      taskId: 63,
+      expectedRevision: 3,
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.errorCode, "STALE_REVISION");
+    assert.equal(staleRes.expectedRevision, 3);
+    assert.equal(staleRes.currentRevision, 5);
+    const approveBody = JSON.parse(String(capturedRequests.find((r) => r.url.includes("/approve-plan"))?.body));
+    assert.equal(approveBody.expectedRevision, 3);
+
+    const divergedRes = await server.runBoardAction({
+      action: "checkpoint-rollback",
+      taskId: 63,
+      checkpointId: "cp-1",
+    });
+    assert.equal(divergedRes.ok, false);
+    assert.equal(divergedRes.errorCode, "WORKSPACE_DIVERGED");
+    assert.deepEqual(divergedRes.divergedFiles, ["Src/A.cs", "Src/B.cs"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

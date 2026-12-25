@@ -64,14 +64,21 @@ public sealed class BoardSnapshotPayloadBuilder
         MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
         PerformancePlanSnapshot? performancePlan = _performancePlanService?.GetSnapshot();
         List<object> adapters = BuildAdaptersPayload(_adapterRegistry);
+        string? resolvedRepoId = activeRepositoryId ?? (string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId) ? null : _boardService.Config.RepositoryId);
+        long latestActivitySeq = _boardService.Notifier.CurrentSeq;
+        IReadOnlyList<BoardActivityEvent> recentActivities = _boardService.Notifier.GetRecentActivities(resolvedRepoId, 20);
+        long boardRevision = snapshot.Tasks.Aggregate(0L, static (acc, item) => acc + item.Revision);
 
         return new
         {
             hasActiveRepository = true,
-            activeRepositoryId = activeRepositoryId ?? (string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId) ? null : _boardService.Config.RepositoryId),
+            activeRepositoryId = resolvedRepoId,
             repositories = repositories ?? [],
             userConfig,
             snapshot,
+            latestActivitySeq,
+            boardRevision,
+            recentActivities,
             adapters,
             modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
             connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
@@ -124,6 +131,9 @@ public sealed class BoardSnapshotPayloadBuilder
             repositories,
             userConfig,
             snapshot = (BoardSnapshot?)null,
+            latestActivitySeq = 0L,
+            boardRevision = 0L,
+            recentActivities = Array.Empty<BoardActivityEvent>(),
             adapters,
             modelsByAdapter,
             connectedWaiterTaskIds = Array.Empty<long>(),

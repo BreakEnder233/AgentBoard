@@ -17,6 +17,7 @@ import {
   wireDropZone
 } from './attachmentWidgets';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import { handleStaleRevisionConflict } from '../utils/conflictGuard';
 import {
   getEffectiveTierSummary,
   mountModelSelector,
@@ -690,7 +691,7 @@ export function createTaskModal(
     newlyUploadedIds = new Set();
     uploadingCount = 0;
 
-    titleEl.textContent = `编辑工单 #${task.id}`;
+    titleEl.textContent = `编辑工单 #${task.id} · r${task.revision ?? 1}`;
     submitBtn.textContent = '保存修改';
     inPublishWrap.classList.add('hidden');
 
@@ -865,6 +866,9 @@ export function createTaskModal(
           if (!canEditDeps) {
             delete payload.dependencyIds;
           }
+          if (typeof editingTask.revision === 'number' && editingTask.revision > 0) {
+            payload.expectedRevision = editingTask.revision;
+          }
           await transport.updateTask(editingTask.id, payload);
           newlyUploadedIds.clear();
           showToast(`工单 #${editingTask.id} 已保存修改`);
@@ -894,7 +898,16 @@ export function createTaskModal(
         close();
         await onSaved();
       } catch (err) {
-        showToast(`操作失败：${(err as Error).message}`);
+        const handled = await handleStaleRevisionConflict(err, {
+          actionLabel: editingTask ? `保存工单 #${editingTask.id}` : '保存工单',
+          onRefresh: async () => {
+            close();
+            await onSaved();
+          }
+        });
+        if (!handled) {
+          showToast(`操作失败：${(err as Error).message}`);
+        }
       }
     })();
   });

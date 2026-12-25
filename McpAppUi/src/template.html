@@ -24,6 +24,10 @@
     </div>
 
     <div class="topbar-right">
+      <button id="followAgentBtn" class="status-pill-btn follow-pill-btn" data-follow-control="1" title="跟随智能体（Follow Agent）：实时定位高亮 Agent/CLI/Workflow 提交，人工操作自动暂停">
+        <i id="followAgentDot" class="live-dot follow-dot is-connecting"></i>
+        <span id="followAgentText" class="status-pill-text">连接中</span>
+      </button>
       <button id="resourcePillBtn" class="status-pill-btn" title="点击调节运行槽上限、测试并发上限与测试核数，查看运行环境状态">
         <i id="slotLiveDot" class="live-dot"></i>
         <span id="resourcePillText" class="status-pill-text">槽位 0/0</span>
@@ -84,6 +88,7 @@
 
   <!-- 顶层独立悬浮浮层（不受主视图刷新影响） -->
   <div id="repoPopover" class="popover-panel hidden" style="width:min(380px, 94vw);"></div>
+  <div id="followAgentPopover" class="popover-panel follow-popover hidden" data-follow-control="1" style="width:min(380px, 94vw);"></div>
   <div id="queuePopover" class="popover-panel queue-popover hidden"></div>
   <div id="resourcePopover" class="popover-panel hidden" style="width:min(360px, 92vw);"></div>
   <div id="toolsMenuPopover" class="popover-panel popover-menu hidden" style="min-width:238px;">
@@ -709,6 +714,7 @@
         <div style="min-width:0;flex:1;">
           <div class="action-bar" style="gap:7px;">
             <span id="detailId" class="task-key task-key-lg" title="点击复制工单编号">#0</span>
+            <span id="detailRevision" class="tag tag-rev mono" title="工单乐观并发修订号">r1</span>
             <span id="detailStatus" class="status-badge"></span>
           </div>
           <h2 id="detailTitle"></h2>
@@ -1067,6 +1073,7 @@
     </div>
   </div>
 
+  <section id="followAgentBanner" class="follow-agent-banner hidden" data-follow-control="1" aria-live="polite"></section>
   <div id="toast" class="toast hidden"></div>
   <!-- INLINE_SCRIPT -->
 </body>

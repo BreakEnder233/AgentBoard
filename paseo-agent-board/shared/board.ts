@@ -32,6 +32,7 @@ export type SubtaskProgress = z.infer<typeof subtaskProgressSchema>;
 
 export const boardTaskSchema = z.object({
   id: z.number(),
+  revision: z.number().optional(),
   parentTaskId: z.number().nullable(),
   scheduledTaskId: z.number().nullable(),
   title: z.string(),
@@ -57,6 +58,7 @@ export const boardTaskSchema = z.object({
   worktreePath: z.string().nullable(),
   planSummary: z.string().nullable(),
   planDocPath: z.string().nullable(),
+  currentPlanSha256: z.string().nullable().optional(),
   walkthroughDocPath: z.string().nullable(),
   completionSummary: z.string().nullable(),
   mergedCommitHash: z.string().nullable(),
@@ -383,10 +385,28 @@ export const boardSnapshotInputSchema = z.object({
 
 export type BoardSnapshotInput = z.infer<typeof boardSnapshotInputSchema>;
 
+export const boardActivityEventSchema = z.object({
+  seq: z.number(),
+  repoId: z.string(),
+  taskId: z.number().nullable().optional(),
+  revision: z.number().nullable().optional(),
+  actorKind: z.string(),
+  eventKind: z.string(),
+  targetType: z.string(),
+  targetId: z.string().nullable().optional(),
+  summary: z.string(),
+  atUtc: z.string(),
+});
+
+export type BoardActivityEvent = z.infer<typeof boardActivityEventSchema>;
+
 export const boardSnapshotOutputSchema = z.object({
   online: z.boolean(),
   hasActiveRepository: z.boolean(),
   activeRepositoryId: z.string().nullable(),
+  latestActivitySeq: z.number().optional(),
+  boardRevision: z.number().optional(),
+  recentActivities: z.array(boardActivityEventSchema).optional(),
   repositories: z.array(boardRepositorySummarySchema),
   userConfig: userBoardConfigSchema.nullable(),
   serverUrl: z.string(),
@@ -1418,8 +1438,10 @@ export const queryBoardDataRpc = defineRpc({
       "workflow-analytics",
       "checkpoints",
       "checkpoint-diff",
+      "recent-events",
     ]),
     taskId: z.number().optional(),
+    sinceSeq: z.number().optional(),
     workflowId: z.string().optional(),
     workflowKind: z.string().optional(),
     layer: z.string().optional(),
@@ -1468,6 +1490,9 @@ export const queryBoardDataRpc = defineRpc({
     workflowAnalytics: workflowAnalyticsResultSchema.nullable().optional(),
     checkpoints: z.array(vcsCheckpointInfoSchema).optional(),
     checkpointDiff: vcsCheckpointDiffResultSchema.nullable().optional(),
+    activityEvents: z.array(boardActivityEventSchema).optional(),
+    latestActivitySeq: z.number().optional(),
+    resyncRequired: z.boolean().optional(),
   }),
 });
 
@@ -1603,10 +1628,17 @@ export const runBoardActionRpc = defineRpc({
     retryMode: z.enum(["ResumeFailedStep", "RestartWorkflow"]).optional(),
     checkpointId: z.string().optional(),
     checkpointLabel: z.string().optional(),
+    expectedRevision: z.number().optional(),
+    expectedPlanSha256: z.string().optional(),
+    expectedTaskRevision: z.number().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     message: z.string(),
+    errorCode: z.string().nullable().optional(),
+    expectedRevision: z.number().nullable().optional(),
+    currentRevision: z.number().nullable().optional(),
+    divergedFiles: z.array(z.string()).optional(),
     updateStatus: updateStatusSchema.nullable().optional(),
     hibernateReport: hibernateOperationReportSchema.nullable().optional(),
     resumeReport: resumeOperationReportSchema.nullable().optional(),

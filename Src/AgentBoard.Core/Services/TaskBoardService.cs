@@ -71,6 +71,7 @@ public sealed class TaskBoardService
     }
 
     public BoardProjectConfig Config => _config;
+    public BoardChangeNotifier Notifier => _notifier;
     public BoardRuntimeController Runtime => _runtimeController;
     public TaskStorageService Storage => _storageService;
     public TaskGovernanceService? Governance => _governanceService;
@@ -163,7 +164,23 @@ public sealed class TaskBoardService
         string? reason = notificationReasonSelector?.Invoke(result);
         if (!string.IsNullOrWhiteSpace(reason))
         {
-            _notifier.NotifyChanged(reason);
+            long? workflowTaskId = ExtractLeadingTaskIdFromReason(reason);
+            long? workflowRevision = workflowTaskId.HasValue ? _repository.GetTask(workflowTaskId.Value)?.Revision : null;
+            _notifier.PublishActivity(
+                new BoardActivityEvent
+                {
+                    RepoId = _config.RepositoryId,
+                    TaskId = workflowTaskId,
+                    Revision = workflowRevision,
+                    ActorKind = BoardActivityActorKinds.WORKFLOW,
+                    EventKind = ExtractEventKindPrefix(reason, "workflow_step_updated"),
+                    TargetType = BoardActivityTargetTypes.WORKFLOW_STEP,
+                    TargetId = workflowTaskId.HasValue ? $"task-{workflowTaskId.Value}" : null,
+                    Summary = workflowTaskId.HasValue
+                        ? $"工单 #{workflowTaskId.Value} 工作流状态已推进"
+                        : "工作流状态已推进"
+                },
+                legacyReason: reason);
         }
 
         return result;
@@ -450,7 +467,14 @@ public sealed class TaskBoardService
         }
 
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_created:{created.Id}");
+        PublishTaskActivity(
+            created,
+            BoardActivityActorKinds.HUMAN,
+            "task_created",
+            BoardActivityTargetTypes.TASK,
+            $"task-{created.Id}",
+            $"新建工单 #{created.Id}：{created.Title}",
+            $"task_created:{created.Id}");
         return created;
     }
 
@@ -605,7 +629,14 @@ public sealed class TaskBoardService
         }
 
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_published:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.HUMAN,
+            "task_published",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已发布进入调度",
+            $"task_published:{updated.Id}");
         return updated;
     }
 
@@ -913,7 +944,14 @@ public sealed class TaskBoardService
         }
 
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_updated:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.HUMAN,
+            "task_updated",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已更新（r{updated.Revision}）",
+            $"task_updated:{updated.Id}");
         return updated;
     }
 
@@ -2229,7 +2267,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_session_started:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "task_started",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 会话已启动（{updated.Status}）",
+            $"task_session_started:{updated.Id}");
         return updated;
     }
 
@@ -2475,7 +2520,14 @@ public sealed class TaskBoardService
 
         _governanceService?.ClearReadOnlyWorkspaceBaseline($"plan:{updated.Id}");
         _governanceService?.NotifyParentEscalation(updated, $"子工单 #{updated.Id}《{updated.Title}》已提交方案（v{updated.CurrentPlanVersion}），进入 PlanReady 等待审阅批准。");
-        _notifier.NotifyChanged($"task_plan_ready:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "plan_submitted",
+            BoardActivityTargetTypes.PLAN,
+            updated.PlanDocPath ?? $"plan-v{updated.CurrentPlanVersion}",
+            $"工单 #{updated.Id} 已提交方案 v{updated.CurrentPlanVersion}，等待审批",
+            $"task_plan_ready:{updated.Id}");
         return updated;
     }
 
@@ -2499,7 +2551,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_updated:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "file_updated",
+            BoardActivityTargetTypes.FILE,
+            normalized,
+            $"工单 #{updated.Id} 更新文档角色：{normalized}",
+            $"task_updated:{updated.Id}");
         return updated;
     }
 
@@ -2595,7 +2654,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_impl_started:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.HUMAN,
+            "plan_approved",
+            BoardActivityTargetTypes.PLAN,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 方案已批准并开始开发",
+            $"task_impl_started:{updated.Id}");
         return updated;
     }
 
@@ -2647,7 +2713,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_merge_queued:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "task_submitted",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已提交交付进入合并队列",
+            $"task_merge_queued:{updated.Id}");
         return updated;
     }
 
@@ -2731,7 +2804,14 @@ public sealed class TaskBoardService
 
         _knowledgeService?.TryIndexTaskQuietly(updated);
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_done:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "task_delivered",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已完成分支交付",
+            $"task_done:{updated.Id}");
         return updated;
     }
 
@@ -2947,7 +3027,14 @@ public sealed class TaskBoardService
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_done:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.WORKFLOW,
+            "task_merged",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已验证合并至主分支",
+            $"task_done:{updated.Id}");
         return updated;
     }
 
@@ -3080,7 +3167,14 @@ public sealed class TaskBoardService
                 reason: failureReason);
         }
 
-        _notifier.NotifyChanged($"task_merge_failed:{outcome.Task.Id}");
+        PublishTaskActivity(
+            outcome.Task,
+            BoardActivityActorKinds.WORKFLOW,
+            "task_merge_failed",
+            BoardActivityTargetTypes.TASK,
+            $"task-{outcome.Task.Id}",
+            $"工单 #{outcome.Task.Id} 合并或验证未通过：{failureReason}",
+            $"task_merge_failed:{outcome.Task.Id}");
         return outcome;
     }
 
@@ -3113,7 +3207,14 @@ public sealed class TaskBoardService
             $"子工单 #{updated.Id}《{updated.Title}》已标记失败：{updated.LastError}",
             escalationKind: isBlockedReport ? "ChildBlocked" : "ChildFailed",
             reason: updated.LastError);
-        _notifier.NotifyChanged($"task_failed:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "task_failed",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} {(isBlockedReport ? "上报阻塞" : "执行失败")}：{updated.LastError}",
+            $"task_failed:{updated.Id}");
         return updated;
     }
 
@@ -3321,7 +3422,14 @@ public sealed class TaskBoardService
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
         DispatchHumanActionReadyNotifications(readyManualTasks);
-        _notifier.NotifyChanged($"task_done:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            autoDetected ? BoardActivityActorKinds.AGENT : BoardActivityActorKinds.HUMAN,
+            "task_completed",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已标记完成",
+            $"task_done:{updated.Id}");
         return updated;
     }
 
@@ -3520,7 +3628,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_workflow_approval_waiting:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.WORKFLOW,
+            "workflow_approval_waiting",
+            BoardActivityTargetTypes.WORKFLOW_STEP,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 进入工作流人工审批关卡：{updated.WaitReason}",
+            $"task_workflow_approval_waiting:{updated.Id}");
         return updated;
     }
 
@@ -3554,7 +3669,14 @@ public sealed class TaskBoardService
             updated = task;
         }
 
-        _notifier.NotifyChanged($"task_workflow_approval_resumed:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.HUMAN,
+            "workflow_approval_resolved",
+            BoardActivityTargetTypes.WORKFLOW_STEP,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 工作流审批已裁决：{resumeReason}",
+            $"task_workflow_approval_resumed:{updated.Id}");
         return updated;
     }
 
@@ -4035,8 +4157,60 @@ public sealed class TaskBoardService
             _messageService?.MarkAllMessagesRead(updated.Id);
         }
 
-        _notifier.NotifyChanged(archived ? $"task_archived:{updated.Id}" : $"task_unarchived:{updated.Id}");
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.HUMAN,
+            archived ? "task_archived" : "task_unarchived",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            archived ? $"工单 #{updated.Id} 已归档" : $"工单 #{updated.Id} 已取消归档",
+            archived ? $"task_archived:{updated.Id}" : $"task_unarchived:{updated.Id}");
         return updated;
+    }
+
+    private void PublishTaskActivity(
+        TaskItem task,
+        string actorKind,
+        string eventKind,
+        string targetType,
+        string? targetId,
+        string summary,
+        string legacyReason)
+    {
+        _notifier.PublishActivity(
+            new BoardActivityEvent
+            {
+                RepoId = _config.RepositoryId,
+                TaskId = task.Id,
+                Revision = task.Revision,
+                ActorKind = actorKind,
+                EventKind = eventKind,
+                TargetType = targetType,
+                TargetId = targetId,
+                Summary = summary
+            },
+            legacyReason: legacyReason);
+    }
+
+    private static long? ExtractLeadingTaskIdFromReason(string reason)
+    {
+        int sepIdx = reason.IndexOf(':');
+        if (sepIdx < 0 || sepIdx >= reason.Length - 1)
+        {
+            return null;
+        }
+
+        string tail = reason[(sepIdx + 1)..].Trim();
+        int nextSep = tail.IndexOf(':');
+        string candidate = nextSep > 0 ? tail[..nextSep] : tail;
+        return long.TryParse(candidate, out long id) && id > 0 ? id : null;
+    }
+
+    private static string ExtractEventKindPrefix(string reason, string fallback)
+    {
+        int sepIdx = reason.IndexOf(':');
+        string prefix = (sepIdx > 0 ? reason[..sepIdx] : reason).Trim();
+        return string.IsNullOrWhiteSpace(prefix) ? fallback : prefix;
     }
 
     public static string? CapEventDetail(string? detail, int maxChars = BoardCoreConsts.MAX_EVENT_DETAIL_CHARS)

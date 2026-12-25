@@ -1,5 +1,5 @@
 import { App } from '@modelcontextprotocol/ext-apps';
-import type { BoardTransport, SubmitForMergeOptions } from './transport';
+import type { BoardTransport, LiveEventCallbacks, SubmitForMergeOptions } from './transport';
 import type {
   AdapterModelOption,
   AdapterModelsRefreshResult,
@@ -8,6 +8,7 @@ import type {
   ArchivedTasksPage,
   BatchUpdateTasksPayload,
   BatchUpdateTasksResult,
+  BoardActivityEvent,
   BoardLogFileContentResult,
   BoardLogFilesResult,
   BoardLogsQueryResult,
@@ -33,6 +34,7 @@ import type {
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
   SmartTestPreviewResult,
+  StructuredApiError,
   SystemControlResult,
   SystemStatusPayload,
   TagItem,
@@ -40,6 +42,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskGovernanceDetailPayload,
   TaskLedgerSummaryReport,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
@@ -48,6 +51,7 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
   WorkflowAnalyticsQueryParams,
   WorkflowDefinition,
@@ -74,23 +78,39 @@ interface ToolResultLike {
   isError?: boolean;
 }
 
-type McpStructuredError = Error & {
-  code?: string;
-  actualSourceSha256?: string;
-};
+type McpStructuredError = StructuredApiError;
 
 function createStructuredError(
   message: string,
-  code?: unknown,
-  actualSourceSha256?: unknown
+  extra?: Record<string, unknown> | null
 ): McpStructuredError {
   const err = new Error(message) as McpStructuredError;
-  if (typeof code === 'string' && code.trim()) {
-    err.code = code.trim();
-  }
-  if (typeof actualSourceSha256 === 'string' && actualSourceSha256.trim()) {
-    err.actualSourceSha256 = actualSourceSha256.trim();
-  }
+  if (!extra) return err;
+  const details = extra.details && typeof extra.details === 'object' ? (extra.details as Record<string, unknown>) : undefined;
+  if (typeof extra.code === 'string' && extra.code.trim()) err.code = extra.code.trim();
+  if (typeof extra.actualSourceSha256 === 'string' && extra.actualSourceSha256.trim()) err.actualSourceSha256 = extra.actualSourceSha256.trim();
+  if (typeof extra.taskId === 'number') err.taskId = extra.taskId;
+  else if (typeof details?.taskId === 'number') err.taskId = details.taskId;
+  if (typeof extra.expectedRevision === 'number') err.expectedRevision = extra.expectedRevision;
+  else if (typeof details?.expectedRevision === 'number') err.expectedRevision = details.expectedRevision;
+  if (typeof extra.currentRevision === 'number') err.currentRevision = extra.currentRevision;
+  else if (typeof details?.currentRevision === 'number') err.currentRevision = details.currentRevision;
+  if (typeof extra.lastReason === 'string') err.lastReason = extra.lastReason;
+  if (typeof extra.retryable === 'boolean') err.retryable = extra.retryable;
+  else if (typeof details?.retryable === 'boolean') err.retryable = details.retryable;
+  if (typeof extra.checkpointId === 'string') err.checkpointId = extra.checkpointId;
+  else if (typeof details?.checkpointId === 'string') err.checkpointId = details.checkpointId;
+  if (typeof extra.expectedFingerprint === 'string') err.expectedFingerprint = extra.expectedFingerprint;
+  else if (typeof details?.expectedFingerprint === 'string') err.expectedFingerprint = details.expectedFingerprint;
+  if (typeof extra.currentFingerprint === 'string') err.currentFingerprint = extra.currentFingerprint;
+  else if (typeof details?.currentFingerprint === 'string') err.currentFingerprint = details.currentFingerprint;
+  const rawDiverged = Array.isArray(extra.divergedFiles)
+    ? extra.divergedFiles
+    : Array.isArray(details?.divergedFiles)
+      ? details.divergedFiles
+      : undefined;
+  if (rawDiverged) err.divergedFiles = rawDiverged.map(String);
+  if (details) err.details = details;
   return err;
 }
 
@@ -99,49 +119,37 @@ function extractStructured<T>(result: ToolResultLike): T {
     throw new Error('MCP 工具返回空结果');
   }
   if (result.isError) {
-    const structured = result.structuredContent as {
-      error?: unknown;
-      message?: unknown;
-      code?: unknown;
-      actualSourceSha256?: unknown;
-    } | null | undefined;
+    const structured = (result.structuredContent && typeof result.structuredContent === 'object'
+      ? result.structuredContent
+      : null) as Record<string, unknown> | null;
     const structuredError = typeof structured?.error === 'string' && structured.error.trim()
       ? structured.error
       : typeof structured?.message === 'string' && structured.message.trim()
         ? structured.message
         : null;
     if (structuredError) {
-      throw createStructuredError(structuredError, structured?.code, structured?.actualSourceSha256);
+      throw createStructuredError(structuredError, structured);
     }
     const errText = result.content?.map(c => c.text ?? '').join('\n').trim() || '';
     if (errText) {
       try {
-        const parsed = JSON.parse(errText) as {
-          error?: unknown;
-          message?: unknown;
-          code?: unknown;
-          actualSourceSha256?: unknown;
-        };
+        const parsed = JSON.parse(errText) as Record<string, unknown>;
         const parsedMsg = typeof parsed?.error === 'string' && parsed.error.trim()
           ? parsed.error
           : typeof parsed?.message === 'string' && parsed.message.trim()
             ? parsed.message
             : null;
         if (parsedMsg) {
-          throw createStructuredError(
-            parsedMsg,
-            parsed?.code ?? structured?.code,
-            parsed?.actualSourceSha256 ?? structured?.actualSourceSha256
-          );
+          throw createStructuredError(parsedMsg, { ...(structured || {}), ...parsed });
         }
       } catch (parseErr) {
         if (parseErr instanceof Error && !(parseErr instanceof SyntaxError)) {
           throw parseErr;
         }
       }
-      throw createStructuredError(errText, structured?.code, structured?.actualSourceSha256);
+      throw createStructuredError(errText, structured);
     }
-    throw createStructuredError('工具调用失败', structured?.code, structured?.actualSourceSha256);
+    throw createStructuredError('工具调用失败', structured);
   }
   if (result.structuredContent !== undefined && result.structuredContent !== null) {
     return result.structuredContent as T;
@@ -169,7 +177,43 @@ export class McpBoardTransport implements BoardTransport {
   private displayedRepoId: string | null = null;
   private pollIntervalId: number | undefined;
   private liveChangeHandler: (() => void) | null = null;
+  private liveCallbacks: LiveEventCallbacks | null = null;
+  private lastSeenActivitySeq = 0;
+  private activitySeqInitialized = false;
   private autoSyncStopped = false;
+
+  setLiveEventCallbacks(callbacks: LiveEventCallbacks | null): void {
+    this.liveCallbacks = callbacks;
+  }
+
+  reconnectLiveStream(): void {
+    this.autoSyncStopped = false;
+    this.liveCallbacks?.onConnectionState?.('Connected');
+    this.startPollTimer();
+    this.liveChangeHandler?.();
+  }
+
+  private emitActivitiesFromPayload(payload: BoardPayload | null | undefined): void {
+    if (!payload) return;
+    const latestSeq = typeof payload.latestActivitySeq === 'number' ? payload.latestActivitySeq : 0;
+    const recent = Array.isArray(payload.recentActivities) ? payload.recentActivities : [];
+    if (!this.activitySeqInitialized) {
+      this.activitySeqInitialized = true;
+      this.lastSeenActivitySeq = Math.max(latestSeq, ...recent.map(e => e.seq || 0));
+      this.liveCallbacks?.onConnectedMeta?.({ latestSeq: this.lastSeenActivitySeq, protocol: 'agentboard.collab/1' });
+      return;
+    }
+    const fresh = recent
+      .filter((e): e is BoardActivityEvent => Boolean(e && typeof e.seq === 'number' && e.seq > this.lastSeenActivitySeq))
+      .sort((a, b) => a.seq - b.seq);
+    for (const evt of fresh) {
+      this.lastSeenActivitySeq = Math.max(this.lastSeenActivitySeq, evt.seq);
+      this.liveCallbacks?.onActivity?.(evt);
+    }
+    if (latestSeq > this.lastSeenActivitySeq) {
+      this.lastSeenActivitySeq = latestSeq;
+    }
+  }
 
   private syncDisplayedRepoFromPayload(payload: BoardPayload | null | undefined): void {
     if (!payload) return;
@@ -233,6 +277,7 @@ export class McpBoardTransport implements BoardTransport {
       try {
         const payload = extractStructured<BoardPayload>(result as ToolResultLike);
         this.syncDisplayedRepoFromPayload(payload);
+        this.emitActivitiesFromPayload(payload);
         onInitialPayload(payload);
       } catch {
         onLiveChange();
@@ -263,6 +308,7 @@ export class McpBoardTransport implements BoardTransport {
 
     this.liveChangeHandler = onLiveChange;
     this.autoSyncStopped = false;
+    this.liveCallbacks?.onConnectionState?.('Connected');
     this.startPollTimer();
   }
 
@@ -298,6 +344,8 @@ export class McpBoardTransport implements BoardTransport {
         this.pinnedRepoId ? { repoId: this.pinnedRepoId } : { omitRepoId: true }
       );
       this.syncDisplayedRepoFromPayload(payload);
+      this.emitActivitiesFromPayload(payload);
+      this.liveCallbacks?.onConnectionState?.('Connected');
       return payload;
     } catch (err) {
       const structured = err as McpStructuredError;
@@ -309,6 +357,7 @@ export class McpBoardTransport implements BoardTransport {
         this.displayedRepoId = null;
         const fallback = await this.callTool<BoardPayload>('board_get_snapshot', filterParams, { omitRepoId: true });
         this.syncDisplayedRepoFromPayload(fallback);
+        this.emitActivitiesFromPayload(fallback);
         return fallback;
       }
       throw err;
@@ -362,8 +411,59 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_switch_to_new_session', { taskId });
   }
 
-  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown> {
-    return this.callTool('board_approve_plan', { taskId, launchNewSession });
+  approvePlan(
+    taskId: number,
+    launchNewSession: boolean,
+    options?: { expectedRevision?: number; expectedPlanSha256?: string }
+  ): Promise<unknown> {
+    return this.callTool('board_approve_plan', {
+      taskId,
+      launchNewSession,
+      ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
+      ...(options?.expectedPlanSha256 ? { expectedPlanSha256: options.expectedPlanSha256 } : {})
+    });
+  }
+
+  getTaskGovernance(taskId: number): Promise<TaskGovernanceDetailPayload> {
+    return this.callTool<TaskGovernanceDetailPayload>('board_manage_governance', {
+      action: 'get',
+      taskId
+    });
+  }
+
+  approveExpandScope(
+    taskId: number,
+    payload: { pendingRevisionId?: number; paths?: string[]; reason?: string; approvalText?: string; expectedRevision?: number }
+  ): Promise<unknown> {
+    return this.callTool('board_manage_governance', {
+      action: 'approve_expand_scope',
+      taskId,
+      ...payload
+    });
+  }
+
+  listCheckpoints(taskId: number): Promise<{ taskId: number; checkpoints: VcsCheckpointInfo[] }> {
+    return this.callTool<{ taskId: number; checkpoints: VcsCheckpointInfo[] }>('board_checkpoint', {
+      action: 'list',
+      taskId
+    });
+  }
+
+  saveCheckpoint(taskId: number, label?: string): Promise<unknown> {
+    return this.callTool('board_checkpoint', {
+      action: 'save',
+      taskId,
+      ...(label ? { label } : {})
+    });
+  }
+
+  rollbackCheckpoint(taskId: number, checkpointId: string, force = false): Promise<unknown> {
+    return this.callTool('board_checkpoint', {
+      action: 'rollback',
+      taskId,
+      checkpointId,
+      ...(force ? { force: true } : {})
+    });
   }
 
   submitForMerge(
@@ -548,7 +648,7 @@ export class McpBoardTransport implements BoardTransport {
 
   resolveWorkflowApproval(
     runId: string,
-    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[]; expectedTaskRevision?: number }
   ): Promise<unknown> {
     return this.callTool('board_workflow_approval', { action: 'resolve', runId, ...payload });
   }

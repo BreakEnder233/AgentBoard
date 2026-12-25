@@ -19,6 +19,8 @@ namespace AgentBoard.Server.Endpoints;
 
 public static class BoardApiEndpoints
 {
+    private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
+
     public static void MapBoardApi(this WebApplication app)
     {
         app.MapGet("/api/board", (
@@ -866,6 +868,48 @@ public static class BoardApiEndpoints
                 return Results.Ok(result);
             }).ConfigureAwait(false));
 
+        app.MapBoardEventsApi();
+    }
+
+    public static void MapBoardEventsApi(this WebApplication app)
+    {
+        app.MapGet("/api/events/recent", (
+            HttpContext httpContext,
+            BoardChangeNotifier notifier) =>
+        {
+            string? repoId = httpContext.Request.Query["repoId"].FirstOrDefault();
+            long? sinceSeq = TryParseSseSinceSeq(httpContext);
+            int limit = int.TryParse(httpContext.Request.Query["limit"].FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedLimit)
+                ? Math.Clamp(parsedLimit, 1, notifier.ActivityBufferCapacity)
+                : 30;
+
+            if (sinceSeq.HasValue)
+            {
+                BoardActivityReplayResult replay = notifier.GetActivitiesSince(sinceSeq.Value, repoId);
+                IReadOnlyList<BoardActivityEvent> limited = replay.Events.Count > limit
+                    ? replay.Events.Skip(replay.Events.Count - limit).ToList()
+                    : replay.Events;
+                return Results.Ok(new
+                {
+                    protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                    latestSeq = replay.LatestSeq,
+                    oldestBufferedSeq = replay.OldestBufferedSeq,
+                    resyncRequired = replay.ResyncRequired,
+                    events = limited
+                });
+            }
+
+            IReadOnlyList<BoardActivityEvent> recent = notifier.GetRecentActivities(repoId, limit);
+            return Results.Ok(new
+            {
+                protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                latestSeq = notifier.CurrentSeq,
+                oldestBufferedSeq = recent.Count > 0 ? recent[0].Seq : 0,
+                resyncRequired = false,
+                events = recent
+            });
+        });
+
         app.MapGet(ServerConsts.ROUTE_SSE_EVENTS, async (
             HttpContext httpContext,
             BoardChangeNotifier notifier,
@@ -875,22 +919,88 @@ public static class BoardApiEndpoints
             httpContext.Response.Headers.ContentType = "text/event-stream";
             httpContext.Response.Headers.CacheControl = "no-cache";
             httpContext.Response.Headers.Connection = "keep-alive";
+            httpContext.Response.Headers[ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
 
             using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 lifetime.ApplicationStopping);
             CancellationToken effectiveCt = linkedCts.Token;
 
-            (Guid subId, var reader) = notifier.Subscribe();
+            long? sinceSeq = TryParseSseSinceSeq(httpContext);
+            string? repoId = httpContext.Request.Query["repoId"].FirstOrDefault();
+            (Guid subId, BoardActivityReplayResult? replay, long latestSeq, var reader) = notifier.SubscribeSse(sinceSeq, repoId);
+            long lastSentSeq = 0;
+
             try
             {
-                await httpContext.Response.WriteAsync("event: connected\ndata: {}\n\n", effectiveCt).ConfigureAwait(false);
+                string connectedPayload = JsonSerializer.Serialize(new
+                {
+                    protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                    latestSeq,
+                    atUtc = DateTimeOffset.UtcNow
+                }, SseJsonOptions);
+                await httpContext.Response.WriteAsync($"event: connected\ndata: {connectedPayload}\n\n", effectiveCt).ConfigureAwait(false);
+
+                if (replay is not null)
+                {
+                    if (replay.ResyncRequired)
+                    {
+                        string resyncPayload = JsonSerializer.Serialize(new
+                        {
+                            reason = "cursor_out_of_range",
+                            sinceSeq = sinceSeq!.Value,
+                            oldestBufferedSeq = replay.OldestBufferedSeq,
+                            latestSeq = replay.LatestSeq,
+                            atUtc = DateTimeOffset.UtcNow
+                        }, SseJsonOptions);
+                        await httpContext.Response.WriteAsync($"event: resync_required\ndata: {resyncPayload}\n\n", effectiveCt).ConfigureAwait(false);
+                        lastSentSeq = replay.LatestSeq;
+                    }
+                    else
+                    {
+                        foreach (BoardActivityEvent evt in replay.Events)
+                        {
+                            string activityPayload = JsonSerializer.Serialize(evt, SseJsonOptions);
+                            await httpContext.Response.WriteAsync($"id: {evt.Seq}\nevent: board_activity\ndata: {activityPayload}\n\n", effectiveCt).ConfigureAwait(false);
+                            if (evt.Seq > lastSentSeq)
+                            {
+                                lastSentSeq = evt.Seq;
+                            }
+                        }
+                    }
+                }
+
                 await httpContext.Response.Body.FlushAsync(effectiveCt).ConfigureAwait(false);
 
-                await foreach (string reason in reader.ReadAllAsync(effectiveCt).ConfigureAwait(false))
+                await foreach (BoardSseMessage msg in reader.ReadAllAsync(effectiveCt).ConfigureAwait(false))
                 {
-                    string payload = JsonSerializer.Serialize(new { reason, atUtc = DateTimeOffset.UtcNow });
-                    await httpContext.Response.WriteAsync($"event: board_changed\ndata: {payload}\n\n", effectiveCt).ConfigureAwait(false);
+                    if (msg.Activity is not null)
+                    {
+                        if (msg.Activity.Seq <= lastSentSeq)
+                        {
+                            continue;
+                        }
+
+                        lastSentSeq = msg.Activity.Seq;
+                        string activityPayload = JsonSerializer.Serialize(msg.Activity, SseJsonOptions);
+                        await httpContext.Response.WriteAsync($"id: {msg.Activity.Seq}\nevent: board_activity\ndata: {activityPayload}\n\n", effectiveCt).ConfigureAwait(false);
+
+                        string changedPayload = JsonSerializer.Serialize(new
+                        {
+                            reason = msg.LegacyReason,
+                            seq = msg.Activity.Seq,
+                            taskId = msg.Activity.TaskId,
+                            revision = msg.Activity.Revision,
+                            atUtc = msg.AtUtc
+                        }, SseJsonOptions);
+                        await httpContext.Response.WriteAsync($"event: board_changed\ndata: {changedPayload}\n\n", effectiveCt).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        string payload = JsonSerializer.Serialize(new { reason = msg.LegacyReason, atUtc = msg.AtUtc }, SseJsonOptions);
+                        await httpContext.Response.WriteAsync($"event: board_changed\ndata: {payload}\n\n", effectiveCt).ConfigureAwait(false);
+                    }
+
                     await httpContext.Response.Body.FlushAsync(effectiveCt).ConfigureAwait(false);
                 }
             }
@@ -900,9 +1010,28 @@ public static class BoardApiEndpoints
             }
             finally
             {
-                notifier.Unsubscribe(subId);
+                notifier.UnsubscribeSse(subId);
             }
         });
+    }
+
+    internal static long? TryParseSseSinceSeq(HttpContext httpContext)
+    {
+        string? rawSince = httpContext.Request.Query["since"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawSince)
+            && long.TryParse(rawSince.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSince))
+        {
+            return parsedSince;
+        }
+
+        string? rawLastEventId = httpContext.Request.Headers["Last-Event-ID"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawLastEventId)
+            && long.TryParse(rawLastEventId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLastEventId))
+        {
+            return parsedLastEventId;
+        }
+
+        return null;
     }
 
     internal static TaskFilterQuery ParseFilterQuery(IQueryCollection query)

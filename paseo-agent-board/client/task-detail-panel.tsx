@@ -54,7 +54,10 @@ export function TaskDetailPanel({
   compact: boolean;
   busy: boolean;
   navigation?: PluginScreenProps["navigation"];
-  onAction: (payload: ActionPayload, onDone?: () => void) => void;
+  onAction: (
+    payload: ActionPayload,
+    onDone?: (res?: { ok: boolean; errorCode?: string | null; divergedFiles?: string[]; message?: string }) => void,
+  ) => void;
   onSelectTask: (nextTaskId: number) => void;
   onEditTask: (task: BoardTask) => void;
   onCreateSubtask: (parentTaskId: number) => void;
@@ -91,12 +94,18 @@ export function TaskDetailPanel({
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [cpLabel, setCpLabel] = useState("");
   const [selectedCpDiffId, setSelectedCpDiffId] = useState<string | null>(null);
+  const [divergedRollback, setDivergedRollback] = useState<{
+    checkpointId: string;
+    message: string;
+    divergedFiles: string[];
+  } | null>(null);
 
   useEffect(() => {
     setExpandedStepId(null);
     setRoundsExpanded(false);
     setCheckpointsOpen(false);
     setSelectedCpDiffId(null);
+    setDivergedRollback(null);
   }, [taskId]);
 
   const detailQuery = useQuery({
@@ -340,7 +349,7 @@ export function TaskDetailPanel({
   return (
     <PanelContainer
       title={`#${task.id} ${task.title}`}
-      subtitle={`${task.adapterName} / ${task.model} · ${task.executionMode === "Workflow" ? `工作流 (${formatShortWorkflowRef(task.workflowId) || "Workflow"})` : task.executionMode} · 优先级 ${task.priority}`}
+      subtitle={`r${task.revision ?? 1} · ${task.adapterName} / ${task.model} · ${task.executionMode === "Workflow" ? `工作流 (${formatShortWorkflowRef(task.workflowId) || "Workflow"})` : task.executionMode} · 优先级 ${task.priority}`}
       theme={theme}
       onClose={onClose}
       headerRight={
@@ -453,9 +462,12 @@ export function TaskDetailPanel({
                     approved: false,
                     approvalNonce: pendingApproval.approvalNonce,
                     note: trimmedNote || undefined,
+                    expectedTaskRevision: task.revision,
                   },
-                  () => {
-                    setApprovalNote("");
+                  (res) => {
+                    if (res?.ok !== false) {
+                      setApprovalNote("");
+                    }
                     invalidateDetail();
                   },
                 );
@@ -476,9 +488,12 @@ export function TaskDetailPanel({
                     approved: true,
                     approvalNonce: pendingApproval.approvalNonce,
                     note: approvalNote.trim() || undefined,
+                    expectedTaskRevision: task.revision,
                   },
-                  () => {
-                    setApprovalNote("");
+                  (res) => {
+                    if (res?.ok !== false) {
+                      setApprovalNote("");
+                    }
                     invalidateDetail();
                   },
                 );
@@ -525,7 +540,18 @@ export function TaskDetailPanel({
             variant="success"
             disabled={busy}
             theme={theme}
-            onPress={() => onAction({ action: "approve-plan", taskId: task.id, launchNewSession: true }, invalidateDetail)}
+            onPress={() =>
+              onAction(
+                {
+                  action: "approve-plan",
+                  taskId: task.id,
+                  launchNewSession: true,
+                  expectedRevision: task.revision,
+                  expectedPlanSha256: task.currentPlanSha256 ?? undefined,
+                },
+                invalidateDetail,
+              )
+            }
           />
         ) : null}
         {task.status === "Waiting" && !isWorkflowApprovalWait && !isUserPausedWait ? (
@@ -876,7 +902,18 @@ export function TaskDetailPanel({
                       onPress={() =>
                         onAction(
                           { action: "checkpoint-rollback", taskId: task.id, checkpointId: cp.checkpointId },
-                          invalidateDetail,
+                          (res) => {
+                            if (res && !res.ok && res.errorCode === "WORKSPACE_DIVERGED") {
+                              setDivergedRollback({
+                                checkpointId: cp.checkpointId,
+                                message: res.message || "工作区存在分叉改动，请确认后强制回滚。",
+                                divergedFiles: res.divergedFiles ?? [],
+                              });
+                              return;
+                            }
+                            setDivergedRollback(null);
+                            invalidateDetail();
+                          },
                         )
                       }
                     />
@@ -885,6 +922,57 @@ export function TaskDetailPanel({
               ))}
             </View>
           )}
+
+          {divergedRollback ? (
+            <View
+              style={{
+                padding: 8,
+                borderRadius: 6,
+                backgroundColor: "#ef444418",
+                borderWidth: 1,
+                borderColor: "#ef4444",
+                gap: 6,
+              }}
+            >
+              <Text style={{ color: "#ef4444", fontSize: 11.5, fontWeight: "700" }}>
+                ⚠ 工作区分叉冲突（409 WORKSPACE_DIVERGED · {divergedRollback.checkpointId}）
+              </Text>
+              <Text style={{ color: colors.foreground, fontSize: 11 }}>{divergedRollback.message}</Text>
+              {divergedRollback.divergedFiles.length > 0 ? (
+                <View style={{ gap: 2 }}>
+                  {divergedRollback.divergedFiles.slice(0, 10).map((f) => (
+                    <Text key={f} style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
+                      • {f}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+                <BoardButton label="取消" size="xs" theme={theme} onPress={() => setDivergedRollback(null)} />
+                <BoardButton
+                  label="确认强制回滚"
+                  variant="danger"
+                  size="xs"
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() =>
+                    onAction(
+                      {
+                        action: "checkpoint-rollback",
+                        taskId: task.id,
+                        checkpointId: divergedRollback.checkpointId,
+                        force: true,
+                      },
+                      () => {
+                        setDivergedRollback(null);
+                        invalidateDetail();
+                      },
+                    )
+                  }
+                />
+              </View>
+            </View>
+          ) : null}
 
           {selectedCpDiffId !== null ? (
             <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 4 }}>

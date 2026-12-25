@@ -1,6 +1,7 @@
 import { createBatchEditModal } from './components/batchEditModal';
-import { clearDetailDrawerCaches, hasUnsavedDetailChanges, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
+import { clearDetailDrawerCaches, hasUnsavedDetailChanges, openDetailCheckpointsForTask, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { createDocViewerModal } from './components/docViewerModal';
+import { createFollowAgentController } from './components/followAgent';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
 import { createLogViewerModal } from './components/logViewerModal';
 import { createMaintenanceModal } from './components/maintenanceModal';
@@ -41,7 +42,8 @@ import {
   setThemePreference,
   type ThemePreference
 } from './utils/theme';
-import { renderBoardView, scrollBoardToSection, unmountBoardView } from './views/boardView';
+import { renderBoardView, scrollBoardToSection, scrollBoardToTask, unmountBoardView } from './views/boardView';
+import { handleStaleRevisionConflict } from './utils/conflictGuard';
 import { renderTimelineView } from './views/timelineView';
 import { createWorkflowStudioView } from './views/workflowStudioView';
 
@@ -137,12 +139,14 @@ export function mountBoardApp(transport: BoardTransport): void {
   const closeHibernateReportBtn = document.getElementById('closeHibernateReportBtn')!;
 
   const repoPopoverEl = document.getElementById('repoPopover')!;
+  const followAgentPopoverEl = document.getElementById('followAgentPopover')!;
   const queuePopoverEl = document.getElementById('queuePopover')!;
   const resourcePopoverEl = document.getElementById('resourcePopover')!;
   const toolsMenuPopoverEl = document.getElementById('toolsMenuPopover')!;
   const filterPopoverEl = document.getElementById('filterPopover')!;
 
   const repoBadgeBtn = document.getElementById('repoBadge')!;
+  const followAgentBtn = document.getElementById('followAgentBtn')!;
   const viewSwitchEl = document.querySelector<HTMLElement>('.view-switch')!;
   const queuePillBtn = document.getElementById('queuePillBtn')!;
   const resourcePillBtn = document.getElementById('resourcePillBtn')!;
@@ -218,10 +222,57 @@ export function mountBoardApp(transport: BoardTransport): void {
   startLiveClock();
 
   const closeAllPopovers = (except?: HTMLElement) => {
-    for (const pop of [repoPopoverEl, queuePopoverEl, resourcePopoverEl, toolsMenuPopoverEl, filterPopoverEl]) {
+    for (const pop of [repoPopoverEl, followAgentPopoverEl, queuePopoverEl, resourcePopoverEl, toolsMenuPopoverEl, filterPopoverEl]) {
       if (pop !== except) pop.classList.add('hidden');
     }
   };
+
+  const followAgent = createFollowAgentController({
+    onLocateTask: (taskId) => {
+      if (activeView !== 'board') {
+        activeView = 'board';
+        updateLocationHashView('board');
+        renderMainView();
+      }
+      if (!scrollBoardToTask(mainEl, taskId)) {
+        void refreshAll(true, true).then(() => {
+          scrollBoardToTask(mainEl, taskId);
+        });
+      }
+    },
+    onOpenTaskDetail: (taskId) => {
+      void openDetail(taskId, false);
+    },
+    onRollbackCheckpoint: (taskId) => {
+      openDetailCheckpointsForTask(taskId);
+      void openDetail(taskId, false).then(() => {
+        const cpEl = document.getElementById('detailSlotCheckpoints');
+        cpEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    },
+    onReconnect: () => {
+      transport.reconnectLiveStream?.();
+      void refreshAll(true, false);
+    }
+  });
+
+  transport.setLiveEventCallbacks?.({
+    onConnectionState: (state) => {
+      followAgent.setConnectionState(state);
+    },
+    onConnectedMeta: (meta) => {
+      if (typeof meta.latestSeq === 'number') {
+        followAgent.setRepoMeta({ latestSeq: meta.latestSeq });
+      }
+    },
+    onActivity: (evt) => {
+      followAgent.handleActivity(evt);
+    },
+    onResyncRequired: (info) => {
+      followAgent.handleResyncRequired(info);
+      void refreshAll(true, true);
+    }
+  });
 
   const resetViewStateForRepositoryChange = () => {
     closeDetailDrawer();
@@ -1741,12 +1792,22 @@ export function mountBoardApp(transport: BoardTransport): void {
           },
           onApprovePlan: (id) => {
             void (async () => {
+              const targetTask = boardState?.snapshot?.tasks?.find(item => item.id === id);
               try {
-                await transport.approvePlan(id, true);
+                await transport.approvePlan(id, true, {
+                  expectedRevision: targetTask?.revision,
+                  expectedPlanSha256: targetTask?.currentPlanSha256 ?? undefined
+                });
                 showToast(`工单 #${id} 已批准并开工`);
                 await refreshAll(false, true);
               } catch (err) {
-                showToast(`批准失败：${(err as Error).message}`);
+                const handled = await handleStaleRevisionConflict(err, {
+                  actionLabel: `批准工单 #${id} 方案`,
+                  onRefresh: () => refreshAll(false, true)
+                });
+                if (!handled) {
+                  showToast(`批准失败：${(err as Error).message}`);
+                }
               }
             })();
           },
@@ -2055,6 +2116,13 @@ export function mountBoardApp(transport: BoardTransport): void {
       const boardChanged = forceRender || !boardState || nextBoardSig !== lastBoardSignature;
       boardState = nextBoard;
       lastBoardSignature = nextBoardSig;
+      followAgent.setRepoMeta({
+        repoName: nextBoard.snapshot?.repositoryName || '',
+        boardRevision: typeof nextBoard.boardRevision === 'number'
+          ? nextBoard.boardRevision
+          : (nextBoard.snapshot?.tasks || []).reduce((acc, item) => acc + (item.revision ?? 1), 0),
+        latestSeq: nextBoard.latestActivitySeq
+      });
 
       let timelineChanged = false;
       if (activeView === 'timeline' && hasActiveRepo(boardState)) {
@@ -2157,6 +2225,12 @@ export function mountBoardApp(transport: BoardTransport): void {
       if (boardState) renderRepoSwitcherPopover(repoPopoverEl, boardState, repoSwitcherCallbacks);
     }, 'left');
   };
+  followAgentBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    togglePopover(followAgentPopoverEl, followAgentBtn, () => {
+      followAgent.renderPopover();
+    }, 'right');
+  };
   queuePillBtn.onclick = (ev) => {
     ev.stopPropagation();
     if (!hasActiveRepo(boardState)) {
@@ -2188,6 +2262,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     const target = ev.target as HTMLElement;
     if (
       !repoPopoverEl.contains(target) &&
+      !followAgentPopoverEl.contains(target) &&
       !queuePopoverEl.contains(target) &&
       !resourcePopoverEl.contains(target) &&
       !toolsMenuPopoverEl.contains(target) &&
@@ -2410,6 +2485,13 @@ export function mountBoardApp(transport: BoardTransport): void {
           }
           boardState = initialPayload;
           lastBoardSignature = computeBoardSignature(initialPayload);
+          followAgent.setRepoMeta({
+            repoName: initialPayload.snapshot?.repositoryName || '',
+            boardRevision: typeof initialPayload.boardRevision === 'number'
+              ? initialPayload.boardRevision
+              : (initialPayload.snapshot?.tasks || []).reduce((acc, item) => acc + (item.revision ?? 1), 0),
+            latestSeq: initialPayload.latestActivitySeq
+          });
           renderMainView();
         },
         () => { void refreshAll(true, false); },

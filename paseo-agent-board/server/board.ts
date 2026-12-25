@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import type {
   ActiveMergeStatus,
+  BoardActivityEvent,
   BoardAdapter,
   BoardLogEntry,
   BoardLogFile,
@@ -547,6 +548,7 @@ function parseTask(raw: unknown): BoardTask | null {
   if (id <= 0) return null;
   return {
     id,
+    revision: asNumber(obj.revision, 1),
     parentTaskId: asNullableNumber(obj.parentTaskId),
     scheduledTaskId: asNullableNumber(obj.scheduledTaskId),
     title: asString(obj.title, `工单 #${id}`),
@@ -572,6 +574,7 @@ function parseTask(raw: unknown): BoardTask | null {
     worktreePath: asNullableString(obj.worktreePath),
     planSummary: asNullableString(obj.planSummary),
     planDocPath: asNullableString(obj.planDocPath),
+    currentPlanSha256: asNullableString(obj.currentPlanSha256),
     walkthroughDocPath: asNullableString(obj.walkthroughDocPath),
     completionSummary: asNullableString(obj.completionSummary),
     mergedCommitHash: asNullableString(obj.mergedCommitHash),
@@ -1618,6 +1621,16 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
       online: true,
       hasActiveRepository,
       activeRepositoryId,
+      latestActivitySeq: asNumber(data.latestActivitySeq, 0),
+      boardRevision: asNumber(
+        data.boardRevision,
+        tasks.reduce((acc, item) => acc + (item.revision ?? 1), 0),
+      ),
+      recentActivities: Array.isArray(data.recentActivities)
+        ? data.recentActivities
+            .map(parseBoardActivityEvent)
+            .filter((x): x is BoardActivityEvent => x !== null)
+        : [],
       repositories,
       userConfig,
       serverUrl,
@@ -2510,6 +2523,33 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         };
         return { ok: true, error: null, checkpointDiff };
       }
+
+      case "recent-events": {
+        const qs = toQueryString({
+          since: input.sinceSeq,
+          limit: input.limit ?? 20,
+          repoId: input.repoId,
+        });
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/events/recent${qs}`,
+          { method: "GET" },
+          5000,
+        );
+        if (!res.ok) return { ok: false, error: `读取活动事件流失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json()) ?? {};
+        const activityEvents = Array.isArray(raw.events)
+          ? raw.events
+              .map(parseBoardActivityEvent)
+              .filter((x): x is BoardActivityEvent => x !== null)
+          : [];
+        return {
+          ok: true,
+          error: null,
+          activityEvents,
+          latestActivitySeq: asNumber(raw.latestSeq, 0),
+          resyncRequired: asBoolean(raw.resyncRequired, false),
+        };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -2718,6 +2758,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (req.dependencyIds !== undefined) payload.dependencyIds = req.dependencyIds;
         if (req.tagIds !== undefined) payload.tagIds = req.tagIds;
         if (req.requireWalkthrough !== undefined) payload.requireWalkthrough = req.requireWalkthrough;
+        if (typeof input.expectedRevision === "number" && input.expectedRevision > 0) {
+          payload.expectedRevision = Math.round(input.expectedRevision);
+        }
         body = JSON.stringify(payload);
         defaultOkMessage = `已更新工单 #${input.taskId}。`;
         break;
@@ -2766,7 +2809,14 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
         url = `${serverUrl}/api/tasks/${input.taskId}/approve-plan`;
         method = "POST";
-        body = JSON.stringify({ launchNewSession: input.launchNewSession ?? true });
+        const approveBody: Record<string, unknown> = { launchNewSession: input.launchNewSession ?? true };
+        if (typeof input.expectedRevision === "number" && input.expectedRevision > 0) {
+          approveBody.expectedRevision = Math.round(input.expectedRevision);
+        }
+        if (input.expectedPlanSha256?.trim()) {
+          approveBody.expectedPlanSha256 = input.expectedPlanSha256.trim();
+        }
+        body = JSON.stringify(approveBody);
         defaultOkMessage = `已批准工单 #${input.taskId} 方案并开工。`;
         break;
       }
@@ -2833,11 +2883,16 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (!approvalNonce) return { ok: false, message: "缺少审批凭证 approvalNonce。" };
         url = `${serverUrl}/api/workflows/runs/${encodeURIComponent(runId)}/approval`;
         method = "POST";
-        body = JSON.stringify({
+        const wfApprovalBody: Record<string, unknown> = {
           approved: Boolean(input.approved),
           approvalNonce,
           note: input.note?.trim() || undefined,
-        });
+        };
+        const expectedTaskRev = input.expectedTaskRevision ?? input.expectedRevision;
+        if (typeof expectedTaskRev === "number" && expectedTaskRev > 0) {
+          wfApprovalBody.expectedTaskRevision = Math.round(expectedTaskRev);
+        }
+        body = JSON.stringify(wfApprovalBody);
         defaultOkMessage = input.approved ? "已批准工作流人工审批。" : "已驳回当前工作流步骤。";
         break;
       }
@@ -2883,7 +2938,10 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (!cpId) return { ok: false, message: "缺少检查点编号 checkpointId。" };
         url = `${serverUrl}/api/tasks/${input.taskId}/checkpoints/rollback`;
         method = "POST";
-        body = JSON.stringify({ checkpointId: cpId });
+        body = JSON.stringify({
+          checkpointId: cpId,
+          ...(input.force ? { force: true } : {}),
+        });
         timeoutMs = 15000;
         defaultOkMessage = `已将工单 #${input.taskId} 回滚至检查点 ${cpId}。`;
         break;
@@ -3191,7 +3249,23 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
 
     if (!response.ok) {
       const errMsg = parsed && typeof parsed.error === "string" ? parsed.error : text.slice(0, 200);
-      return { ok: false, message: `操作失败（HTTP ${response.status}）：${errMsg}` };
+      const details = asRecord(parsed?.details);
+      const errorCode = asNullableString(parsed?.code);
+      const expectedRevision = asNullableNumber(parsed?.expectedRevision) ?? asNullableNumber(details?.expectedRevision);
+      const currentRevision = asNullableNumber(parsed?.currentRevision) ?? asNullableNumber(details?.currentRevision);
+      const rawDiverged = Array.isArray(parsed?.divergedFiles)
+        ? parsed?.divergedFiles
+        : Array.isArray(details?.divergedFiles)
+          ? details?.divergedFiles
+          : undefined;
+      return {
+        ok: false,
+        message: `操作失败（HTTP ${response.status}）：${errMsg}`,
+        errorCode,
+        expectedRevision,
+        currentRevision,
+        divergedFiles: rawDiverged ? rawDiverged.map(String) : undefined,
+      };
     }
 
     if (
@@ -3306,11 +3380,33 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
   }
 }
 
+function parseBoardActivityEvent(raw: unknown): BoardActivityEvent | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const seq = asNumber(obj.seq, -1);
+  if (seq <= 0) return null;
+  return {
+    seq,
+    repoId: asString(obj.repoId),
+    taskId: asNullableNumber(obj.taskId),
+    revision: asNullableNumber(obj.revision),
+    actorKind: asString(obj.actorKind, "system"),
+    eventKind: asString(obj.eventKind, "board_changed"),
+    targetType: asString(obj.targetType, "task"),
+    targetId: asNullableString(obj.targetId),
+    summary: asString(obj.summary),
+    atUtc: asString(obj.atUtc),
+  };
+}
+
 function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOutput {
   return {
     online: false,
     hasActiveRepository: false,
     activeRepositoryId: null,
+    latestActivitySeq: 0,
+    boardRevision: 0,
+    recentActivities: [],
     repositories: [],
     userConfig: null,
     serverUrl,

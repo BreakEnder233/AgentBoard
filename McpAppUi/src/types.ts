@@ -217,6 +217,7 @@ export interface ScheduleTriggerResult {
 
 export interface TaskItem {
   id: number;
+  revision?: number;
   parentTaskId?: number | null;
   scheduledTaskId?: number | null;
   scheduledIssueKey?: string | null;
@@ -241,6 +242,9 @@ export interface TaskItem {
   worktreePath?: string | null;
   planSummary?: string | null;
   planDocPath?: string | null;
+  currentPlanVersion?: number;
+  currentPlanSha256?: string | null;
+  currentScopeRevision?: number;
   requireWalkthrough?: boolean;
   walkthroughDocPath?: string | null;
   completionSummary?: string | null;
@@ -799,6 +803,9 @@ export interface BoardPayload {
     statusEnteredAtUtcByTaskId?: Record<string, string>;
     generatedAtUtc: string;
   };
+  latestActivitySeq?: number;
+  boardRevision?: number;
+  recentActivities?: BoardActivityEvent[];
   adapters: AdapterStatusItem[];
   modelsByAdapter: Record<string, AdapterModelOption[]>;
   connectedWaiterTaskIds?: number[];
@@ -866,6 +873,76 @@ export interface TaskGovernanceSummary {
   latestParentAuditReportPath?: string | null;
   parentAuditStale: boolean;
 }
+
+export interface TaskScopeRevisionItem {
+  id: number;
+  taskId: number;
+  revision: number;
+  addedPaths: string[];
+  cumulativePaths: string[];
+  approvedBy?: string | null;
+  approvalSource?: string | null;
+  reason?: string | null;
+  status: 'Approved' | 'Pending' | 'Rejected' | string;
+  createdAtUtc: string;
+}
+
+export interface TaskGovernanceDetailPayload {
+  taskId: number;
+  scopeEnforcement?: string;
+  reviewPolicy?: string;
+  allowedScopes: string[];
+  excludedScopes: string[];
+  scopeRevisions: TaskScopeRevisionItem[];
+  pendingScopeRevisions?: TaskScopeRevisionItem[];
+}
+
+export interface VcsCheckpointInfo {
+  checkpointId: string;
+  label?: string | null;
+  createdAtUtc: string;
+  changedFileCount: number;
+  vcsKind?: string;
+  gitHeadCommit?: string | null;
+}
+
+export interface BoardActivityEvent {
+  seq: number;
+  repoId: string;
+  taskId?: number | null;
+  revision?: number | null;
+  actorKind: 'human' | 'agent' | 'cli' | 'workflow' | 'system' | string;
+  eventKind: string;
+  targetType: 'task' | 'plan' | 'scope' | 'review' | 'test' | 'workflow_step' | 'file' | 'checkpoint' | string;
+  targetId?: string | null;
+  summary: string;
+  atUtc: string;
+}
+
+export type FollowConnectionState =
+  | 'Connecting'
+  | 'Connected'
+  | 'Following'
+  | 'Waiting'
+  | 'Paused'
+  | 'Reconnecting'
+  | 'Disconnected';
+
+export type StructuredApiError = Error & {
+  status?: number;
+  code?: string;
+  taskId?: number;
+  expectedRevision?: number;
+  currentRevision?: number;
+  lastReason?: string;
+  retryable?: boolean;
+  checkpointId?: string;
+  expectedFingerprint?: string;
+  currentFingerprint?: string;
+  divergedFiles?: string[];
+  actualSourceSha256?: string;
+  details?: Record<string, unknown>;
+};
 
 export interface TaskDetailPayload {
   detail: {
