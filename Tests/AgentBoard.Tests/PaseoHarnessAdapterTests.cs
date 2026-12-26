@@ -331,6 +331,24 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains("read_only_kind=interactive_cli", interactiveRunArgs);
         Assert.Contains("[只读模式（InteractiveCli）]", interactiveRunArgs[^1]);
 
+        // 2b) 已自带 [READ-ONLY MODE] 或 [只读 前缀时不重复叠加横幅
+        FakePaseoCliRunner dedupRunner = new(supportsDirectMultiLine: true);
+        dedupRunner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_68","title":"[#68] 只读审查"}]""", string.Empty));
+        dedupRunner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_ro_dedup"}""", string.Empty));
+        PaseoHarnessAdapter dedupAdapter = new(dedupRunner, repoRoot);
+        await dedupAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 68, Title = "双端防重", Model = "flash" },
+            SessionTitle = "[#68][Review]",
+            Prompt = "  [READ-ONLY MODE] Already guarded\n\n检查变更",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = repoRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork
+        }, CancellationToken.None);
+        IReadOnlyList<string> dedupRunArgs = dedupRunner.Invocations.Single(inv => inv[0] == "run");
+        Assert.Equal("  [READ-ONLY MODE] Already guarded\n\n检查变更", dedupRunArgs[^1]);
+        Assert.DoesNotContain("[只读审查模式]", dedupRunArgs[^1], StringComparison.Ordinal);
+
         // 3) 归档：当工作区仍有另一活跃会话时保留工作区；最后一个会话归档时联动归档工作区
         FakePaseoCliRunner sharedArchiveRunner = new(supportsDirectMultiLine: true);
         sharedArchiveRunner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_parent_68","workspaceId":"wks_task_68"},{"id":"ag_audit_68","workspaceId":"wks_task_68"}]""", string.Empty));

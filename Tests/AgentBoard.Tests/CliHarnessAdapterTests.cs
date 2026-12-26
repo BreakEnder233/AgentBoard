@@ -1,7 +1,11 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text;
+using System.Text.Json;
+using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Helpers;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Enums;
@@ -387,6 +391,96 @@ public sealed class CliHarnessAdapterTests : IDisposable
         Assert.False(paseoPsi.Environment.ContainsKey(AdapterConsts.ENV_PASEO_WORKSPACE_ID));
         Assert.False(paseoPsi.Environment.ContainsKey(AdapterConsts.ENV_PASEO_AGENT_CWD));
         Assert.Equal(@"C:\IsolatedPaseoHome", paseoPsi.Environment["PASEO_HOME"]);
+    }
+
+    // 行为: ReadOnlyPromptPrefixHelper 与 Antigravity 双端互认 [只读 与 [READ-ONLY MODE] 幂等防重，HarnessEnvironmentHelper 共享生效
+    [Fact]
+    public async Task ReadOnlyPromptPrefixHelper_AndAntigravityIdempotency_AndHarnessEnvironmentHelper()
+    {
+        // 1) ReadOnlyPromptPrefixHelper 纯函数契约与双端防重
+        Assert.Equal("普通提示词", ReadOnlyPromptPrefixHelper.ApplyIfNeeded("普通提示词", Enum_ReadOnlyModeKind.None));
+
+        string interactiveOnce = ReadOnlyPromptPrefixHelper.ApplyIfNeeded("调研架构", Enum_ReadOnlyModeKind.InteractiveCli);
+        Assert.StartsWith("[只读模式（InteractiveCli）]", interactiveOnce, StringComparison.Ordinal);
+        Assert.Equal(interactiveOnce, ReadOnlyPromptPrefixHelper.ApplyIfNeeded(interactiveOnce, Enum_ReadOnlyModeKind.InteractiveCli));
+        Assert.Equal(interactiveOnce, ReadOnlyPromptPrefixHelper.ApplyIfNeeded(interactiveOnce, Enum_ReadOnlyModeKind.StrictNoNetwork));
+
+        string strictOnce = ReadOnlyPromptPrefixHelper.ApplyIfNeeded("审查代码", Enum_ReadOnlyModeKind.StrictNoNetwork);
+        Assert.StartsWith("[只读审查模式]", strictOnce, StringComparison.Ordinal);
+        Assert.Equal(strictOnce, ReadOnlyPromptPrefixHelper.ApplyIfNeeded(strictOnce, Enum_ReadOnlyModeKind.StrictNoNetwork));
+
+        string englishPrefixed = "  [READ-ONLY MODE] Do not edit files.\n\nReview diff";
+        Assert.Equal(englishPrefixed, ReadOnlyPromptPrefixHelper.ApplyIfNeeded(englishPrefixed, Enum_ReadOnlyModeKind.StrictNoNetwork));
+        Assert.Equal(englishPrefixed, ReadOnlyPromptPrefixHelper.ApplyIfNeeded(englishPrefixed, Enum_ReadOnlyModeKind.InteractiveCli));
+
+        // 2) AntigravityHarnessAdapter 重复传已带 [只读 或 [READ-ONLY MODE] 的 Prompt 不再叠加前缀
+        List<string> agCapturedPrompts = [];
+        AntigravityConnectionStore agStore = new(Path.Combine(_tempRoot, "ag-ro-conn.json"));
+        agStore.Update("127.0.0.1:52123", "csrf-ro-test", projectId: "proj-ro");
+        using HttpClient agHttp = new(new CapturingAgPromptHandler(agCapturedPrompts));
+        AntigravityHarnessAdapter agAdapter = new(agStore, agHttp);
+
+        foreach ((string prompt, Enum_ReadOnlyModeKind kind) in new[]
+        {
+            ("普通审查指令", Enum_ReadOnlyModeKind.StrictNoNetwork),
+            ("[只读审查模式] 已有中文审查前缀\n\n继续审查", Enum_ReadOnlyModeKind.StrictNoNetwork),
+            ("  [只读模式（InteractiveCli）] 已有中文交互前缀\n\n继续规划", Enum_ReadOnlyModeKind.InteractiveCli),
+            ("[READ-ONLY MODE] Already guarded\n\nReview now", Enum_ReadOnlyModeKind.StrictNoNetwork),
+            ("  [READ-ONLY MODE] Already guarded interactive\n\nPlan now", Enum_ReadOnlyModeKind.InteractiveCli)
+        })
+        {
+            await agAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = new TaskItem { Id = 89, Title = "AG 只读防重" },
+                SessionTitle = "[#89][RO]",
+                Prompt = prompt,
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                ReadOnlyModeKind = kind
+            }, CancellationToken.None);
+        }
+
+        Assert.Equal(5, agCapturedPrompts.Count);
+        Assert.StartsWith("[只读审查模式]", agCapturedPrompts[0], StringComparison.Ordinal);
+        Assert.Equal("[只读审查模式] 已有中文审查前缀\n\n继续审查", agCapturedPrompts[1]);
+        Assert.Equal("  [只读模式（InteractiveCli）] 已有中文交互前缀\n\n继续规划", agCapturedPrompts[2]);
+        Assert.Equal("[READ-ONLY MODE] Already guarded\n\nReview now", agCapturedPrompts[3]);
+        Assert.Equal("  [READ-ONLY MODE] Already guarded interactive\n\nPlan now", agCapturedPrompts[4]);
+
+        // 3) HarnessEnvironmentHelper 直接调用与 PATH 幂等前置
+        string fakeHome = Path.Combine(_tempRoot, "helper-home");
+        Dictionary<string, string?> env = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["PATH"] = @"C:\Tools",
+            ["AGENTBOARD_HOME"] = fakeHome
+        };
+        ProcessStartInfo psi = new();
+        HarnessEnvironmentHelper.ApplyAgentBoardEnvironment(
+            psi,
+            taskId: 89,
+            repositoryId: "repo-89",
+            toolProfile: "worker",
+            sessionId: "sess-89",
+            serverUrl: "http://127.0.0.1:47777/",
+            sourceEnv: env);
+        string pathOnce = psi.Environment["PATH"]!;
+        HarnessEnvironmentHelper.PrependAgentBoardBinToPath(psi, userHomeOverride: fakeHome);
+        Assert.Equal(pathOnce, psi.Environment["PATH"]);
+        Assert.Equal("http://127.0.0.1:47777", HarnessEnvironmentHelper.ResolveAgentBoardServerUrl("http://127.0.0.1:47777/"));
+    }
+
+    private sealed class CapturingAgPromptHandler(List<string> capturedPrompts) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = JsonDocument.Parse(body);
+            string text = doc.RootElement.GetProperty("prompt")[0].GetProperty("text").GetString()!;
+            capturedPrompts.Add(text);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"conversation":{"id":"ag-ro-conv-1"}}""", Encoding.UTF8, "application/json")
+            };
+        }
     }
 
     private static string CreateLightweightSleepStub(string directory, string baseName)

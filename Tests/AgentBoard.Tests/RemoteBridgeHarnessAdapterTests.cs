@@ -414,6 +414,66 @@ public sealed class RemoteBridgeHarnessAdapterTests : IDisposable
             cancelAdapter.GetSessionUsageAsync("s-cancel", cts.Token));
     }
 
+    // 行为: AgentBoard/RemoteBridgeHarnessAdapter 严禁在 C# 侧预加只读前缀（防与 DSH 双重横幅），并通过 HarnessEnvironmentHelper 解析 serverUrl
+    [Fact]
+    public async Task RemoteBridge_LaunchReadOnly_DoesNotPrependBannerInCSharp_AndResolvesServerUrl()
+    {
+        List<string> capturedBodies = [];
+        StubHttpClientFactory factory = new(req =>
+        {
+            capturedBodies.Add(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            return JsonResponse(HttpStatusCode.OK, """{"sessionId":"dsh-ro-1"}""");
+        });
+
+        RemoteBridgeHarnessAdapter adapter = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "deepseek-harness",
+                DisplayName = "DeepSeek Harness",
+                BaseUrl = "http://127.0.0.1:4321"
+            },
+            factory,
+            initiallyAvailable: true);
+
+        await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 89, Title = "只读审查" },
+            SessionTitle = "[#89][Review]",
+            Prompt = "原始审查提示词",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+            ServerUrl = "http://127.0.0.1:48000/"
+        }, CancellationToken.None);
+
+        await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 90, Title = "交互规划" },
+            SessionTitle = "[#90][Plan]",
+            Prompt = "原始规划提示词",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
+            ServerUrl = "http://127.0.0.1:48001/"
+        }, CancellationToken.None);
+
+        Assert.Equal(2, capturedBodies.Count);
+
+        using (JsonDocument strictDoc = JsonDocument.Parse(capturedBodies[0]))
+        {
+            Assert.Equal("原始审查提示词", strictDoc.RootElement.GetProperty("prompt").GetString());
+            Assert.True(strictDoc.RootElement.GetProperty("readOnlyMode").GetBoolean());
+            Assert.Equal("StrictNoNetwork", strictDoc.RootElement.GetProperty("readOnlyModeKind").GetString());
+            Assert.Equal("http://127.0.0.1:48000", strictDoc.RootElement.GetProperty("serverUrl").GetString());
+        }
+
+        using (JsonDocument interactiveDoc = JsonDocument.Parse(capturedBodies[1]))
+        {
+            Assert.Equal("原始规划提示词", interactiveDoc.RootElement.GetProperty("prompt").GetString());
+            Assert.True(interactiveDoc.RootElement.GetProperty("readOnlyMode").GetBoolean());
+            Assert.Equal("InteractiveCli", interactiveDoc.RootElement.GetProperty("readOnlyModeKind").GetString());
+            Assert.Equal("http://127.0.0.1:48001", interactiveDoc.RootElement.GetProperty("serverUrl").GetString());
+        }
+    }
+
     private static HttpResponseMessage JsonResponse(HttpStatusCode statusCode, string json)
     {
         return new HttpResponseMessage(statusCode)

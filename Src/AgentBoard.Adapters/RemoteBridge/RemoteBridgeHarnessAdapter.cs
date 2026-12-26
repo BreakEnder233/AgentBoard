@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Helpers;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
@@ -379,8 +380,9 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             ["repositoryId"] = request.RepositoryId,
             ["toolProfile"] = request.ToolProfile,
             ["role"] = request.ToolProfile,
-            ["serverUrl"] = AgentBoard.Adapters.Cli.CliHarnessAdapter.ResolveAgentBoardServerUrl(request.ServerUrl),
+            ["serverUrl"] = HarnessEnvironmentHelper.ResolveAgentBoardServerUrl(request.ServerUrl),
             ["sessionTitle"] = request.SessionTitle,
+            // 严禁在 C# 侧预加只读文本前缀，避免与远程桥接插件（如 dsh-bridge.js）叠加双重横幅。
             ["prompt"] = request.Prompt,
             ["model"] = request.EffectiveModel,
             ["executionMode"] = request.ExecutionMode.ToString(),

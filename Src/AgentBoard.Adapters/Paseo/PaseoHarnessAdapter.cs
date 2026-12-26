@@ -1,9 +1,9 @@
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Helpers;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -16,6 +16,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private readonly IPaseoCliRunner _cliRunner;
     private readonly PaseoModelResolver _modelResolver;
     private readonly PaseoWorkspaceCoordinator _workspaceCoordinator;
+    private readonly PaseoPromptFileStore _promptFileStore;
     private readonly string _fallbackWorkingDir;
     private readonly object _probeLock = new();
     private DaemonProbeSnapshot? _cachedProbe;
@@ -26,6 +27,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         _cliRunner = cliRunner;
         _modelResolver = new PaseoModelResolver(cliRunner);
         _workspaceCoordinator = new PaseoWorkspaceCoordinator(cliRunner, logger);
+        _promptFileStore = new PaseoPromptFileStore(cliRunner);
         _fallbackWorkingDir = fallbackWorkingDir;
     }
 
@@ -183,7 +185,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add($"{AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE}={normalizedRole}");
             }
             args.Add("--env");
-            args.Add($"{AdapterConsts.ENV_AGENTBOARD_SERVER_URL}={CliHarnessAdapter.ResolveAgentBoardServerUrl(request.ServerUrl)}");
+            args.Add($"{AdapterConsts.ENV_AGENTBOARD_SERVER_URL}={HarnessEnvironmentHelper.ResolveAgentBoardServerUrl(request.ServerUrl)}");
 
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
@@ -213,14 +215,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add($"tag={tag.Trim()}");
             }
 
-            string effectivePrompt = readOnlyKind switch
-            {
-                Enum_ReadOnlyModeKind.InteractiveCli when !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
-                    $"[只读模式（InteractiveCli）] 严禁修改、新建或删除工作区内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}",
-                Enum_ReadOnlyModeKind.StrictNoNetwork when !request.Prompt.StartsWith("[只读", StringComparison.Ordinal) =>
-                    $"[只读审查模式] 严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令；服务端将在会话结束后校验工作区树指纹。\n\n{request.Prompt}",
-                _ => request.Prompt
-            };
+            string effectivePrompt = ReadOnlyPromptPrefixHelper.ApplyIfNeeded(request.Prompt, readOnlyKind);
 
             bool usePromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
                 effectivePrompt,
@@ -230,28 +225,13 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             string initialPrompt;
             if (usePromptFile)
             {
-                AdapterLaunchRequest promptFileRequest = string.Equals(effectivePrompt, request.Prompt, StringComparison.Ordinal)
-                    ? request
-                    : new AdapterLaunchRequest
-                    {
-                        Task = request.Task,
-                        SessionTitle = request.SessionTitle,
-                        Prompt = effectivePrompt,
-                        ExecutionMode = request.ExecutionMode,
-                        RepositoryRoot = request.RepositoryRoot,
-                        WorktreePath = request.WorktreePath,
-                        ModelOverride = request.ModelOverride,
-                        ReadOnlyModeKind = request.ReadOnlyModeKind,
-                        PromptTempDirectory = request.PromptTempDirectory,
-                        RepositoryId = request.RepositoryId,
-                        ToolProfile = request.ToolProfile,
-                        ServerUrl = request.ServerUrl,
-                        Tags = request.Tags
-                    };
-                writtenPromptFile = await WriteSingleTurnPromptFileAsync(promptFileRequest, cancellationToken).ConfigureAwait(false);
-                // 保持单行，避免 Windows .cmd 封装层截断多行参数；仅需一轮直接读取文件并开始执行。
-                string safeTitle = request.SessionTitle.Replace('\r', ' ').Replace('\n', ' ');
-                initialPrompt = $"工单 #{request.Task.Id}（{safeTitle}）完整任务指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
+                writtenPromptFile = await PaseoPromptFileStore
+                    .WriteSingleTurnPromptFileAsync(request.Task.Id, effectivePrompt, request.PromptTempDirectory, cancellationToken)
+                    .ConfigureAwait(false);
+                initialPrompt = PaseoPromptFileStore.BuildSingleTurnPromptInstruction(
+                    request.Task.Id,
+                    request.SessionTitle,
+                    writtenPromptFile);
             }
             else
             {
@@ -284,7 +264,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
         catch
         {
-            TryDeleteFileQuietly(writtenPromptFile);
+            PaseoPromptFileStore.TryDeleteFileQuietly(writtenPromptFile);
             await CleanupFailedLaunchAsync(createdAgentId, taskWorkspaceId, workspaceNewlyCreated).ConfigureAwait(false);
             throw;
         }
@@ -299,7 +279,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
         try
         {
-            await SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, cancellationToken).ConfigureAwait(false);
+            await _promptFileStore
+                .SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, ExtractCliErrorMessage, cancellationToken)
+                .ConfigureAwait(false);
             return true;
         }
         catch
@@ -380,8 +362,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 .ConfigureAwait(false);
             if (inspectResult.IsSuccess && !string.IsNullOrWhiteSpace(inspectResult.StdOut))
             {
-                AdapterSessionUsage? inspectUsage = TryParseUsageFromInspectJson(trimmedId, inspectResult.StdOut);
-                if (HasMeaningfulUsage(inspectUsage))
+                AdapterSessionUsage? inspectUsage = PaseoLogAndUsageParser.TryParseUsageFromInspectJson(trimmedId, inspectResult.StdOut);
+                if (PaseoLogAndUsageParser.HasMeaningfulUsage(inspectUsage))
                 {
                     return inspectUsage;
                 }
@@ -396,7 +378,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 return null;
             }
 
-            return TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
+            return PaseoLogAndUsageParser.TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -408,277 +390,11 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
     }
 
-    internal static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson)
-    {
-        return AdapterUsageParser.TryParseFromJsonString(sessionId, AdapterConsts.ADAPTER_PASEO, rawJson, "paseo:inspect");
-    }
+    internal static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson) =>
+        PaseoLogAndUsageParser.TryParseUsageFromInspectJson(sessionId, rawJson);
 
-    internal static AdapterSessionUsage? TryParseUsageFromLogsJson(string sessionId, string? rawLogs)
-    {
-        if (string.IsNullOrWhiteSpace(rawLogs))
-        {
-            return null;
-        }
-
-        string trimmed = rawLogs.Trim();
-        AdapterSessionUsage? parsedFromDoc = null;
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(trimmed);
-            parsedFromDoc = ExtractUsageFromLogsElement(sessionId, doc.RootElement);
-        }
-        catch
-        {
-            // 兼容 JSONL 多行日志流。
-        }
-
-        if (HasMeaningfulUsage(parsedFromDoc))
-        {
-            return WithPaseoLogsSource(parsedFromDoc!);
-        }
-
-        if (trimmed.IndexOf('\n') >= 0)
-        {
-            AdapterUsageParser.CliUsageStreamAccumulator accumulator = new(AdapterConsts.ADAPTER_PASEO, sessionId);
-            AdapterSessionUsage? fallbackCombined = null;
-            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawLine in lines)
-            {
-                string line = rawLine.Trim();
-                if (line.Length < 2 || line[0] != '{' || line[^1] != '}')
-                {
-                    continue;
-                }
-
-                if (accumulator.TryProcessLine(line, out _, out _))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    using JsonDocument lineDoc = JsonDocument.Parse(line);
-                    AdapterSessionUsage? nested = ExtractUsageFromLogsElement(sessionId, lineDoc.RootElement);
-                    if (HasMeaningfulUsage(nested))
-                    {
-                        fallbackCombined = AdapterUsageParser.CombineSessionUsage(sessionId, fallbackCombined, nested!);
-                    }
-                }
-                catch
-                {
-                    // 忽略非 JSON 行。
-                }
-            }
-
-            AdapterSessionUsage? streamed = accumulator.GetCurrentProcessUsage();
-            if (HasMeaningfulUsage(streamed))
-            {
-                return WithPaseoLogsSource(streamed!);
-            }
-
-            if (HasMeaningfulUsage(fallbackCombined))
-            {
-                return WithPaseoLogsSource(fallbackCombined!);
-            }
-        }
-
-        return null;
-    }
-
-    private static AdapterSessionUsage? ExtractUsageFromLogsElement(string sessionId, JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Array)
-        {
-            return ExtractUsageFromLogsArray(sessionId, element);
-        }
-
-        if (element.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
-        {
-            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
-            {
-                AdapterSessionUsage? fromList = ExtractUsageFromLogsArray(sessionId, listEl);
-                if (HasMeaningfulUsage(fromList))
-                {
-                    return fromList;
-                }
-            }
-        }
-
-        AdapterSessionUsage? direct = AdapterUsageParser.TryParseFromJsonElement(
-            sessionId,
-            AdapterConsts.ADAPTER_PASEO,
-            element,
-            "paseo:logs");
-        if (HasMeaningfulUsage(direct))
-        {
-            return direct;
-        }
-
-        foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
-        {
-            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) &&
-                nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-            {
-                AdapterSessionUsage? nestedUsage = ExtractUsageFromLogsElement(sessionId, nestedEl);
-                if (HasMeaningfulUsage(nestedUsage))
-                {
-                    return nestedUsage;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static AdapterSessionUsage? ExtractUsageFromLogsArray(string sessionId, JsonElement arrayEl)
-    {
-        AdapterSessionUsage? finalResultUsage = null;
-        AdapterSessionUsage? accumulated = null;
-        Dictionary<string, AdapterSessionUsage> byMessageId = new(StringComparer.Ordinal);
-        string? lastModel = null;
-
-        foreach (JsonElement item in arrayEl.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
-
-            AdapterSessionUsage? itemUsage = AdapterUsageParser.TryParseFromJsonElement(
-                sessionId,
-                AdapterConsts.ADAPTER_PASEO,
-                item,
-                "paseo:logs");
-            if (!HasMeaningfulUsage(itemUsage))
-            {
-                foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
-                {
-                    if (item.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
-                    {
-                        itemUsage = AdapterUsageParser.TryParseFromJsonElement(
-                            sessionId,
-                            AdapterConsts.ADAPTER_PASEO,
-                            nestedEl,
-                            "paseo:logs");
-                        if (HasMeaningfulUsage(itemUsage))
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (!HasMeaningfulUsage(itemUsage))
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(itemUsage!.Model))
-            {
-                lastModel = itemUsage.Model;
-            }
-
-            string? entryType = TryGetString(item, "type") ?? TryGetString(item, "kind") ?? TryGetString(item, "event");
-            if (string.Equals(entryType, "result", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(entryType, "summary", StringComparison.OrdinalIgnoreCase))
-            {
-                finalResultUsage = itemUsage;
-                continue;
-            }
-
-            string? msgId = null;
-            if (item.TryGetProperty("message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.Object)
-            {
-                msgId = TryGetString(msgEl, "id");
-            }
-            msgId ??= TryGetString(item, "messageId");
-
-            if (!string.IsNullOrWhiteSpace(msgId))
-            {
-                if (byMessageId.TryGetValue(msgId, out AdapterSessionUsage? existing))
-                {
-                    long mergedInput = Math.Max(existing.InputTokens, itemUsage.InputTokens);
-                    long mergedCached = Math.Max(existing.CachedTokens, itemUsage.CachedTokens);
-                    if (mergedCached > mergedInput)
-                    {
-                        mergedInput = mergedCached;
-                    }
-
-                    byMessageId[msgId] = new AdapterSessionUsage
-                    {
-                        SessionId = sessionId,
-                        AdapterName = AdapterConsts.ADAPTER_PASEO,
-                        Model = !string.IsNullOrWhiteSpace(itemUsage.Model) ? itemUsage.Model : existing.Model,
-                        InputTokens = mergedInput,
-                        OutputTokens = Math.Max(existing.OutputTokens, itemUsage.OutputTokens),
-                        CachedTokens = mergedCached,
-                        EstimatedCostUsd = Math.Max(existing.EstimatedCostUsd, itemUsage.EstimatedCostUsd),
-                        DurationMs = Math.Max(existing.DurationMs, itemUsage.DurationMs),
-                        Source = "paseo:logs"
-                    };
-                }
-                else
-                {
-                    byMessageId[msgId] = itemUsage;
-                }
-            }
-            else
-            {
-                accumulated = AdapterUsageParser.CombineSessionUsage(sessionId, accumulated, itemUsage);
-            }
-        }
-
-        if (HasMeaningfulUsage(finalResultUsage))
-        {
-            return new AdapterSessionUsage
-            {
-                SessionId = sessionId,
-                AdapterName = AdapterConsts.ADAPTER_PASEO,
-                Model = !string.IsNullOrWhiteSpace(finalResultUsage!.Model) ? finalResultUsage.Model : (lastModel ?? string.Empty),
-                InputTokens = finalResultUsage.InputTokens,
-                OutputTokens = finalResultUsage.OutputTokens,
-                CachedTokens = finalResultUsage.CachedTokens,
-                EstimatedCostUsd = finalResultUsage.EstimatedCostUsd,
-                DurationMs = finalResultUsage.DurationMs,
-                Source = "paseo:logs"
-            };
-        }
-
-        AdapterSessionUsage? total = accumulated;
-        foreach (AdapterSessionUsage msgUsage in byMessageId.Values)
-        {
-            total = AdapterUsageParser.CombineSessionUsage(sessionId, total, msgUsage);
-        }
-
-        return HasMeaningfulUsage(total) ? WithPaseoLogsSource(total!) : null;
-    }
-
-    private static bool HasMeaningfulUsage(AdapterSessionUsage? usage)
-    {
-        return usage is not null &&
-            (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CachedTokens > 0 || usage.EstimatedCostUsd > 0m);
-    }
-
-    private static AdapterSessionUsage WithPaseoLogsSource(AdapterSessionUsage usage)
-    {
-        return new AdapterSessionUsage
-        {
-            SessionId = usage.SessionId,
-            AdapterName = AdapterConsts.ADAPTER_PASEO,
-            Model = usage.Model,
-            InputTokens = usage.InputTokens,
-            OutputTokens = usage.OutputTokens,
-            CachedTokens = usage.CachedTokens,
-            EstimatedCostUsd = usage.EstimatedCostUsd,
-            DurationMs = usage.DurationMs,
-            Source = "paseo:logs"
-        };
-    }
+    internal static AdapterSessionUsage? TryParseUsageFromLogsJson(string sessionId, string? rawLogs) =>
+        PaseoLogAndUsageParser.TryParseUsageFromLogsJson(sessionId, rawLogs);
 
     public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
     {
@@ -786,116 +502,6 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
     public string BuildSessionOpenHint(string sessionId) =>
         string.IsNullOrWhiteSpace(sessionId) ? "paseo ls" : $"paseo agent open {sessionId}";
-
-    private static async Task<string> WriteSingleTurnPromptFileAsync(
-        AdapterLaunchRequest request,
-        CancellationToken cancellationToken)
-    {
-        string targetDir;
-        bool usingGlobalTemp = false;
-        if (!string.IsNullOrWhiteSpace(request.PromptTempDirectory))
-        {
-            targetDir = request.PromptTempDirectory;
-        }
-        else
-        {
-            targetDir = Path.Combine(Path.GetTempPath(), "agentboard-paseo-prompts");
-            usingGlobalTemp = true;
-        }
-
-        Directory.CreateDirectory(targetDir);
-        if (usingGlobalTemp)
-        {
-            CleanupExpiredTempPromptFiles(targetDir, TimeSpan.FromDays(7));
-        }
-
-        string filePath = Path.Combine(
-            targetDir,
-            $"dispatch-prompt-{request.Task.Id}-{Guid.NewGuid().ToString("N")[..8]}.md");
-        await File.WriteAllTextAsync(
-            filePath,
-            request.Prompt,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-            cancellationToken).ConfigureAwait(false);
-        return filePath;
-    }
-
-    private static void CleanupExpiredTempPromptFiles(string dir, TimeSpan maxAge)
-    {
-        try
-        {
-            DateTime cutoffUtc = DateTime.UtcNow - maxAge;
-            foreach (string path in Directory.EnumerateFiles(dir, "dispatch-prompt-*.md"))
-            {
-                if (File.GetLastWriteTimeUtc(path) < cutoffUtc)
-                {
-                    File.Delete(path);
-                }
-            }
-        }
-        catch
-        {
-            // 忽略过期提示词文件清理异常。
-        }
-    }
-
-    private static void TryDeleteFileQuietly(string? filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
-        {
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(filePath))
-            {
-                File.Delete(filePath);
-            }
-        }
-        catch
-        {
-            // 忽略提示词文件清理异常。
-        }
-    }
-
-    private async Task SendPromptViaTempFileAsync(
-        string agentId,
-        string prompt,
-        string? workingDir,
-        CancellationToken cancellationToken)
-    {
-        string tempFile = Path.Combine(Path.GetTempPath(), $"agentboard-paseo-prompt-{Guid.NewGuid():N}.txt");
-        try
-        {
-            await File.WriteAllTextAsync(tempFile, prompt, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
-            PaseoCliResult sendResult = await _cliRunner
-                .RunAsync(
-                    ["send", agentId, "--no-wait", "--behavior", "queue", "--prompt-file", tempFile, "--json"],
-                    workingDir,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!sendResult.IsSuccess)
-            {
-                throw new InvalidOperationException($"Paseo 会话 {agentId} 已创建，但投递完整任务指令失败：{ExtractCliErrorMessage(sendResult)}");
-            }
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(tempFile))
-                {
-                    File.Delete(tempFile);
-                }
-            }
-            catch
-            {
-                // 忽略临时文件清理异常。
-            }
-        }
-    }
 
     private async Task CleanupFailedLaunchAsync(string? createdAgentId, string? taskWorkspaceId, bool workspaceNewlyCreated)
     {
@@ -1078,7 +684,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 return null;
             }
 
-            return ExtractLastAssistantTextFromLogs(logsResult.StdOut);
+            return PaseoLogAndUsageParser.ExtractLastAssistantTextFromLogs(logsResult.StdOut);
         }
         catch
         {
@@ -1086,213 +692,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
     }
 
-    internal static string? ExtractLastAssistantTextFromLogs(string rawLogs)
-    {
-        if (string.IsNullOrWhiteSpace(rawLogs))
-        {
-            return null;
-        }
-
-        string trimmed = rawLogs.Trim();
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(trimmed);
-            string? fromDoc = ExtractLastAssistantTextFromElement(doc.RootElement);
-            if (!string.IsNullOrWhiteSpace(fromDoc))
-            {
-                return fromDoc;
-            }
-        }
-        catch
-        {
-            // 兼容 JSONL 多行事件流。
-        }
-
-        if (trimmed.IndexOf('\n') >= 0)
-        {
-            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            for (int i = lines.Length - 1; i >= 0; i--)
-            {
-                string line = lines[i].Trim();
-                if (line.Length < 2 || line[0] != '{' || line[^1] != '}')
-                {
-                    continue;
-                }
-
-                try
-                {
-                    using JsonDocument lineDoc = JsonDocument.Parse(line);
-                    string? found = ExtractLastAssistantTextFromElement(lineDoc.RootElement);
-                    if (!string.IsNullOrWhiteSpace(found))
-                    {
-                        return found;
-                    }
-                }
-                catch
-                {
-                    // 忽略非 JSON 行。
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static string? ExtractLastAssistantTextFromElement(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Array)
-        {
-            for (int i = element.GetArrayLength() - 1; i >= 0; i--)
-            {
-                string? found = ExtractLastAssistantTextFromElement(element[i]);
-                if (!string.IsNullOrWhiteSpace(found))
-                {
-                    return found;
-                }
-            }
-
-            return null;
-        }
-
-        if (element.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
-        {
-            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
-            {
-                string? found = ExtractLastAssistantTextFromElement(listEl);
-                if (!string.IsNullOrWhiteSpace(found))
-                {
-                    return found;
-                }
-            }
-        }
-
-        if (IsAssistantLogEntry(element))
-        {
-            string? direct = ExtractMessageTextPayload(element);
-            if (!string.IsNullOrWhiteSpace(direct))
-            {
-                return direct;
-            }
-        }
-
-        foreach (string nestedKey in new[] { "message", "item", "payload", "data", "entry" })
-        {
-            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-            {
-                string? nestedText = ExtractLastAssistantTextFromElement(nestedEl);
-                if (!string.IsNullOrWhiteSpace(nestedText))
-                {
-                    return nestedText;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static bool IsAssistantLogEntry(JsonElement obj)
-    {
-        string? role = TryGetString(obj, "role") ?? TryGetString(obj, "sender") ?? TryGetString(obj, "author");
-        if (!string.IsNullOrWhiteSpace(role) &&
-            role.Trim().Equals("assistant", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        string? type = TryGetString(obj, "type") ?? TryGetString(obj, "kind") ?? TryGetString(obj, "event");
-        if (!string.IsNullOrWhiteSpace(type))
-        {
-            string normalized = type.Trim().ToLowerInvariant();
-            if (normalized is "assistant" or "assistant_message" or "agent_message" or "assistant.message" or "message.assistant")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string? ExtractMessageTextPayload(JsonElement obj)
-    {
-        string? directText = TryGetString(obj, "text");
-        if (!string.IsNullOrWhiteSpace(directText))
-        {
-            return directText.Trim();
-        }
-
-        if (obj.TryGetProperty("content", out JsonElement contentEl))
-        {
-            string? fromContent = ExtractTextFromContentElement(contentEl);
-            if (!string.IsNullOrWhiteSpace(fromContent))
-            {
-                return fromContent;
-            }
-        }
-
-        if (obj.TryGetProperty("parts", out JsonElement partsEl))
-        {
-            string? fromParts = ExtractTextFromContentElement(partsEl);
-            if (!string.IsNullOrWhiteSpace(fromParts))
-            {
-                return fromParts;
-            }
-        }
-
-        string? directMessage = TryGetString(obj, "message");
-        if (!string.IsNullOrWhiteSpace(directMessage))
-        {
-            return directMessage.Trim();
-        }
-
-        return null;
-    }
-
-    private static string? ExtractTextFromContentElement(JsonElement el)
-    {
-        if (el.ValueKind == JsonValueKind.String)
-        {
-            string? s = el.GetString();
-            return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
-        }
-
-        if (el.ValueKind == JsonValueKind.Array)
-        {
-            List<string> chunks = [];
-            foreach (JsonElement item in el.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.String)
-                {
-                    string? s = item.GetString();
-                    if (!string.IsNullOrWhiteSpace(s))
-                    {
-                        chunks.Add(s.Trim());
-                    }
-                }
-                else if (item.ValueKind == JsonValueKind.Object)
-                {
-                    string? chunk = TryGetString(item, "text") ?? TryGetString(item, "content");
-                    if (!string.IsNullOrWhiteSpace(chunk))
-                    {
-                        chunks.Add(chunk.Trim());
-                    }
-                }
-            }
-
-            return chunks.Count > 0 ? string.Join("\n", chunks) : null;
-        }
-
-        if (el.ValueKind == JsonValueKind.Object)
-        {
-            return (TryGetString(el, "text") ?? TryGetString(el, "content"))?.Trim();
-        }
-
-        return null;
-    }
+    internal static string? ExtractLastAssistantTextFromLogs(string rawLogs) =>
+        PaseoLogAndUsageParser.ExtractLastAssistantTextFromLogs(rawLogs);
 
     internal static string? ExtractAgentId(string json)
     {

@@ -10,11 +10,12 @@ import {
 
 const MAX_PERSISTED_SESSIONS = 1000;
 const READ_ONLY_PROMPT_MARKER = '[READ-ONLY MODE]';
+const CHINESE_READ_ONLY_PROMPT_MARKER = '[只读';
 const READ_ONLY_PROMPT_PREFIX = `${READ_ONLY_PROMPT_MARKER} 当前处于只读审查模式：严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令。`;
 const INTERACTIVE_CLI_READ_ONLY_PROMPT_PREFIX = `${READ_ONLY_PROMPT_MARKER} 当前处于只读规划/交互模式（InteractiveCli）：严禁修改、新建或删除代码仓库内的任何源码文件，仅允许读取代码及通过 \`agentboard\` CLI 与看板通信（服务端将强校验工作区零改动）。`;
 
 /**
- * 为只读会话统一前置只读约束（避免重复叠加）。
+ * 为只读会话统一前置只读约束（避免重复叠加，双端互认 [READ-ONLY MODE] 与 [只读）。
  * @param {string} prompt
  * @param {boolean} isReadOnly
  * @param {string} [readOnlyModeKind]
@@ -25,7 +26,8 @@ function applyReadOnlyPromptGuard(prompt, isReadOnly, readOnlyModeKind) {
   if (!effectiveReadOnly || typeof prompt !== 'string' || !prompt.trim()) {
     return prompt;
   }
-  if (prompt.trimStart().startsWith(READ_ONLY_PROMPT_MARKER)) {
+  const trimmedPrompt = prompt.trimStart();
+  if (trimmedPrompt.startsWith(READ_ONLY_PROMPT_MARKER) || trimmedPrompt.startsWith(CHINESE_READ_ONLY_PROMPT_MARKER)) {
     return prompt;
   }
   const prefix = normalizedKind === 'InteractiveCli'

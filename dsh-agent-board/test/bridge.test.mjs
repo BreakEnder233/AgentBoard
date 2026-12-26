@@ -1215,6 +1215,25 @@ test('dsh-bridge: 只读会话追发消息（含重启重载持久化后）自�
     await reloadedBridge.sendPromptToSession('ro-1', '[READ-ONLY MODE] 复查结果');
     assert.equal(prompts.length, 3);
     assert.equal(prompts[2].match(/\[READ-ONLY MODE\]/g)?.length, 1);
+
+    // 双端互认：已自带中文 [只读 前缀（含前导空白）时，createSession 与 sendPromptToSession 均不叠加 [READ-ONLY MODE]
+    const zhStrictPrompt = '  [只读审查模式] 严禁修改文件。\n\n请审计改动';
+    await reloadedBridge.sendPromptToSession('ro-1', zhStrictPrompt);
+    assert.equal(prompts.length, 4);
+    assert.equal(prompts[3], zhStrictPrompt.trim());
+    assert.equal(prompts[3].includes('[READ-ONLY MODE]'), false);
+
+    const zhInteractivePrompt = '\n[只读模式（InteractiveCli）] 严禁改码。\n\n请调研架构';
+    await reloadedBridge.createSession({
+      taskId: 602,
+      sessionTitle: '[#602][Plan] 中文前缀防重',
+      prompt: zhInteractivePrompt,
+      readOnlyMode: true,
+      readOnlyModeKind: 'InteractiveCli',
+    });
+    assert.equal(prompts.length, 5);
+    assert.equal(prompts[4], zhInteractivePrompt);
+    assert.equal(prompts[4].includes('[READ-ONLY MODE]'), false);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

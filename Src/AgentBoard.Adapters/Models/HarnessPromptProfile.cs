@@ -120,4 +120,46 @@ public sealed class HarnessPromptProfile
         IdleNoticeGuidance = string.Empty,
         AuditSubagentGuidance = "用当前运行环境子代理新开只读审查子代理（严禁复用历史轮次的子代理）。"
     };
+
+    /// <summary>
+    /// 在未注册适配器实例或注册表不可用时，按适配器名称解析已知内置/远程桥接提示词配置（未知名称回退 <see cref="Generic"/>）。
+    /// </summary>
+    public static HarnessPromptProfile ResolveFallbackForAdapterName(string? adapterName)
+    {
+        if (string.IsNullOrWhiteSpace(adapterName))
+        {
+            return Generic;
+        }
+
+        string trimmed = adapterName.Trim();
+        if (string.Equals(trimmed, AdapterConsts.ADAPTER_ANTIGRAVITY, StringComparison.OrdinalIgnoreCase))
+        {
+            return Antigravity;
+        }
+
+        if (string.Equals(trimmed, AdapterConsts.ADAPTER_PASEO, StringComparison.OrdinalIgnoreCase))
+        {
+            return Paseo;
+        }
+
+        if (string.Equals(trimmed, AdapterConsts.ADAPTER_CLAUDE_CODE, StringComparison.OrdinalIgnoreCase))
+        {
+            return ClaudeCode;
+        }
+
+        if (string.Equals(trimmed, AdapterConsts.ADAPTER_CODEX, StringComparison.OrdinalIgnoreCase))
+        {
+            return Codex;
+        }
+
+        if (string.Equals(trimmed, AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "remote_bridge", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "deepseek-harness", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "dsh", StringComparison.OrdinalIgnoreCase))
+        {
+            return RemoteBridge;
+        }
+
+        return Generic;
+    }
 }

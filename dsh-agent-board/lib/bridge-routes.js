@@ -17,7 +17,7 @@ function extractSubPath(pathname, prefix) {
 }
 
 /**
- * 创建 /api/agent-board/bridge/* 路由处理器（覆盖全部 7 个远程桥接端点）。
+ * 创建 /api/agent-board/bridge/* 路由处理器（覆盖全部 8 个远程桥接端点）。
  * @param {{
  *   bridge: ReturnType<import('./dsh-bridge.js').createDshBridge>,
  *   authToken: string,

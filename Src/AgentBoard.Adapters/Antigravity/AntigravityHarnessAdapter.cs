@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Helpers;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -199,15 +200,8 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         }
 
         // Safe downgrade: Antigravity Language Server CreateConversation RPC 暂不提供进程级只读沙箱参数，
-        // 只读模式附加显式只读约束，并由服务端在审查结束/提交前强校验工作区树指纹。
-        string effectivePrompt = request.ReadOnlyModeKind switch
-        {
-            Enum_ReadOnlyModeKind.InteractiveCli =>
-                $"[只读模式（InteractiveCli）] 严禁修改、新建或删除工作区内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}",
-            Enum_ReadOnlyModeKind.StrictNoNetwork =>
-                $"[只读审查模式] 严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令；服务端将在会话结束后校验工作区树指纹。\n\n{request.Prompt}",
-            _ => request.Prompt
-        };
+        // 只读模式附加显式只读约束（幂等防重），并由服务端在审查结束/提交前强校验工作区树指纹。
+        string effectivePrompt = ReadOnlyPromptPrefixHelper.ApplyIfNeeded(request.Prompt, request.ReadOnlyModeKind);
 
         Dictionary<string, object?> payload = new()
         {

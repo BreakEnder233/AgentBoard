@@ -1,5 +1,4 @@
 using AgentBoard.Adapters.Abstractions;
-using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Services;
@@ -85,6 +84,7 @@ public sealed class SessionLocalWorkflowService
     private readonly SqliteWorkflowRunRepository _repository;
     private readonly WorkflowRuntimeEngine _engine = new();
     private readonly HarnessAdapterRegistry? _adapterRegistry;
+    private readonly AdapterPromptProfileResolver? _promptProfileResolver;
     private readonly BoardChangeNotifier? _notifier;
     private readonly ILogger<SessionLocalWorkflowService>? _logger;
     private readonly Lock _syncRoot = new();
@@ -123,6 +123,9 @@ public sealed class SessionLocalWorkflowService
         MaxRetainedTerminalRuns = Math.Max(0, maxRetainedTerminalRuns);
         TerminalRunRetention = terminalRunRetention ?? DefaultTerminalRunRetention;
         _adapterRegistry = adapterRegistry;
+        _promptProfileResolver = adapterRegistry is not null
+            ? new AdapterPromptProfileResolver(adapterRegistry)
+            : null;
         _notifier = notifier;
         _logger = logger;
 
@@ -1463,40 +1466,22 @@ public sealed class SessionLocalWorkflowService
         };
     }
 
-    private HarnessPromptProfile ResolvePromptProfile(string? adapterName)
+    public HarnessPromptProfile ResolvePromptProfile(string? adapterName)
     {
-        if (!string.IsNullOrWhiteSpace(adapterName))
+        if (string.IsNullOrWhiteSpace(adapterName))
         {
-            string trimmed = adapterName.Trim();
-            if (_adapterRegistry is not null
-                && _adapterRegistry.TryResolve(trimmed, out IHarnessAdapter? adapter)
-                && adapter is not null)
-            {
-                return adapter.Capabilities.PromptProfile ?? HarnessPromptProfile.Generic;
-            }
-
-            if (string.Equals(trimmed, AdapterConsts.ADAPTER_ANTIGRAVITY, StringComparison.OrdinalIgnoreCase))
-            {
-                return HarnessPromptProfile.Antigravity;
-            }
-
-            if (string.Equals(trimmed, AdapterConsts.ADAPTER_PASEO, StringComparison.OrdinalIgnoreCase))
-            {
-                return HarnessPromptProfile.Paseo;
-            }
-
-            if (string.Equals(trimmed, AdapterConsts.ADAPTER_CLAUDE_CODE, StringComparison.OrdinalIgnoreCase))
-            {
-                return HarnessPromptProfile.ClaudeCode;
-            }
-
-            if (string.Equals(trimmed, AdapterConsts.ADAPTER_CODEX, StringComparison.OrdinalIgnoreCase))
-            {
-                return HarnessPromptProfile.Codex;
-            }
+            return HarnessPromptProfile.Generic;
         }
 
-        return HarnessPromptProfile.Generic;
+        string trimmed = adapterName.Trim();
+        if (_promptProfileResolver is not null &&
+            _adapterRegistry is not null &&
+            _adapterRegistry.TryResolve(trimmed, out _))
+        {
+            return _promptProfileResolver.ResolveForAdapter(trimmed);
+        }
+
+        return HarnessPromptProfile.ResolveFallbackForAdapterName(trimmed);
     }
 
     private WorkflowCheckEvaluationContext BuildSessionLocalCheckContext(
