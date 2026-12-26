@@ -77,30 +77,24 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskStorageService? _storageService;
     private readonly TagService? _tagService;
-    private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskLedgerService? _taskLedgerService;
     private readonly RepoKnowledgeService? _knowledgeService;
     private readonly TaskSteeringService? _steeringService;
     private readonly WorkflowResourceLockManager _resourceLockManager;
-    private readonly IProcessRunner _processRunner;
     private readonly string _globalWorkflowsRoot;
     private readonly ILogger<WorkflowCoordinator> _logger;
-    private readonly ConcurrentDictionary<string, byte> _attachedTestWatchers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _runAdvanceGates = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SessionUsageWatermark> _sessionUsageWatermarks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _pendingTokenBackfills = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
-    private static readonly TimeSpan StepUsageQueryTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan AsyncTokenBackfillTimeout = TimeSpan.FromSeconds(120);
+    private readonly WorkflowStepUsageBackfillService _usageBackfillService;
+    private readonly WorkflowStepPromptBuilder _promptBuilder;
+    private readonly WorkflowVerifyStepExecutor _verifyExecutor;
+    private readonly WorkflowPublishDeliverExecutor _publishDeliverExecutor;
+
+    // 保留静态字段供既有契约测试校验步骤用量查询超时（真源位于 WorkflowStepUsageBackfillService）。
+    internal static readonly TimeSpan StepUsageQueryTimeout = WorkflowStepUsageBackfillService.StepUsageQueryTimeout;
 
     public int ActiveAdvanceGateCount => _runAdvanceGates.Count;
-
-    private sealed record SessionUsageWatermark(
-        long InputTokens,
-        long OutputTokens,
-        long CachedTokens,
-        decimal EstimatedCostUsd);
 
     private TaskExecutionCoordinator? _taskCoordinator;
 
@@ -132,14 +126,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _promptProfileResolver = promptProfileResolver ?? throw new ArgumentNullException(nameof(promptProfileResolver));
         _deliveryGateService = deliveryGateService ?? throw new ArgumentNullException(nameof(deliveryGateService));
         WaitHub = waitHub ?? throw new ArgumentNullException(nameof(waitHub));
-        _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
+        ArgumentNullException.ThrowIfNull(processRunner);
         _globalWorkflowsRoot = globalWorkflowsRoot ?? throw new ArgumentNullException(nameof(globalWorkflowsRoot));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _testQueueService = testQueueService;
         _governanceService = governanceService;
         _storageService = storageService;
         _tagService = tagService;
-        _mergeWaitHub = mergeWaitHub;
         _taskLedgerService = taskLedgerService;
         _knowledgeService = knowledgeService;
         _steeringService = steeringService;
@@ -147,6 +140,69 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore, _resourceLockManager);
         _boardService.AttachWorkflowRuntimeStateProbe(StateProbe);
+
+        _usageBackfillService = new WorkflowStepUsageBackfillService(
+            _boardService,
+            _workflowRepository,
+            _adapterRegistry,
+            _logger,
+            _disposeCts.Token);
+
+        _promptBuilder = new WorkflowStepPromptBuilder(
+            _boardService,
+            _workflowRepository,
+            _vcsProvider,
+            _promptProfileResolver,
+            ResolveStepAdapterAndModel,
+            _logger,
+            _knowledgeService);
+
+        _verifyExecutor = new WorkflowVerifyStepExecutor(
+            _boardService,
+            _workflowRepository,
+            _engine,
+            StateProbe,
+            WaitHub,
+            _resourceLockManager,
+            _vcsProvider,
+            processRunner,
+            _promptBuilder,
+            new WorkflowVerifyCoordinatorCallbacks(
+                AdvanceServerStepAndNotifyAsync,
+                DriveCurrentStepAsync,
+                TryPrepareCandidateBeforeWorkflowGateAsync,
+                MarkRunAndTaskFailedInTransaction,
+                BuildOperationSuccess,
+                BuildOperationFailure),
+            _logger,
+            _testQueueService,
+            _governanceService);
+
+        _publishDeliverExecutor = new WorkflowPublishDeliverExecutor(
+            _boardService,
+            _workflowRepository,
+            _engine,
+            StateProbe,
+            WaitHub,
+            _resourceLockManager,
+            _vcsProvider,
+            _adapterRegistry,
+            _deliveryGateService,
+            _promptBuilder,
+            new WorkflowPublishDeliverCallbacks(
+                () => _taskCoordinator,
+                AdvanceServerStepAndNotifyAsync,
+                DriveCurrentStepAsync,
+                TryPrepareCandidateBeforeWorkflowGateAsync,
+                ClearRunUsageWatermarks),
+            _logger,
+            _testQueueService,
+            _governanceService,
+            _storageService,
+            mergeWaitHub,
+            _taskLedgerService,
+            _knowledgeService);
+
         _testQueueService?.SetWorkflowTestCancelHandler(HandleManagedTestCancelled);
     }
 
@@ -513,7 +569,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
         IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(runId);
         TaskItem? task = run.TaskId.HasValue ? _boardService.GetTaskDetail(run.TaskId.Value)?.Task : null;
-        ComposedWorkflowStepPrompt? prompt = TryComposeCurrentStep(run, graph, task);
+        ComposedWorkflowStepPrompt? prompt = _promptBuilder.TryComposeCurrentStep(run, graph, task);
         return new WorkflowTaskRunSnapshot(run, graph, executions, prompt);
     }
 
@@ -532,7 +588,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
         CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
         TaskItem? task = _boardService.GetTaskDetail(run.TaskId.Value)?.Task;
-        ComposedWorkflowStepPrompt composed = ComposeStepPrompt(run, graph, step, task);
+        ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(run, graph, step, task);
 
         return new WorkflowPendingApprovalSnapshot(
             RunId: run.RunId,
@@ -843,8 +899,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             // 若当前 agent 步骤配置了退出门禁（exitConditions），在执行 governanceBridge 与状态机推进前先做确定性拦截。
             if (currentStep.Kind == WorkflowStepKind.Agent && currentStep.ExitConditions is { Checks.Count: > 0 } exitConds)
             {
-                ComposedWorkflowStepPrompt composedForExit = ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
-                WorkflowCheckEvaluationContext exitCheckCtx = await BuildCheckEvaluationContextAsync(
+                ComposedWorkflowStepPrompt composedForExit = _promptBuilder.ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
+                WorkflowCheckEvaluationContext exitCheckCtx = await _verifyExecutor.BuildCheckEvaluationContextAsync(
                     detail.Task,
                     initialRun,
                     graph,
@@ -924,7 +980,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     {
                         _resourceLockManager.ReleaseAllForRun(runId);
                         ClearRunUsageWatermarks(runId);
-                        TryIndexTerminalWorkflowRunQuietly(rejectedRun);
+                        _promptBuilder.TryIndexTerminalWorkflowRunQuietly(rejectedRun);
                         WaitHub.NotifyExecutionChanged(runId, previousExecIdForReject, taskId);
                         return new WorkflowTaskOperationResult(
                             false,
@@ -940,7 +996,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         rejectedRun,
                         graph,
                         _workflowRepository.GetStepExecutions(runId),
-                        TryComposeCurrentStep(rejectedRun, graph, detail.Task),
+                        _promptBuilder.TryComposeCurrentStep(rejectedRun, graph, detail.Task),
                         Diagnostics: rejectionDiagnostics);
                 }
             }
@@ -949,7 +1005,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             WorkflowGovernanceBridgeOutcome bridgeOutcome = new();
             if (currentStep.GovernanceBridge != WorkflowGovernanceBridge.None)
             {
-                ComposedWorkflowStepPrompt composed = ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
+                ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
                 if (WorkflowGuardEvaluator.IsGovernanceBridgeEnabled(currentStep, composed.TemplateContext))
                 {
                     bridgeOutcome = await _deliveryGateService.ApplyGovernanceBridgeAsync(
@@ -966,7 +1022,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             // 在进入单事务前限时采集该步骤会话累计 Token 用量，避免持锁执行外部 HTTP/CLI 查询。
             AdapterSessionUsage? cumulativeUsage = currentStep.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
-                ? await TryQueryStepSessionUsageAsync(effectiveAdapterName, effectiveSessionId, cancellationToken).ConfigureAwait(false)
+                ? await _usageBackfillService.TryQueryStepSessionUsageAsync(effectiveAdapterName, effectiveSessionId, cancellationToken).ConfigureAwait(false)
                 : null;
 
             // 步骤成功且声明 checkpoint: after | both 时，在事务前捕获幂等 AfterCheckpointId。
@@ -975,7 +1031,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 && string.IsNullOrWhiteSpace(afterCheckpointId)
                 && currentStep.Checkpoint is WorkflowCheckpointMode.After or WorkflowCheckpointMode.Both)
             {
-                afterCheckpointId = await TrySaveAfterCheckpointAsync(
+                afterCheckpointId = await _promptBuilder.TrySaveAfterCheckpointAsync(
                     detail.Task,
                     initialRun,
                     graph,
@@ -987,7 +1043,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             DateTimeOffset advanceNow = request.NowUtc ?? DateTimeOffset.UtcNow;
             (WorkflowAdvanceResult adv,
                 WorkflowRunRecord updatedRun,
-                (string Key, SessionUsageWatermark Watermark)? pendingWatermark,
+                (string Key, WorkflowSessionUsageWatermark Watermark)? pendingWatermark,
                 bool recordedZeroTokens) =
                 _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
@@ -999,7 +1055,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                       ?? throw new InvalidOperationException($"找不到步骤执行记录 '{run.CurrentExecutionId}'。");
 
                 // 事务内先计算本步 usage delta 装入 WorkflowAdvanceRequest 再调 _engine.Advance，确保预算判定包含本步消耗。
-                StepUsageDeltaResult usageDelta = ComputeStepUsageDeltaInTransaction(
+                WorkflowStepUsageDeltaResult usageDelta = _usageBackfillService.ComputeStepUsageDeltaInTransaction(
                     run.RunId,
                     exec,
                     effectiveSessionId,
@@ -1040,7 +1096,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, graph, enrichedRequest);
                 if (!advanceResult.Succeeded)
                 {
-                    return (advanceResult, run, ((string Key, SessionUsageWatermark Watermark)?)null, false);
+                    return (advanceResult, run, ((string Key, WorkflowSessionUsageWatermark Watermark)?)null, false);
                 }
 
                 if (advanceResult.CompletedExecution is not null)
@@ -1077,13 +1133,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     updatedRun,
                     graph,
                     _workflowRepository.GetStepExecutions(runId),
-                    TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进工作流失败。")]);
             }
 
             if (pendingWatermark.HasValue && !updatedRun.IsTerminal)
             {
-                _sessionUsageWatermarks[pendingWatermark.Value.Key] = pendingWatermark.Value.Watermark;
+                _usageBackfillService.RecordWatermark(pendingWatermark.Value.Key, pendingWatermark.Value.Watermark);
             }
 
             _resourceLockManager.ReleaseByExecution(runId, previousExecutionId);
@@ -1091,7 +1147,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 && currentStep.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
                 && !string.IsNullOrWhiteSpace(effectiveSessionId))
             {
-                ScheduleAsyncTokenBackfillIfNeeded(
+                _usageBackfillService.ScheduleAsyncTokenBackfillIfNeeded(
                     taskId,
                     runId,
                     previousExecutionId,
@@ -1106,7 +1162,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
-                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
                 return BuildOperationSuccess(updatedRun, graph, taskId);
             }
 
@@ -1202,13 +1258,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             // 分支级退出门禁校验
             if (syntheticBranchStep.ExitConditions is { Checks.Count: > 0 } exitConds)
             {
-                ComposedWorkflowStepPrompt composedForExit = ComposeStepPrompt(
+                ComposedWorkflowStepPrompt composedForExit = _promptBuilder.ComposeStepPrompt(
                     initialRun,
                     graph,
                     syntheticBranchStep,
                     detail.Task,
                     stepTokenOverride: activeBranch.StepToken);
-                WorkflowCheckEvaluationContext exitCheckCtx = await BuildCheckEvaluationContextAsync(
+                WorkflowCheckEvaluationContext exitCheckCtx = await _verifyExecutor.BuildCheckEvaluationContextAsync(
                     detail.Task,
                     initialRun,
                     graph,
@@ -1325,7 +1381,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             await TryCancelSessionWithAdapterSafeAsync(taskId, adp, sid, CancellationToken.None).ConfigureAwait(false);
                         }
                         ClearRunUsageWatermarks(runId);
-                        TryIndexTerminalWorkflowRunQuietly(rejectedRun);
+                        _promptBuilder.TryIndexTerminalWorkflowRunQuietly(rejectedRun);
                         WaitHub.NotifyExecutionChanged(runId, activeBranch.ExecutionId, taskId);
                         WaitHub.NotifyExecutionChanged(runId, parentExecutionId, taskId);
                         return new WorkflowTaskOperationResult(
@@ -1342,7 +1398,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         rejectedRun,
                         graph,
                         _workflowRepository.GetStepExecutions(runId),
-                        TryComposeCurrentStep(rejectedRun, graph, detail.Task),
+                        _promptBuilder.TryComposeCurrentStep(rejectedRun, graph, detail.Task),
                         Diagnostics: rejectionDiagnostics);
                 }
             }
@@ -1351,7 +1407,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             WorkflowGovernanceBridgeOutcome bridgeOutcome = new();
             if (syntheticBranchStep.GovernanceBridge != WorkflowGovernanceBridge.None)
             {
-                ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
+                ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(
                     initialRun,
                     graph,
                     syntheticBranchStep,
@@ -1394,7 +1450,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     .ConfigureAwait(false);
             }
 
-            AdapterSessionUsage? cumulativeUsage = await TryQueryStepSessionUsageAsync(
+            AdapterSessionUsage? cumulativeUsage = await _usageBackfillService.TryQueryStepSessionUsageAsync(
                 effectiveAdapterName,
                 effectiveSessionId,
                 cancellationToken).ConfigureAwait(false);
@@ -1402,7 +1458,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             DateTimeOffset advanceNow = request.NowUtc ?? DateTimeOffset.UtcNow;
             (WorkflowAdvanceResult adv,
                 WorkflowRunRecord updatedRun,
-                (string Key, SessionUsageWatermark Watermark)? pendingWatermark,
+                (string Key, WorkflowSessionUsageWatermark Watermark)? pendingWatermark,
                 bool recordedZeroTokens,
                 List<(string SessionId, string AdapterName)> cancelledSiblingSessions,
                 List<WorkflowStepExecutionRecord> joinedBranchExecs) =
@@ -1432,7 +1488,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         }
                     }
 
-                    StepUsageDeltaResult usageDelta = ComputeStepUsageDeltaInTransaction(
+                    WorkflowStepUsageDeltaResult usageDelta = _usageBackfillService.ComputeStepUsageDeltaInTransaction(
                         run.RunId,
                         branchExec,
                         effectiveSessionId,
@@ -1476,7 +1532,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     {
                         return (advanceResult,
                             run,
-                            ((string Key, SessionUsageWatermark Watermark)?)null,
+                            ((string Key, WorkflowSessionUsageWatermark Watermark)?)null,
                             false,
                             new List<(string, string)>(),
                             new List<WorkflowStepExecutionRecord>());
@@ -1553,18 +1609,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     updatedRun,
                     graph,
                     _workflowRepository.GetStepExecutions(runId),
-                    TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进并行分支失败。")]);
             }
 
             if (pendingWatermark.HasValue && !updatedRun.IsTerminal)
             {
-                _sessionUsageWatermarks[pendingWatermark.Value.Key] = pendingWatermark.Value.Watermark;
+                _usageBackfillService.RecordWatermark(pendingWatermark.Value.Key, pendingWatermark.Value.Watermark);
             }
 
             if (recordedZeroTokens && !string.IsNullOrWhiteSpace(effectiveSessionId))
             {
-                ScheduleAsyncTokenBackfillIfNeeded(
+                _usageBackfillService.ScheduleAsyncTokenBackfillIfNeeded(
                     taskId,
                     runId,
                     activeBranch.ExecutionId,
@@ -1597,7 +1653,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
 
                     CompiledWorkflowStep syn = bDef.ToSyntheticAgentStep(parallelStep.Next);
-                    WorkflowTemplateContext bTpl = WorkflowPromptComposer.BuildTemplateContext(updatedRun, graph, syn, BuildComposeOptions(detail.Task));
+                    WorkflowTemplateContext bTpl = WorkflowPromptComposer.BuildTemplateContext(updatedRun, graph, syn, _promptBuilder.BuildComposeOptions(detail.Task));
                     if (WorkflowGuardEvaluator.IsGovernanceBridgeEnabled(syn, bTpl))
                     {
                         reviewBranches.Add((bDef, jExec));
@@ -1620,7 +1676,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 if (parallelStep.Checkpoint is WorkflowCheckpointMode.After or WorkflowCheckpointMode.Both
                     && string.Equals(updatedRun.StepOutputs.TryGetValue(parallelStep.Id, out WorkflowStepOutput? pOut) ? pOut.Verdict : null, "pass", StringComparison.OrdinalIgnoreCase))
                 {
-                    string? afterCpId = await TrySaveAfterCheckpointAsync(
+                    string? afterCpId = await _promptBuilder.TrySaveAfterCheckpointAsync(
                         detail.Task,
                         updatedRun,
                         graph,
@@ -1656,7 +1712,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
-                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
                 return BuildOperationSuccess(updatedRun, graph, taskId);
             }
 
@@ -1891,7 +1947,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     updatedRun,
                     graph,
                     _workflowRepository.GetStepExecutions(runId),
-                    TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("APPROVAL_FAILED", "审批推进失败。")]);
             }
 
@@ -1920,7 +1976,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
-                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
             }
 
             if (shouldDriveNext && !updatedRun.IsTerminal)
@@ -2212,7 +2268,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             ClearRunUsageWatermarks(cancelledRun.RunId);
             if (cancelledRun.IsTerminal)
             {
-                TryIndexTerminalWorkflowRunQuietly(cancelledRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(cancelledRun);
             }
             WaitHub.NotifyExecutionChanged(cancelledRun.RunId, execId, taskId);
             foreach (string bExecId in cancelledBranchExecIds)
@@ -2233,77 +2289,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     /// </summary>
     public void HandleManagedTestCancelled(long taskId, string testRunId, string reason)
     {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        bool isHibernateSuspend = _boardService.Runtime.HibernateActive;
-        string effectiveReason = string.IsNullOrWhiteSpace(reason)
-            ? $"托管测试 {testRunId} 已被人工取消（不计入循环轮次，可直接重试恢复当前步骤）。"
-            : $"{reason.Trim()}（不计入循环轮次，可直接重试恢复当前步骤）。";
-
-        (bool transitioned, bool suspendedForHibernate, string? runId, string? executionId) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
-        {
-            WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(taskId);
-            if (run is null || run.Status != WorkflowRunStatus.WaitingVerify || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
-            {
-                return (false, false, (string?)null, (string?)null);
-            }
-
-            WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(run.CurrentExecutionId);
-            if (currentExec is null
-                || (!string.IsNullOrWhiteSpace(currentExec.TestRunId)
-                    && !string.Equals(currentExec.TestRunId, testRunId, StringComparison.OrdinalIgnoreCase)))
-            {
-                return (false, false, (string?)null, (string?)null);
-            }
-
-            TaskItem? task = repo.GetTask(taskId);
-            bool taskUserPaused = task is not null && task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused;
-            if (isHibernateSuspend || taskUserPaused)
-            {
-                currentExec.TestRunId = null;
-                _workflowRepository.UpdateStepExecution(currentExec);
-                run.UpdatedAtUtc = now;
-                _workflowRepository.UpdateRun(run);
-                if (task is not null)
-                {
-                    repo.AppendEvent(
-                        task.Id,
-                        Enum_EventKind.SystemNotice,
-                        $"休眠挂起已中止托管测试 {testRunId}，保留当前工作流步骤（不计失败、不消耗循环轮次），待休眠恢复后自动续跑。",
-                        $"RunId={run.RunId}; TestRunId={testRunId}");
-                }
-
-                return (false, true, run.RunId, currentExec.ExecutionId);
-            }
-
-            _engine.MarkFailedWithoutConsumingLoop(run, currentExec, effectiveReason, now);
-            _workflowRepository.UpdateStepExecution(currentExec);
-            _workflowRepository.UpdateRun(run);
-
-            if (task is not null && !TaskStateMachine.IsTerminal(task.Status))
-            {
-                task.Status = Enum_TaskStatus.Failed;
-                task.LastError = effectiveReason;
-                ClearTaskWaitingFields(task);
-                task.UpdatedAtUtc = now;
-                repo.UpdateTask(task);
-                repo.RecordStageTransition(task.Id, Enum_TaskStatus.Failed, now, "托管验证被取消（可重试）");
-                repo.AppendEvent(task.Id, Enum_EventKind.StatusChanged, effectiveReason, $"RunId={run.RunId}; TestRunId={testRunId}");
-            }
-
-            return (true, false, run.RunId, currentExec.ExecutionId);
-        }, r => r.Item1 ? $"workflow_verify_cancelled:{taskId}" : (r.Item2 ? $"workflow_verify_suspended:{taskId}" : null));
-
-        if (transitioned)
-        {
-            _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, taskId);
-            StateProbe.ClearTask(taskId);
-            WaitHub.NotifyExecutionChanged(runId!, executionId, taskId);
-        }
-        else if (suspendedForHibernate && !string.IsNullOrWhiteSpace(runId))
-        {
-            _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, taskId);
-            WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
-        }
+        _verifyExecutor.HandleManagedTestCancelled(taskId, testRunId, reason);
     }
 
     /// <summary>
@@ -2435,7 +2421,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         cliAdapter.RememberSessionWorkingDirectory(existingSessionId, preferredDir);
                     }
 
-                    string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
+                    string stepAdvanceFooter = _promptBuilder.BuildStepAdvanceInstruction(run, step);
                     IReadOnlyList<TaskSteeringNote>? resumeSteeringNotes = _steeringService?.ConsumePendingForStep(
                         restoredTask.Id,
                         run.RunId,
@@ -2509,8 +2495,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string stepToken,
         string testRunId)
     {
-        StartManagedTestObserver(taskId, runId, executionId, stepToken, testRunId);
-        return Task.CompletedTask;
+        return _verifyExecutor.AttachToExistingTestRunAsync(taskId, runId, executionId, stepToken, testRunId);
     }
 
     public async Task ResumeInterruptedServerStepAsync(long taskId, string runId, CancellationToken cancellationToken)
@@ -2533,250 +2518,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         IReadOnlySet<string>? deliveredChangedPaths,
         CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        string? validatedWalkthroughPath = _boardService.PrepareAndValidateWalkthroughForClosure(task.Id);
-        List<string>? normalizedChangedFiles = deliveredChangedPaths is null
-            ? null
-            : deliveredChangedPaths
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .Select(p => p.Trim().Replace('\\', '/'))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        (bool handled, string? runId, string? completedExecId) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
-        {
-            WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(task.Id);
-            if (run is null || run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
-            {
-                return (false, (string?)null, (string?)null);
-            }
-
-            CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
-            CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
-            if (step.Kind != WorkflowStepKind.Deliver)
-            {
-                return (false, (string?)null, (string?)null);
-            }
-
-            WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
-                ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{run.CurrentExecutionId}'。");
-
-            WorkflowAdvanceResult adv = _engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
-            {
-                StepToken = run.CurrentStepToken!,
-                Succeeded = true,
-                Summary = $"工作流交付合并成功（提交：{applyResult.DeliveredRef}）。",
-                NowUtc = now
-            });
-
-            if (!adv.Succeeded)
-            {
-                return (false, (string?)null, (string?)null);
-            }
-
-            if (adv.CompletedExecution is not null)
-            {
-                _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
-            }
-
-            _workflowRepository.UpdateRun(run);
-
-            IReadOnlyList<TaskItem> allTasks = repo.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(t => t.Id);
-            TaskItem currentTask = taskById[task.Id];
-
-            currentTask.Status = Enum_TaskStatus.Done;
-            currentTask.MergedCommitHash = applyResult.DeliveredRef;
-            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
-            {
-                currentTask.WalkthroughDocPath = validatedWalkthroughPath;
-            }
-            if (normalizedChangedFiles is not null)
-            {
-                currentTask.ChangedFiles = normalizedChangedFiles;
-            }
-            if (worktreeCleaned)
-            {
-                currentTask.WorktreePath = null;
-            }
-
-            currentTask.LastError = null;
-            currentTask.LastMergeConflictBaseHash = null;
-            currentTask.UpstreamConflictRetryCount = 0;
-            ClearTaskWaitingFields(currentTask);
-            currentTask.UpdatedAtUtc = now;
-            currentTask.CompletedAtUtc = now;
-
-            repo.UpdateTask(currentTask);
-            repo.RecordStageTransition(currentTask.Id, Enum_TaskStatus.Done, now, "工作流合入主分支完成");
-            repo.AppendEvent(
-                currentTask.Id,
-                Enum_EventKind.MergeSucceeded,
-                $"工作流交付已合入主分支并推送，提交哈希：{applyResult.DeliveredRef}",
-                applyResult.OutputLog);
-            _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(currentTask.Id, "工作流合入主分支完成（Done）");
-
-            _boardService.UnlockEligibleDependentsInTransaction(now);
-            return (true, run.RunId, exec.ExecutionId);
-        }, $"task_done:{task.Id}");
-
-        if (!handled)
-        {
-            return Task.FromResult(false);
-        }
-
-        _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
-        _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, task.Id);
-        StateProbe.ClearTask(task.Id);
-        if (!string.IsNullOrWhiteSpace(runId))
-        {
-            _resourceLockManager.ReleaseAllForRun(runId);
-            ClearRunUsageWatermarks(runId);
-        }
-        WorkflowRunRecord? completedMergeRun = _workflowRepository.GetRun(runId!);
-        if (completedMergeRun is not null && completedMergeRun.IsTerminal)
-        {
-            TryIndexTerminalWorkflowRunQuietly(completedMergeRun);
-        }
-        WaitHub.NotifyExecutionChanged(runId!, completedExecId, task.Id);
-        return Task.FromResult(true);
+        return _publishDeliverExecutor.OnMergeSucceededAsync(
+            task,
+            applyResult,
+            worktreeCleaned,
+            deliveredChangedPaths,
+            cancellationToken);
     }
 
-    public async Task<bool> OnMergeFailedAsync(
+    public Task<bool> OnMergeFailedAsync(
         TaskItem task,
         VcsApplyResult applyResult,
         string failureReason,
         CancellationToken cancellationToken)
     {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        (bool handled, WorkflowRunRecord? updatedRun, CompiledWorkflowGraph? graph, string? prevExecId, bool shouldDriveNext) =
-            _boardService.ExecuteWorkflowTaskTransaction(repo =>
-            {
-                WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(task.Id);
-                if (run is null || run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
-                {
-                    return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
-                }
-
-                CompiledWorkflowGraph compiledGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
-                CompiledWorkflowStep step = compiledGraph.GetStepRequired(run.CurrentStepId);
-                if (step.Kind != WorkflowStepKind.Deliver)
-                {
-                    return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
-                }
-
-                WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
-                    ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{run.CurrentExecutionId}'。");
-
-                WorkflowAdvanceResult adv = _engine.Advance(run, exec, compiledGraph, new WorkflowAdvanceRequest
-                {
-                    StepToken = run.CurrentStepToken!,
-                    Succeeded = false,
-                    Summary = applyResult.OutputLog ?? failureReason,
-                    Error = failureReason,
-                    NowUtc = now
-                });
-
-                if (!adv.Succeeded)
-                {
-                    return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
-                }
-
-                if (adv.CompletedExecution is not null)
-                {
-                    _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
-                }
-
-                if (adv.NextExecution is not null)
-                {
-                    _workflowRepository.InsertStepExecution(adv.NextExecution);
-                }
-
-                if (adv.NextBranchExecutions is { Count: > 0 })
-                {
-                    foreach (WorkflowStepExecutionRecord nextBranch in adv.NextBranchExecutions)
-                    {
-                        _workflowRepository.InsertStepExecution(nextBranch);
-                    }
-                }
-
-                _workflowRepository.UpdateRun(run);
-
-                TaskItem currentTask = repo.GetTask(task.Id)
-                    ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
-
-                if (run.IsTerminal)
-                {
-                    currentTask.Status = Enum_TaskStatus.Failed;
-                    currentTask.LastError = run.LastError ?? failureReason;
-                    ClearTaskWaitingFields(currentTask);
-                    currentTask.UpdatedAtUtc = now;
-                    repo.UpdateTask(currentTask);
-                    repo.RecordStageTransition(currentTask.Id, Enum_TaskStatus.Failed, now, "工作流合并交付失败");
-                    repo.AppendEvent(currentTask.Id, Enum_EventKind.MergeFailed, $"工作流合并失败：{currentTask.LastError}", TaskBoardService.CapEventDetail(applyResult.OutputLog, BoardCoreConsts.MAX_FAILURE_EVENT_DETAIL_CHARS));
-                    return (true, run, compiledGraph, exec.ExecutionId, false);
-                }
-
-                // 推进至 onMergeFail 分支（例如 fix_merge_conflict -> verify_and_review）。
-                currentTask.Status = Enum_TaskStatus.Running;
-                currentTask.LastError = failureReason;
-                ClearTaskWaitingFields(currentTask);
-                currentTask.UpdatedAtUtc = now;
-                repo.UpdateTask(currentTask);
-                repo.RecordStageTransition(currentTask.Id, Enum_TaskStatus.Running, now, $"合并失败，转入工作流分支 {run.CurrentStepId}");
-                repo.AppendEvent(
-                    currentTask.Id,
-                    Enum_EventKind.MergeFailed,
-                    $"工作流合并失败，已推进至 onMergeFail 步骤 '{run.CurrentStepId}'：{failureReason}",
-                    TaskBoardService.CapEventDetail(applyResult.OutputLog, BoardCoreConsts.MAX_FAILURE_EVENT_DETAIL_CHARS));
-                return (true, run, compiledGraph, exec.ExecutionId, true);
-            }, $"workflow_merge_failed:{task.Id}");
-
-        if (!handled || updatedRun is null || graph is null)
-        {
-            return false;
-        }
-
-        // 确认由工作流成功接管后再释放合并独占锁，避免后续修复/重测流程被旧锁卡死。
-        _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
-        _resourceLockManager.ReleaseByExecution(updatedRun.RunId, prevExecId);
-        StateProbe.UpdateFromRun(task.Id, updatedRun, graph);
-        WaitHub.NotifyExecutionChanged(updatedRun.RunId, prevExecId, task.Id);
-
-        if (updatedRun.IsTerminal)
-        {
-            _resourceLockManager.ReleaseAllForRun(updatedRun.RunId);
-            ClearRunUsageWatermarks(updatedRun.RunId);
-            TryIndexTerminalWorkflowRunQuietly(updatedRun);
-            string effectiveBaseBranch = !string.IsNullOrWhiteSpace(task.BaseBranchOverride)
-                ? task.BaseBranchOverride.Trim()
-                : _boardService.Config.BaseBranch;
-            _mergeWaitHub?.NotifyMergeFailed(task.Id, effectiveBaseBranch, updatedRun.LastError ?? failureReason);
-            return true;
-        }
-
-        if (shouldDriveNext)
-        {
-            StateProbe.EnterServerSideTransition(task.Id);
-            try
-            {
-                await DriveCurrentStepAsync(task.Id, updatedRun.RunId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "工作流工单 #{TaskId} 合并失败后驱动 onMergeFail 步骤 '{StepId}' 异常", task.Id, updatedRun.CurrentStepId);
-                _boardService.MarkBlockedOrFailed(task.Id, $"驱动 onMergeFail 步骤失败：{ex.Message}", isBlockedReport: false);
-            }
-            finally
-            {
-                StateProbe.ExitServerSideTransition(task.Id);
-            }
-        }
-
-        return true;
+        return _publishDeliverExecutor.OnMergeFailedAsync(
+            task,
+            applyResult,
+            failureReason,
+            cancellationToken);
     }
 
     private async Task<WorkflowTaskOperationResult> DriveCurrentStepAsync(
@@ -2844,59 +2604,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                     try
                     {
-                        if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
-                        {
-                            TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
-                            if (preTask is not null)
-                            {
-                                await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
-                                    .ConfigureAwait(false);
-                            }
-                        }
-
-                        if (step.VerifyMode == WorkflowVerifyMode.TestQueue)
-                        {
-                            return await StartManagedTestVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        (bool shouldContinue, WorkflowTaskOperationResult? verifyResult) =
+                            await _verifyExecutor.DriveVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
                                 .ConfigureAwait(false);
-                        }
-
-                        if (step.VerifyMode == WorkflowVerifyMode.Command)
+                        if (!shouldContinue)
                         {
-                            bool shouldContinue = await ExecuteCommandVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!shouldContinue)
-                            {
-                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                                return BuildOperationSuccess(latest, graph, taskId);
-                            }
-                            continue;
+                            return verifyResult ?? BuildOperationSuccess(_workflowRepository.GetRun(runId) ?? run, graph, taskId);
                         }
-
-                        if (step.VerifyMode == WorkflowVerifyMode.Check)
-                        {
-                            bool shouldContinue = await ExecuteCheckVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!shouldContinue)
-                            {
-                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                                return BuildOperationSuccess(latest, graph, taskId);
-                            }
-                            continue;
-                        }
-
-                        if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
-                        {
-                            bool shouldContinue = await ExecuteCheckPresetVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!shouldContinue)
-                            {
-                                WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                                return BuildOperationSuccess(latest, graph, taskId);
-                            }
-                            continue;
-                        }
-
-                        throw new InvalidOperationException($"不支持的 verify 模式：{step.VerifyMode}。");
+                        continue;
                     }
                     catch
                     {
@@ -2914,7 +2629,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                     try
                     {
-                        bool shouldContinue = await ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        bool shouldContinue = await _publishDeliverExecutor.ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
                             .ConfigureAwait(false);
                         if (!shouldContinue)
                         {
@@ -2944,12 +2659,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
                             if (preTask is not null)
                             {
-                                await EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
+                                await _promptBuilder.EnsureBeforeCheckpointAsync(preTask, run, exec, graph, step, cancellationToken)
                                     .ConfigureAwait(false);
                             }
                         }
 
-                        bool shouldContinue = await ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        bool shouldContinue = await _publishDeliverExecutor.ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
                             .ConfigureAwait(false);
                         if (!shouldContinue)
                         {
@@ -3013,7 +2728,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     Run: run,
                     Graph: graph,
                     Executions: _workflowRepository.GetStepExecutions(run.RunId),
-                    CurrentPrompt: TryComposeCurrentStep(run, graph, task),
+                    CurrentPrompt: _promptBuilder.TryComposeCurrentStep(run, graph, task),
                     Diagnostics: [],
                     BouncedToQueuedForInPlace: true);
             }
@@ -3063,12 +2778,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             // 1.8) 幂等 checkpoint: before（严格位于 EnsureTaskWorkspaceForStepAsync + TryAcquire(resourceLock) 之后、会话启动之前）
             if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
             {
-                await EnsureBeforeCheckpointAsync(task, run, exec, graph, step, cancellationToken)
+                await _promptBuilder.EnsureBeforeCheckpointAsync(task, run, exec, graph, step, cancellationToken)
                     .ConfigureAwait(false);
             }
 
             string? diffMarkdown = step.IncludeDiff != WorkflowDiffMode.None
-                ? await TryBuildStepDiffMarkdownAsync(
+                ? await _promptBuilder.TryBuildStepDiffMarkdownAsync(
                     task,
                     run,
                     step.IncludeDiff,
@@ -3088,7 +2803,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 task.Id,
                 run.RunId,
                 exec.ExecutionId);
-            ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
+            ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(
                 run,
                 graph,
                 step,
@@ -3118,7 +2833,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
             }
 
-            string stepActionFooter = BuildStepAdvanceInstruction(run, step, promptProfile);
+            string stepActionFooter = _promptBuilder.BuildStepAdvanceInstruction(run, step, promptProfile);
             string stepBodyPrompt = string.IsNullOrWhiteSpace(resumeContextFooter)
                 ? $"{composed.FullPrompt}\n\n{stepActionFooter}"
                 : $"{composed.FullPrompt}\n\n## 休眠断点续跑摘要\n{resumeContextFooter}\n\n{stepActionFooter}";
@@ -3527,7 +3242,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             // 4) 幂等 checkpoint: before（在资源锁之后、会话启动之前）
             if (parallelStep.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
             {
-                await EnsureBeforeCheckpointAsync(task, run, parentExec, graph, parallelStep, cancellationToken)
+                await _promptBuilder.EnsureBeforeCheckpointAsync(task, run, parentExec, graph, parallelStep, cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -3540,7 +3255,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
 
             // 6) contextPrefix、includeDiff 与 HydratedContext 均由父协调器仅计算一次并在全部分支共享
-            string? sharedContextPrefix = LoadContextPrefixMarkdown(run, graph, parallelStep, effectiveWorkingDir);
+            string? sharedContextPrefix = _promptBuilder.LoadContextPrefixMarkdown(run, graph, parallelStep, effectiveWorkingDir);
             Dictionary<WorkflowDiffMode, string?> diffCacheByMode = [];
             foreach (var rb in resolvedBranches)
             {
@@ -3557,7 +3272,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     .DefaultIfEmpty(parallelStep.DiffMaxBytes)
                     .Max();
 
-                diffCacheByMode[effectiveDiffMode] = await TryBuildStepDiffMarkdownAsync(
+                diffCacheByMode[effectiveDiffMode] = await _promptBuilder.TryBuildStepDiffMarkdownAsync(
                     task,
                     run,
                     effectiveDiffMode,
@@ -3588,7 +3303,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     : parallelStep.IncludeDiff;
                 diffCacheByMode.TryGetValue(effectiveDiffMode, out string? branchDiffMarkdown);
 
-                ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
+                ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(
                     run,
                     graph,
                     rb.SyntheticStep,
@@ -3602,7 +3317,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     stepTokenOverride: rb.ActiveBranch.StepToken,
                     steeringNotesOverride: consumedSteeringNotes);
 
-                string branchActionFooter = BuildStepAdvanceInstruction(run, rb.SyntheticStep, promptProfile, rb.ActiveBranch.StepToken);
+                string branchActionFooter = _promptBuilder.BuildStepAdvanceInstruction(run, rb.SyntheticStep, promptProfile, rb.ActiveBranch.StepToken);
                 string volatileBranchPrompt = string.IsNullOrWhiteSpace(resumeContextFooter)
                     ? $"{composed.VolatileStepPrompt}\n\n{branchActionFooter}"
                     : $"{composed.VolatileStepPrompt}\n\n## 休眠断点续跑摘要\n{resumeContextFooter}\n\n{branchActionFooter}";
@@ -3877,7 +3592,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         cliAdapter.RememberSessionWorkingDirectory(ab.SessionId, effectiveWorkingDir);
                     }
 
-                    string advanceFooter = BuildStepAdvanceInstruction(run, synthetic, adapter.Capabilities.PromptProfile, ab.StepToken);
+                    string advanceFooter = _promptBuilder.BuildStepAdvanceInstruction(run, synthetic, adapter.Capabilities.PromptProfile, ab.StepToken);
                     string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
                         ? $"[休眠恢复] {reason}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}"
                         : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}";
@@ -3949,7 +3664,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CompiledWorkflowStep step)
     {
         TaskItem? taskSnapshot = _boardService.GetTaskDetail(taskId)?.Task;
-        ComposedWorkflowStepPrompt composed = ComposeStepPrompt(run, graph, step, taskSnapshot);
+        ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(run, graph, step, taskSnapshot);
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
         _boardService.ExecuteWorkflowTaskTransaction(repo =>
@@ -3995,847 +3710,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return BuildOperationSuccess(run, graph, taskId, composed);
     }
 
-    private async Task<WorkflowTaskOperationResult> StartManagedTestVerifyStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        if (_testQueueService is null)
-        {
-            throw new InvalidOperationException("当前上下文未配置 TestExecutionQueueService，无法执行 verify(mode: test_queue)。");
-        }
-
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-        TaskItem task = detail.Task;
-
-        // 防御性幂等续挂：若当前步骤已绑定仍在排队或执行中的托管测试，直接续挂观察器，严禁重复入队导致同工作区双测。
-        if (!string.IsNullOrWhiteSpace(exec.TestRunId))
-        {
-            TestRunRecord? existingTest = _testQueueService.GetRun(exec.TestRunId);
-            if (existingTest is not null && existingTest.Status is Enum_TestRunStatus.Queued or Enum_TestRunStatus.Running)
-            {
-                await AttachToExistingTestRunAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken ?? exec.StepToken,
-                    existingTest.RunId).ConfigureAwait(false);
-                StateProbe.UpdateFromRun(taskId, run, graph);
-                ComposedWorkflowStepPrompt existingComposed = ComposeStepPrompt(run, graph, step, task);
-                return BuildOperationSuccess(run, graph, taskId, existingComposed);
-            }
-        }
-
-        bool hasWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
-        if (!hasWorkspace)
-        {
-            await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: "当前工单缺少活跃隔离工作区，无法执行托管测试验证。",
-                error: "NO_ACTIVE_WORKSPACE",
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-
-            return await DriveCurrentStepAsync(taskId, run.RunId, cancellationToken).ConfigureAwait(false);
-        }
-
-        // 托管测试门禁前先按范围自动提交未提交改动（严格在检查 preSnap.IsClean 之前）
-        await TryPrepareCandidateBeforeWorkflowGateAsync(task, $"verify:test_queue:{step.Id}", cancellationToken)
-            .ConfigureAwait(false);
-
-        if (step.RequireCleanCandidate)
-        {
-            VcsCandidateSnapshot preSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-            if (!preSnap.IsClean)
-            {
-                string dirtyList = preSnap.DirtyFiles.Count > 0
-                    ? string.Join(", ", preSnap.DirtyFiles.Take(8))
-                    : (_vcsProvider.Capabilities.SupportsLocalCommit ? "存在未提交变更" : "存在未清理变更");
-                string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
-                    ? $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。"
-                    : $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先清理或确认工作区改动后再重测。";
-                await AdvanceServerStepAndNotifyAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken!,
-                    graph,
-                    succeeded: false,
-                    verdict: "fail",
-                    summary: dirtySummary,
-                    error: "WORKSPACE_DIRTY_BEFORE_TEST",
-                    candidateFingerprint: null,
-                    testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
-
-                return await DriveCurrentStepAsync(taskId, run.RunId, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        ComposedWorkflowStepPrompt composed = ComposeStepPrompt(run, graph, step, task);
-        string? verifyPreset = string.IsNullOrWhiteSpace(composed.RenderedVerifyPreset)
-            ? task.VerifyPreset
-            : composed.RenderedVerifyPreset.Trim();
-        string? filter = string.IsNullOrWhiteSpace(composed.RenderedFilter) ? null : composed.RenderedFilter.Trim();
-        string? testTarget = string.IsNullOrWhiteSpace(composed.RenderedTestTarget) ? null : composed.RenderedTestTarget.Trim();
-
-        // 先落盘 WaitingVerify 状态并更新探针，防止入队瞬间有外部测试请求顶替；
-        // 异步检查工作区/指纹期间若工作流已被取消或步骤已切换，严禁写回旧状态或继续入队测试。
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        (bool enteredWaitingVerify, WorkflowRunRecord currentRunBeforeEnqueue) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
-        {
-            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
-            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
-            if (latestRun is null
-                || latestRun.IsTerminal
-                || latestExec is null
-                || IsStepExecutionTerminal(latestExec)
-                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
-            {
-                return (false, latestRun ?? run);
-            }
-
-            latestRun.Status = WorkflowRunStatus.WaitingVerify;
-            latestRun.UpdatedAtUtc = now;
-            latestExec.Status = WorkflowStepExecutionStatus.WaitingVerify;
-            _workflowRepository.UpdateStepExecution(latestExec);
-            _workflowRepository.UpdateRun(latestRun);
-            return (true, latestRun);
-        }, r => r.Item1 ? $"workflow_waiting_verify:{taskId}" : null);
-
-        if (!enteredWaitingVerify)
-        {
-            _logger.LogWarning(
-                "工作流运行 {RunId} 验证步骤 '{StepId}'（Exec={ExecId}）在入队前已终结或步骤已切换，放弃入队托管测试",
-                run.RunId,
-                step.Id,
-                exec.ExecutionId);
-            return BuildOperationSuccess(currentRunBeforeEnqueue, graph, taskId, composed);
-        }
-
-        StateProbe.UpdateFromRun(taskId, currentRunBeforeEnqueue, graph);
-
-        TestRunRecord testRun;
-        try
-        {
-            testRun = await _testQueueService
-                .EnqueueWorkflowManagedTestRunAsync(taskId, verifyPreset, filter, testTarget, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            string err = $"工作流验证步骤 '{step.Id}' 提交托管测试队列失败：{ex.Message}";
-            _logger.LogError(ex, "工单 #{TaskId} 工作流验证步骤 '{StepId}' 提交托管测试失败", taskId, step.Id);
-            MarkRunAndTaskFailedInTransaction(taskId, run.RunId, exec.ExecutionId, err);
-            WorkflowRunRecord latestFailedRun = _workflowRepository.GetRun(run.RunId) ?? run;
-            return BuildOperationFailure(latestFailedRun, graph, "TEST_QUEUE_ENQUEUE_FAILED", err, step.Id);
-        }
-
-        (bool shouldObserve, WorkflowRunRecord latestRunAfterEnqueue) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
-        {
-            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
-            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
-            if (latestRun is null
-                || latestRun.IsTerminal
-                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
-                || latestExec is null
-                || latestExec.Status != WorkflowStepExecutionStatus.WaitingVerify)
-            {
-                return (false, latestRun ?? run);
-            }
-
-            latestExec.TestRunId = testRun.RunId;
-            _workflowRepository.UpdateStepExecution(latestExec);
-            repo.AppendEvent(
-                taskId,
-                Enum_EventKind.SystemNotice,
-                $"工作流验证步骤 '{step.Id}' 已提交托管测试队列（TestRunId={testRun.RunId}, Preset={verifyPreset}）。",
-                $"RunId={latestRun.RunId}; StepId={step.Id}; TestRunId={testRun.RunId}");
-            return (true, latestRun);
-        }, $"workflow_verify_enqueued:{taskId}");
-
-        if (shouldObserve)
-        {
-            StartManagedTestObserver(taskId, latestRunAfterEnqueue.RunId, exec.ExecutionId, latestRunAfterEnqueue.CurrentStepToken ?? exec.StepToken, testRun.RunId);
-        }
-
-        return BuildOperationSuccess(latestRunAfterEnqueue, graph, taskId, composed);
-    }
-
-    private void StartManagedTestObserver(
-        long taskId,
-        string runId,
-        string executionId,
-        string stepToken,
-        string testRunId)
-    {
-        if (_testQueueService is null)
-        {
-            return;
-        }
-
-        string watchKey = $"{runId}:{executionId}:{testRunId}";
-        if (!_attachedTestWatchers.TryAdd(watchKey, 0))
-        {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                TestRunRecord? finished = await _testQueueService
-                    .WaitForCompletionAsync(testRunId, CancellationToken.None)
-                    .ConfigureAwait(false);
-
-                if (finished is null)
-                {
-                    return;
-                }
-
-                if (finished.Status == Enum_TestRunStatus.Cancelled)
-                {
-                    HandleManagedTestCancelled(
-                        taskId,
-                        testRunId,
-                        finished.Summary ?? "托管测试任务已取消。");
-                    return;
-                }
-
-                WorkflowRunRecord? latestRun = _workflowRepository.GetRun(runId);
-                if (latestRun is null
-                    || latestRun.IsTerminal
-                    || !string.Equals(latestRun.CurrentStepToken, stepToken, StringComparison.Ordinal))
-                {
-                    return;
-                }
-
-                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(latestRun);
-                CompiledWorkflowStep step = graph.GetStepRequired(latestRun.CurrentStepId!);
-                TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
-
-                bool passed = finished.Status == Enum_TestRunStatus.Succeeded;
-                string? fingerprint = null;
-                string? extraError = null;
-                if (task is not null && await _vcsProvider.HasActiveWorkspaceAsync(task, CancellationToken.None).ConfigureAwait(false))
-                {
-                    VcsCandidateSnapshot postSnap = await _vcsProvider.CaptureCandidateAsync(task, CancellationToken.None).ConfigureAwait(false);
-                    if (step.RequireCleanCandidate && !postSnap.IsClean)
-                    {
-                        passed = false;
-                        extraError = "托管测试结束后工作区出现未提交脏改动（requireCleanCandidate=true）。";
-                    }
-                    else
-                    {
-                        fingerprint = postSnap.Fingerprint;
-                    }
-                }
-
-                string summary = extraError ?? finished.Summary ?? (passed ? "托管测试验证通过。" : "托管测试验证未通过。");
-                string? error = passed ? null : (extraError ?? finished.ErrorMessage ?? summary);
-
-                StateProbe.EnterServerSideTransition(taskId);
-                try
-                {
-                    bool advanced = await AdvanceServerStepAndNotifyAsync(
-                        taskId,
-                        runId,
-                        executionId,
-                        stepToken,
-                        graph,
-                        succeeded: passed,
-                        verdict: passed ? "pass" : "fail",
-                        summary: summary,
-                        error: error,
-                        candidateFingerprint: passed ? fingerprint : null,
-                        testRunId: testRunId,
-                        artifactPath: finished.LogFilePath).ConfigureAwait(false);
-
-                    if (advanced)
-                    {
-                        WorkflowRunRecord? postRun = _workflowRepository.GetRun(runId);
-                        if (postRun is not null && !postRun.IsTerminal)
-                        {
-                            await DriveCurrentStepAsync(taskId, runId, CancellationToken.None).ConfigureAwait(false);
-                        }
-                    }
-                }
-                finally
-                {
-                    StateProbe.ExitServerSideTransition(taskId);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "监听工作流托管测试 {TestRunId}（工单 #{TaskId}）时发生异常", testRunId, taskId);
-            }
-            finally
-            {
-                _attachedTestWatchers.TryRemove(watchKey, out _);
-            }
-        });
-    }
-
-    private async Task<bool> ExecuteCommandVerifyStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        IReadOnlyList<WorkflowDiagnostic> safetyErrors = WorkflowGuardEvaluator.ValidateCommandStepSafety(step);
-        if (safetyErrors.Any(d => !d.IsWarning))
-        {
-            string err = FormatDiagnostics(safetyErrors);
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: command) 安全校验失败：{err}",
-                error: err,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-
-        bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
-        if (hasActiveWorkspace)
-        {
-            await TryPrepareCandidateBeforeWorkflowGateAsync(task, $"verify:command:{step.Id}", cancellationToken)
-                .ConfigureAwait(false);
-        }
-        VcsCandidateSnapshot? before = hasActiveWorkspace
-            ? await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false)
-            : null;
-
-        if (!hasActiveWorkspace || before is null || !before.IsClean || string.IsNullOrWhiteSpace(before.Fingerprint))
-        {
-            WorkflowCandidateIntegrityResult preIntegrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
-                hasActiveWorkspace,
-                before?.IsClean ?? false,
-                before?.Fingerprint,
-                before?.IsClean ?? false,
-                before?.Fingerprint);
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: preIntegrity.Summary,
-                error: preIntegrity.FailureCode ?? preIntegrity.Summary,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        string workingDir = task.WorktreePath!;
-        if (!string.IsNullOrWhiteSpace(step.WorkingDirectory))
-        {
-            if (!WorkflowLibraryStore.TryResolveSandboxedPath(workingDir, step.WorkingDirectory, out string? resolvedWorkDir, out string? dirErr)
-                || resolvedWorkDir is null
-                || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
-            {
-                return await AdvanceServerStepAndNotifyAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken!,
-                    graph,
-                    succeeded: false,
-                    verdict: "fail",
-                    summary: dirErr ?? "verify(mode: command) workingDirectory 越出隔离工作区。",
-                    error: "WORKING_DIR_SANDBOX_VIOLATION",
-                    candidateFingerprint: null,
-                    testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
-            }
-
-            workingDir = resolvedWorkDir;
-        }
-
-        TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(step.TimeoutSeconds ?? 300, 1, 3600));
-        CommandExecutionResult cmdResult;
-        try
-        {
-            cmdResult = !string.IsNullOrWhiteSpace(step.Executable)
-                ? await _processRunner.RunAsync(step.Executable, step.Args, workingDir, timeout, cancellationToken).ConfigureAwait(false)
-                : await _processRunner.RunShellCommandAsync(step.Command!, workingDir, timeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: command) 执行异常：{ex.Message}",
-                error: ex.Message,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        VcsCandidateSnapshot after = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        WorkflowCandidateIntegrityResult integrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
-            hasActiveWorkspace,
-            before.IsClean,
-            before.Fingerprint,
-            after.IsClean,
-            after.Fingerprint);
-
-        bool passed = cmdResult.Succeeded && integrity.Valid;
-        string outputTail = TrimOutputSnippet(cmdResult.CombinedOutput);
-        string summary = passed
-            ? $"verify(mode: command) 通过（exit=0, fingerprint={after.Fingerprint[..Math.Min(12, after.Fingerprint.Length)]}）。"
-            : !integrity.Valid
-                ? $"verify(mode: command) 候选完整性失败：{integrity.Summary}"
-                : $"verify(mode: command) 失败（exit={cmdResult.ExitCode}）：{outputTail}";
-
-        return await AdvanceServerStepAndNotifyAsync(
-            taskId,
-            run.RunId,
-            exec.ExecutionId,
-            run.CurrentStepToken!,
-            graph,
-            succeeded: passed,
-            verdict: passed ? "pass" : "fail",
-            summary: summary,
-            error: passed ? null : (!integrity.Valid ? integrity.FailureCode : summary),
-            candidateFingerprint: passed ? after.Fingerprint : null,
-            testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
-    }
-
-    private async Task<bool> ExecuteCheckPresetVerifyStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        string? resolvedPresetName = WorkflowPromptComposer.RenderCheckPreset(run, graph, step);
-        if (string.IsNullOrWhiteSpace(resolvedPresetName))
-        {
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: check_preset) 步骤 '{step.Id}' 的 checkPreset 渲染结果为空。",
-                error: "CHECK_PRESET_EMPTY",
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        // 安全红线：严禁读取任务 Worktree 内的 .agentboard.json，必须且仅能从主仓库受信任的 _boardService.Config.CheckPresets 读取。
-        if (!_boardService.Config.TryGetCheckPreset(resolvedPresetName, out WorkflowCheckPresetConfig? preset) || preset is null)
-        {
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"主仓库受信任配置（CheckPresets）中未找到校验预设 '{resolvedPresetName}'。",
-                error: "CHECK_PRESET_NOT_FOUND",
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        IReadOnlyList<WorkflowDiagnostic> presetSafetyErrors = WorkflowGuardEvaluator.ValidateCheckPresetConfigSafety(
-            step.Id,
-            resolvedPresetName,
-            preset);
-        if (presetSafetyErrors.Any(d => !d.IsWarning))
-        {
-            string err = FormatDiagnostics(presetSafetyErrors);
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: check_preset '{resolvedPresetName}') 安全校验失败：{err}",
-                error: err,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-
-        bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
-        if (hasActiveWorkspace)
-        {
-            await TryPrepareCandidateBeforeWorkflowGateAsync(task, $"verify:check_preset:{step.Id}", cancellationToken)
-                .ConfigureAwait(false);
-        }
-        VcsCandidateSnapshot? before = hasActiveWorkspace
-            ? await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false)
-            : null;
-
-        if (!hasActiveWorkspace || before is null || !before.IsClean || string.IsNullOrWhiteSpace(before.Fingerprint))
-        {
-            WorkflowCandidateIntegrityResult preIntegrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
-                hasActiveWorkspace,
-                before?.IsClean ?? false,
-                before?.Fingerprint,
-                before?.IsClean ?? false,
-                before?.Fingerprint);
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: check_preset '{resolvedPresetName}') 执行前候选完整性校验失败：{preIntegrity.Summary}",
-                error: preIntegrity.FailureCode ?? preIntegrity.Summary,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        string workingDir = task.WorktreePath!;
-        if (!string.IsNullOrWhiteSpace(preset.WorkingDirectory))
-        {
-            if (!WorkflowLibraryStore.TryResolveSandboxedPath(workingDir, preset.WorkingDirectory, out string? resolvedWorkDir, out string? dirErr)
-                || resolvedWorkDir is null
-                || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
-            {
-                return await AdvanceServerStepAndNotifyAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken!,
-                    graph,
-                    succeeded: false,
-                    verdict: "fail",
-                    summary: dirErr ?? $"verify(mode: check_preset '{resolvedPresetName}') workingDirectory 越出隔离工作区。",
-                    error: "WORKING_DIR_SANDBOX_VIOLATION",
-                    candidateFingerprint: null,
-                    testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
-            }
-
-            workingDir = resolvedWorkDir;
-        }
-
-        TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(step.TimeoutSeconds ?? preset.TimeoutSeconds ?? 300, 1, 3600));
-        CommandExecutionResult cmdResult;
-        try
-        {
-            cmdResult = !string.IsNullOrWhiteSpace(preset.Executable)
-                ? await _processRunner.RunAsync(preset.Executable, preset.Args ?? [], workingDir, timeout, cancellationToken).ConfigureAwait(false)
-                : await _processRunner.RunShellCommandAsync(preset.Command!, workingDir, timeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "fail",
-                summary: $"verify(mode: check_preset '{resolvedPresetName}') 执行异常：{ex.Message}",
-                error: ex.Message,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        VcsCandidateSnapshot after = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        WorkflowCandidateIntegrityResult integrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
-            hasActiveWorkspace,
-            before.IsClean,
-            before.Fingerprint,
-            after.IsClean,
-            after.Fingerprint);
-
-        bool passed = cmdResult.Succeeded && integrity.Valid;
-        string outputTail = TrimOutputSnippet(cmdResult.CombinedOutput);
-        string summary = passed
-            ? $"verify(mode: check_preset '{resolvedPresetName}') 通过（exit=0, fingerprint={after.Fingerprint[..Math.Min(12, after.Fingerprint.Length)]}）。"
-            : !integrity.Valid
-                ? $"verify(mode: check_preset '{resolvedPresetName}') 候选完整性失败：{integrity.Summary}"
-                : $"verify(mode: check_preset '{resolvedPresetName}') 失败（exit={cmdResult.ExitCode}）：{outputTail}";
-
-        return await AdvanceServerStepAndNotifyAsync(
-            taskId,
-            run.RunId,
-            exec.ExecutionId,
-            run.CurrentStepToken!,
-            graph,
-            succeeded: passed,
-            verdict: passed ? "pass" : "fail",
-            summary: summary,
-            error: passed ? null : (!integrity.Valid ? integrity.FailureCode : summary),
-            candidateFingerprint: passed ? after.Fingerprint : null,
-            testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
-    }
-
-    private async Task<bool> ExecuteCheckVerifyStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-
-        WorkflowCheckEvaluationContext checkCtx = await BuildCheckEvaluationContextAsync(
-            task,
-            run,
-            graph,
-            step,
-            exec,
-            composedForExit: null,
-            advanceRequest: null,
-            effectiveSessionId: null,
-            cancellationToken).ConfigureAwait(false);
-        WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
-
-        return await AdvanceServerStepAndNotifyAsync(
-            taskId,
-            run.RunId,
-            exec.ExecutionId,
-            run.CurrentStepToken!,
-            graph,
-            succeeded: checkResult.Passed,
-            verdict: checkResult.Verdict,
-            summary: checkResult.Summary,
-            error: checkResult.Passed ? null : (checkResult.FailureCode ?? checkResult.Summary),
-            candidateFingerprint: checkResult.Passed ? checkCtx.CurrentCandidateFingerprint : null,
-            testRunId: null,
-            artifactPath: checkResult.ResolvedArtifactPath).ConfigureAwait(false);
-    }
-
-    private async Task<WorkflowCheckEvaluationContext> BuildCheckEvaluationContextAsync(
-        TaskItem task,
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        WorkflowStepExecutionRecord currentExec,
-        ComposedWorkflowStepPrompt? composedForExit,
-        WorkflowAdvanceRequest? advanceRequest,
-        string? effectiveSessionId,
-        CancellationToken cancellationToken)
-    {
-        bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
-        bool candidateIsClean = true;
-        string? currentFingerprint = null;
-        IReadOnlyList<string>? dirtyFiles = null;
-        bool? hasChanges = null;
-        int? changedPathsCount = null;
-        bool? scopeIsCompliant = null;
-        string? scopeFailureSummary = null;
-
-        if (hasActiveWorkspace)
-        {
-            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-            candidateIsClean = snap.IsClean;
-            currentFingerprint = snap.Fingerprint;
-            dirtyFiles = snap.DirtyFiles;
-            changedPathsCount = snap.ChangedPaths.Count;
-            hasChanges = snap.ChangedPaths.Count > 0 || snap.Files.Count > 0 || !snap.IsClean;
-
-            ScopeEvaluationResult scopeEval = _governanceService is not null
-                ? _governanceService.EvaluateChangedPaths(task, snap.ChangedPaths)
-                : ScopePathMatcher.Evaluate(
-                    snap.ChangedPaths,
-                    task.AllowedScopes,
-                    task.ExcludedScopes,
-                    _boardService.Config.ScopeExemptPatterns,
-                    _boardService.Config.ScopeEnforcement);
-            scopeIsCompliant = !scopeEval.IsViolation;
-            if (scopeEval.IsViolation)
-            {
-                StringBuilder sb = new();
-                if (scopeEval.MissingRequiredScope)
-                {
-                    sb.Append($"工单 #{task.Id} 未声明 AllowedScopes（RequireScope）。");
-                }
-                if (scopeEval.ExcludedViolations.Count > 0)
-                {
-                    sb.Append($"触犯黑名单文件（{scopeEval.ExcludedViolations.Count} 个）：{string.Join("、", scopeEval.ExcludedViolations.Take(8))}。");
-                }
-                if (scopeEval.OutOfScopeFiles.Count > 0)
-                {
-                    sb.Append($"超出批准范围文件（{scopeEval.OutOfScopeFiles.Count} 个）：{string.Join("、", scopeEval.OutOfScopeFiles.Take(8))}。");
-                }
-                scopeFailureSummary = sb.ToString();
-            }
-        }
-
-        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
-        (string? verifiedFingerprint, string? reviewedFingerprint, string? latestExplicitVerdict) =
-            ResolveCandidateFingerprintsForCheck(executions, graph, task);
-
-        WorkflowExecutionHistoryScan historyScan = WorkflowExitConditionHelper.ScanExecutionHistory(
-            executions,
-            graph,
-            currentExec.ExecutionId,
-            step.Id);
-
-        List<WorkflowVerifiedTestEvidence> testEvidences = [];
-        foreach (WorkflowStepExecutionRecord ex in historyScan.CompletedVerifyTestQueueExecs)
-        {
-            CompiledWorkflowStep? exStep = graph.FindStep(ex.StepId);
-            if (exStep is null)
-            {
-                continue;
-            }
-
-            WorkflowTemplateContext exTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, exStep, BuildComposeOptions(task));
-            string? renderedStepPreset = exStep.VerifyPreset is not null
-                ? WorkflowTemplateRenderer.Render(exStep.VerifyPreset, exTplCtx).Trim()
-                : null;
-            string effectiveVerifiedPreset = !string.IsNullOrWhiteSpace(renderedStepPreset)
-                ? renderedStepPreset
-                : (!string.IsNullOrWhiteSpace(task.VerifyPreset) ? task.VerifyPreset.Trim() : BoardCoreConsts.VERIFY_PRESET_DEFAULT);
-            testEvidences.Add(new WorkflowVerifiedTestEvidence(effectiveVerifiedPreset, ex.CandidateFingerprint!, ex.TestRunId));
-        }
-
-        WorkflowTemplateContext tplCtx = composedForExit?.TemplateContext
-            ?? WorkflowPromptComposer.BuildTemplateContext(run, graph, step, BuildComposeOptions(task));
-
-        IReadOnlyList<string> requiredOutputs = WorkflowExitConditionHelper.ResolveRequiredOutputPaths(
-            graph,
-            historyScan.LatestCompleted,
-            composedForExit,
-            prevStep => WorkflowPromptComposer.BuildTemplateContext(run, graph, prevStep, BuildComposeOptions(task)));
-
-        bool isExitConditionMode = advanceRequest is not null;
-        WorkflowSubmissionInputs submission = WorkflowExitConditionHelper.ExtractSubmissionInputs(
-            isExitConditionMode,
-            advanceRequest?.Fields,
-            advanceRequest?.Output,
-            advanceRequest?.Summary,
-            advanceRequest?.ArtifactPath,
-            advanceRequest?.Verdict,
-            explicitVerdictHint: null,
-            fallbackVerdict: latestExplicitVerdict,
-            historyScan.LatestCompleted,
-            composedForExit);
-
-        string? reviewerSessionId = isExitConditionMode
-            ? effectiveSessionId
-            : (historyScan.LatestCompletedReview?.SessionId ?? historyScan.LatestCompleted?.SessionId);
-        string? reviewerFp = isExitConditionMode
-            ? (advanceRequest!.CandidateFingerprint ?? (candidateIsClean ? currentFingerprint : null))
-            : (historyScan.LatestCompletedReview?.CandidateFingerprint ?? reviewedFingerprint);
-
-        return new WorkflowCheckEvaluationContext
-        {
-            TemplateContext = tplCtx,
-            CarrierKind = WorkflowCarrierKind.TaskBound,
-            StorageDirPath = run.StorageDirPath,
-            WorkspaceDirPath = hasActiveWorkspace ? task.WorktreePath : null,
-            HasActiveWorkspace = hasActiveWorkspace,
-            ExplicitVerdict = submission.ExplicitVerdict,
-            CandidateIsClean = candidateIsClean,
-            DirtyFiles = dirtyFiles,
-            HasChanges = hasChanges,
-            ChangedPathsCount = changedPathsCount,
-            ScopeIsCompliant = scopeIsCompliant,
-            ScopeFailureSummary = scopeFailureSummary,
-            CurrentCandidateFingerprint = currentFingerprint,
-            VerifiedCandidateFingerprint = verifiedFingerprint,
-            ReviewedCandidateFingerprint = reviewedFingerprint,
-            RequiredOutputPaths = requiredOutputs,
-            StepFields = submission.Fields,
-            StepOutputText = submission.OutputText,
-            DefaultArtifactPath = submission.DefaultArtifactPath,
-            CurrentSessionId = reviewerSessionId,
-            ImplementationSessionId = historyScan.LatestCompletedImpl?.SessionId,
-            ImplementationStepId = historyScan.LatestCompletedImpl?.StepId,
-            StepSessionIds = historyScan.StepSessionIds,
-            StepCandidateFingerprints = historyScan.StepCandidateFingerprints,
-            StepAuditorIds = historyScan.StepAuditorIds,
-            ReviewerCandidateFingerprint = reviewerFp,
-            ReviewerAuditorId = submission.AuditorId,
-            PreviousAuditorIds = historyScan.PreviousAuditorIds,
-            DefaultVerifyPreset = task.VerifyPreset,
-            VerifiedTestEvidences = testEvidences,
-            DoesVerifyPresetCover = _boardService.Config.DoesVerifyPresetCover,
-            TestPassedChecker = requiredPreset =>
-            {
-                if (_testQueueService is not null
-                    && !string.IsNullOrWhiteSpace(currentFingerprint)
-                    && _testQueueService.TryGetVerifiedTreeRecord(task.Id, requiredPreset, _boardService.Config, out PersistedVerifiedTree? verifiedRecord)
-                    && string.Equals(verifiedRecord.TreeHash, currentFingerprint, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (true, verifiedRecord.PresetKey, null,
-                        $"当前候选指纹（{currentFingerprint[..Math.Min(12, currentFingerprint.Length)]}）已通过托管测试队列验证（verifiedPreset={verifiedRecord.PresetKey}，覆盖 {requiredPreset}，runId={verifiedRecord.RunId}）。");
-                }
-
-                return (false, null, "TEST_NOT_PASSED",
-                    $"当前候选指纹（{(string.IsNullOrWhiteSpace(currentFingerprint) ? "-" : currentFingerprint[..Math.Min(12, currentFingerprint.Length)])}）尚未通过覆盖 '{requiredPreset}' 的托管测试。");
-            }
-        };
-    }
-
     /// <summary>
     /// 查询当前工单活跃工作流中正在执行的 deliver 步骤的目标分支覆盖（deliver.targetBranch），供合并队列使用。
     /// </summary>
     public string? ResolveActiveDeliverTargetBranch(long taskId)
     {
-        WorkflowRunRecord? activeRun = _workflowRepository.GetActiveRunByTaskId(taskId);
-        if (activeRun is null || activeRun.IsTerminal || string.IsNullOrWhiteSpace(activeRun.CurrentStepId))
-        {
-            return null;
-        }
-
-        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(activeRun);
-        CompiledWorkflowStep? step = graph.FindStep(activeRun.CurrentStepId);
-        if (step is null || step.Kind != WorkflowStepKind.Deliver || string.IsNullOrWhiteSpace(step.TargetBranch))
-        {
-            return null;
-        }
-
-        return WorkflowPromptComposer.RenderTargetBranch(activeRun, graph, step);
+        return _publishDeliverExecutor.ResolveActiveDeliverTargetBranch(taskId);
     }
 
     private bool SkipConditionalStepAndNotify(
@@ -4903,7 +3783,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 StateProbe.ClearTask(taskId);
                 ClearRunUsageWatermarks(runId);
-                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
             }
             else
             {
@@ -4913,589 +3793,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         return skipped && updatedRun is not null && !updatedRun.IsTerminal;
-    }
-
-    private async Task<bool> ExecutePublishStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-        TaskItem task = detail.Task;
-
-        if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
-        {
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "publish_failed",
-                summary: "当前工单缺少活跃隔离工作区，无法执行 publish 分阶段发布。",
-                error: "NO_ACTIVE_WORKSPACE",
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        await TryPrepareCandidateBeforeWorkflowGateAsync(task, $"publish:{step.Id}", cancellationToken)
-            .ConfigureAwait(false);
-
-        VcsCandidateSnapshot candidate = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-        if (!candidate.IsClean)
-        {
-            string dirtyList = string.Join(", ", candidate.DirtyFiles.Take(10));
-            string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
-                ? $"执行 publish 前工作区存在未提交改动：{dirtyList}，请先 git commit 后再试。"
-                : $"执行 publish 前工作区存在未清理改动：{dirtyList}，请先清理或确认工作区状态后再试。";
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "publish_failed",
-                summary: dirtySummary,
-                error: "WORKSPACE_DIRTY_BEFORE_PUBLISH",
-                candidateFingerprint: candidate.Fingerprint,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-
-        if (_governanceService is not null)
-        {
-            try
-            {
-                _governanceService.EnsureScopeAllowedForDelivery(task, candidate.ChangedPaths, candidate.Fingerprint, notifyParentOnBlock: false);
-            }
-            catch (Exception ex)
-            {
-                return await AdvanceServerStepAndNotifyAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken!,
-                    graph,
-                    succeeded: false,
-                    verdict: "publish_failed",
-                    summary: $"publish 前修改范围校验未通过：{ex.Message}",
-                    error: ex.Message,
-                    candidateFingerprint: candidate.Fingerprint,
-                    testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
-            }
-        }
-
-        WorkflowPublishMode mode = step.PublishMode ?? WorkflowPublishMode.PushBranch;
-        VcsBranchPublishResult publishResult;
-
-        try
-        {
-            if (mode == WorkflowPublishMode.PushBranch)
-            {
-                if (!_vcsProvider.Capabilities.SupportsRemoteBranchPush)
-                {
-                    publishResult = new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
-                        FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind}）不支持 publish(mode: push_branch)。"
-                    };
-                }
-                else
-                {
-                    string? remoteBranch = WorkflowPromptComposer.RenderRemoteBranch(run, graph, step, task.BranchName, task.Id);
-                    string? refErr = null;
-                    if (string.IsNullOrWhiteSpace(remoteBranch)
-                        || !VcsBranchRefValidator.IsValidBranchName(remoteBranch, out refErr))
-                    {
-                        publishResult = new VcsBranchPublishResult
-                        {
-                            Succeeded = false,
-                            RemoteBranch = remoteBranch,
-                            FailureCode = "INVALID_REMOTE_BRANCH",
-                            FailureReason = $"publish(mode: push_branch) 的远端分支名 '{remoteBranch}' 非法：{refErr ?? "不能为空"}"
-                        };
-                    }
-                    else
-                    {
-                        publishResult = await _vcsProvider.PushBranchAsync(
-                            task,
-                            remoteBranch,
-                            allowForceWithLease: true,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                }
-            }
-            else if (mode == WorkflowPublishMode.MergeBranch)
-            {
-                if (!_vcsProvider.Capabilities.SupportsMultiBranchMerge)
-                {
-                    publishResult = new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
-                        FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind} / {_vcsProvider.Capabilities.EffectiveIsolationMode}）不支持 publish(mode: merge_branch)（仅 Git Worktree 隔离模式可用）。"
-                    };
-                }
-                else
-                {
-                    string? targetBranch = WorkflowPromptComposer.RenderTargetBranch(run, graph, step);
-                    string? refErr = null;
-                    if (string.IsNullOrWhiteSpace(targetBranch)
-                        || !VcsBranchRefValidator.IsValidBranchName(targetBranch, out refErr))
-                    {
-                        publishResult = new VcsBranchPublishResult
-                        {
-                            Succeeded = false,
-                            TargetBranch = targetBranch,
-                            FailureCode = "INVALID_TARGET_BRANCH",
-                            FailureReason = $"publish(mode: merge_branch) 的目标分支 '{targetBranch}' 非法：{refErr ?? "不能为空"}"
-                        };
-                    }
-                    else
-                    {
-                        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = _governanceService is not null
-                            ? async ctx =>
-                            {
-                                try
-                                {
-                                    HashSet<string> paths = ctx.CandidateFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                                    _governanceService.EnsureScopeAllowedForDelivery(task, paths, candidate.Fingerprint, notifyParentOnBlock: false);
-                                    if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(task.Id).Count > 0)
-                                    {
-                                        TaskDeliveryGateService repairGate = _deliveryGateService
-                                            ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
-                                        await repairGate.EnsureEvidenceBackedTestRepairsValidAsync(
-                                            task,
-                                            ctx.CandidateFiles.Keys.ToList(),
-                                            cancellationToken,
-                                            candidate.Fingerprint,
-                                            candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
-                                            baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
-                                    }
-                                    return null;
-                                }
-                                catch (Exception ex)
-                                {
-                                    return ex.Message;
-                                }
-                            }
-                            : null;
-
-                        publishResult = await _vcsProvider.MergeBranchForwardOnlyAsync(
-                            task,
-                            targetBranch,
-                            candidate,
-                            preCommitGuard,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                }
-            }
-            else
-            {
-                publishResult = new VcsBranchPublishResult
-                {
-                    Succeeded = false,
-                    FailureCode = "UNSUPPORTED_PUBLISH_MODE",
-                    FailureReason = $"不支持的 publish 模式：{mode}。"
-                };
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            _logger.LogWarning(ex, "工作流 publish 步骤 '{StepId}'（工单 #{TaskId}）执行异常", step.Id, taskId);
-            publishResult = new VcsBranchPublishResult
-            {
-                Succeeded = false,
-                FailureCode = "PUBLISH_EXCEPTION",
-                FailureReason = ex.Message
-            };
-        }
-
-        if (publishResult.Succeeded)
-        {
-            string shortCommit = !string.IsNullOrWhiteSpace(publishResult.CommitHash)
-                ? publishResult.CommitHash[..Math.Min(12, publishResult.CommitHash.Length)]
-                : string.Empty;
-            string okSummary = mode == WorkflowPublishMode.PushBranch
-                ? $"已推送任务分支至远端 '{publishResult.RemoteBranch}'（提交：{shortCommit}，任务分支与工作区保持完好）。"
-                : $"已前向合入目标分支 '{publishResult.TargetBranch}'（提交：{shortCommit}，{(publishResult.PushedToRemote ? "已推送远端" : "本地快进完成")}，任务分支与工作区保持完好）。";
-
-            Dictionary<string, string> fields = new(StringComparer.Ordinal)
-            {
-                ["mode"] = mode.ToString(),
-                ["pushedToRemote"] = publishResult.PushedToRemote ? "true" : "false"
-            };
-            if (!string.IsNullOrWhiteSpace(publishResult.TargetBranch))
-            {
-                fields["targetBranch"] = publishResult.TargetBranch;
-            }
-            if (!string.IsNullOrWhiteSpace(publishResult.RemoteBranch))
-            {
-                fields["remoteBranch"] = publishResult.RemoteBranch;
-            }
-            if (!string.IsNullOrWhiteSpace(publishResult.CommitHash))
-            {
-                fields["commitHash"] = publishResult.CommitHash;
-            }
-
-            _boardService.AppendTaskNotice(taskId, $"[Workflow Publish:{step.Id}] {okSummary}");
-
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: true,
-                verdict: "published",
-                summary: okSummary,
-                error: null,
-                candidateFingerprint: candidate.Fingerprint,
-                testRunId: null,
-                artifactPath: null,
-                fields: fields).ConfigureAwait(false);
-        }
-
-        string errMsg = publishResult.FailureReason ?? $"分阶段发布步骤 '{step.Id}' 失败。";
-        return await AdvanceServerStepAndNotifyAsync(
-            taskId,
-            run.RunId,
-            exec.ExecutionId,
-            run.CurrentStepToken!,
-            graph,
-            succeeded: false,
-            verdict: "publish_failed",
-            summary: $"分阶段发布失败：{errMsg}",
-            error: errMsg,
-            candidateFingerprint: candidate.Fingerprint,
-            testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
-    }
-
-    private async Task<bool> ExecuteDeliverStepAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        TaskExecutionCoordinator taskCoordinator = _taskCoordinator
-            ?? throw new InvalidOperationException("WorkflowCoordinator 尚未绑定 TaskExecutionCoordinator。");
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-        TaskItem task = detail.Task;
-        bool isParentWrapUpWithoutWorktree = detail.Subtasks.Count > 0 &&
-            string.IsNullOrWhiteSpace(task.WorktreePath) &&
-            string.IsNullOrWhiteSpace(task.BranchName);
-
-        ComposedWorkflowStepPrompt composed = ComposeStepPrompt(run, graph, step, task);
-        string summary = !string.IsNullOrWhiteSpace(composed.RenderedSummary)
-            ? composed.RenderedSummary
-            : $"工作流 '{graph.WorkflowId}' 已完成交付。";
-        string? walkthroughPath = string.IsNullOrWhiteSpace(composed.RenderedWalkthroughPath)
-            ? null
-            : composed.RenderedWalkthroughPath.Trim();
-
-        // 当工单未强制开启 Walkthrough（RequireWalkthrough=false）时，内置模板（如 parent-wrapup-audit*）
-        // 可能仍带有默认 walkthroughPath（如 "walkthrough.md"）。仅当该可选文件实际已落盘时才传给闭单校验；
-        // 若文件不存在则清空为 null，避免无故阻塞闭单或触发 onMergeFail。
-        // 若 RequireWalkthrough=true，或路径非法越界（normalizedWt == null），则保持原样交由下游严格拦截。
-        if (!task.RequireWalkthrough && !string.IsNullOrWhiteSpace(walkthroughPath) && _storageService is not null)
-        {
-            string? normalizedWt = _storageService.TryNormalizeTaskStoragePath(taskId, walkthroughPath);
-            if (normalizedWt is not null)
-            {
-                string wtFullPath = Path.Combine(
-                    _storageService.GetTaskStorageDir(taskId, createIfMissing: false),
-                    normalizedWt.Replace('/', Path.DirectorySeparatorChar));
-                if (!File.Exists(wtFullPath))
-                {
-                    walkthroughPath = null;
-                }
-            }
-        }
-
-        WorkflowDeliverMode mode = step.DeliverMode ?? WorkflowDeliverMode.Auto;
-        bool? autoMergeOverride = mode switch
-        {
-            WorkflowDeliverMode.MergeQueue => true,
-            WorkflowDeliverMode.BranchOnly => false,
-            _ => null
-        };
-
-        try
-        {
-            if (mode == WorkflowDeliverMode.Complete || (mode == WorkflowDeliverMode.Auto && isParentWrapUpWithoutWorktree))
-            {
-                await ExecuteDeliverCompleteAsync(taskId, run, exec, graph, summary, walkthroughPath, cancellationToken)
-                    .ConfigureAwait(false);
-                return false;
-            }
-
-            string? renderedTargetBranch = WorkflowPromptComposer.RenderTargetBranch(run, graph, step);
-            if (!string.IsNullOrWhiteSpace(renderedTargetBranch))
-            {
-                if (!VcsBranchRefValidator.IsValidBranchName(renderedTargetBranch, out string? refErr))
-                {
-                    throw new InvalidOperationException($"deliver.targetBranch '{renderedTargetBranch}' 非法：{refErr}");
-                }
-                if (!_vcsProvider.Capabilities.SupportsBranch)
-                {
-                    throw new InvalidOperationException(
-                        $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind}）不支持 deliver.targetBranch='{renderedTargetBranch}'。");
-                }
-            }
-
-            string? renderedRemoteBranch = step.PushBranch
-                ? WorkflowPromptComposer.RenderRemoteBranch(run, graph, step, task.BranchName, task.Id)
-                : null;
-            if (step.PushBranch && !string.IsNullOrWhiteSpace(renderedRemoteBranch)
-                && !VcsBranchRefValidator.IsValidBranchName(renderedRemoteBranch, out string? remoteRefErr))
-            {
-                throw new InvalidOperationException($"deliver.remoteBranch '{renderedRemoteBranch}' 非法：{remoteRefErr}");
-            }
-
-            TaskItem submitted = await taskCoordinator.SubmitTaskDeliverableAsync(
-                taskId,
-                summary,
-                cancellationToken,
-                walkthroughDocPath: walkthroughPath,
-                walkthroughContent: null,
-                unresolved: null,
-                autoMergeOverride: autoMergeOverride,
-                skipTestCheck: false,
-                allowWorkflowEngineCaller: true,
-                pushBranchOnBranchOnly: step.PushBranch,
-                remoteBranchOnBranchOnly: renderedRemoteBranch).ConfigureAwait(false);
-
-            if (submitted.Status == Enum_TaskStatus.MergeQueued)
-            {
-                DateTimeOffset now = DateTimeOffset.UtcNow;
-                (bool updatedWaitingMerge, WorkflowRunRecord? latestRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
-                {
-                    WorkflowRunRecord? currentRun = _workflowRepository.GetRun(run.RunId);
-                    WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
-                    if (currentRun is null
-                        || currentRun.IsTerminal
-                        || !string.Equals(currentRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
-                        || currentExec is null
-                        || currentExec.Status is WorkflowStepExecutionStatus.Completed
-                            or WorkflowStepExecutionStatus.Failed
-                            or WorkflowStepExecutionStatus.Cancelled
-                            or WorkflowStepExecutionStatus.WaitingMerge)
-                    {
-                        return (false, currentRun);
-                    }
-
-                    currentRun.Status = WorkflowRunStatus.WaitingMerge;
-                    currentRun.UpdatedAtUtc = now;
-                    currentExec.Status = WorkflowStepExecutionStatus.WaitingMerge;
-                    _workflowRepository.UpdateStepExecution(currentExec);
-                    _workflowRepository.UpdateRun(currentRun);
-                    return (true, currentRun);
-                }, $"workflow_waiting_merge:{taskId}");
-
-                if (updatedWaitingMerge && latestRun is not null)
-                {
-                    StateProbe.UpdateFromRun(taskId, latestRun, graph);
-                }
-
-                return false;
-            }
-
-            // 分支交付模式（BranchOnly 或 Auto && !AutoMerge）已直接完成交付 -> 原子结束工作流。
-            await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: true,
-                verdict: "delivered",
-                summary: summary,
-                error: null,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: walkthroughPath).ConfigureAwait(false);
-            return false;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            _logger.LogWarning(ex, "工作流交付步骤 '{StepId}'（工单 #{TaskId}）未通过交付门禁", step.Id, taskId);
-            return await AdvanceServerStepAndNotifyAsync(
-                taskId,
-                run.RunId,
-                exec.ExecutionId,
-                run.CurrentStepToken!,
-                graph,
-                succeeded: false,
-                verdict: "merge_failed",
-                summary: $"交付失败：{ex.Message}",
-                error: ex.Message,
-                candidateFingerprint: null,
-                testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
-        }
-    }
-
-    private async Task ExecuteDeliverCompleteAsync(
-        long taskId,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        string summary,
-        string? walkthroughDocPath,
-        CancellationToken cancellationToken)
-    {
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-
-        if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
-        {
-            string? parentFingerprint = null;
-            if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath)
-                && await _vcsProvider.HasActiveWorkspaceAsync(detail.Task, cancellationToken).ConfigureAwait(false))
-            {
-                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(snap.Fingerprint))
-                {
-                    parentFingerprint = snap.Fingerprint;
-                }
-            }
-
-            _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentFingerprint);
-        }
-
-        string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, null);
-        string? baselineRef = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-
-        TaskItem? doneSnapshotForInPlaceRelease = null;
-        _boardService.ExecuteWorkflowTaskTransaction(repo =>
-        {
-            WorkflowRunRecord latestRun = _workflowRepository.GetRun(run.RunId) ?? run;
-            WorkflowStepExecutionRecord latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId) ?? exec;
-
-            WorkflowAdvanceResult adv = _engine.Advance(latestRun, latestExec, graph, new WorkflowAdvanceRequest
-            {
-                StepToken = latestRun.CurrentStepToken!,
-                Succeeded = true,
-                Summary = summary,
-                NowUtc = now
-            });
-
-            if (!adv.Succeeded)
-            {
-                throw new InvalidOperationException(adv.Error?.Message ?? "推进 deliver(complete) 失败。");
-            }
-
-            if (adv.CompletedExecution is not null)
-            {
-                _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
-            }
-
-            _workflowRepository.UpdateRun(latestRun);
-
-            IReadOnlyList<TaskItem> allTasks = repo.GetAllTasks();
-            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(t => t.Id);
-            TaskItem current = taskById[taskId];
-
-            string? existingWorktree = current.WorktreePath;
-            string? existingBranch = current.BranchName;
-
-            current.Status = Enum_TaskStatus.Done;
-            current.MergedCommitHash = baselineRef;
-            current.CompletionSummary = summary;
-            if (!string.IsNullOrWhiteSpace(validatedWalkthrough))
-            {
-                current.WalkthroughDocPath = validatedWalkthrough;
-            }
-            current.LastError = null;
-            ClearTaskWaitingFields(current);
-            current.UpdatedAtUtc = now;
-            current.CompletedAtUtc = now;
-
-            repo.UpdateTask(current);
-            repo.RecordStageTransition(current.Id, Enum_TaskStatus.Done, now, "工作流 deliver(complete) 完成");
-            repo.AppendEvent(current.Id, Enum_EventKind.StatusChanged, summary);
-            _governanceService?.ClosePendingScopeRevisionsOnTerminalUnderTransaction(current.Id, "工作流 deliver(complete) 完成（Done）");
-            _boardService.UnlockEligibleDependentsInTransaction(now);
-
-            if (!string.IsNullOrWhiteSpace(existingWorktree) || _vcsProvider.Capabilities.UsesInPlaceWorkspace)
-            {
-                doneSnapshotForInPlaceRelease = new TaskItem
-                {
-                    Id = current.Id,
-                    Status = Enum_TaskStatus.Done,
-                    WorktreePath = existingWorktree,
-                    BranchName = existingBranch,
-                    BaselineCommitHash = current.BaselineCommitHash
-                };
-            }
-        }, $"task_done:{taskId}");
-
-        // V4 规则：deliver(complete) 非回滚释原地锁（Status == Done -> treatAsDelivered=true）！
-        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace && doneSnapshotForInPlaceRelease is not null)
-        {
-            if (_testQueueService is not null)
-            {
-                await _testQueueService
-                    .CancelRunsForTaskAsync(taskId, "工作流 deliver(complete) 释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            bool hasActive = !string.IsNullOrWhiteSpace(doneSnapshotForInPlaceRelease.WorktreePath)
-                || await _vcsProvider.HasActiveWorkspaceAsync(doneSnapshotForInPlaceRelease, cancellationToken).ConfigureAwait(false);
-            if (hasActive)
-            {
-                await _vcsProvider.ReleaseIsolationAsync(doneSnapshotForInPlaceRelease, deleteBranch: false, cancellationToken).ConfigureAwait(false);
-                _boardService.ClearWorktreeLocation(taskId, "工作流 deliver(complete) 已非回滚释放原地工作区锁。");
-            }
-        }
-
-        _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, taskId);
-        _resourceLockManager.ReleaseAllForRun(run.RunId);
-        StateProbe.ClearTask(taskId);
-        ClearRunUsageWatermarks(run.RunId);
-        WaitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
-        string deliverBaseBranch = !string.IsNullOrWhiteSpace(detail.Task.BaseBranchOverride)
-            ? detail.Task.BaseBranchOverride.Trim()
-            : _boardService.Config.BaseBranch;
-        _mergeWaitHub?.NotifyMerged(taskId, baselineRef, deliverBaseBranch, summary);
-
-        long completeDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - detail.Task.UpdatedAtUtc).TotalMilliseconds);
-        await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
-            _taskLedgerService,
-            _adapterRegistry,
-            _logger,
-            taskId,
-            TaskBoardService.ResolveCurrentSessionAdapter(detail.Task),
-            detail.Task.SessionId,
-            ResolveCurrentSessionModel(detail.Task),
-            phase: "workflow:deliver_complete",
-            durationMs: completeDurationMs,
-            cancellationToken).ConfigureAwait(false);
-
-        TaskItem? completedSnapshot = _boardService.GetTaskDetail(taskId)?.Task;
-        if (completedSnapshot is not null)
-        {
-            _knowledgeService?.TryIndexTaskQuietly(completedSnapshot);
-        }
-        WorkflowRunRecord? latestCompletedRun = _workflowRepository.GetRun(run.RunId);
-        if (latestCompletedRun is not null && latestCompletedRun.IsTerminal)
-        {
-            TryIndexTerminalWorkflowRunQuietly(latestCompletedRun);
-        }
     }
 
     private async Task<bool> AdvanceServerStepAndNotifyAsync(
@@ -5529,7 +3826,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
                 if (preTask is not null)
                 {
-                    afterCheckpointId = await TrySaveAfterCheckpointAsync(preTask, preRun, graph, preStep, CancellationToken.None)
+                    afterCheckpointId = await _promptBuilder.TrySaveAfterCheckpointAsync(preTask, preRun, graph, preStep, CancellationToken.None)
                         .ConfigureAwait(false);
                 }
             }
@@ -5601,7 +3898,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
-                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
             }
             WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         }
@@ -5785,283 +4082,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    private async Task EnsureBeforeCheckpointAsync(
-        TaskItem task,
-        WorkflowRunRecord run,
-        WorkflowStepExecutionRecord exec,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        // 幂等防护 1：当前执行记录已记录 BeforeCheckpointId（如 Requeue / 休眠恢复重入），严禁覆写！
-        if (!string.IsNullOrWhiteSpace(exec.BeforeCheckpointId))
-        {
-            return;
-        }
-
-        // 幂等防护 2：同轮次同步骤重试（ResumeFailedStep 产生新 exec），若前次同轮同步骤已有 BeforeCheckpointId 则沿用，严禁以半成品覆盖！
-        IReadOnlyList<WorkflowStepExecutionRecord> runExecs = _workflowRepository.GetStepExecutions(run.RunId);
-        string? priorSameRoundBeforeId = runExecs
-            .Where(e => string.Equals(e.StepId, exec.StepId, StringComparison.Ordinal)
-                && e.RoundIndex == exec.RoundIndex
-                && !string.IsNullOrWhiteSpace(e.BeforeCheckpointId))
-            .OrderBy(e => e.Sequence)
-            .Select(e => e.BeforeCheckpointId)
-            .FirstOrDefault();
-
-        if (!string.IsNullOrWhiteSpace(priorSameRoundBeforeId))
-        {
-            exec.BeforeCheckpointId = priorSameRoundBeforeId;
-            run.RoundStartCheckpointId ??= priorSameRoundBeforeId;
-            run.LastCheckpointId ??= priorSameRoundBeforeId;
-            _boardService.ExecuteWorkflowTaskTransaction(_ =>
-            {
-                WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
-                if (latestExec is not null && string.IsNullOrWhiteSpace(latestExec.BeforeCheckpointId))
-                {
-                    latestExec.BeforeCheckpointId = priorSameRoundBeforeId;
-                    _workflowRepository.UpdateStepExecution(latestExec);
-                }
-
-                WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
-                if (latestRun is not null && string.IsNullOrWhiteSpace(latestRun.RoundStartCheckpointId))
-                {
-                    latestRun.RoundStartCheckpointId = priorSameRoundBeforeId;
-                    latestRun.LastCheckpointId ??= priorSameRoundBeforeId;
-                    _workflowRepository.UpdateRun(latestRun);
-                }
-            });
-            return;
-        }
-
-        if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
-        {
-            return;
-        }
-
-        string label = ResolveCheckpointLabel(run, graph, step, task, "before");
-        VcsCheckpointInfo cp;
-        try
-        {
-            cp = await _vcsProvider.SaveCheckpointAsync(task, label, cancellationToken).ConfigureAwait(false);
-        }
-        catch (NotSupportedException ex)
-        {
-            _logger.LogDebug(ex, "工作流步骤 '{StepId}' 跳过 checkpoint: before（当前 VCS 未实现检查点）", step.Id);
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(cp.CheckpointId))
-        {
-            return;
-        }
-
-        exec.BeforeCheckpointId = cp.CheckpointId;
-        run.RoundStartCheckpointId ??= cp.CheckpointId;
-        run.LastCheckpointId = cp.CheckpointId;
-
-        _boardService.ExecuteWorkflowTaskTransaction(_ =>
-        {
-            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
-            if (latestExec is not null && string.IsNullOrWhiteSpace(latestExec.BeforeCheckpointId))
-            {
-                latestExec.BeforeCheckpointId = cp.CheckpointId;
-                _workflowRepository.UpdateStepExecution(latestExec);
-            }
-
-            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
-            if (latestRun is not null)
-            {
-                latestRun.RoundStartCheckpointId ??= cp.CheckpointId;
-                latestRun.LastCheckpointId = cp.CheckpointId;
-                _workflowRepository.UpdateRun(latestRun);
-            }
-        });
-    }
-
-    private async Task<string?> TrySaveAfterCheckpointAsync(
-        TaskItem task,
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
-    {
-        if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
-        {
-            return null;
-        }
-
-        string label = ResolveCheckpointLabel(run, graph, step, task, "after");
-        try
-        {
-            VcsCheckpointInfo cp = await _vcsProvider.SaveCheckpointAsync(task, label, cancellationToken).ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(cp.CheckpointId) ? null : cp.CheckpointId.Trim();
-        }
-        catch (NotSupportedException ex)
-        {
-            _logger.LogDebug(ex, "工作流步骤 '{StepId}' 跳过 checkpoint: after（当前 VCS 未实现检查点）", step.Id);
-            return null;
-        }
-    }
-
-    private string ResolveCheckpointLabel(
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        TaskItem task,
-        string phase)
-    {
-        if (!string.IsNullOrWhiteSpace(step.CheckpointLabel))
-        {
-            WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildTemplateContext(run, graph, step, BuildComposeOptions(task));
-            string rendered = WorkflowTemplateRenderer.Render(step.CheckpointLabel, ctx).Trim();
-            if (!string.IsNullOrEmpty(rendered))
-            {
-                return rendered;
-            }
-        }
-
-        return $"wf:{step.LocalStepId}:r{Math.Max(1, run.CurrentRound)}:{phase}";
-    }
-
-    private async Task<string?> TryBuildStepDiffMarkdownAsync(
-        TaskItem task,
-        WorkflowRunRecord run,
-        WorkflowDiffMode diffMode,
-        int diffMaxBytes,
-        bool persistToPatchFile,
-        CancellationToken cancellationToken)
-    {
-        if (diffMode == WorkflowDiffMode.None)
-        {
-            return null;
-        }
-
-        if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
-        {
-            return null;
-        }
-
-        string? fromCheckpointId = diffMode == WorkflowDiffMode.Round
-            ? (run.RoundStartCheckpointId ?? run.LastCheckpointId)
-            : null;
-        int clampedMaxBytes = Math.Clamp(diffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes);
-
-        VcsCheckpointDiffResult diff;
-        try
-        {
-            diff = await _vcsProvider
-                .DiffCheckpointAsync(task, fromCheckpointId, clampedMaxBytes, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (NotSupportedException ex)
-        {
-            _logger.LogDebug(ex, "跳过 includeDiff={Mode}（当前 VCS 未实现检查点 Diff）", diffMode);
-            return null;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "采集工作流检查点 Diff（mode={Mode}, from={From}）失败，已安全降级跳过", diffMode, fromCheckpointId ?? "baseline");
-            return null;
-        }
-
-        string? savedPatchRelPath = null;
-        if (persistToPatchFile
-            && !string.IsNullOrWhiteSpace(run.StorageDirPath)
-            && !string.IsNullOrWhiteSpace(diff.UnifiedDiff))
-        {
-            string relPath = $"rounds/r{Math.Max(1, run.CurrentRound)}/diff.patch";
-            if (WorkflowLibraryStore.TryResolveSandboxedPath(run.StorageDirPath, relPath, out string? fullPatchPath, out _)
-                && fullPatchPath is not null
-                && WorkflowLibraryStore.EnsureNoSymlinkEscape(run.StorageDirPath, fullPatchPath, out _))
-            {
-                try
-                {
-                    string? parentDir = Path.GetDirectoryName(fullPatchPath);
-                    if (!string.IsNullOrEmpty(parentDir))
-                    {
-                        Directory.CreateDirectory(parentDir);
-                    }
-                    await File.WriteAllTextAsync(fullPatchPath, diff.UnifiedDiff, new UTF8Encoding(false), cancellationToken)
-                        .ConfigureAwait(false);
-                    savedPatchRelPath = relPath;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogDebug(ex, "写入并行轮次补丁文件 {PatchPath} 失败（已忽略）", relPath);
-                }
-            }
-        }
-
-        StringBuilder sb = new();
-        sb.Append("- Diff 模式：`").Append(diff.Mode).Append("` | 起点：`")
-            .Append(string.IsNullOrWhiteSpace(diff.FromCheckpointId) ? $"baseline({diff.BaselineId})" : diff.FromCheckpointId)
-            .Append("` | 变更文件：`").Append(diff.Files.Count)
-            .Append("` | 行级统计：`+").Append(diff.TotalAddedLines).Append(" / -").Append(diff.TotalRemovedLines).AppendLine("`");
-        if (!string.IsNullOrWhiteSpace(savedPatchRelPath))
-        {
-            sb.Append("- 补丁落盘（位于 storageDir，未改动工作树）：`").Append(savedPatchRelPath).AppendLine("`");
-        }
-
-        if (diff.Files.Count > 0)
-        {
-            sb.AppendLine();
-            foreach (VcsCheckpointFileLineChange file in diff.Files.Take(40))
-            {
-                string ranges = file.ChangedLineRanges.Count > 0
-                    ? $" ({string.Join(", ", file.ChangedLineRanges.Take(6))})"
-                    : string.Empty;
-                sb.Append("- `").Append(file.RelativePath).Append("` [").Append(file.ChangeKind)
-                    .Append($"] +{file.AddedLines}/-{file.RemovedLines}").AppendLine(ranges);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(diff.UnifiedDiff))
-        {
-            sb.AppendLine();
-            sb.AppendLine("```diff");
-            sb.AppendLine(diff.UnifiedDiff.TrimEnd());
-            sb.AppendLine("```");
-            if (diff.Truncated)
-            {
-                sb.AppendLine($"*(Unified Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
-            }
-        }
-
-        return sb.ToString().TrimEnd();
-    }
-
-    private string? LoadContextPrefixMarkdown(
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        string? workspaceRoot)
-    {
-        if (graph.ContextPrefix is not { Files.Count: > 0 })
-        {
-            return null;
-        }
-
-        try
-        {
-            WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
-                graph,
-                step,
-                WorkflowPromptComposer.ResolveRootInputs(run, graph));
-            WorkflowLoadedContextPrefix loaded = WorkflowContextPrefixLoader.Load(
-                graph.ContextPrefix,
-                workspaceRoot ?? _boardService.Config.RepositoryRoot,
-                run.StorageDirPath,
-                inputsCtx);
-            return string.IsNullOrWhiteSpace(loaded.Markdown) ? null : loaded.Markdown;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "加载工作流 contextPrefix 失败（已安全降级跳过）");
-            return null;
-        }
-    }
-
     private void MarkRunAndTaskFailedInTransaction(long taskId, string runId, string executionId, string error)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -6119,7 +4139,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         WorkflowRunRecord? failedRunSnapshot = _workflowRepository.GetRun(runId);
         if (failedRunSnapshot is not null && failedRunSnapshot.IsTerminal)
         {
-            TryIndexTerminalWorkflowRunQuietly(failedRunSnapshot);
+            _promptBuilder.TryIndexTerminalWorkflowRunQuietly(failedRunSnapshot);
         }
         WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         foreach (string bExecId in failedBranchExecIds)
@@ -6431,387 +4451,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    private static (string? VerifiedFingerprint, string? ReviewedFingerprint, string? LatestVerdict)
-        ResolveCandidateFingerprintsForCheck(
-            IReadOnlyList<WorkflowStepExecutionRecord> executions,
-            CompiledWorkflowGraph graph,
-            TaskItem task)
-    {
-        string? verifiedFp = null;
-        string? reviewedFp = null;
-        string? latestVerdict = null;
-
-        for (int i = executions.Count - 1; i >= 0; i--)
-        {
-            WorkflowStepExecutionRecord exec = executions[i];
-            if (exec.Status != WorkflowStepExecutionStatus.Completed)
-            {
-                continue;
-            }
-
-            CompiledWorkflowStep? step = graph.FindStep(exec.StepId);
-            if (step is null)
-            {
-                CompiledWorkflowParallelBranch? branch = graph.FindBranch(exec.StepId);
-                if (branch is not null)
-                {
-                    if (latestVerdict is null && !string.IsNullOrWhiteSpace(exec.Verdict))
-                    {
-                        latestVerdict = exec.Verdict;
-                    }
-
-                    if (reviewedFp is null
-                        && (branch.EvidenceKind == WorkflowEvidenceKind.Review
-                            || branch.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit)
-                        && IsPassingReviewVerdict(exec.Verdict)
-                        && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
-                    {
-                        reviewedFp = exec.CandidateFingerprint;
-                    }
-                }
-                continue;
-            }
-
-            if (latestVerdict is null && !string.IsNullOrWhiteSpace(exec.Verdict))
-            {
-                latestVerdict = exec.Verdict;
-            }
-
-            if (verifiedFp is null
-                && step.Kind == WorkflowStepKind.Verify
-                && step.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset
-                && string.Equals(exec.Verdict, "pass", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
-            {
-                verifiedFp = exec.CandidateFingerprint;
-            }
-
-            if (reviewedFp is null
-                && step.Kind == WorkflowStepKind.Agent
-                && (step.EvidenceKind == WorkflowEvidenceKind.Review
-                    || step.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit)
-                && IsPassingReviewVerdict(exec.Verdict)
-                && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
-            {
-                reviewedFp = exec.CandidateFingerprint;
-            }
-        }
-
-        if (reviewedFp is null && task.LatestReviewVerdict == Enum_ReviewVerdict.Passed)
-        {
-            reviewedFp = task.LatestReviewCandidateHash;
-        }
-
-        return (verifiedFp, reviewedFp, latestVerdict);
-    }
-
-    private static bool IsPassingReviewVerdict(string? verdict)
-    {
-        if (string.IsNullOrWhiteSpace(verdict))
-        {
-            return false;
-        }
-
-        return verdict.Trim().ToLowerInvariant() is "pass" or "passed" or "consensus" or "approved";
-    }
-
-    private ComposedWorkflowStepPrompt? TryComposeCurrentStep(
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        TaskItem? task)
-    {
-        if (run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId))
-        {
-            return null;
-        }
-
-        CompiledWorkflowStep? step = graph.FindStep(run.CurrentStepId);
-        return step is null ? null : ComposeStepPrompt(run, graph, step, task);
-    }
-
-    private ComposedWorkflowStepPrompt ComposeStepPrompt(
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        TaskItem? task,
-        bool? hadWorktreeBeforeOverride = null,
-        string? worktreePathOverride = null,
-        string? branchNameOverride = null,
-        HarnessPromptProfile? promptProfileOverride = null,
-        string? contextPrefixMarkdownOverride = null,
-        string? diffMarkdownOverride = null,
-        string? stepTokenOverride = null,
-        IReadOnlyList<TaskSteeringNote>? steeringNotesOverride = null)
-    {
-        HarnessPromptProfile effectiveProfile = promptProfileOverride
-            ?? ResolvePromptProfileForStep(run, graph, step, task);
-        WorkflowPromptComposeOptions baseOptions = BuildComposeOptions(
-            task,
-            hadWorktreeBeforeOverride,
-            worktreePathOverride,
-            branchNameOverride,
-            effectiveProfile);
-
-        (IReadOnlyList<WorkflowInjectedKnowledgeItem>? pinnedKnowledge, IReadOnlyList<WorkflowInjectedKnowledgeItem>? searchKnowledge) =
-            ResolveStepKnowledgePartitioned(run, graph, step, task, baseOptions);
-
-        string? contextPrefixMarkdown = contextPrefixMarkdownOverride
-            ?? LoadContextPrefixMarkdown(run, graph, step, worktreePathOverride ?? task?.WorktreePath);
-
-        WorkflowPromptComposeOptions finalOptions = new()
-        {
-            AuditSubagentGuidance = baseOptions.AuditSubagentGuidance,
-            SubagentGuidance = baseOptions.SubagentGuidance,
-            TaskId = baseOptions.TaskId,
-            TaskTitle = baseOptions.TaskTitle,
-            TaskDescription = baseOptions.TaskDescription,
-            TaskBranch = baseOptions.TaskBranch,
-            TaskWorktreePath = baseOptions.TaskWorktreePath,
-            HadWorktreeBeforeStep = baseOptions.HadWorktreeBeforeStep,
-            IsInPlaceWorkspace = baseOptions.IsInPlaceWorkspace,
-            PinnedKnowledge = pinnedKnowledge,
-            InjectedKnowledge = searchKnowledge,
-            KnowledgeMaxBytes = step.Knowledge?.MaxBytes,
-            ContextPrefixMarkdown = contextPrefixMarkdown,
-            DiffMarkdown = diffMarkdownOverride,
-            StepTokenOverride = stepTokenOverride,
-            SteeringNotes = steeringNotesOverride
-        };
-
-        return WorkflowPromptComposer.Compose(
-            run,
-            graph,
-            step,
-            finalOptions);
-    }
-
-    private (IReadOnlyList<WorkflowInjectedKnowledgeItem>? Pinned, IReadOnlyList<WorkflowInjectedKnowledgeItem>? Search)
-        ResolveStepKnowledgePartitioned(
-            WorkflowRunRecord run,
-            CompiledWorkflowGraph graph,
-            CompiledWorkflowStep step,
-            TaskItem? task,
-            WorkflowPromptComposeOptions baseOptions)
-    {
-        if (_knowledgeService is null || step.Knowledge is not { Enabled: true } kCfg)
-        {
-            return (null, null);
-        }
-
-        try
-        {
-            if (string.Equals(kCfg.Mode, "pinned", StringComparison.OrdinalIgnoreCase))
-            {
-                IReadOnlyList<RepoLesson> pinnedLessons = _knowledgeService.ListLessonsFiltered(
-                    category: kCfg.Category,
-                    sourceTaskId: task?.Id,
-                    scope: kCfg.Scope,
-                    limit: kCfg.MaxItems,
-                    ascending: true);
-                if (pinnedLessons.Count == 0)
-                {
-                    return (null, null);
-                }
-
-                List<WorkflowInjectedKnowledgeItem> pinnedItems = pinnedLessons
-                    .Select(l => new WorkflowInjectedKnowledgeItem(
-                        "lesson",
-                        $"lesson:{l.Id}",
-                        l.Title,
-                        $"[{l.Category}] {l.Content}",
-                        l.Tags.Count > 0 ? string.Join(' ', l.Tags) : null))
-                    .ToList();
-                return (pinnedItems, null);
-            }
-
-            string? effectiveQuery = null;
-            if (!string.IsNullOrWhiteSpace(kCfg.Query))
-            {
-                WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildTemplateContext(run, graph, step, baseOptions);
-                effectiveQuery = WorkflowTemplateRenderer.Render(kCfg.Query, ctx).Trim();
-            }
-
-            if (string.IsNullOrWhiteSpace(effectiveQuery))
-            {
-                effectiveQuery = !string.IsNullOrWhiteSpace(task?.Title)
-                    ? task.Title.Trim()
-                    : graph.Name?.Trim();
-            }
-
-            if (!string.IsNullOrWhiteSpace(effectiveQuery))
-            {
-                KnowledgeSearchResult searchResult = _knowledgeService.Search(
-                    effectiveQuery,
-                    sourceKind: kCfg.SourceKind,
-                    limit: kCfg.MaxItems);
-                if (searchResult.Hits.Count > 0)
-                {
-                    List<WorkflowInjectedKnowledgeItem> hits = searchResult.Hits
-                        .Select(h => new WorkflowInjectedKnowledgeItem(
-                            h.SourceKind,
-                            h.SourceId,
-                            h.Title,
-                            h.Snippet,
-                            h.Tags))
-                        .ToList();
-                    return (null, hits);
-                }
-            }
-
-            // 若未指定显式查询且来源为 lesson，则回退返回符合 category/scope 的高价值教训
-            if (string.IsNullOrWhiteSpace(kCfg.Query)
-                && string.Equals(kCfg.SourceKind, "lesson", StringComparison.OrdinalIgnoreCase))
-            {
-                IReadOnlyList<RepoLesson> recentLessons = _knowledgeService.ListLessonsFiltered(
-                    category: kCfg.Category,
-                    sourceTaskId: task?.Id,
-                    scope: kCfg.Scope,
-                    limit: kCfg.MaxItems,
-                    ascending: false);
-                if (recentLessons.Count > 0)
-                {
-                    List<WorkflowInjectedKnowledgeItem> recentItems = recentLessons
-                        .Select(l => new WorkflowInjectedKnowledgeItem(
-                            "lesson",
-                            $"lesson:{l.Id}",
-                            l.Title,
-                            $"[{l.Category}] {l.Content}",
-                            l.Tags.Count > 0 ? string.Join(' ', l.Tags) : null))
-                        .ToList();
-                    return (null, recentItems);
-                }
-            }
-
-            return (null, null);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "工作流步骤 '{StepId}' 检索仓库知识库失败（已安全降级跳过）", step.Id);
-            return (null, null);
-        }
-    }
-
-    private void TryIndexTerminalWorkflowRunQuietly(WorkflowRunRecord run)
-    {
-        if (_knowledgeService is null || run is null || !run.IsTerminal)
-        {
-            return;
-        }
-
-        try
-        {
-            IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
-            StringBuilder stepSummary = new();
-            foreach (WorkflowStepExecutionRecord exec in executions.OrderBy(e => e.Sequence).Take(25))
-            {
-                stepSummary.Append("- ").Append(exec.StepId)
-                    .Append(" (").Append(exec.StepKind).Append(", ").Append(exec.Status);
-                if (!string.IsNullOrWhiteSpace(exec.Verdict))
-                {
-                    stepSummary.Append(", verdict=").Append(exec.Verdict);
-                }
-                stepSummary.Append(')');
-                if (!string.IsNullOrWhiteSpace(exec.Output?.Summary))
-                {
-                    string s = exec.Output.Summary.Trim();
-                    stepSummary.Append(": ").Append(s.Length > 160 ? s[..160] + "..." : s);
-                }
-                stepSummary.AppendLine();
-            }
-
-            _knowledgeService.TryIndexWorkflowRunQuietly(
-                runId: run.RunId,
-                workflowId: run.WorkflowId,
-                workflowName: run.WorkflowName,
-                status: run.Status.ToString(),
-                taskId: run.TaskId,
-                outcomeSummary: run.OutcomeSummary ?? run.LastError,
-                stepSummaryText: stepSummary.ToString().Trim());
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "索引终态工作流运行 {RunId} 至知识库失败（已安全忽略）", run.RunId);
-        }
-    }
-
-    private HarnessPromptProfile ResolvePromptProfileForStep(
-        WorkflowRunRecord run,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step,
-        TaskItem? task)
-    {
-        string? adapterName;
-        if (task is not null)
-        {
-            (string? renderedAdapter, string? renderedModel) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
-            adapterName = ResolveStepAdapterAndModel(task, renderedAdapter, renderedModel).AdapterName;
-        }
-        else
-        {
-            (string? renderedAdapter, _) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
-            adapterName = !string.IsNullOrWhiteSpace(renderedAdapter) ? renderedAdapter : run.AdapterName;
-        }
-
-        return _promptProfileResolver.ResolveForAdapter(adapterName);
-    }
-
-    private WorkflowPromptComposeOptions BuildComposeOptions(
-        TaskItem? task,
-        bool? hadWorktreeBeforeOverride = null,
-        string? worktreePathOverride = null,
-        string? branchNameOverride = null,
-        HarnessPromptProfile? promptProfile = null)
-    {
-        HarnessPromptProfile effectiveProfile = promptProfile
-            ?? (task is not null
-                ? _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(task))
-                : HarnessPromptProfile.Generic);
-
-        return new WorkflowPromptComposeOptions
-        {
-            AuditSubagentGuidance = !string.IsNullOrWhiteSpace(effectiveProfile.AuditSubagentGuidance)
-                ? effectiveProfile.AuditSubagentGuidance
-                : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
-            SubagentGuidance = effectiveProfile.SubagentGuidance ?? string.Empty,
-            TaskId = task?.Id,
-            TaskTitle = task?.Title,
-            TaskDescription = task?.Description,
-            TaskBranch = branchNameOverride ?? task?.BranchName,
-            TaskWorktreePath = worktreePathOverride ?? task?.WorktreePath,
-            HadWorktreeBeforeStep = hadWorktreeBeforeOverride,
-            IsInPlaceWorkspace = _vcsProvider.Capabilities.UsesInPlaceWorkspace
-        };
-    }
-
-    private string BuildStepAdvanceInstruction(
-        WorkflowRunRecord run,
-        CompiledWorkflowStep step,
-        HarnessPromptProfile? promptProfile = null,
-        string? stepTokenOverride = null)
-    {
-        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
-        string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
-            ? string.Empty
-            : $" --repo {_boardService.Config.RepositoryId}";
-        string effectiveToken = !string.IsNullOrWhiteSpace(stepTokenOverride)
-            ? stepTokenOverride.Trim()
-            : (run.CurrentStepToken ?? string.Empty);
-        StringBuilder sb = new();
-        sb.AppendLine("### 步骤完成回传约定");
-        if (step.Kind == WorkflowStepKind.Decision)
-        {
-            sb.AppendLine(
-                $"完成决策后请执行 `agentboard wf advance {run.RunId} --token \"{effectiveToken}\" --branch \"<所选分支>\" -m \"决策摘要\"{repoFlag}`。");
-        }
-        else
-        {
-            sb.AppendLine(
-                $"完成本步骤后请执行 `agentboard wf advance {run.RunId} --token \"{effectiveToken}\" -m \"本步产出摘要\"{repoFlag}`（如产出关键文档或审查报告，请附带 `--artifact-path` / `--verdict`）。");
-        }
-
-        return sb.ToString().TrimEnd();
-    }
-
     private Task<AdapterLaunchResult> LaunchWithTimeoutAsync(
         IHarnessAdapter adapter,
         AdapterLaunchRequest launchRequest,
@@ -6952,7 +4591,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     {
         IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
         TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
-        ComposedWorkflowStepPrompt? prompt = promptOverride ?? TryComposeCurrentStep(run, graph, task);
+        ComposedWorkflowStepPrompt? prompt = promptOverride ?? _promptBuilder.TryComposeCurrentStep(run, graph, task);
         return new WorkflowTaskOperationResult(true, run, graph, executions, prompt, []);
     }
 
@@ -6969,7 +4608,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             run,
             graph,
             _workflowRepository.GetStepExecutions(run.RunId),
-            TryComposeCurrentStep(run, graph, task),
+            _promptBuilder.TryComposeCurrentStep(run, graph, task),
             [new WorkflowDiagnostic(code, message, stepId)]);
     }
 
@@ -6981,17 +4620,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private static string FormatDiagnostics(IReadOnlyList<WorkflowDiagnostic> diagnostics)
     {
         return string.Join("；", diagnostics.Select(d => $"[{d.Code}] {d.Message}"));
-    }
-
-    private static string TrimOutputSnippet(string? output)
-    {
-        if (string.IsNullOrWhiteSpace(output))
-        {
-            return string.Empty;
-        }
-
-        string trimmed = output.Trim();
-        return trimmed.Length <= 1200 ? trimmed : trimmed[^1200..];
     }
 
     private static void ClearTaskWaitingFields(TaskItem task)
@@ -7040,261 +4668,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return fallbackModel;
     }
 
-    private async Task<AdapterSessionUsage?> TryQueryStepSessionUsageAsync(
-        string? adapterName,
-        string? sessionId,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(adapterName) || string.IsNullOrWhiteSpace(sessionId) || cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
-
-        if (!_adapterRegistry.TryResolve(adapterName.Trim(), out IHarnessAdapter? adapter) || adapter is null)
-        {
-            return null;
-        }
-
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(StepUsageQueryTimeout);
-        try
-        {
-            return await adapter.GetSessionUsageAsync(sessionId.Trim(), timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "采集工作流步骤会话 {SessionId}（{Adapter}）Token 用量失败（已安全忽略）", sessionId, adapterName);
-            return null;
-        }
-    }
-
-    private readonly record struct StepUsageDeltaResult(
-        long InputTokensDelta,
-        long OutputTokensDelta,
-        long CachedTokensDelta,
-        decimal EstimatedCostUsdDelta,
-        string? UsageSource,
-        (string Key, SessionUsageWatermark Watermark)? NextWatermark);
-
-    private StepUsageDeltaResult ComputeStepUsageDeltaInTransaction(
-        string runId,
-        WorkflowStepExecutionRecord targetExecution,
-        string? sessionId,
-        string? adapterName,
-        AdapterSessionUsage? cumulativeUsage)
-    {
-        if (cumulativeUsage is null)
-        {
-            return default;
-        }
-
-        long cumInput = Math.Max(0L, cumulativeUsage.InputTokens);
-        long cumOutput = Math.Max(0L, cumulativeUsage.OutputTokens);
-        long cumCached = Math.Min(Math.Max(0L, cumulativeUsage.CachedTokens), cumInput);
-        decimal cumCost = Math.Max(0m, cumulativeUsage.EstimatedCostUsd);
-
-        string effectiveSessionId = !string.IsNullOrWhiteSpace(targetExecution.SessionId)
-            ? targetExecution.SessionId.Trim()
-            : (!string.IsNullOrWhiteSpace(sessionId) ? sessionId.Trim() : string.Empty);
-
-        string watermarkKey = $"{runId}|{effectiveSessionId}";
-        SessionUsageWatermark baseline;
-        if (!string.IsNullOrEmpty(effectiveSessionId)
-            && _sessionUsageWatermarks.TryGetValue(watermarkKey, out SessionUsageWatermark? cached))
-        {
-            baseline = cached;
-        }
-        else if (!string.IsNullOrEmpty(effectiveSessionId))
-        {
-            // 服务重启后从已落盘的同 SessionId 完成步骤重建累计基线，杜绝重复计数。
-            long priorIn = 0L;
-            long priorOut = 0L;
-            long priorCached = 0L;
-            decimal priorCost = 0m;
-            foreach (WorkflowStepExecutionRecord prev in _workflowRepository.GetStepExecutions(runId))
-            {
-                if (string.Equals(prev.ExecutionId, targetExecution.ExecutionId, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (prev.Status == WorkflowStepExecutionStatus.Completed
-                    && !string.IsNullOrWhiteSpace(prev.SessionId)
-                    && string.Equals(prev.SessionId.Trim(), effectiveSessionId, StringComparison.Ordinal))
-                {
-                    priorIn += Math.Max(0L, prev.InputTokens);
-                    priorOut += Math.Max(0L, prev.OutputTokens);
-                    priorCached += Math.Max(0L, prev.CachedTokens);
-                    priorCost += Math.Max(0m, prev.EstimatedCostUsd);
-                }
-            }
-
-            baseline = new SessionUsageWatermark(priorIn, priorOut, priorCached, priorCost);
-        }
-        else
-        {
-            baseline = new SessionUsageWatermark(0L, 0L, 0L, 0m);
-        }
-
-        long deltaIn = Math.Max(0L, cumInput - baseline.InputTokens);
-        long deltaOut = Math.Max(0L, cumOutput - baseline.OutputTokens);
-        long deltaCached = Math.Min(Math.Max(0L, cumCached - baseline.CachedTokens), deltaIn);
-        decimal deltaCost = Math.Max(0m, cumCost - baseline.EstimatedCostUsd);
-
-        string? usageSource = !string.IsNullOrWhiteSpace(cumulativeUsage.Source)
-            ? cumulativeUsage.Source.Trim()
-            : (!string.IsNullOrWhiteSpace(cumulativeUsage.AdapterName)
-                ? cumulativeUsage.AdapterName.Trim()
-                : (string.IsNullOrWhiteSpace(adapterName) ? null : adapterName.Trim()));
-
-        (string Key, SessionUsageWatermark Watermark)? nextWatermark = null;
-        if (!string.IsNullOrEmpty(effectiveSessionId))
-        {
-            SessionUsageWatermark updatedWatermark = new(
-                InputTokens: Math.Max(baseline.InputTokens, cumInput),
-                OutputTokens: Math.Max(baseline.OutputTokens, cumOutput),
-                CachedTokens: Math.Max(baseline.CachedTokens, cumCached),
-                EstimatedCostUsd: Math.Max(baseline.EstimatedCostUsd, cumCost));
-            nextWatermark = (watermarkKey, updatedWatermark);
-        }
-
-        return new StepUsageDeltaResult(deltaIn, deltaOut, deltaCached, deltaCost, usageSource, nextWatermark);
-    }
-
-    /// <summary>
-    /// CLI 进程在 advance 时尚未退出导致返回 0 token：挂载进程退出后异步 Token Backfill，
-    /// 单事务原子同步更新 WorkflowStepExecutions + WorkflowRuns.Total* + _sessionUsageWatermarks。
-    /// </summary>
-    private void ScheduleAsyncTokenBackfillIfNeeded(
-        long taskId,
-        string runId,
-        string executionId,
-        string? adapterName,
-        string? sessionId)
-    {
-        if (string.IsNullOrWhiteSpace(adapterName)
-            || string.IsNullOrWhiteSpace(sessionId)
-            || _disposeCts.IsCancellationRequested)
-        {
-            return;
-        }
-
-        if (!_adapterRegistry.TryResolve(adapterName.Trim(), out IHarnessAdapter? adapter) || adapter is null)
-        {
-            return;
-        }
-
-        if (!_pendingTokenBackfills.TryAdd(executionId, 0))
-        {
-            return;
-        }
-
-        string trimmedAdapter = adapterName.Trim();
-        string trimmedSession = sessionId.Trim();
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-                timeoutCts.CancelAfter(AsyncTokenBackfillTimeout);
-
-                AdapterSessionUsage? finalUsage = await adapter
-                    .WaitForSessionExitAndUsageAsync(trimmedSession, timeoutCts.Token)
-                    .ConfigureAwait(false);
-                if (finalUsage is null
-                    || (finalUsage.InputTokens <= 0
-                        && finalUsage.OutputTokens <= 0
-                        && finalUsage.CachedTokens <= 0
-                        && finalUsage.EstimatedCostUsd <= 0m))
-                {
-                    return;
-                }
-
-                _boardService.ExecuteWorkflowTaskTransaction(_ =>
-                {
-                    WorkflowRunRecord? run = _workflowRepository.GetRun(runId);
-                    WorkflowStepExecutionRecord? exec = _workflowRepository.GetStepExecution(executionId);
-                    if (run is null || exec is null)
-                    {
-                        return;
-                    }
-
-                    // 防止重复回填：若本步已记录非零用量则跳过。
-                    if (exec.InputTokens > 0 || exec.OutputTokens > 0 || exec.EstimatedCostUsd > 0m)
-                    {
-                        return;
-                    }
-
-                    StepUsageDeltaResult delta = ComputeStepUsageDeltaInTransaction(
-                        runId,
-                        exec,
-                        trimmedSession,
-                        trimmedAdapter,
-                        finalUsage);
-                    if (delta.InputTokensDelta == 0
-                        && delta.OutputTokensDelta == 0
-                        && delta.CachedTokensDelta == 0
-                        && delta.EstimatedCostUsdDelta == 0m)
-                    {
-                        return;
-                    }
-
-                    exec.InputTokens += delta.InputTokensDelta;
-                    exec.OutputTokens += delta.OutputTokensDelta;
-                    exec.CachedTokens += delta.CachedTokensDelta;
-                    exec.EstimatedCostUsd += delta.EstimatedCostUsdDelta;
-                    if (!string.IsNullOrWhiteSpace(delta.UsageSource))
-                    {
-                        exec.UsageSource = delta.UsageSource;
-                    }
-
-                    run.TotalInputTokens += delta.InputTokensDelta;
-                    run.TotalOutputTokens += delta.OutputTokensDelta;
-                    run.TotalCachedTokens += delta.CachedTokensDelta;
-                    run.TotalEstimatedCostUsd += delta.EstimatedCostUsdDelta;
-                    run.UpdatedAtUtc = DateTimeOffset.UtcNow;
-
-                    _workflowRepository.UpdateStepExecution(exec);
-                    _workflowRepository.UpdateRun(run);
-
-                    if (delta.NextWatermark.HasValue && !run.IsTerminal)
-                    {
-                        _sessionUsageWatermarks[delta.NextWatermark.Value.Key] = delta.NextWatermark.Value.Watermark;
-                    }
-                }, $"workflow_usage_backfilled:{taskId}");
-            }
-            catch (OperationCanceledException)
-            {
-                // 停机或超时取消，静默退出。
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "工作流步骤 {ExecId}（Session={SessionId}）异步 Token Backfill 失败（已忽略）", executionId, trimmedSession);
-            }
-            finally
-            {
-                _pendingTokenBackfills.TryRemove(executionId, out _);
-            }
-        });
-    }
-
     private void ClearRunUsageWatermarks(string runId)
     {
-        if (string.IsNullOrWhiteSpace(runId))
-        {
-            return;
-        }
-
-        string prefix = $"{runId}|";
-        foreach (string key in _sessionUsageWatermarks.Keys)
-        {
-            if (key.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                _sessionUsageWatermarks.TryRemove(key, out _);
-            }
-        }
-
+        _usageBackfillService.ClearRunUsageWatermarks(runId);
         RetireAdvanceGate(runId);
     }
 

@@ -32,7 +32,7 @@ public interface IWorkflowSourceResolver
 /// 编译期工作流展平器：将嵌套 subflow 展平为 &lt;instanceId&gt;/&lt;localStepId&gt;，执行递归环与 5 层深度拦截、
 /// 单遍 {{steps.&lt;local&gt;.*}} 重写、父变量隔离校验、promptFile 内联加载与源码指纹冻结。
 /// </summary>
-public sealed class WorkflowCompiler
+public sealed partial class WorkflowCompiler
 {
     private readonly IWorkflowSourceResolver? _sourceResolver;
     private readonly IWorkflowSkillResolver? _skillResolver;
@@ -490,249 +490,6 @@ public sealed class WorkflowCompiler
         return localEntryResolution.TryGetValue(def.Entry, out string? entryId) ? entryId : null;
     }
 
-    private PendingSubflowInvocation? PrepareSubflowInvocation(
-        WorkflowSourceDocument callerDoc,
-        WorkflowDefinition callerDef,
-        WorkflowStepDefinition subflowStep,
-        string childInstanceId,
-        string? callerInstancePrefix,
-        HashSet<string> callerLocalStepIds,
-        int childDepth,
-        HashSet<string> activeSubflowStack,
-        SortedDictionary<string, string> hashParts,
-        List<WorkflowDiagnostic> diagnostics)
-    {
-        if (childDepth > WorkflowLimits.MaxSubflowDepth)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_DEPTH_EXCEEDED",
-                $"子流程调用 '{childInstanceId}' 超过最大嵌套深度限制（{WorkflowLimits.MaxSubflowDepth} 层）。",
-                childInstanceId));
-            return null;
-        }
-
-        if (string.IsNullOrWhiteSpace(subflowStep.Uses))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_USES_REQUIRED",
-                $"subflow 步骤 '{childInstanceId}' 必须声明 uses 引用目标。",
-                childInstanceId));
-            return null;
-        }
-
-        if (_sourceResolver is null)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_RESOLVER_MISSING",
-                $"无法解析子流程 '{subflowStep.Uses}'：未配置工作流源解析器。",
-                childInstanceId));
-            return null;
-        }
-
-        WorkflowSourceDocument? subflowDoc = _sourceResolver.ResolveWorkflow(subflowStep.Uses);
-        if (subflowDoc is null)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_NOT_FOUND",
-                $"subflow 步骤 '{childInstanceId}' 引用的子流程 '{subflowStep.Uses}' 不存在。",
-                childInstanceId));
-            return null;
-        }
-
-        if (activeSubflowStack.Contains(subflowDoc.CanonicalRef))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_RECURSION_DETECTED",
-                $"检测到子流程递归循环调用：'{subflowDoc.CanonicalRef}' 已在当前调用栈中。",
-                childInstanceId));
-            return null;
-        }
-
-        WorkflowParseResult parsedSubflow = WorkflowYamlParser.Parse(subflowDoc.YamlContent);
-        if (!parsedSubflow.Succeeded || parsedSubflow.Definition is null)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_PARSE_FAILED",
-                $"子流程 '{subflowDoc.CanonicalRef}' 解析失败：{parsedSubflow.Error?.Message}",
-                childInstanceId));
-            return null;
-        }
-
-        WorkflowDefinition subDef = parsedSubflow.Definition;
-        if (subDef.SchemaVersion != 1)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "UNSUPPORTED_SCHEMA_VERSION",
-                $"子流程 '{subflowDoc.CanonicalRef}' 使用了不支持的 schemaVersion '{subDef.SchemaVersion}'，当前仅支持 schemaVersion: 1。",
-                childInstanceId));
-            return null;
-        }
-
-        if (subDef.Kind != WorkflowKind.Subflow)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_WRONG_KIND",
-                $"subflow 步骤 '{childInstanceId}' 引用的 '{subflowDoc.CanonicalRef}' 必须声明 kind: subflow。",
-                childInstanceId));
-            return null;
-        }
-
-        hashParts[$"workflow:{subflowDoc.CanonicalRef}"] = subflowDoc.SourceSha256;
-
-        // Validate `with` inputs (unknown inputs & missing required inputs)
-        Dictionary<string, string> rewrittenWith = new(StringComparer.Ordinal);
-        foreach ((string key, string rawExpr) in subflowStep.With)
-        {
-            if (!subDef.Inputs.ContainsKey(key))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "SUBFLOW_UNKNOWN_INPUT",
-                    $"subflow 步骤 '{childInstanceId}' 传入了子流程 '{subflowDoc.CanonicalRef}' 未声明的参数 '{key}'。",
-                    childInstanceId));
-                continue;
-            }
-
-            string rewritten = ValidateAndRewriteTemplate(
-                rawExpr,
-                callerDef,
-                callerInstancePrefix,
-                callerLocalStepIds,
-                childInstanceId,
-                diagnostics);
-            rewrittenWith[key] = rewritten;
-        }
-
-        foreach ((string inputName, WorkflowInputSpec spec) in subDef.Inputs)
-        {
-            if (!rewrittenWith.ContainsKey(inputName))
-            {
-                if (spec.Required && spec.Default is null)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "SUBFLOW_MISSING_REQUIRED_INPUT",
-                        $"subflow 步骤 '{childInstanceId}' 缺少必填参数 '{inputName}'。",
-                        childInstanceId));
-                }
-                else if (spec.Default is not null)
-                {
-                    rewrittenWith[inputName] = spec.Default;
-                }
-            }
-        }
-
-        // Validate `exits` mappings
-        HashSet<string> declaredExits = new(subDef.Exits, StringComparer.Ordinal);
-        foreach (string requiredExit in declaredExits)
-        {
-            if (!subflowStep.Exits.TryGetValue(requiredExit, out string? mapped) || string.IsNullOrWhiteSpace(mapped))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "SUBFLOW_UNMAPPED_EXIT",
-                    $"subflow 步骤 '{childInstanceId}' 必须映射子流程 '{subflowDoc.CanonicalRef}' 声明的出口 '{requiredExit}'。",
-                    childInstanceId));
-            }
-        }
-
-        foreach (string providedExit in subflowStep.Exits.Keys)
-        {
-            if (!declaredExits.Contains(providedExit))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "SUBFLOW_UNKNOWN_EXIT",
-                    $"subflow 步骤 '{childInstanceId}' 映射了子流程 '{subflowDoc.CanonicalRef}' 未声明的出口 '{providedExit}'。",
-                    childInstanceId));
-            }
-        }
-
-        // Reject unsupported fields on subflow step
-        if (!string.IsNullOrWhiteSpace(subflowStep.Next))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SUBFLOW_NEXT_NOT_ALLOWED",
-                $"subflow 步骤 '{childInstanceId}' 应通过 exits 映射出口，不可使用 next。",
-                childInstanceId));
-        }
-
-        if (!string.IsNullOrWhiteSpace(subflowStep.When))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "WHEN_STEP_KIND_FORBIDDEN",
-                $"subflow 步骤 '{childInstanceId}' 不允许声明 when 条件跳过（仅 agent 与 approval 步骤支持 when）。",
-                childInstanceId));
-        }
-
-        if (subflowStep.Skills.Count > 0)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "SKILLS_STEP_KIND_FORBIDDEN",
-                $"subflow 步骤 '{childInstanceId}' 不允许声明 skills（请在具体 agent/decision 步骤或子流程 defaults 中声明）。",
-                childInstanceId));
-        }
-
-        if (subflowStep.Knowledge is not null)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "KNOWLEDGE_STEP_KIND_FORBIDDEN",
-                $"subflow 步骤 '{childInstanceId}' 不允许声明 knowledge（请在具体 agent/decision 步骤或子流程 defaults 中声明）。",
-                childInstanceId));
-        }
-
-        return new PendingSubflowInvocation(childInstanceId, subflowDoc, subDef, rewrittenWith);
-    }
-
-    private string? ResolveEntryStepIdForSubflow(
-        PendingSubflowInvocation pending,
-        int depth,
-        HashSet<string> activeSubflowStack,
-        List<WorkflowDiagnostic> diagnostics)
-    {
-        if (depth > WorkflowLimits.MaxSubflowDepth)
-        {
-            return null;
-        }
-
-        WorkflowStepDefinition? entryStep = pending.Definition.Steps.FirstOrDefault(
-            s => string.Equals(s.Id, pending.Definition.Entry, StringComparison.Ordinal));
-        if (entryStep is null)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "INVALID_ENTRY_STEP",
-                $"子流程 '{pending.SourceDocument.CanonicalRef}' 的入口步骤 '{pending.Definition.Entry}' 不存在。",
-                pending.InstanceId));
-            return null;
-        }
-
-        if (entryStep.Kind != WorkflowStepKind.Subflow)
-        {
-            return PrefixStepId(pending.InstanceId, entryStep.Id);
-        }
-
-        // Nested subflow as entry: follow down the chain
-        if (string.IsNullOrWhiteSpace(entryStep.Uses) || _sourceResolver is null)
-        {
-            return null;
-        }
-
-        WorkflowSourceDocument? nestedDoc = _sourceResolver.ResolveWorkflow(entryStep.Uses);
-        if (nestedDoc is null || activeSubflowStack.Contains(nestedDoc.CanonicalRef))
-        {
-            return null;
-        }
-
-        WorkflowParseResult parsed = WorkflowYamlParser.Parse(nestedDoc.YamlContent);
-        if (!parsed.Succeeded || parsed.Definition is null)
-        {
-            return null;
-        }
-
-        string nestedInstanceId = PrefixStepId(pending.InstanceId, entryStep.Id);
-        PendingSubflowInvocation nestedPending = new(nestedInstanceId, nestedDoc, parsed.Definition, new Dictionary<string, string>(StringComparer.Ordinal));
-        activeSubflowStack.Add(pending.SourceDocument.CanonicalRef);
-        string? resolved = ResolveEntryStepIdForSubflow(nestedPending, depth + 1, activeSubflowStack, diagnostics);
-        activeSubflowStack.Remove(pending.SourceDocument.CanonicalRef);
-        return resolved;
-    }
-
     private CompiledWorkflowStep CompileConcreteStep(
         WorkflowSourceDocument document,
         WorkflowDefinition def,
@@ -751,198 +508,11 @@ public sealed class WorkflowCompiler
         string compiledId = PrefixStepId(instancePrefix, step.Id);
         string? domainId = instancePrefix ?? (def.Kind == WorkflowKind.Subflow ? document.BareId : null);
 
-        // Resolve prompt + promptFile
-        string? rawPrompt = step.Prompt;
-        if (!string.IsNullOrWhiteSpace(step.PromptFile))
-        {
-            if (_sourceResolver is null)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "PROMPT_FILE_RESOLVER_MISSING",
-                    $"步骤 '{compiledId}' 引用了 promptFile '{step.PromptFile}'，但未配置解析器。",
-                    compiledId));
-            }
-            else
-            {
-                WorkflowPromptFileResult promptResult = _sourceResolver.ResolvePromptFile(document, step.PromptFile);
-                if (!promptResult.Succeeded || promptResult.Content is null)
-                {
-                    diagnostics.Add(promptResult.Error ?? new WorkflowDiagnostic(
-                        "PROMPT_FILE_ERROR",
-                        $"无法加载 promptFile '{step.PromptFile}'。",
-                        compiledId));
-                }
-                else
-                {
-                    hashParts[$"prompt:{document.CanonicalRef}:{step.PromptFile}"] = promptResult.Sha256 ?? ComputeSha256(promptResult.Content);
-                    rawPrompt = string.IsNullOrWhiteSpace(rawPrompt)
-                        ? promptResult.Content
-                        : $"{promptResult.Content}\n\n{rawPrompt}";
-                }
-            }
-        }
-
-        // Validate loop bounds syntax
-        bool hasBoundedLoopConfig = false;
-        string? resolvedOnMaxIterations = null;
-        bool onMaxCrossesExit = false;
-        string? onMaxExitName = null;
-
-        if (step.MaxIterations.HasValue)
-        {
-            if (step.MaxIterations.Value < WorkflowLimits.MinMaxIterations || step.MaxIterations.Value > WorkflowLimits.MaxMaxIterations)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "INVALID_MAX_ITERATIONS",
-                    $"步骤 '{compiledId}' 的 maxIterations 必须在 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间，当前值：{step.MaxIterations.Value}。",
-                    compiledId));
-            }
-
-            if (string.IsNullOrWhiteSpace(step.OnMaxIterations))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "MISSING_ON_MAX_ITERATIONS",
-                    $"步骤 '{compiledId}' 声明了 maxIterations={step.MaxIterations.Value}，必须同时声明合法的 onMaxIterations 目标。",
-                    compiledId));
-            }
-            else
-            {
-                (resolvedOnMaxIterations, onMaxCrossesExit, onMaxExitName) = resolveTarget(step.OnMaxIterations, compiledId);
-                if (!string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
-                {
-                    hasBoundedLoopConfig = step.MaxIterations.Value is >= WorkflowLimits.MinMaxIterations and <= WorkflowLimits.MaxMaxIterations;
-                }
-            }
-        }
-        else if (!string.IsNullOrWhiteSpace(step.OnMaxIterations))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "ORPHAN_ON_MAX_ITERATIONS",
-                $"步骤 '{compiledId}' 声明了 onMaxIterations 但未声明 maxIterations。",
-                compiledId));
-        }
-
-        // Parse VerifyMode / DeliverMode / PublishMode
-        WorkflowVerifyMode? verifyMode = step.VerifyMode;
-        WorkflowDeliverMode? deliverMode = step.DeliverMode;
-        WorkflowPublishMode? publishMode = step.PublishMode;
-        if (!string.IsNullOrWhiteSpace(step.Mode))
-        {
-            if (step.Kind == WorkflowStepKind.Verify)
-            {
-                if (TryParseVerifyMode(step.Mode, out WorkflowVerifyMode parsedVerify))
-                {
-                    verifyMode = parsedVerify;
-                }
-                else
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "INVALID_VERIFY_MODE",
-                        $"verify 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：test_queue, command, check, check_preset。",
-                        compiledId));
-                }
-            }
-            else if (step.Kind == WorkflowStepKind.Deliver)
-            {
-                if (TryParseDeliverMode(step.Mode, out WorkflowDeliverMode parsedDeliver))
-                {
-                    deliverMode = parsedDeliver;
-                }
-                else
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "INVALID_DELIVER_MODE",
-                        $"deliver 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：auto, merge_queue, branch_only, complete。",
-                        compiledId));
-                }
-            }
-            else if (step.Kind == WorkflowStepKind.Publish)
-            {
-                if (TryParsePublishMode(step.Mode, out WorkflowPublishMode parsedPublish))
-                {
-                    publishMode = parsedPublish;
-                }
-                else
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "INVALID_PUBLISH_MODE",
-                        $"publish 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：push_branch, merge_branch。",
-                        compiledId));
-                }
-            }
-            else
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "UNEXPECTED_MODE_FIELD",
-                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 mode 字段。",
-                    compiledId));
-            }
-        }
-
-        // Validate conditional skip `when` (strictly restricted to agent & approval; forbidden on verify/deliver/publish/decision)
-        string? validatedWhen = null;
-        if (step.When is not null)
-        {
-            if (step.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Approval))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "WHEN_STEP_KIND_FORBIDDEN",
-                    $"步骤 '{compiledId}'（类型 {step.Kind}）严禁声明 when 条件跳过（仅允许 agent 与 approval 步骤，严禁绕过 verify/deliver/publish 门禁）。",
-                    compiledId));
-            }
-            else if (string.IsNullOrWhiteSpace(step.When))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "INVALID_WHEN_EXPRESSION",
-                    $"步骤 '{compiledId}' 的 when 条件表达式不能为空白。",
-                    compiledId));
-            }
-            else
-            {
-                validatedWhen = ValidateWhenTemplate(step.When.Trim(), def, compiledId, diagnostics);
-            }
-        }
-
-        // Validate deliver / publish branch fields
-        string? validatedTargetBranch = null;
-        if (step.TargetBranch is not null)
-        {
-            if (step.Kind is not (WorkflowStepKind.Deliver or WorkflowStepKind.Publish))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "UNEXPECTED_TARGET_BRANCH_FIELD",
-                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 targetBranch 字段（仅 deliver 与 publish 支持）。",
-                    compiledId));
-            }
-            else
-            {
-                validatedTargetBranch = ValidateBranchTemplate(step.TargetBranch, def, "targetBranch", allowTaskVariables: false, compiledId, diagnostics);
-            }
-        }
-
-        string? validatedRemoteBranch = null;
-        if (step.RemoteBranch is not null)
-        {
-            if (step.Kind is not (WorkflowStepKind.Deliver or WorkflowStepKind.Publish))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "UNEXPECTED_REMOTE_BRANCH_FIELD",
-                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 remoteBranch 字段（仅 deliver 与 publish 支持）。",
-                    compiledId));
-            }
-            else
-            {
-                validatedRemoteBranch = ValidateBranchTemplate(step.RemoteBranch, def, "remoteBranch", allowTaskVariables: true, compiledId, diagnostics);
-            }
-        }
-
-        if (step.PushBranch.HasValue && step.Kind != WorkflowStepKind.Deliver)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "UNEXPECTED_PUSH_BRANCH_FIELD",
-                $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 pushBranch 字段（仅 deliver 支持）。",
-                compiledId));
-        }
+        string? rawPrompt = ResolveStepPromptContent(document, step.Prompt, step.PromptFile, compiledId, "步骤", hashParts, diagnostics);
+        StepLoopBoundsCompilation loopBounds = CompileStepLoopBounds(step, compiledId, resolveTarget, diagnostics);
+        StepModeCompilation stepModes = ParseStepMode(step, compiledId, diagnostics);
+        string? validatedWhen = ValidateStepWhen(step, def, compiledId, diagnostics);
+        StepBranchFieldsCompilation branchFields = ValidateStepBranchFields(step, def, compiledId, diagnostics);
 
         // Rewrite templates (except verify(command) which forbids templates completely and is checked directly)
         string? rewrittenPrompt = rawPrompt is not null
@@ -980,97 +550,12 @@ public sealed class WorkflowCompiler
             ? ValidateAndRewriteTemplate(step.WalkthroughPath, def, instancePrefix, localStepIds, compiledId, diagnostics)
             : null;
 
-        WorkflowCheckSpec? rewrittenCheck = null;
-        if (step.Check is not null)
-        {
-            rewrittenCheck = new WorkflowCheckSpec
-            {
-                ArtifactPath = step.Check.ArtifactPath is not null
-                    ? ValidateAndRewriteTemplate(step.Check.ArtifactPath, def, instancePrefix, localStepIds, compiledId, diagnostics)
-                    : null,
-                VerdictField = step.Check.VerdictField,
-                PassValues = [.. (step.Check.PassValues ?? [])],
-                FailValues = [.. (step.Check.FailValues ?? [])],
-                Expression = step.Check.Expression is not null
-                    ? ValidateAndRewriteTemplate(step.Check.Expression, def, instancePrefix, localStepIds, compiledId, diagnostics)
-                    : null,
-                RequireCleanCandidate = step.Check.RequireCleanCandidate,
-                RequireCandidateMatch = step.Check.RequireCandidateMatch
-            };
-        }
-
-        string? rawCheckMatch = !string.IsNullOrWhiteSpace(step.Match) ? step.Match : step.Check?.Match;
-        WorkflowCheckMatchMode compiledCheckMatch = ParseCheckMatchMode(rawCheckMatch, compiledId, "match", diagnostics);
-        List<WorkflowCheckItemSpec> combinedRawChecks = [];
-        if (step.Checks is { Count: > 0 })
-        {
-            combinedRawChecks.AddRange(step.Checks);
-        }
-        if (step.Check?.Checks is { Count: > 0 })
-        {
-            combinedRawChecks.AddRange(step.Check.Checks);
-        }
-        List<CompiledWorkflowCheckItem> compiledChecks = CompileCheckItems(
-            combinedRawChecks,
-            def,
-            instancePrefix,
-            localStepIds,
-            compiledId,
-            "checks",
-            diagnostics);
-
-        CompiledWorkflowExitConditions? compiledExitConditions = null;
-        if (step.ExitConditions is not null)
-        {
-            if (step.Kind != WorkflowStepKind.Agent)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "EXIT_CONDITIONS_ONLY_FOR_AGENT",
-                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 exitConditions（仅 agent 步骤支持退出门禁条件）。",
-                    compiledId));
-            }
-            else
-            {
-                WorkflowCheckMatchMode exitMatch = ParseCheckMatchMode(step.ExitConditions.Match, compiledId, "exitConditions.match", diagnostics);
-                int maxRejections = step.ExitConditions.MaxRejections ?? WorkflowLimits.DefaultMaxExitConditionRejections;
-                if (maxRejections < WorkflowLimits.MinMaxExitConditionRejections || maxRejections > WorkflowLimits.MaxMaxExitConditionRejections)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "INVALID_MAX_REJECTIONS",
-                        $"步骤 '{compiledId}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间，当前值：{maxRejections}。",
-                        compiledId));
-                }
-
-                List<CompiledWorkflowCheckItem> exitChecks = CompileCheckItems(
-                    step.ExitConditions.Checks ?? [],
-                    def,
-                    instancePrefix,
-                    localStepIds,
-                    compiledId,
-                    "exitConditions.checks",
-                    diagnostics);
-
-                if (exitChecks.Count == 0)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "EXIT_CONDITIONS_EMPTY_CHECKS",
-                        $"步骤 '{compiledId}' 声明了 exitConditions，必须至少包含一条 check 规则。",
-                        compiledId));
-                }
-
-                compiledExitConditions = new CompiledWorkflowExitConditions
-                {
-                    Match = exitMatch,
-                    MaxRejections = maxRejections,
-                    Checks = exitChecks
-                };
-            }
-        }
+        StepCheckCompilation stepChecks = CompileStepChecks(step, def, instancePrefix, localStepIds, compiledId, diagnostics);
+        CompiledWorkflowExitConditions? compiledExitConditions = CompileStepExitConditions(step, def, instancePrefix, localStepIds, compiledId, diagnostics);
 
         string? validatedCheckPreset = step.CheckPreset is not null
             ? ValidateCheckPresetTemplate(step.CheckPreset, def, compiledId, diagnostics)
             : null;
-
         string? validatedStepAdapter = step.Adapter is not null
             ? ValidateRoutingTemplate(step.Adapter, def, "adapter", compiledId, diagnostics)
             : validatedDefaultAdapter;
@@ -1078,25 +563,9 @@ public sealed class WorkflowCompiler
             ? ValidateRoutingTemplate(step.Model, def, "model", compiledId, diagnostics)
             : validatedDefaultModel;
 
-        // Resolve and freeze Skills (static + defaults + dynamic {{inputs.*}} templates)
-        CompiledSkillsPartition compiledStepSkills = CompileStepSkills(
-            def,
-            step,
-            compiledId,
-            compiledSkills,
-            hashParts,
-            diagnostics);
+        CompiledSkillsPartition compiledStepSkills = CompileStepSkills(def, step, compiledId, compiledSkills, hashParts, diagnostics);
+        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileStepKnowledge(def, step, instancePrefix, localStepIds, compiledId, diagnostics);
 
-        // Compile Knowledge retrieval config (defaults + step override)
-        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileStepKnowledge(
-            def,
-            step,
-            instancePrefix,
-            localStepIds,
-            compiledId,
-            diagnostics);
-
-        // Compile checkpoint, diff injection, and resourceLock
         WorkflowCheckpointMode compiledCheckpoint = step.Checkpoint ?? WorkflowCheckpointMode.None;
         string? rewrittenCheckpointLabel = !string.IsNullOrWhiteSpace(step.CheckpointLabel)
             ? ValidateAndRewriteTemplate(step.CheckpointLabel.Trim(), def, instancePrefix, localStepIds, compiledId, diagnostics)
@@ -1147,7 +616,7 @@ public sealed class WorkflowCompiler
             SubflowDomainId = domainId,
             SubflowStack = [.. subflowStack],
             MaxIterations = step.MaxIterations,
-            OnMaxIterations = resolvedOnMaxIterations,
+            OnMaxIterations = loopBounds.ResolvedOnMaxIterations,
             Checkpoint = compiledCheckpoint,
             CheckpointLabel = rewrittenCheckpointLabel,
             IncludeDiff = compiledIncludeDiff,
@@ -1175,7 +644,7 @@ public sealed class WorkflowCompiler
             StartsNewRound = step.StartsNewRound,
             ArtifactPaths = rewrittenArtifactPaths,
             RequireNoteOnReject = step.RequireNoteOnReject,
-            VerifyMode = verifyMode,
+            VerifyMode = stepModes.VerifyMode,
             VerifyPreset = rewrittenVerifyPreset,
             TestTarget = rewrittenTestTarget,
             Filter = rewrittenFilter,
@@ -1184,16 +653,16 @@ public sealed class WorkflowCompiler
             Args = [.. step.Args],
             WorkingDirectory = step.WorkingDirectory,
             TimeoutSeconds = step.TimeoutSeconds,
-            RequireCleanCandidate = step.RequireCleanCandidate ?? (verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset),
+            RequireCleanCandidate = step.RequireCleanCandidate ?? (stepModes.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset),
             CheckPreset = validatedCheckPreset,
-            Check = rewrittenCheck,
-            CheckMatch = compiledCheckMatch,
-            Checks = compiledChecks,
-            DeliverMode = deliverMode,
-            PublishMode = publishMode,
-            TargetBranch = validatedTargetBranch,
+            Check = stepChecks.RewrittenCheck,
+            CheckMatch = stepChecks.CheckMatch,
+            Checks = stepChecks.Checks,
+            DeliverMode = stepModes.DeliverMode,
+            PublishMode = stepModes.PublishMode,
+            TargetBranch = branchFields.TargetBranch,
             PushBranch = step.PushBranch ?? false,
-            RemoteBranch = validatedRemoteBranch,
+            RemoteBranch = branchFields.RemoteBranch,
             SummaryTemplate = rewrittenSummaryTemplate,
             WalkthroughPath = rewrittenWalkthroughPath
         };
@@ -1206,758 +675,68 @@ public sealed class WorkflowCompiler
                 compiledId));
         }
 
-        // Wire outgoing edges according to step kind
+        // 按步骤类型分派至高内聚出边与专属语义编译器（WorkflowCompiler.Steps.cs）
         switch (step.Kind)
         {
             case WorkflowStepKind.Agent:
-                if (!string.IsNullOrWhiteSpace(step.OnPass) || !string.IsNullOrWhiteSpace(step.OnFail)
-                    || !string.IsNullOrWhiteSpace(step.OnApprove) || !string.IsNullOrWhiteSpace(step.OnReject)
-                    || !string.IsNullOrWhiteSpace(step.OnMergeFail) || step.Branches.Count > 0)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "AGENT_BRANCHES_FORBIDDEN",
-                        $"agent 步骤 '{compiledId}' 不允许声明分支（仅允许单向 next）。",
-                        compiledId));
-                }
-
-                if (string.IsNullOrWhiteSpace(step.Next))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "AGENT_NEXT_REQUIRED",
-                        $"agent 步骤 '{compiledId}' 不能作为终结节点，必须声明单向 next。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? nextTarget, bool crossesExit, string? exitName) = resolveTarget(step.Next, compiledId);
-                    if (!string.IsNullOrWhiteSpace(nextTarget))
-                    {
-                        if (step.StartsNewRound)
-                        {
-                            if (def.Kind == WorkflowKind.Subflow || !string.IsNullOrEmpty(instancePrefix))
-                            {
-                                diagnostics.Add(new WorkflowDiagnostic(
-                                    "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN",
-                                    $"子流程中的 agent 步骤 '{compiledId}' 禁止声明 startsNewRound（仅顶层 workflow 允许）。",
-                                    compiledId));
-                            }
-                            else if (WorkflowTargets.IsBuiltinTerminal(nextTarget) || nextTarget.StartsWith("$exit:", StringComparison.Ordinal))
-                            {
-                                diagnostics.Add(new WorkflowDiagnostic(
-                                    "STARTS_NEW_ROUND_TERMINAL_FORBIDDEN",
-                                    $"agent 步骤 '{compiledId}' 声明 startsNewRound 时 next 不可指向终结目标 '{nextTarget}'。",
-                                    compiledId));
-                            }
-                        }
-
-                        compiled.Next = nextTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = nextTarget,
-                            Kind = WorkflowEdgeKind.Next,
-                            IsLoopEdge = false,
-                            IsBoundedLoopEdge = false,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName,
-                            StartsNewRound = step.StartsNewRound
-                        });
-
-                        if (!string.IsNullOrWhiteSpace(validatedWhen))
-                        {
-                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                            {
-                                FromStepId = compiledId,
-                                ToStepId = nextTarget,
-                                Kind = WorkflowEdgeKind.Skip,
-                                IsLoopEdge = false,
-                                IsBoundedLoopEdge = false,
-                                CrossesSubflowExit = crossesExit,
-                                SourceSubflowExit = exitName
-                            });
-                        }
-                    }
-                }
+                WireAgentStepEdges(def, step, compiled, compiledId, instancePrefix, validatedWhen, resolveTarget, diagnostics);
                 break;
 
             case WorkflowStepKind.Approval:
-                if (string.IsNullOrWhiteSpace(step.OnApprove))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "APPROVAL_ON_APPROVE_REQUIRED",
-                        $"approval 步骤 '{compiledId}' 必须声明 onApprove。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? approveTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnApprove, compiledId);
-                    if (!string.IsNullOrWhiteSpace(approveTarget))
-                    {
-                        compiled.OnApprove = approveTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = approveTarget,
-                            Kind = WorkflowEdgeKind.OnApprove,
-                            IsLoopEdge = false,
-                            IsBoundedLoopEdge = false,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-
-                        if (!string.IsNullOrWhiteSpace(validatedWhen))
-                        {
-                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                            {
-                                FromStepId = compiledId,
-                                ToStepId = approveTarget,
-                                Kind = WorkflowEdgeKind.Skip,
-                                IsLoopEdge = false,
-                                IsBoundedLoopEdge = false,
-                                CrossesSubflowExit = crossesExit,
-                                SourceSubflowExit = exitName
-                            });
-                        }
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(step.OnReject))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "APPROVAL_ON_REJECT_REQUIRED",
-                        $"approval 步骤 '{compiledId}' 必须声明 onReject。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? rejectTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnReject, compiledId);
-                    if (!string.IsNullOrWhiteSpace(rejectTarget))
-                    {
-                        compiled.OnReject = rejectTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = rejectTarget,
-                            Kind = WorkflowEdgeKind.OnReject,
-                            IsLoopEdge = true,
-                            IsBoundedLoopEdge = hasBoundedLoopConfig,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
+                WireApprovalStepEdges(step, compiled, compiledId, validatedWhen, loopBounds.HasBoundedLoopConfig, resolveTarget, diagnostics);
                 break;
 
             case WorkflowStepKind.Verify:
-                if (!verifyMode.HasValue)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "VERIFY_MODE_REQUIRED",
-                        $"verify 步骤 '{compiledId}' 必须声明 mode（test_queue | command | check | check_preset）。",
-                        compiledId));
-                }
-
-                if (string.IsNullOrWhiteSpace(step.OnPass))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "VERIFY_ON_PASS_REQUIRED",
-                        $"verify 步骤 '{compiledId}' 必须声明 onPass。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? passTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnPass, compiledId);
-                    if (!string.IsNullOrWhiteSpace(passTarget))
-                    {
-                        compiled.OnPass = passTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = passTarget,
-                            Kind = WorkflowEdgeKind.OnPass,
-                            IsLoopEdge = false,
-                            IsBoundedLoopEdge = false,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(step.OnFail))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "VERIFY_ON_FAIL_REQUIRED",
-                        $"verify 步骤 '{compiledId}' 必须声明 onFail。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? failTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnFail, compiledId);
-                    if (!string.IsNullOrWhiteSpace(failTarget))
-                    {
-                        compiled.OnFail = failTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = failTarget,
-                            Kind = WorkflowEdgeKind.OnFail,
-                            IsLoopEdge = true,
-                            IsBoundedLoopEdge = hasBoundedLoopConfig,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
+                WireVerifyStepEdges(step, compiled, compiledId, stepModes.VerifyMode, loopBounds.HasBoundedLoopConfig, resolveTarget, diagnostics);
                 break;
 
             case WorkflowStepKind.Decision:
-                if (step.Branches.Count == 0)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "DECISION_BRANCHES_REQUIRED",
-                        $"decision 步骤 '{compiledId}' 至少需要声明一个结构化分支。",
-                        compiledId));
-                }
-
-                HashSet<string> branchNames = new(StringComparer.OrdinalIgnoreCase);
-                foreach (WorkflowDecisionBranch branch in step.Branches)
-                {
-                    if (string.IsNullOrWhiteSpace(branch.Name))
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "DECISION_BRANCH_NAME_REQUIRED",
-                            $"decision 步骤 '{compiledId}' 存在空名称的分支。",
-                            compiledId));
-                        continue;
-                    }
-
-                    if (!branchNames.Add(branch.Name))
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "DECISION_DUPLICATE_BRANCH",
-                            $"decision 步骤 '{compiledId}' 存在重复分支名 '{branch.Name}'。",
-                            compiledId));
-                        continue;
-                    }
-
-                    if (string.IsNullOrWhiteSpace(branch.Target))
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "DECISION_BRANCH_TARGET_REQUIRED",
-                            $"decision 步骤 '{compiledId}' 的分支 '{branch.Name}' 必须声明 target。",
-                            compiledId));
-                        continue;
-                    }
-
-                    (string? branchTarget, bool crossesExit, string? exitName) = resolveTarget(branch.Target, compiledId);
-                    if (!string.IsNullOrWhiteSpace(branchTarget))
-                    {
-                        bool countsTowardLoop = branch.EffectiveCountsTowardLoop;
-                        bool isBoundedLoopEdge = countsTowardLoop && hasBoundedLoopConfig;
-                        if (branch.StartsNewRound)
-                        {
-                            if (def.Kind == WorkflowKind.Subflow || !string.IsNullOrEmpty(instancePrefix))
-                            {
-                                diagnostics.Add(new WorkflowDiagnostic(
-                                    "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN",
-                                    $"子流程中的 decision 步骤 '{compiledId}' 分支 '{branch.Name}' 禁止声明 startsNewRound（仅顶层 workflow 有界循环边允许）。",
-                                    compiledId));
-                            }
-                            else if (!isBoundedLoopEdge)
-                            {
-                                diagnostics.Add(new WorkflowDiagnostic(
-                                    "STARTS_NEW_ROUND_REQUIRES_BOUNDED_LOOP",
-                                    $"decision 步骤 '{compiledId}' 分支 '{branch.Name}' 声明了 startsNewRound，必须同时为有界循环边（countsTowardLoop=true 且步骤配置合法 maxIterations + onMaxIterations）。",
-                                    compiledId));
-                            }
-                        }
-
-                        compiled.Branches.Add(new WorkflowDecisionBranch
-                        {
-                            Name = branch.Name,
-                            Target = branchTarget,
-                            Role = branch.Role,
-                            CountsTowardLoop = countsTowardLoop,
-                            StartsNewRound = branch.StartsNewRound,
-                            Description = branch.Description
-                        });
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = branchTarget,
-                            Kind = WorkflowEdgeKind.DecisionBranch,
-                            BranchName = branch.Name,
-                            DecisionRole = branch.Role,
-                            IsLoopEdge = countsTowardLoop,
-                            IsBoundedLoopEdge = isBoundedLoopEdge,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName,
-                            StartsNewRound = branch.StartsNewRound
-                        });
-                    }
-                }
+                WireDecisionStepEdges(def, step, compiled, compiledId, instancePrefix, loopBounds.HasBoundedLoopConfig, resolveTarget, diagnostics);
                 break;
 
             case WorkflowStepKind.Deliver:
-                if (!deliverMode.HasValue)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "DELIVER_MODE_REQUIRED",
-                        $"deliver 步骤 '{compiledId}' 必须声明 mode（auto | merge_queue | branch_only | complete）。",
-                        compiledId));
-                }
-
-                if (!string.IsNullOrWhiteSpace(step.Next))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "DELIVER_NEXT_NOT_ALLOWED",
-                        $"deliver 步骤 '{compiledId}' 是正常终结节点，不允许声明 next。",
-                        compiledId));
-                }
-
-                if (!string.IsNullOrWhiteSpace(step.OnMergeFail))
-                {
-                    if (deliverMode is WorkflowDeliverMode.Complete or WorkflowDeliverMode.BranchOnly)
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "DELIVER_ON_MERGE_FAIL_INVALID_MODE",
-                            $"deliver 步骤 '{compiledId}' 的 mode={deliverMode} 不支持 onMergeFail（仅 auto / merge_queue 支持）。",
-                            compiledId));
-                    }
-                    else
-                    {
-                        (string? mergeFailTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnMergeFail, compiledId);
-                        if (!string.IsNullOrWhiteSpace(mergeFailTarget))
-                        {
-                            compiled.OnMergeFail = mergeFailTarget;
-                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                            {
-                                FromStepId = compiledId,
-                                ToStepId = mergeFailTarget,
-                                Kind = WorkflowEdgeKind.OnMergeFail,
-                                IsLoopEdge = true,
-                                IsBoundedLoopEdge = hasBoundedLoopConfig,
-                                CrossesSubflowExit = crossesExit,
-                                SourceSubflowExit = exitName
-                            });
-                        }
-                    }
-                }
+                WireDeliverStepEdges(step, compiled, compiledId, stepModes.DeliverMode, loopBounds.HasBoundedLoopConfig, resolveTarget, diagnostics);
                 break;
 
             case WorkflowStepKind.Parallel:
-                if (!string.IsNullOrWhiteSpace(step.OnPass) || !string.IsNullOrWhiteSpace(step.OnFail)
-                    || !string.IsNullOrWhiteSpace(step.OnApprove) || !string.IsNullOrWhiteSpace(step.OnReject)
-                    || !string.IsNullOrWhiteSpace(step.OnMergeFail) || step.Branches.Count > 0)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PARALLEL_BRANCHES_FORBIDDEN",
-                        $"parallel 步骤 '{compiledId}' 仅允许声明 parallelBranches 与单向 next，不允许声明 decision branches 或审批/验证分支。",
-                        compiledId));
-                }
-
-                if (step.ParallelBranches.Count == 0)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PARALLEL_BRANCHES_REQUIRED",
-                        $"parallel 步骤 '{compiledId}' 必须至少声明 1 个并行分支（parallelBranches）。",
-                        compiledId));
-                }
-                else if (step.ParallelBranches.Count > WorkflowLimits.MaxParallelBranches)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PARALLEL_BRANCH_LIMIT_EXCEEDED",
-                        $"parallel 步骤 '{compiledId}' 的并行分支数（{step.ParallelBranches.Count}）超过上限 {WorkflowLimits.MaxParallelBranches}。",
-                        compiledId));
-                }
-
-                HashSet<string> seenBranchIds = new(StringComparer.Ordinal);
-                foreach (WorkflowParallelBranchDefinition rawBranch in step.ParallelBranches)
-                {
-                    if (rawBranch is null || !WorkflowLimits.IsValidStepId(rawBranch.Id))
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "INVALID_PARALLEL_BRANCH_ID",
-                            $"parallel 步骤 '{compiledId}' 包含无效的分支 ID '{rawBranch?.Id}'。",
-                            compiledId));
-                        continue;
-                    }
-
-                    if (!seenBranchIds.Add(rawBranch.Id))
-                    {
-                        diagnostics.Add(new WorkflowDiagnostic(
-                            "DUPLICATE_PARALLEL_BRANCH_ID",
-                            $"parallel 步骤 '{compiledId}' 中存在重复的分支 ID '{rawBranch.Id}'。",
-                            compiledId));
-                        continue;
-                    }
-
-                    CompiledWorkflowParallelBranch compiledBranch = CompileParallelBranch(
-                        document,
-                        def,
-                        step,
-                        rawBranch,
-                        compiledId,
-                        domainId,
-                        instancePrefix,
-                        subflowStack,
-                        localStepIds,
-                        validatedDefaultAdapter,
-                        validatedDefaultModel,
-                        compiledSkills,
-                        hashParts,
-                        diagnostics);
-                    compiled.ParallelBranches.Add(compiledBranch);
-                }
-
-                if (string.IsNullOrWhiteSpace(step.Next))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PARALLEL_NEXT_REQUIRED",
-                        $"parallel 步骤 '{compiledId}' 不能作为终结节点，必须声明单向 next。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? nextTarget, bool crossesExit, string? exitName) = resolveTarget(step.Next, compiledId);
-                    if (!string.IsNullOrWhiteSpace(nextTarget))
-                    {
-                        compiled.Next = nextTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = nextTarget,
-                            Kind = WorkflowEdgeKind.Next,
-                            IsLoopEdge = false,
-                            IsBoundedLoopEdge = false,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
+                WireParallelStepEdges(
+                    document,
+                    def,
+                    step,
+                    compiled,
+                    compiledId,
+                    domainId,
+                    instancePrefix,
+                    subflowStack,
+                    localStepIds,
+                    validatedDefaultAdapter,
+                    validatedDefaultModel,
+                    resolveTarget,
+                    compiledSkills,
+                    hashParts,
+                    diagnostics);
                 break;
 
             case WorkflowStepKind.Publish:
-                if (!publishMode.HasValue)
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PUBLISH_MODE_REQUIRED",
-                        $"publish 步骤 '{compiledId}' 必须声明 mode（push_branch | merge_branch）。",
-                        compiledId));
-                }
-
-                if (publishMode == WorkflowPublishMode.MergeBranch && string.IsNullOrWhiteSpace(validatedTargetBranch))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PUBLISH_TARGET_BRANCH_REQUIRED",
-                        $"publish(mode: merge_branch) 步骤 '{compiledId}' 必须声明 targetBranch（如 dev 或 '{{{{inputs.stageBranch}}}}'）。",
-                        compiledId));
-                }
-
-                if (!string.IsNullOrWhiteSpace(step.Next))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PUBLISH_NEXT_NOT_ALLOWED",
-                        $"publish 步骤 '{compiledId}' 应通过 onPass / onFail 流转，不允许声明 next。",
-                        compiledId));
-                }
-
-                if (string.IsNullOrWhiteSpace(step.OnPass))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PUBLISH_ON_PASS_REQUIRED",
-                        $"publish 步骤 '{compiledId}' 必须声明 onPass。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? passTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnPass, compiledId);
-                    if (!string.IsNullOrWhiteSpace(passTarget))
-                    {
-                        compiled.OnPass = passTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = passTarget,
-                            Kind = WorkflowEdgeKind.OnPass,
-                            IsLoopEdge = false,
-                            IsBoundedLoopEdge = false,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(step.OnFail))
-                {
-                    diagnostics.Add(new WorkflowDiagnostic(
-                        "PUBLISH_ON_FAIL_REQUIRED",
-                        $"publish 步骤 '{compiledId}' 必须声明 onFail。",
-                        compiledId));
-                }
-                else
-                {
-                    (string? failTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnFail, compiledId);
-                    if (!string.IsNullOrWhiteSpace(failTarget))
-                    {
-                        compiled.OnFail = failTarget;
-                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
-                        {
-                            FromStepId = compiledId,
-                            ToStepId = failTarget,
-                            Kind = WorkflowEdgeKind.OnFail,
-                            IsLoopEdge = true,
-                            IsBoundedLoopEdge = hasBoundedLoopConfig,
-                            CrossesSubflowExit = crossesExit,
-                            SourceSubflowExit = exitName
-                        });
-                    }
-                }
+                WirePublishStepEdges(step, compiled, compiledId, stepModes.PublishMode, branchFields.TargetBranch, loopBounds.HasBoundedLoopConfig, resolveTarget, diagnostics);
                 break;
         }
 
-        if (!string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
+        if (!string.IsNullOrWhiteSpace(loopBounds.ResolvedOnMaxIterations))
         {
             compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
             {
                 FromStepId = compiledId,
-                ToStepId = resolvedOnMaxIterations,
+                ToStepId = loopBounds.ResolvedOnMaxIterations,
                 Kind = WorkflowEdgeKind.OnMaxIterations,
                 IsLoopEdge = false,
                 IsBoundedLoopEdge = false,
-                CrossesSubflowExit = onMaxCrossesExit,
-                SourceSubflowExit = onMaxExitName
+                CrossesSubflowExit = loopBounds.OnMaxCrossesExit,
+                SourceSubflowExit = loopBounds.OnMaxExitName
             });
         }
 
         return compiled;
-    }
-
-    private CompiledWorkflowParallelBranch CompileParallelBranch(
-        WorkflowSourceDocument document,
-        WorkflowDefinition def,
-        WorkflowStepDefinition parentStep,
-        WorkflowParallelBranchDefinition branch,
-        string parentCompiledId,
-        string? domainId,
-        string? instancePrefix,
-        IReadOnlyList<string> subflowStack,
-        HashSet<string> localStepIds,
-        string? validatedDefaultAdapter,
-        string? validatedDefaultModel,
-        Dictionary<string, CompiledWorkflowSkill> compiledSkills,
-        SortedDictionary<string, string> hashParts,
-        List<WorkflowDiagnostic> diagnostics)
-    {
-        string compiledBranchId = $"{parentCompiledId}/{branch.Id}";
-
-        if (branch.Workspace.HasValue && branch.Workspace.Value != WorkflowWorkspaceMode.ReadOnly)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "PARALLEL_BRANCH_READ_ONLY_REQUIRED",
-                $"parallel 分支 '{compiledBranchId}' 强制要求只读工作区（workspace: read_only），不允许 '{branch.Workspace.Value}'。",
-                compiledBranchId));
-        }
-
-        if (branch.Session.HasValue && branch.Session.Value != WorkflowSessionMode.Fresh)
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED",
-                $"parallel 分支 '{compiledBranchId}' 强制要求独立新会话（session: fresh），不允许 '{branch.Session.Value}'。",
-                compiledBranchId));
-        }
-
-        string? rawPrompt = branch.Prompt;
-        if (!string.IsNullOrWhiteSpace(branch.PromptFile))
-        {
-            if (_sourceResolver is null)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "PROMPT_FILE_RESOLVER_MISSING",
-                    $"parallel 分支 '{compiledBranchId}' 引用了 promptFile '{branch.PromptFile}'，但未配置解析器。",
-                    compiledBranchId));
-            }
-            else
-            {
-                WorkflowPromptFileResult promptResult = _sourceResolver.ResolvePromptFile(document, branch.PromptFile);
-                if (!promptResult.Succeeded || promptResult.Content is null)
-                {
-                    diagnostics.Add(promptResult.Error ?? new WorkflowDiagnostic(
-                        "PROMPT_FILE_ERROR",
-                        $"无法加载 promptFile '{branch.PromptFile}'。",
-                        compiledBranchId));
-                }
-                else
-                {
-                    hashParts[$"prompt:{document.CanonicalRef}:{branch.PromptFile}"] = promptResult.Sha256 ?? ComputeSha256(promptResult.Content);
-                    rawPrompt = string.IsNullOrWhiteSpace(rawPrompt)
-                        ? promptResult.Content
-                        : $"{promptResult.Content}\n\n{rawPrompt}";
-                }
-            }
-        }
-
-        string? validatedWhen = null;
-        if (branch.When is not null)
-        {
-            if (string.IsNullOrWhiteSpace(branch.When))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "INVALID_WHEN_EXPRESSION",
-                    $"parallel 分支 '{compiledBranchId}' 的 when 条件表达式不能为空白。",
-                    compiledBranchId));
-            }
-            else
-            {
-                validatedWhen = ValidateWhenTemplate(branch.When.Trim(), def, compiledBranchId, diagnostics);
-            }
-        }
-
-        string? rewrittenPrompt = rawPrompt is not null
-            ? ValidateAndRewriteTemplate(rawPrompt, def, instancePrefix, localStepIds, compiledBranchId, diagnostics)
-            : null;
-        CheckNoParallelSiblingTemplateRef(rewrittenPrompt, parentCompiledId, compiledBranchId, diagnostics);
-
-        List<WorkflowArtifactSpec> rewrittenOutputs = branch.Outputs.Select(o =>
-        {
-            string rewrittenPath = ValidateAndRewriteTemplate(o.Path, def, instancePrefix, localStepIds, compiledBranchId, diagnostics);
-            CheckNoParallelSiblingTemplateRef(rewrittenPath, parentCompiledId, compiledBranchId, diagnostics);
-            return new WorkflowArtifactSpec
-            {
-                Path = rewrittenPath,
-                Required = o.Required,
-                Role = o.Role,
-                Description = o.Description
-            };
-        }).ToList();
-
-        string? rewrittenGovBridgeEnabled = branch.GovernanceBridgeEnabled is not null
-            ? ValidateAndRewriteTemplate(branch.GovernanceBridgeEnabled, def, instancePrefix, localStepIds, compiledBranchId, diagnostics)
-            : null;
-        CheckNoParallelSiblingTemplateRef(rewrittenGovBridgeEnabled, parentCompiledId, compiledBranchId, diagnostics);
-
-        CompiledWorkflowExitConditions? compiledExitConditions = null;
-        if (branch.ExitConditions is not null)
-        {
-            WorkflowCheckMatchMode exitMatch = ParseCheckMatchMode(branch.ExitConditions.Match, compiledBranchId, "exitConditions.match", diagnostics);
-            int maxRejections = branch.ExitConditions.MaxRejections ?? WorkflowLimits.DefaultMaxExitConditionRejections;
-            if (maxRejections < WorkflowLimits.MinMaxExitConditionRejections || maxRejections > WorkflowLimits.MaxMaxExitConditionRejections)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "INVALID_MAX_REJECTIONS",
-                    $"parallel 分支 '{compiledBranchId}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间。",
-                    compiledBranchId));
-            }
-
-            List<CompiledWorkflowCheckItem> exitChecks = CompileCheckItems(
-                branch.ExitConditions.Checks ?? [],
-                def,
-                instancePrefix,
-                localStepIds,
-                compiledBranchId,
-                "exitConditions.checks",
-                diagnostics);
-            foreach (CompiledWorkflowCheckItem chk in exitChecks)
-            {
-                CheckNoParallelSiblingTemplateRef(chk.ArtifactPath, parentCompiledId, compiledBranchId, diagnostics);
-                CheckNoParallelSiblingTemplateRef(chk.Expression, parentCompiledId, compiledBranchId, diagnostics);
-                CheckNoParallelSiblingTemplateRef(chk.VerifyPreset, parentCompiledId, compiledBranchId, diagnostics);
-            }
-
-            if (exitChecks.Count == 0)
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "EXIT_CONDITIONS_EMPTY_CHECKS",
-                    $"parallel 分支 '{compiledBranchId}' 声明了 exitConditions，必须至少包含一条 check 规则。",
-                    compiledBranchId));
-            }
-
-            compiledExitConditions = new CompiledWorkflowExitConditions
-            {
-                Match = exitMatch,
-                MaxRejections = maxRejections,
-                Checks = exitChecks
-            };
-        }
-
-        string? validatedAdapter = branch.Adapter is not null
-            ? ValidateRoutingTemplate(branch.Adapter, def, "adapter", compiledBranchId, diagnostics)
-            : (parentStep.Adapter is not null
-                ? ValidateRoutingTemplate(parentStep.Adapter, def, "adapter", compiledBranchId, diagnostics)
-                : validatedDefaultAdapter);
-        string? validatedModel = branch.Model is not null
-            ? ValidateRoutingTemplate(branch.Model, def, "model", compiledBranchId, diagnostics)
-            : (parentStep.Model is not null
-                ? ValidateRoutingTemplate(parentStep.Model, def, "model", compiledBranchId, diagnostics)
-                : validatedDefaultModel);
-
-        CompiledSkillsPartition compiledBranchSkills = CompileSkillsCore(
-            def,
-            branch.Skills,
-            compiledBranchId,
-            compiledSkills,
-            hashParts,
-            diagnostics);
-
-        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileKnowledgeCore(
-            def,
-            branch.Knowledge,
-            instancePrefix,
-            localStepIds,
-            compiledBranchId,
-            diagnostics);
-        if (compiledKnowledge is not null)
-        {
-            CheckNoParallelSiblingTemplateRef(compiledKnowledge.Query, parentCompiledId, compiledBranchId, diagnostics);
-        }
-
-        int diffMaxBytes = branch.DiffMaxBytes ?? parentStep.DiffMaxBytes ?? WorkflowLimits.DefaultDiffMaxBytes;
-        if (branch.DiffMaxBytes.HasValue
-            && (branch.DiffMaxBytes.Value < WorkflowLimits.MinDiffMaxBytes || branch.DiffMaxBytes.Value > WorkflowLimits.MaxDiffMaxBytes))
-        {
-            diagnostics.Add(new WorkflowDiagnostic(
-                "INVALID_DIFF_MAX_BYTES",
-                $"parallel 分支 '{compiledBranchId}' 的 diffMaxBytes 必须在 {WorkflowLimits.MinDiffMaxBytes}..{WorkflowLimits.MaxDiffMaxBytes} 之间。",
-                compiledBranchId));
-        }
-
-        (WorkflowDiffMode branchIncludeDiff, string? branchIncludeDiffTemplate) =
-            !string.IsNullOrWhiteSpace(branch.IncludeDiff)
-                ? CompileIncludeDiff(branch.IncludeDiff, def, compiledBranchId, diagnostics)
-                : CompileIncludeDiff(parentStep.IncludeDiff, def, compiledBranchId, diagnostics);
-
-        return new CompiledWorkflowParallelBranch
-        {
-            BranchId = branch.Id,
-            CompiledBranchId = compiledBranchId,
-            ParentStepId = parentCompiledId,
-            Title = branch.Title,
-            Description = branch.Description,
-            When = validatedWhen,
-            SourceWorkflowId = document.CanonicalRef,
-            SubflowInstanceId = instancePrefix,
-            SubflowDomainId = domainId,
-            SubflowStack = [.. subflowStack],
-            Workspace = WorkflowWorkspaceMode.ReadOnly,
-            Session = WorkflowSessionMode.Fresh,
-            SessionLocalFallback = branch.SessionLocalFallback ?? def.Defaults?.SessionLocalFallback ?? WorkflowSessionLocalFallback.Subagent,
-            Adapter = validatedAdapter,
-            Model = validatedModel,
-            Prompt = rewrittenPrompt,
-            SkillRefs = compiledBranchSkills.StaticSkillRefs,
-            DefaultSkillRefs = compiledBranchSkills.StaticDefaultSkillRefs,
-            DynamicSkillRefTemplates = compiledBranchSkills.DynamicSkillRefTemplates,
-            DefaultDynamicSkillRefTemplates = compiledBranchSkills.DefaultDynamicSkillRefTemplates,
-            Knowledge = compiledKnowledge,
-            EvidenceKind = branch.EvidenceKind ?? WorkflowEvidenceKind.None,
-            GovernanceBridge = branch.GovernanceBridge ?? WorkflowGovernanceBridge.None,
-            GovernanceBridgeEnabled = rewrittenGovBridgeEnabled,
-            Outputs = rewrittenOutputs,
-            ExitConditions = compiledExitConditions,
-            IncludeDiff = branchIncludeDiff,
-            IncludeDiffTemplate = branchIncludeDiffTemplate,
-            DiffMaxBytes = Math.Clamp(diffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes)
-        };
     }
 
     private static (WorkflowDiffMode Mode, string? Template) CompileIncludeDiff(
@@ -2005,44 +784,6 @@ public sealed class WorkflowCompiler
             $"步骤 '{ownerId}' 的 includeDiff 值 '{rawIncludeDiff}' 无效（允许值：none, round, cumulative 或 {{{{inputs.*}}}} 模板）。",
             ownerId));
         return (WorkflowDiffMode.None, null);
-    }
-
-    private static void CheckNoParallelSiblingTemplateRef(
-        string? template,
-        string parentCompiledId,
-        string branchCompiledId,
-        List<WorkflowDiagnostic> diagnostics)
-    {
-        if (string.IsNullOrEmpty(template))
-        {
-            return;
-        }
-
-        string siblingPrefix = parentCompiledId + "/";
-        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
-        {
-            if (!token.IsClosed || !token.Expression.StartsWith("steps.", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            string remainder = token.Expression["steps.".Length..];
-            int dotIndex = remainder.IndexOf('.');
-            if (dotIndex <= 0)
-            {
-                continue;
-            }
-
-            string refStepId = remainder[..dotIndex];
-            if (string.Equals(refStepId, parentCompiledId, StringComparison.Ordinal)
-                || refStepId.StartsWith(siblingPrefix, StringComparison.Ordinal))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "PARALLEL_SIBLING_REF_FORBIDDEN",
-                    $"parallel 分支 '{branchCompiledId}' 严禁引用同一 parallel 步骤或兄弟分支的输出 '{{{{{token.Expression}}}}}'。",
-                    branchCompiledId));
-            }
-        }
     }
 
     private sealed record CompiledSkillsPartition(
@@ -3235,10 +1976,4 @@ public sealed class WorkflowCompiler
 
         return ComputeSha256(sb.ToString());
     }
-
-    private sealed record PendingSubflowInvocation(
-        string InstanceId,
-        WorkflowSourceDocument SourceDocument,
-        WorkflowDefinition Definition,
-        Dictionary<string, string> RewrittenWithBindings);
 }
