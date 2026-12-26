@@ -1,50 +1,28 @@
 import type { BoardTransport } from '../transport';
 import type {
-  ActiveMergeStatus,
-  AdapterStatusItem,
-  MergeQueueEntrySnapshot,
-  ScheduledTaskItem,
-  SessionActivityStatus,
   TaskAttachment,
-  TaskCommitInspection,
   TaskDetailPayload,
-  TaskGovernanceDetailPayload,
   TaskItem,
-  TaskSteeringListPayload,
-  TaskSteeringNote,
   TaskStorageFileInfo,
-  VcsCheckpointInfo,
-  WorkflowAnalyticsPayload,
-  WorkflowPendingApprovalPayload,
-  WorkflowRetryMode,
-  WorkflowRunDetailPayload,
-  WorkflowStepExecutionSummary,
-  WorkflowValidatePayload
+  WorkflowRetryMode
 } from '../types';
 import {
   MESSAGE_KIND_LABELS,
-  SCOPE_REVISION_STATUS_LABELS,
-  STAGE_COLORS,
   STATUS_LABELS,
   classifyTaskMergeFailure,
   confirmAction,
   copyTextWithToast,
-  describePrecheckOutcome,
   esc,
   formatCountdown,
-  formatDuration,
   formatTime,
   getTaskStatusLabel,
   shortHash,
   showToast
 } from '../utils';
-import {
-  formatShortWorkflowRef,
-  getWorkflowStepStatusMeta,
-  renderWorkflowRoundAnalyticsHtml
-} from '../utils/workflowUi';
+import { handleStaleRevisionConflict } from '../utils/conflictGuard';
+import { openModal } from '../utils/modalManager';
 import { topoSortSiblings } from '../utils/topoSort';
-import { renderMarkdownHtml } from '../utils/markdown';
+import { formatShortWorkflowRef } from '../utils/workflowUi';
 import {
   bindAttachmentInteractions,
   extractFilesFromClipboard,
@@ -54,150 +32,40 @@ import {
   uploadFilesBatch,
   wireDropZone
 } from './attachmentWidgets';
-import type { DocViewerOpenOptions } from './docViewerModal';
+import { renderCheckpointsSlot } from './detailDrawer/checkpointsSlot';
+import {
+  formatModelSourceTag,
+  renderCommitInspection,
+  renderDepBadge,
+  renderDetailActivityTag,
+  renderSourceSchedulePrecheckHtml,
+  renderStageSpansSection
+} from './detailDrawer/commitsAndSpans';
+import { renderGovernanceScopeSlot } from './detailDrawer/governanceSlot';
+import { renderHumanActionDetailSlot } from './detailDrawer/humanActionSlot';
+import {
+  clearDetailDrawerCaches,
+  destroyDetailRuntimeCanvas,
+  detailDrawerState,
+  hasUnsavedDetailChanges,
+  openDetailCheckpointsForTask,
+  resetDetailDrawerState,
+  type DetailDrawerCallbacks,
+  type DetailDrawerContext
+} from './detailDrawer/state';
+import { bindSteeringFormEvent, renderSteeringSlot } from './detailDrawer/steeringSlot';
+import { hydrateWorkflowData, renderWorkflowDetailSlot } from './detailDrawer/workflowSlot';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
-import { createWorkflowDagCanvas, type WorkflowDagCanvasController } from './workflowDagCanvas';
-import { buildDagFromPreview } from '../utils/dagLayout';
-import { openModal } from '../utils/modalManager';
-import { handleStaleRevisionConflict, handleWorkspaceDivergedConflict } from '../utils/conflictGuard';
 
-export interface DetailDrawerCallbacks {
-  onRefresh: () => Promise<void>;
-  onSelectTask: (taskId: number) => void;
-  onEditTask: (task: TaskItem, attachments?: TaskAttachment[]) => void;
-  onCreateSubtask: (parentTaskId: number) => void;
-  onOpenDocument: (options: DocViewerOpenOptions) => void;
-  onOpenTaskLogs: (taskId: number) => void;
-  onOpenTestLogFile: (runId: string) => void;
-  onCloseDrawer: () => void;
-}
-
-export interface DetailDrawerContext {
-  schedules: ScheduledTaskItem[];
-  allTasksById: Map<number, TaskItem>;
-  activeMerge?: ActiveMergeStatus | null;
-  mergeQueueEntry?: MergeQueueEntrySnapshot;
-  hibernateActive?: boolean;
-  adapters?: AdapterStatusItem[];
-}
-
-// 缓存同一工单的提交检查结果、折叠状态、工作流运行快照与消息待发附件队列，避免 4 秒轮询刷没用户输入。
-let mountedTaskId: number | null = null;
-const commitInspectCache = new Map<number, TaskCommitInspection>();
-const archivedSubtasksExpandedByParent = new Set<number>();
-const pendingMsgAttachmentsByTask = new Map<number, TaskAttachment[]>();
-let msgUploadingCount = 0;
-
-const workflowRunCache = new Map<string, WorkflowRunDetailPayload>();
-const workflowRunLastFetchAt = new Map<string, number>();
-const workflowAnalyticsCache = new Map<string, WorkflowAnalyticsPayload>();
-const workflowAnalyticsError = new Map<string, string>();
-const workflowAnalyticsLastFetchAt = new Map<string, number>();
-const workflowPreviewCache = new Map<string, WorkflowValidatePayload>();
-const workflowApprovalCache = new Map<string, WorkflowPendingApprovalPayload>();
-const workflowApprovalError = new Map<string, string>();
-const workflowFetchInFlight = new Set<string>();
-const workflowApprovalDraftByRun = new Map<string, string>();
-const workflowRetryModeByTask = new Map<number, WorkflowRetryMode>();
-const manualCompleteSummaryDraftByTask = new Map<number, string>();
-const manualCommitHashDraftByTask = new Map<number, string>();
-const manualAssistInstructionDraftByTask = new Map<number, string>();
-const manualAssistAdapterByTask = new Map<number, string>();
-const manualAssistExpandedByTask = new Set<number>();
-const governanceDetailCache = new Map<number, TaskGovernanceDetailPayload>();
-const governanceFetchInFlight = new Set<number>();
-const checkpointsCache = new Map<number, VcsCheckpointInfo[]>();
-const checkpointsFetchInFlight = new Set<number>();
-const checkpointsOpenByTask = new Set<number>();
-const steeringCache = new Map<number, TaskSteeringListPayload>();
-const steeringFetchInFlight = new Set<number>();
-const steeringLastFetchAt = new Map<number, number>();
-let currentTaskRevisionById = new Map<number, number>();
-let lastRenderedHumanSlotKey = '';
-
-export function openDetailCheckpointsForTask(taskId: number): void {
-  checkpointsOpenByTask.add(taskId);
-  checkpointsCache.delete(taskId);
-}
-let detailRuntimeCanvas: WorkflowDagCanvasController | null = null;
-let detailWfViewMode: 'graph' | 'strip' = 'graph';
-
-function destroyDetailRuntimeCanvas(): void {
-  if (detailRuntimeCanvas) {
-    detailRuntimeCanvas.destroy();
-    detailRuntimeCanvas = null;
-  }
-}
-
-function getWorkflowApprovalCacheKey(runId: string, wfRun?: WorkflowRunDetailPayload): string {
-  return `${runId}:${wfRun?.run?.currentExecutionId || wfRun?.run?.currentStepId || ''}`;
-}
-
-function clearWorkflowApprovalCacheForRun(runId: string): void {
-  const prefix = `${runId}:`;
-  for (const key of [...workflowApprovalCache.keys()]) {
-    if (key === runId || key.startsWith(prefix)) {
-      workflowApprovalCache.delete(key);
-    }
-  }
-  for (const key of [...workflowApprovalError.keys()]) {
-    if (key === runId || key.startsWith(prefix)) {
-      workflowApprovalError.delete(key);
-    }
-  }
-  const cachedRun = workflowRunCache.get(runId);
-  if (cachedRun && cachedRun.pendingApproval) {
-    workflowRunCache.set(runId, { ...cachedRun, pendingApproval: null });
-  }
-}
-
-export function resetDetailDrawerState(): void {
-  mountedTaskId = null;
-  msgUploadingCount = 0;
-  lastRenderedHumanSlotKey = '';
-  destroyDetailRuntimeCanvas();
-}
-
-export function clearDetailDrawerCaches(): void {
-  commitInspectCache.clear();
-  archivedSubtasksExpandedByParent.clear();
-  pendingMsgAttachmentsByTask.clear();
-  workflowRunCache.clear();
-  workflowRunLastFetchAt.clear();
-  steeringCache.clear();
-  steeringFetchInFlight.clear();
-  steeringLastFetchAt.clear();
-  workflowAnalyticsCache.clear();
-  workflowAnalyticsError.clear();
-  workflowAnalyticsLastFetchAt.clear();
-  workflowPreviewCache.clear();
-  workflowApprovalCache.clear();
-  workflowApprovalError.clear();
-  workflowApprovalDraftByRun.clear();
-  workflowRetryModeByTask.clear();
-  manualCompleteSummaryDraftByTask.clear();
-  manualCommitHashDraftByTask.clear();
-  manualAssistInstructionDraftByTask.clear();
-  manualAssistAdapterByTask.clear();
-  manualAssistExpandedByTask.clear();
-  governanceDetailCache.clear();
-  governanceFetchInFlight.clear();
-  checkpointsCache.clear();
-  checkpointsFetchInFlight.clear();
-  checkpointsOpenByTask.clear();
-  lastRenderedHumanSlotKey = '';
-}
-
-export function hasUnsavedDetailChanges(): boolean {
-  if (mountedTaskId === null) return false;
-  if (msgUploadingCount > 0) return true;
-  const pending = pendingMsgAttachmentsByTask.get(mountedTaskId);
-  if (pending && pending.length > 0) return true;
-  const msgInput = document.getElementById('msgContent') as HTMLInputElement | null;
-  if (msgInput && msgInput.value.trim().length > 0) return true;
-  return false;
-}
+export {
+  clearDetailDrawerCaches,
+  hasUnsavedDetailChanges,
+  openDetailCheckpointsForTask,
+  resetDetailDrawerState,
+  type DetailDrawerCallbacks,
+  type DetailDrawerContext
+};
 
 export function renderDetailDrawer(
   payload: TaskDetailPayload,
@@ -232,13 +100,13 @@ export function renderDetailDrawer(
   st.className = `status-badge st-${isUserPausedHeader ? 'UserPaused' : isHumanActionHeader ? 'HumanAction' : t.status}`;
   document.getElementById('detailTitle')!.textContent = t.title;
 
-  const isSameTaskMounted = mountedTaskId === t.id && Boolean(bodyEl.querySelector('#detailSlotTop'));
+  const isSameTaskMounted = detailDrawerState.mountedTaskId === t.id && Boolean(bodyEl.querySelector('#detailSlotTop'));
 
   // 首次打开或切换工单时创建“静态表单壳 + 动态内容槽”，静默刷新时绝不销毁输入框与提交检查区。
   if (!isSameTaskMounted) {
     destroyDetailRuntimeCanvas();
-    lastRenderedHumanSlotKey = '';
-    mountedTaskId = t.id;
+    detailDrawerState.lastRenderedHumanSlotKey = '';
+    detailDrawerState.mountedTaskId = t.id;
     bodyEl.innerHTML = `
       <div id="detailSlotTop" class="stack-sm"></div>
       <div id="detailSlotHuman" class="stack-sm"></div>
@@ -301,14 +169,14 @@ export function renderDetailDrawer(
     `;
 
     // 如果之前查过此工单的提交检查，立即恢复展示
-    const cachedCommit = commitInspectCache.get(t.id);
+    const cachedCommit = detailDrawerState.commitInspectCache.get(t.id);
     if (cachedCommit) {
       const area = document.getElementById('commitInspectArea');
       if (area) {
         try {
           area.innerHTML = renderCommitInspection(cachedCommit);
         } catch {
-          commitInspectCache.delete(t.id);
+          detailDrawerState.commitInspectCache.delete(t.id);
         }
       }
     }
@@ -316,7 +184,7 @@ export function renderDetailDrawer(
     try {
       bindStaticShellEvents(t.id, transport, callbacks);
     } catch (err) {
-      mountedTaskId = null;
+      detailDrawerState.mountedTaskId = null;
       throw err;
     }
   }
@@ -329,7 +197,7 @@ export function renderDetailDrawer(
     updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
   } catch (err) {
     if (!isSameTaskMounted) {
-      mountedTaskId = null;
+      detailDrawerState.mountedTaskId = null;
     }
     throw err;
   }
@@ -376,7 +244,7 @@ function updateDynamicSlots(
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
   const isUserPaused = t.status === 'Waiting' && t.waitKind === 'UserPaused';
-  const wfRun = t.workflowRunId ? workflowRunCache.get(t.workflowRunId) : undefined;
+  const wfRun = t.workflowRunId ? detailDrawerState.workflowRunCache.get(t.workflowRunId) : undefined;
   const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
   const currentWfExec = wfExecutions.find(e => e.stepId === wfRun?.run?.currentStepId)
     || wfExecutions[wfExecutions.length - 1];
@@ -452,7 +320,7 @@ function updateDynamicSlots(
   }
   if (t.status === 'Failed' || t.status === 'Cancelled') {
     if (isWorkflowTask && t.workflowRunId) {
-      const savedRetryMode = workflowRetryModeByTask.get(t.id) || 'ResumeFailedStep';
+      const savedRetryMode = detailDrawerState.workflowRetryModeByTask.get(t.id) || 'ResumeFailedStep';
       actions.push(`
         <span class="wf-retry-group">
           <select id="wfRetryMode" class="inline-select" title="选择工作流重试模式">
@@ -844,7 +712,7 @@ function updateDynamicSlots(
   `;
 
   // 信箱动态槽（不碰底部表单输入框！）
-  currentTaskRevisionById.set(t.id, t.revision ?? 1);
+  detailDrawerState.currentTaskRevisionById.set(t.id, t.revision ?? 1);
   renderSteeringSlot(t, transport);
   document.getElementById('detailMsgHeading')!.textContent = `工单信箱 / 紧急协调消息（${messages.length}）`;
   document.getElementById('detailMsgAckWrap')!.innerHTML = messages.some(m => !m.ackedAtUtc)
@@ -942,7 +810,7 @@ function updateDynamicSlots(
     return parts.join('');
   };
 
-  const archivedSubExpanded = archivedSubtasksExpandedByParent.has(t.id);
+  const archivedSubExpanded = detailDrawerState.archivedSubtasksExpandedByParent.has(t.id);
   const archivedSubHtml = archivedSubtasks.length > 0
     ? `
       <button type="button" class="col-subhead col-subhead-sep col-subhead-toggle" id="toggleArchivedSubsBtn">
@@ -1023,94 +891,16 @@ function updateDynamicSlots(
   `;
 
   bindDynamicSlotEvents(t, sessionOpenHint, transport, callbacks, payload, ctx);
-  void hydrateWorkflowData(payload, transport, callbacks, ctx, sessionOpenHint);
-}
-
-function formatModelSourceTag(modelSource?: string | null): string {
-  if (!modelSource) return '';
-  if (modelSource === 'default') {
-    return ' <span class="tag" title="跟随当前仓库/用户默认模型配置，默认项修改时未开始工单会自动同步">跟随默认</span>';
-  }
-  if (modelSource.startsWith('tier:')) {
-    const tier = modelSource.slice('tier:'.length).toUpperCase();
-    return ` <span class="tag tag-plan" title="跟随用户 ${esc(tier)} 模型档位配置，档位修改时未开始工单会自动同步">${esc(tier)} 档位</span>`;
-  }
-  return '';
-}
-
-function renderDepBadge(depId: number, map: Map<number, TaskItem>, isExternal: boolean): string {
-  const dep = map.get(depId);
-  if (!dep) {
-    return `<span class="dep-pill ${isExternal ? 'dep-pill-ext' : ''}" data-dep-jump="${depId}">${isExternal ? '↗ ' : '← '}#${depId}</span>`;
-  }
-  const done = dep.status === 'Done';
-  const cls = done ? 'dep-pill-done' : isExternal ? 'dep-pill-ext' : 'dep-pill-wait';
-  const icon = done ? '✓' : isExternal ? '↗' : '⏳';
-  return `<span class="dep-pill ${cls}" data-dep-jump="${dep.id}" title="${esc(`#${dep.id} [${STATUS_LABELS[dep.status] || dep.status}] ${dep.title}`)}">${icon} #${dep.id}</span>`;
-}
-
-function renderStageSpansSection(spans: TaskDetailPayload['detail']['stageSpans']): string {
-  if (!spans || spans.length === 0) return '';
-  const nowMs = Date.now();
-  const durations = spans.map(s => {
-    const start = new Date(s.startedAtUtc).getTime();
-    const end = s.endedAtUtc ? new Date(s.endedAtUtc).getTime() : nowMs;
-    return { span: s, sec: Math.max(0.5, (end - start) / 1000) };
+  void hydrateWorkflowData(payload, transport, (runUpdated) => {
+    if (runUpdated) {
+      updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+    } else {
+      renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+      renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+      renderGovernanceScopeSlot(payload, transport, callbacks);
+      renderCheckpointsSlot(payload, transport, callbacks);
+    }
   });
-  const totalSec = durations.reduce((sum, item) => sum + item.sec, 0) || 1;
-  const barHtml = durations.map(({ span, sec }) => {
-    const pct = (sec / totalSec) * 100;
-    const color = STAGE_COLORS[span.status] || '#64748b';
-    const tip = `${STATUS_LABELS[span.status] || span.status}（第${span.attempt}次）：${formatDuration(sec)}`;
-    return `<div style="width:${pct.toFixed(2)}%;background:${color};height:100%;" title="${esc(tip)}"></div>`;
-  }).join('');
-
-  const listHtml = durations.map(({ span, sec }) => `
-    <div class="span-row">
-      <span><i class="legend-dot" style="background:${STAGE_COLORS[span.status] || '#64748b'};margin-right:5px;"></i>${esc(STATUS_LABELS[span.status] || span.status)} #${span.attempt}</span>
-      <span class="text-muted">${formatTime(span.startedAtUtc)} → ${span.endedAtUtc ? formatTime(span.endedAtUtc) : '进行中'}</span>
-      <strong class="mono">${formatDuration(sec)}</strong>
-    </div>
-  `).join('');
-
-  return `
-    <div class="section">
-      <div class="section-head">
-        <h3>阶段耗时分布（总计 ${formatDuration(totalSec)}）</h3>
-      </div>
-      <div class="mini-stage-bar">${barHtml}</div>
-      <div class="span-list">${listHtml}</div>
-    </div>
-  `;
-}
-
-function renderCommitInspection(info: TaskCommitInspection): string {
-  const dirtyFiles = Array.isArray(info?.dirtyFiles) ? info.dirtyFiles : [];
-  const commits = Array.isArray(info?.commits) ? info.commits : [];
-
-  const dirtyHtml = dirtyFiles.length > 0
-    ? `<div style="color:var(--warn);margin-top:6px;">未提交改动（${dirtyFiles.length}）：<pre class="event-detail">${esc(dirtyFiles.join('\n'))}</pre></div>`
-    : '<div style="color:var(--ok);margin-top:4px;">工作区干净（无未提交文件）</div>';
-
-  const commitsHtml = commits.length > 0
-    ? commits.map(c => `
-        <div class="commit-row">
-          <span class="tag tag-hash">${esc(c.shortHash)}</span>
-          <span>${esc(c.subject)}</span>
-          <span class="text-muted">${esc(c.author)} · ${formatTime(c.committedAtUtc)}</span>
-        </div>
-      `).join('')
-    : '<div class="text-muted">暂无相对主分支的新提交</div>';
-
-  return `
-    <div class="kv" style="margin-bottom:6px;">
-      <div class="kv-k">分支 / 基线</div><div class="mono">${esc(info.branchName || '-')} vs ${esc(info.baseRef || '-')}（领先 ${info.aheadCount} / 落后 ${info.behindCount}）</div>
-      <div class="kv-k">目录存在</div><div>${info.worktreeExists ? '是' : '否'} ${info.note ? `· ${esc(info.note)}` : ''}</div>
-    </div>
-    ${dirtyHtml}
-    <div style="margin-top:6px;">${commitsHtml}</div>
-    ${info.diffStat ? `<pre class="event-detail" style="margin-top:6px;">${esc(info.diffStat)}</pre>` : ''}
-  `;
 }
 
 function bindStaticShellEvents(
@@ -1127,7 +917,7 @@ function bindStaticShellEvents(
         try {
           const info = await transport.inspectCommits(taskId);
           const html = renderCommitInspection(info);
-          commitInspectCache.set(taskId, info);
+          detailDrawerState.commitInspectCache.set(taskId, info);
           area.innerHTML = html;
         } catch (err) {
           area.innerHTML = `<div class="banner banner-err">${esc((err as Error).message)}</div>`;
@@ -1145,19 +935,19 @@ function bindStaticShellEvents(
   const msgImgInput = document.getElementById('msgAttImageInput') as HTMLInputElement | null;
   const msgFileInput = document.getElementById('msgAttFileInput') as HTMLInputElement | null;
 
-  const getPendingList = () => pendingMsgAttachmentsByTask.get(taskId) || [];
+  const getPendingList = () => detailDrawerState.pendingMsgAttachmentsByTask.get(taskId) || [];
   const renderPendingMsgAtts = () => {
     if (!msgPendingAttsEl) return;
     const list = getPendingList();
-    msgPendingAttsEl.classList.toggle('hidden', list.length === 0 && msgUploadingCount === 0);
-    const uploadingBadge = msgUploadingCount > 0
-      ? `<span class="tag tag-wait">⏳ 正在上传 ${msgUploadingCount} 个附件...</span>`
+    msgPendingAttsEl.classList.toggle('hidden', list.length === 0 && detailDrawerState.msgUploadingCount === 0);
+    const uploadingBadge = detailDrawerState.msgUploadingCount > 0
+      ? `<span class="tag tag-wait">⏳ 正在上传 ${detailDrawerState.msgUploadingCount} 个附件...</span>`
       : '';
     msgPendingAttsEl.innerHTML = renderPendingAttachmentStripHtml(list, transport) + uploadingBadge;
     bindAttachmentInteractions(msgPendingAttsEl, list, transport, {
       onRemovePending: async (att) => {
         const next = getPendingList().filter(a => a.id !== att.id);
-        pendingMsgAttachmentsByTask.set(taskId, next);
+        detailDrawerState.pendingMsgAttachmentsByTask.set(taskId, next);
         renderPendingMsgAtts();
         await transport.deleteAttachment(att.id).catch(() => {});
       }
@@ -1166,7 +956,7 @@ function bindStaticShellEvents(
 
   const uploadMsgFiles = async (files: File[]) => {
     if (files.length === 0) return;
-    msgUploadingCount += files.length;
+    detailDrawerState.msgUploadingCount += files.length;
     renderPendingMsgAtts();
     try {
       const current = getPendingList();
@@ -1175,13 +965,13 @@ function bindStaticShellEvents(
         currentCount: current.length
       });
       if (uploaded.length > 0) {
-        pendingMsgAttachmentsByTask.set(taskId, [...current, ...uploaded]);
+        detailDrawerState.pendingMsgAttachmentsByTask.set(taskId, [...current, ...uploaded]);
         showToast(`已附加 ${uploaded.length} 个文件，点击发送即可发出`);
       }
     } catch (err) {
       showToast(`附件上传失败：${(err as Error).message}`);
     } finally {
-      msgUploadingCount = Math.max(0, msgUploadingCount - files.length);
+      detailDrawerState.msgUploadingCount = Math.max(0, detailDrawerState.msgUploadingCount - files.length);
       renderPendingMsgAtts();
     }
   };
@@ -1215,59 +1005,14 @@ function bindStaticShellEvents(
     });
   }
 
-  const steerForm = document.getElementById('steerTaskForm') as HTMLFormElement | null;
-  if (steerForm) {
-    steerForm.onsubmit = (ev) => {
-      ev.preventDefault();
-      void (async () => {
-        const input = document.getElementById('steerContent') as HTMLInputElement | null;
-        const liveCheck = document.getElementById('steerLiveCheck') as HTMLInputElement | null;
-        const content = input?.value.trim() || '';
-        if (!content) {
-          showToast('请输入补充指令内容');
-          return;
-        }
-        try {
-          const live = Boolean(liveCheck?.checked);
-          const expectedRevision = currentTaskRevisionById.get(taskId);
-          const res = await transport.steerTask(taskId, {
-            content,
-            live,
-            deliveryMode: live ? 'LiveIfSupported' : 'NextStepBoundary',
-            author: 'human',
-            expectedRevision
-          });
-          if (input) input.value = '';
-          steeringCache.delete(taskId);
-          steeringLastFetchAt.delete(taskId);
-          if (res.liveDelivered) {
-            showToast(`补充指令 #${res.note.id} 已即时追发至活跃会话`);
-          } else if (res.degradedToQueue) {
-            showToast(`即时追发已安全降级排队：${res.degradationReason || '将在下一步骤边界注入'}`);
-          } else {
-            showToast(`补充指令 #${res.note.id} 已排队（r${res.revisionAfter}），将在下一步生效`);
-          }
-          await callbacks.onRefresh();
-        } catch (err) {
-          const handledStale = await handleStaleRevisionConflict(err, {
-            actionLabel: `向工单 #${taskId} 追加补充指令`,
-            onRefresh: () => callbacks.onRefresh()
-          });
-          if (handledStale) {
-            return;
-          }
-          showToast(`发送补充指令失败：${(err as Error).message}`);
-        }
-      })();
-    };
-  }
+  bindSteeringFormEvent(taskId, transport, callbacks);
 
   if (msgForm) {
     msgForm.onsubmit = (ev) => {
       ev.preventDefault();
       void (async () => {
         try {
-          if (msgUploadingCount > 0) {
+          if (detailDrawerState.msgUploadingCount > 0) {
             showToast('请等待附件上传完成后再发送');
             return;
           }
@@ -1281,7 +1026,7 @@ function bindStaticShellEvents(
           }
           await transport.sendMessage(taskId, content, kind, pending.map(a => a.id));
           input.value = '';
-          pendingMsgAttachmentsByTask.delete(taskId);
+          detailDrawerState.pendingMsgAttachmentsByTask.delete(taskId);
           renderPendingMsgAtts();
           showToast(pending.length > 0 ? `已发送消息（含 ${pending.length} 个附件）` : '已写入工单信箱');
           await callbacks.onRefresh();
@@ -1597,10 +1342,10 @@ function bindDynamicSlotEvents(
   const toggleArchivedSubsBtn = document.getElementById('toggleArchivedSubsBtn');
   if (toggleArchivedSubsBtn) {
     toggleArchivedSubsBtn.onclick = () => {
-      if (archivedSubtasksExpandedByParent.has(task.id)) {
-        archivedSubtasksExpandedByParent.delete(task.id);
+      if (detailDrawerState.archivedSubtasksExpandedByParent.has(task.id)) {
+        detailDrawerState.archivedSubtasksExpandedByParent.delete(task.id);
       } else {
-        archivedSubtasksExpandedByParent.add(task.id);
+        detailDrawerState.archivedSubtasksExpandedByParent.add(task.id);
       }
       updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
     };
@@ -1676,12 +1421,12 @@ function bindDynamicSlotEvents(
   const retryModeEl = document.getElementById('wfRetryMode') as HTMLSelectElement | null;
   if (retryModeEl) {
     retryModeEl.onchange = () => {
-      workflowRetryModeByTask.set(task.id, retryModeEl.value as WorkflowRetryMode);
+      detailDrawerState.workflowRetryModeByTask.set(task.id, retryModeEl.value as WorkflowRetryMode);
     };
   }
 
   wire('actRetry', async () => {
-    const mode = (retryModeEl?.value as WorkflowRetryMode | undefined) || workflowRetryModeByTask.get(task.id);
+    const mode = (retryModeEl?.value as WorkflowRetryMode | undefined) || detailDrawerState.workflowRetryModeByTask.get(task.id);
     await transport.retryTask(task.id, mode);
     showToast(`工单 #${task.id} 已重新激活${mode ? ` (${mode})` : ''}`);
     await callbacks.onRefresh();
@@ -1750,1314 +1495,4 @@ function bindDynamicSlotEvents(
     showToast('已全部标为已确认');
     await callbacks.onRefresh();
   });
-}
-
-function renderDetailActivityTag(activity: SessionActivityStatus | null | undefined): string {
-  if (!activity || activity.kind === 'None') {
-    return '';
-  }
-
-  const titleAttr = activity.detail ? ` title="${esc(activity.detail)}"` : '';
-  switch (activity.kind) {
-    case 'WaitingTest':
-      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待测试</span>`;
-    case 'WaitingMerge':
-      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待合入</span>`;
-    case 'WaitingCollab':
-      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待协作</span>`;
-    case 'WaitingDispatch':
-      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待派发</span>`;
-    case 'SubagentActive':
-      return ` <span class="tag tag-branch"${titleAttr}>🤖 子代理活跃${activity.runningSubagentCount > 0 ? `(${activity.runningSubagentCount})` : ''}</span>`;
-    case 'SuspectedStale':
-      return ` <span class="tag tag-err"${titleAttr}>⚠ 会话疑卡住</span>`;
-    case 'SessionNotFound':
-      return ` <span class="tag tag-err"${titleAttr}>⚠ 会话已失联</span>`;
-    case 'Active':
-      return ` <span class="tag tag-hash"${titleAttr}>● 活跃</span>`;
-    default:
-      return '';
-  }
-}
-
-function renderSourceSchedulePrecheckHtml(schedule: ScheduledTaskItem | null | undefined): string {
-  if (!schedule) {
-    return '';
-  }
-
-  const hasPrecheckConfig = Boolean(schedule.precheckCommand && schedule.precheckCommand.trim());
-  const hasPrecheckState = schedule.lastPrecheckOutcome && schedule.lastPrecheckOutcome !== 'None';
-  if (!hasPrecheckConfig && !hasPrecheckState && (schedule.healthySkipCount || 0) <= 0) {
-    return '';
-  }
-
-  const meta = describePrecheckOutcome(schedule.lastPrecheckOutcome);
-  const checkedAtText = schedule.lastPrecheckAtUtc ? ` · ${formatTime(schedule.lastPrecheckAtUtc)}` : '';
-  const summaryText = schedule.lastPrecheckSummary
-    ? `<div class="schedule-precheck-summary" style="margin-top:3px;">${esc(schedule.lastPrecheckSummary)}</div>`
-    : '';
-
-  return `
-    <div class="schedule-precheck-box ${meta.boxClass}" style="margin-top:5px;">
-      <div class="schedule-precheck-head">
-        <span>
-          <span class="tag ${meta.tagClass}">${esc(meta.label)}</span>
-          <span class="tag">健康跳过 ${schedule.healthySkipCount || 0} 次</span>
-        </span>
-        <span class="text-muted">最近检查${esc(checkedAtText || '：-')}</span>
-      </div>
-      ${summaryText}
-    </div>
-  `;
-}
-
-function renderWorkflowStepProgressHtml(
-  task: TaskItem,
-  wfRun: WorkflowRunDetailPayload | undefined,
-  previewPayload: WorkflowValidatePayload | undefined
-): string {
-  const preview = previewPayload?.preview;
-  const executions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
-  const latestExecByStep = new Map<string, WorkflowStepExecutionSummary>();
-  for (const ex of executions) {
-    latestExecByStep.set(ex.stepId, ex);
-  }
-
-  const orderedNodes: Array<{ id: string; label: string; kind: string; parallelBranchIds?: string[] | null }> = [];
-  if (preview?.nodes?.length) {
-    for (const node of preview.nodes) {
-      orderedNodes.push({
-        id: node.id,
-        label: node.label || node.id,
-        kind: node.kind || 'step',
-        parallelBranchIds: node.parallelBranchIds
-      });
-    }
-  } else {
-    const seen = new Set<string>();
-    for (const ex of executions) {
-      if (ex.stepId.includes('/') && seen.has(ex.stepId.split('/')[0])) continue;
-      if (seen.has(ex.stepId)) continue;
-      seen.add(ex.stepId);
-      orderedNodes.push({
-        id: ex.stepId,
-        label: ex.stepId,
-        kind: ex.stepKind
-      });
-    }
-    if (wfRun?.run?.currentStepId && !seen.has(wfRun.run.currentStepId)) {
-      orderedNodes.push({
-        id: wfRun.run.currentStepId,
-        label: wfRun.run.currentStepId,
-        kind: 'step'
-      });
-    }
-  }
-
-  if (orderedNodes.length === 0) {
-    return `
-      <div class="text-muted" style="font-size:12px;">
-        ${task.workflowRunId ? '正在加载工作流步骤进度…' : '工作流已绑定，等待调度器启动工作流实例后展示步骤进度。'}
-      </div>
-    `;
-  }
-
-  const currentStepId = wfRun?.run?.currentStepId || '';
-  const runStatus = wfRun?.run?.status || (task.status === 'Queued' ? 'Pending' : task.status);
-
-  const pillsHtml = orderedNodes.map((node, idx) => {
-    const ex = latestExecByStep.get(node.id);
-    const isCurrent = currentStepId === node.id;
-    let derivedStatus = ex?.status || 'Pending';
-    if (isCurrent && task.status === 'Waiting' && task.waitKind === 'WorkflowApproval') {
-      derivedStatus = 'WaitingApproval';
-    } else if (isCurrent && runStatus === 'WaitingVerify') {
-      if (!ex || ex.status === 'Pending' || ex.status === 'Running' || ex.status === 'WaitingVerify') {
-        derivedStatus = 'WaitingVerify';
-      }
-    } else if (isCurrent && runStatus === 'WaitingMerge') {
-      if (!ex || ex.status === 'Pending' || ex.status === 'Running' || ex.status === 'WaitingMerge') {
-        derivedStatus = 'WaitingMerge';
-      }
-    } else if (isCurrent && (runStatus === 'Running' || task.status === 'Running')) {
-      if (!ex || ex.status === 'Pending' || ex.status === 'Running') {
-        derivedStatus = 'Running';
-      }
-    }
-    const meta = getWorkflowStepStatusMeta(derivedStatus);
-    const iterText = ex && (ex.globalAttempt > 1 || ex.loopIteration > 0)
-      ? `<span class="wf-step-iter">#${ex.globalAttempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
-      : '';
-    let parallelBadge = '';
-    if (node.kind.toLowerCase() === 'parallel') {
-      const branchIds = node.parallelBranchIds?.length
-        ? node.parallelBranchIds
-        : [...new Set(executions.filter(e => e.stepId.startsWith(`${node.id}/`)).map(e => e.stepId))];
-      if (branchIds.length > 0) {
-        const doneCount = branchIds.filter(bid => {
-          const be = latestExecByStep.get(bid);
-          return be && (be.status === 'Completed' || be.status === 'Done' || be.status === 'Skipped');
-        }).length;
-        parallelBadge = `<span class="wf-step-iter">⑂${doneCount}/${branchIds.length}</span>`;
-      }
-    }
-    return `
-      ${idx > 0 ? '<span class="wf-step-arrow" aria-hidden="true">→</span>' : ''}
-      <div class="wf-step-pill ${meta.cls}${isCurrent ? ' is-current' : ''}" title="${esc(`${node.id} (${node.kind}) · ${meta.label}`)}">
-        <span class="wf-step-icon">${meta.icon}</span>
-        <span class="wf-step-name">${esc(node.label)}</span>
-        <span class="wf-step-kind">${esc(node.kind)}</span>
-        ${parallelBadge}
-        ${iterText}
-      </div>
-    `;
-  }).join('');
-
-  return `<div class="wf-progress-strip">${pillsHtml}</div>`;
-}
-
-function renderActiveParallelBranchesHtml(wfRun: WorkflowRunDetailPayload | undefined): string {
-  if (!wfRun?.run) return '';
-  const activeBranches = wfRun.run.activeParallelBranches || [];
-  const currentStepId = wfRun.run.currentStepId || '';
-  const executions = Array.isArray(wfRun.executions) ? wfRun.executions : [];
-  const currentBranchExecs = currentStepId
-    ? executions.filter(e => e.stepId.startsWith(`${currentStepId}/`))
-    : [];
-
-  if (activeBranches.length === 0 && currentBranchExecs.length === 0) {
-    return '';
-  }
-
-  const rows = activeBranches.length > 0
-    ? activeBranches.map(ab => {
-        const sm = getWorkflowStepStatusMeta(ab.status);
-        return `<span class="tag ${sm.cls}" title="${esc(`${ab.compiledBranchId}${ab.sessionId ? ` · 会话 ${ab.sessionId}` : ''}${ab.error ? ` · ${ab.error}` : ''}`)}">${sm.icon} ⑂ ${esc(ab.branchId)}${ab.model ? ` (${esc(ab.model)})` : ''}${ab.sessionId ? ` · ${esc(ab.sessionId.slice(0, 6))}` : ''}</span>`;
-      })
-    : currentBranchExecs.map(ex => {
-        const sm = getWorkflowStepStatusMeta(ex.status);
-        const brName = ex.stepId.slice(currentStepId.length + 1);
-        return `<span class="tag ${sm.cls}" title="${esc(`${ex.stepId} · ${sm.label}`)}">${sm.icon} ⑂ ${esc(brName)}${ex.model ? ` (${esc(ex.model)})` : ''}${ex.verdict ? ` · ${esc(ex.verdict)}` : ''}</span>`;
-      });
-
-  return `
-    <div class="wf-parallel-active-strip">
-      <span class="text-muted" style="font-size:11px;font-weight:600;">并行分支状态：</span>
-      ${rows.join('')}
-    </div>
-  `;
-}
-
-function renderWorkflowLoopRecordsHtml(
-  wfRun: WorkflowRunDetailPayload | undefined,
-  previewPayload: WorkflowValidatePayload | undefined
-): string {
-  if (!wfRun?.run) return '';
-  const loopEntries = Object.entries(wfRun.run.loopDomainIterations || {});
-  const boundaries = Array.isArray(previewPayload?.preview?.loopBoundaries) ? previewPayload!.preview!.loopBoundaries : [];
-  const executions = Array.isArray(wfRun.executions) ? wfRun.executions : [];
-
-  const domainBadges = loopEntries.map(([domainId, count]) => {
-    const boundary = boundaries.find(b => b.loopKey === domainId || b.subflowDomainId === domainId || b.stepId === domainId);
-    const maxText = boundary ? ` / ${boundary.maxIterations} (超限→${boundary.onMaxIterations})` : '';
-    return `<span class="tag tag-wf" title="循环域 ${esc(domainId)}">🔁 ${esc(domainId)}: ${count}${esc(maxText)}</span>`;
-  });
-
-  if (domainBadges.length === 0 && executions.length === 0) {
-    return '';
-  }
-
-  const rowsHtml = executions.slice(-12).reverse().map(ex => {
-    const meta = getWorkflowStepStatusMeta(ex.status);
-    const edgeText = ex.transitionEdgeKind ? `边:${ex.transitionEdgeKind}` : '';
-    const verdictText = ex.verdict ? `结论:${ex.verdict}` : '';
-    const nextText = ex.nextStepId ? `→ ${ex.nextStepId}` : '';
-    const loopTag = ex.loopIteration > 0 ? `循环#${ex.loopIteration}` : `第${ex.globalAttempt}次`;
-    const note = ex.error || ex.summary || '';
-    const dur = ex.endedAtUtc
-      ? formatDuration(Math.max(0, (new Date(ex.endedAtUtc).getTime() - new Date(ex.startedAtUtc).getTime()) / 1000))
-      : '进行中';
-    return `
-      <div class="wf-exec-row">
-        <span class="wf-exec-badge ${meta.cls}">${meta.icon} ${esc(ex.stepId)}</span>
-        <span class="tag">${esc(ex.stepKind)}</span>
-        <span class="tag">${esc(loopTag)}</span>
-        ${edgeText ? `<span class="tag tag-plan">${esc(edgeText)}</span>` : ''}
-        ${verdictText ? `<span class="tag">${esc(verdictText)}</span>` : ''}
-        ${nextText ? `<span class="tag">${esc(nextText)}</span>` : ''}
-        <span class="text-faint wf-exec-dur">${esc(dur)}</span>
-        ${note ? `<div class="wf-exec-note">${esc(note)}</div>` : ''}
-      </div>
-    `;
-  }).join('');
-
-  return `
-    <div class="wf-loop-box">
-      <div class="wf-loop-head">
-        <strong>执行与循环轮次记录</strong>
-        <div class="wf-loop-domains">${domainBadges.join(' ') || '<span class="text-faint">暂无有界循环迭代</span>'}</div>
-      </div>
-      ${rowsHtml ? `<div class="wf-exec-list">${rowsHtml}</div>` : ''}
-    </div>
-  `;
-}
-
-function renderHumanActionDetailSlot(
-  payload: TaskDetailPayload,
-  transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks,
-  ctx: DetailDrawerContext,
-  sessionOpenHint: string
-): void {
-  const host = document.getElementById('detailSlotHuman');
-  if (!host) return;
-  const task = payload.detail.task;
-  if (task.executionMode !== 'Manual') {
-    host.innerHTML = '';
-    lastRenderedHumanSlotKey = '';
-    return;
-  }
-
-  // 在重渲染前抢先保留用户正在输入的草稿
-  const prevSummaryEl = host.querySelector<HTMLTextAreaElement>('#humanCompleteSummary');
-  if (prevSummaryEl) manualCompleteSummaryDraftByTask.set(task.id, prevSummaryEl.value);
-  const prevCommitEl = host.querySelector<HTMLInputElement>('#humanCompleteCommit');
-  if (prevCommitEl) manualCommitHashDraftByTask.set(task.id, prevCommitEl.value);
-  const prevAssistInstrEl = host.querySelector<HTMLTextAreaElement>('#humanAssistInstruction');
-  if (prevAssistInstrEl) manualAssistInstructionDraftByTask.set(task.id, prevAssistInstrEl.value);
-  const prevAssistAdapterEl = host.querySelector<HTMLSelectElement>('#humanAssistAdapter');
-  if (prevAssistAdapterEl) manualAssistAdapterByTask.set(task.id, prevAssistAdapterEl.value);
-
-  const prerequisites = Array.isArray(payload.detail.prerequisites) ? payload.detail.prerequisites : [];
-  const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
-  const isTerminal = task.status === 'Done' || task.status === 'Cancelled';
-  const isReady = task.status === 'Waiting' && task.waitKind === 'HumanAction';
-  const canConfirmComplete = !isTerminal && (isReady || task.status === 'Failed');
-  const assistExpanded = manualAssistExpandedByTask.has(task.id);
-  const adapters = ctx.adapters || [];
-
-  const renderSig = JSON.stringify({
-    id: task.id,
-    status: task.status,
-    waitKind: task.waitKind,
-    desc: task.description,
-    sessionId: task.sessionId || '',
-    sessionTitle: task.sessionTitle || '',
-    openHint: sessionOpenHint || '',
-    unmetIds: unmetDeps.map(d => d.taskId),
-    assistExpanded,
-    adapters: adapters.map(a => `${a.name}:${a.isAvailable ? 1 : 0}`)
-  });
-
-  if (renderSig === lastRenderedHumanSlotKey && host.children.length > 0) {
-    return;
-  }
-  lastRenderedHumanSlotKey = renderSig;
-
-  const renderedDescHtml = task.description?.trim()
-    ? renderMarkdownHtml(task.description)
-    : '<p class="text-muted">（未填写操作说明，可点击上方「编辑工单」补充面向人类的 Markdown 指引）</p>';
-
-  const summaryDraft = manualCompleteSummaryDraftByTask.get(task.id) ?? '';
-  const commitDraft = manualCommitHashDraftByTask.get(task.id) ?? '';
-  const assistInstrDraft = manualAssistInstructionDraftByTask.get(task.id) ?? '';
-  const assistAdapterDraft = manualAssistAdapterByTask.get(task.id) ?? '';
-
-  const adapterOptionsHtml = [
-    `<option value=""${!assistAdapterDraft ? ' selected' : ''}>跟随当前仓库/用户默认环境</option>`,
-    ...adapters.map(a => {
-      const label = a.displayName || a.name;
-      return `<option value="${esc(a.name)}"${assistAdapterDraft === a.name ? ' selected' : ''}>${esc(label)}（${a.isAvailable ? '就绪' : '未连'}）</option>`;
-    })
-  ].join('');
-
-  const statusHeadline = isReady
-    ? '👤 已就绪 · 等待您人工处理并确认完成'
-    : task.status === 'Blocked'
-      ? `⏳ 等待前置完成（${unmetDeps.map(d => `#${d.taskId}`).join('、') || '前置未就绪'}）`
-      : task.status === 'Draft'
-        ? '📝 草稿状态 · 发布后按前置依赖自动流转'
-        : task.status === 'Failed'
-          ? '⚠️ 当前处于需介入状态 · 可处理后确认完成或重新激活'
-          : '';
-
-  const assistSessionLinkHtml = task.sessionId
-    ? `
-      <div class="text-muted" style="font-size:11.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <span>最近协助会话：<strong>${esc(task.sessionTitle || task.sessionId)}</strong></span>
-        ${sessionOpenHint ? `<code style="font-size:11px;">${esc(sessionOpenHint)}</code><button type="button" class="btn btn-xs" id="humanCopyAssistSessionBtn">复制</button>` : ''}
-      </div>
-    `
-    : '';
-
-  const workbenchHtml = !isTerminal
-    ? `
-      <div class="human-workbench-card ${task.status === 'Blocked' ? 'is-blocked' : ''}" id="humanWorkbenchCard">
-        <div class="human-workbench-head">
-          <div>
-            <div style="font-weight:700;font-size:13px;">${esc(statusHeadline)}</div>
-            <div class="text-muted" style="font-size:11.5px;margin-top:2px;">
-              本工单为【人工参与】关卡，不自动调度 AI，且禁止 AI 通过 CLI/MCP 自动完单。
-            </div>
-          </div>
-          <div class="action-bar">
-            <button type="button" class="btn btn-sm" id="humanAssistToggleBtn" title="拉起一个 AI 会话协助调整上下游工单、修改计划或排查前置成果问题">
-              🤖 ${assistExpanded ? '收起 AI 协助面板' : '拉起 AI 会话进行调整'}
-            </button>
-          </div>
-        </div>
-        ${assistSessionLinkHtml}
-        ${canConfirmComplete ? `
-          <div class="human-workbench-form">
-            <label class="field">
-              <span>处理备注 / 操作结果（可选，确认完成后会自动带入下游 AI 工单上下文）</span>
-              <textarea id="humanCompleteSummary" rows="2" placeholder="例如：已审核通过并完成受保护分支推送 / 已在生产控制台完成密钥配置...">${esc(summaryDraft)}</textarea>
-            </label>
-            <div class="field-row" style="align-items:flex-end;">
-              <label class="field" style="flex:1;">
-                <span>相关提交哈希（可选，如手动推送 Git 受保护分支后的 commit）</span>
-                <input id="humanCompleteCommit" type="text" class="mono" value="${esc(commitDraft)}" placeholder="留空表示无代码提交" />
-              </label>
-              <button type="button" class="btn btn-success" id="humanCompleteBtn" style="height:34px;flex-shrink:0;">✓ 确认完成并解锁下游</button>
-            </div>
-          </div>
-        ` : ''}
-        ${assistExpanded ? `
-          <div class="human-assist-box" id="humanAssistBox">
-            <div class="human-assist-box-head">
-              <span>🤖 拉起 AI 协助会话（不改变本单待人工状态，不创建 Worktree）</span>
-            </div>
-            <label class="field">
-              <span>补充指示（可选：告诉 AI 需要修改哪些下游工单、调整计划或核查什么问题）</span>
-              <textarea id="humanAssistInstruction" rows="3" placeholder="例如：审核发现前置接口字段命名不规范，请帮我调整下游工单 #12 的描述并新增一个修复子单...">${esc(assistInstrDraft)}</textarea>
-            </label>
-            <div class="field-row" style="align-items:flex-end;">
-              <label class="field" style="flex:1;">
-                <span>执行环境（Harness）</span>
-                <select id="humanAssistAdapter">${adapterOptionsHtml}</select>
-              </label>
-              <button type="button" class="btn btn-primary btn-sm" id="humanAssistLaunchBtn" style="height:32px;flex-shrink:0;">🚀 立即拉起 AI 协助会话</button>
-            </div>
-          </div>
-        ` : ''}
-      </div>
-    `
-    : '';
-
-  host.innerHTML = `
-    <div class="human-guide-card">
-      <div class="human-guide-head">
-        <div class="human-guide-title">
-          <span class="tag tag-manual">👤 人工参与</span>
-          <span>人工操作说明</span>
-        </div>
-        <span class="text-faint" style="font-size:11px;">Markdown 渲染</span>
-      </div>
-      <div class="md-body human-guide-body" id="humanGuideMarkdownBody">${renderedDescHtml}</div>
-    </div>
-    ${workbenchHtml}
-  `;
-
-  // 绑定 Markdown 内相对文档链接点击预览
-  const mdBodyEl = host.querySelector<HTMLElement>('#humanGuideMarkdownBody');
-  if (mdBodyEl) {
-    mdBodyEl.querySelectorAll<HTMLAnchorElement>('a.md-rel-link').forEach(link => {
-      link.onclick = (ev) => {
-        ev.preventDefault();
-        const rel = link.dataset.mdRelLink;
-        if (!rel) return;
-        callbacks.onOpenDocument({
-          taskId: task.id,
-          taskTitle: task.title,
-          relativePath: rel,
-          readOnly: isTerminal || Boolean(task.isArchived)
-        });
-      };
-    });
-  }
-
-  const summaryEl = host.querySelector<HTMLTextAreaElement>('#humanCompleteSummary');
-  if (summaryEl) {
-    summaryEl.oninput = () => manualCompleteSummaryDraftByTask.set(task.id, summaryEl.value);
-  }
-  const commitEl = host.querySelector<HTMLInputElement>('#humanCompleteCommit');
-  if (commitEl) {
-    commitEl.oninput = () => manualCommitHashDraftByTask.set(task.id, commitEl.value);
-  }
-  const assistInstrEl = host.querySelector<HTMLTextAreaElement>('#humanAssistInstruction');
-  if (assistInstrEl) {
-    assistInstrEl.oninput = () => manualAssistInstructionDraftByTask.set(task.id, assistInstrEl.value);
-  }
-  const assistAdapterEl = host.querySelector<HTMLSelectElement>('#humanAssistAdapter');
-  if (assistAdapterEl) {
-    assistAdapterEl.onchange = () => manualAssistAdapterByTask.set(task.id, assistAdapterEl.value);
-  }
-
-  const copyAssistBtn = host.querySelector<HTMLButtonElement>('#humanCopyAssistSessionBtn');
-  if (copyAssistBtn && sessionOpenHint) {
-    copyAssistBtn.onclick = () => copyTextWithToast(sessionOpenHint, '已复制协助会话标识');
-  }
-
-  const toggleAssistBtn = host.querySelector<HTMLButtonElement>('#humanAssistToggleBtn');
-  if (toggleAssistBtn) {
-    toggleAssistBtn.onclick = () => {
-      if (manualAssistExpandedByTask.has(task.id)) {
-        manualAssistExpandedByTask.delete(task.id);
-      } else {
-        manualAssistExpandedByTask.add(task.id);
-      }
-      renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
-    };
-  }
-
-  const completeBtn = host.querySelector<HTMLButtonElement>('#humanCompleteBtn');
-  if (completeBtn) {
-    completeBtn.onclick = () => {
-      void (async () => {
-        const note = (summaryEl?.value || '').trim() || '人工确认完成';
-        const commitHash = (commitEl?.value || '').trim() || undefined;
-        completeBtn.disabled = true;
-        completeBtn.textContent = '提交中...';
-        try {
-          await transport.completeTask(task.id, note, commitHash);
-          manualCompleteSummaryDraftByTask.delete(task.id);
-          manualCommitHashDraftByTask.delete(task.id);
-          manualAssistExpandedByTask.delete(task.id);
-          lastRenderedHumanSlotKey = '';
-          showToast(`人工参与工单 #${task.id} 已确认完成，已解锁下游工单`);
-          await callbacks.onRefresh();
-        } catch (err) {
-          showToast(`确认完成失败：${(err as Error).message}`);
-          completeBtn.disabled = false;
-          completeBtn.textContent = '✓ 确认完成并解锁下游';
-        }
-      })();
-    };
-  }
-
-  const launchAssistBtn = host.querySelector<HTMLButtonElement>('#humanAssistLaunchBtn');
-  if (launchAssistBtn) {
-    launchAssistBtn.onclick = () => {
-      void (async () => {
-        const instruction = (assistInstrEl?.value || '').trim() || undefined;
-        const adapterName = (assistAdapterEl?.value || '').trim() || undefined;
-        launchAssistBtn.disabled = true;
-        launchAssistBtn.textContent = '正在拉起会话...';
-        try {
-          const res = await transport.launchAssistSession(task.id, { instruction, adapterName });
-          manualAssistInstructionDraftByTask.delete(task.id);
-          lastRenderedHumanSlotKey = '';
-          showToast(`已拉起 AI 协助会话：${res.sessionTitle || res.sessionId}（${res.adapterName}）`);
-          await callbacks.onRefresh();
-        } catch (err) {
-          showToast(`拉起 AI 协助会话失败：${(err as Error).message}`);
-          launchAssistBtn.disabled = false;
-          launchAssistBtn.textContent = '🚀 立即拉起 AI 协助会话';
-        }
-      })();
-    };
-  }
-}
-
-function renderWorkflowDetailSlot(
-  payload: TaskDetailPayload,
-  transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks,
-  _ctx: DetailDrawerContext,
-  _sessionOpenHint: string
-): void {
-  const host = document.getElementById('detailSlotWorkflow');
-  if (!host) return;
-  const task = payload.detail.task;
-  const isWorkflowTask = task.executionMode === 'Workflow' || Boolean(task.workflowId || task.workflowRunId);
-  if (!isWorkflowTask) {
-    destroyDetailRuntimeCanvas();
-    host.innerHTML = '';
-    delete host.dataset.wfSig;
-    return;
-  }
-
-  const runId = task.workflowRunId || '';
-  const wfRun = runId ? workflowRunCache.get(runId) : undefined;
-  const wfAnalytics = runId ? workflowAnalyticsCache.get(runId) : undefined;
-  const wfAnalyticsErr = runId ? workflowAnalyticsError.get(runId) : undefined;
-  const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
-  const preview = task.workflowId ? workflowPreviewCache.get(task.workflowId) : undefined;
-  const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
-  const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
-  const cachedApproval = approvalCacheKey ? workflowApprovalCache.get(approvalCacheKey) : undefined;
-  const pendingApproval = cachedApproval || wfRun?.pendingApproval || null;
-  const approvalErr = approvalCacheKey ? workflowApprovalError.get(approvalCacheKey) : undefined;
-  const maxSteps = wfRun?.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
-
-  const sig = JSON.stringify({
-    taskId: task.id,
-    status: task.status,
-    waitKind: task.waitKind,
-    waitReason: task.waitReason,
-    workflowId: task.workflowId,
-    runId,
-    runStatus: wfRun?.run?.status,
-    currentStepId: wfRun?.run?.currentStepId,
-    currentExecutionId: wfRun?.run?.currentExecutionId,
-    currentRound: wfRun?.run?.currentRound,
-    budgetExceeded: wfRun?.run?.budgetExceededTriggered,
-    activeBranches: wfRun?.run?.activeParallelBranches?.map(b => `${b.branchId}:${b.status}:${b.sessionId || ''}`),
-    totalSteps: wfRun?.run?.totalStepsExecuted,
-    maxSteps,
-    execLen: wfExecutions.length,
-    lastExec: wfExecutions[wfExecutions.length - 1]?.status,
-    lastExecUpdated: wfExecutions[wfExecutions.length - 1]?.endedAtUtc,
-    hasPreview: Boolean(preview?.preview?.nodes?.length),
-    approvalStep: pendingApproval?.stepId,
-    approvalNonce: pendingApproval?.approvalNonce || '',
-    requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
-    approvalErr,
-    analyticsRounds: wfAnalytics?.rounds?.length ?? -1,
-    analyticsTokens: wfAnalytics ? `${wfAnalytics.totalInputTokens}:${wfAnalytics.totalOutputTokens}:${wfAnalytics.totalCachedTokens}:${wfAnalytics.totalEstimatedCostUsd}` : '',
-    analyticsErr: wfAnalyticsErr || '',
-    viewMode: detailWfViewMode
-  });
-
-  if (host.dataset.wfSig === sig) {
-    return;
-  }
-
-  // 在重新渲染前保存用户在审批意见框中的草稿，避免后台轮询或状态切换冲掉输入。
-  const prevNoteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
-  if (prevNoteEl && runId) {
-    workflowApprovalDraftByRun.set(runId, prevNoteEl.value);
-  }
-  destroyDetailRuntimeCanvas();
-  host.dataset.wfSig = sig;
-
-  let approvalCardHtml = '';
-  if (isApprovalWait && runId) {
-    const nonce = pendingApproval?.approvalNonce || '';
-    const promptText = pendingApproval?.prompt || task.waitReason || '工作流执行至人工审批关卡，请审阅当前产物的质量与范围后决定批准继续或驳回修改。';
-    const draftVal = workflowApprovalDraftByRun.get(runId) || '';
-    approvalCardHtml = `
-      <div class="wf-approval-card">
-        <div class="wf-approval-head">
-          <span class="wf-approval-title">⚠ 工作流人工审批关卡</span>
-          <span class="action-bar" style="gap:4px;">
-            <span class="tag tag-warn">${esc(pendingApproval?.stepId || wfRun?.run?.currentStepId || 'approval')}</span>
-            ${pendingApproval?.requireNoteOnReject ? '<span class="tag tag-warn">驳回必填说明</span>' : ''}
-          </span>
-        </div>
-        <div class="wf-approval-prompt">${esc(promptText)}</div>
-        <textarea id="wfApprovalNote" rows="2" placeholder="${pendingApproval?.requireNoteOnReject ? '填写审批意见（驳回时必须填写原因说明）...' : '填写审批意见或驳回修改指导（驳回时建议填写原因）...'}">${esc(draftVal)}</textarea>
-        <div class="action-bar" style="justify-content:space-between;align-items:center;">
-          <span class="text-faint" style="font-size:11px;">
-            ${nonce
-              ? '审批凭证已就绪，点击批准或驳回将立即驱动工作流推进。'
-              : approvalErr
-                ? `获取审批凭证失败：${esc(approvalErr)}`
-                : '正在通过安全通道获取审批凭证 (approvalNonce)…'}
-          </span>
-          <div class="action-bar">
-            ${!nonce ? '<button type="button" class="btn btn-sm" id="actWfRefreshApproval">刷新审批凭证</button>' : ''}
-            <button type="button" class="btn btn-danger btn-sm" id="actWfReject" ${nonce ? '' : 'disabled'}>✕ 驳回</button>
-            <button type="button" class="btn btn-success btn-sm" id="actWfApprove" ${nonce ? '' : 'disabled'}>✓ 批准并继续</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  const totalExecuted = wfRun?.run?.totalStepsExecuted ?? 0;
-  const runStatusText = wfRun?.run?.status || (task.workflowRunId ? '加载中…' : '待启动');
-  const currentRound = wfRun?.run?.currentRound ?? (wfAnalytics?.rounds?.length || 0);
-  const canRenderGraph = Boolean(preview?.preview?.nodes?.length);
-  const useGraphView = canRenderGraph && detailWfViewMode === 'graph';
-  const analyticsHtml = runId
-    ? renderWorkflowRoundAnalyticsHtml(wfAnalytics, {
-        loading: !wfAnalytics && !wfAnalyticsErr,
-        error: wfAnalyticsErr,
-        refreshBtnId: 'actWfRefreshAnalytics',
-        budgetExceededTriggered: wfRun?.run?.budgetExceededTriggered
-      })
-    : '';
-
-  host.innerHTML = `
-    ${approvalCardHtml}
-    <div class="section wf-panel-section">
-      <div class="section-head">
-        <h3>工作流执行进度</h3>
-        <div class="action-bar" style="gap:6px;">
-          <span class="text-muted" style="font-size:11.5px;">
-            <code>${esc(task.workflowId || 'Workflow')}</code>
-            · 状态 <strong>${esc(runStatusText)}</strong>
-            · 步数 ${totalExecuted}/${maxSteps}
-            ${currentRound > 0 ? ` · 轮次 <strong>R${currentRound}</strong>` : ''}
-            ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
-          </span>
-          ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
-        </div>
-      </div>
-      ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, preview)}
-      ${renderActiveParallelBranchesHtml(wfRun)}
-      ${renderWorkflowLoopRecordsHtml(wfRun, preview)}
-      ${analyticsHtml}
-    </div>
-  `;
-
-  document.getElementById('actWfToggleViewMode')?.addEventListener('click', () => {
-    detailWfViewMode = detailWfViewMode === 'graph' ? 'strip' : 'graph';
-    delete host.dataset.wfSig;
-    renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-  });
-
-  document.getElementById('actWfRefreshAnalytics')?.addEventListener('click', () => {
-    if (!runId) return;
-    workflowAnalyticsLastFetchAt.delete(runId);
-    workflowAnalyticsError.delete(runId);
-    void transport.getWorkflowAnalytics({ runId, includeRounds: true })
-      .then(res => {
-        workflowAnalyticsCache.set(runId, res);
-        workflowAnalyticsLastFetchAt.set(runId, Date.now());
-        if (mountedTaskId === task.id) {
-          delete host.dataset.wfSig;
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        }
-      })
-      .catch(err => {
-        workflowAnalyticsError.set(runId, (err as Error).message);
-        if (mountedTaskId === task.id) {
-          delete host.dataset.wfSig;
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        }
-      });
-  });
-
-  if (useGraphView && preview?.preview) {
-    const graphHost = document.getElementById('detailWfGraphHost');
-    if (graphHost) {
-      detailRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
-        mode: 'runtime',
-        direction: 'LR',
-        readOnly: true
-      });
-      detailRuntimeCanvas.render(buildDagFromPreview(preview.preview), {
-        direction: 'LR',
-        readOnly: true,
-        fitIfFirst: true,
-        runtimeOverlay: {
-          run: wfRun?.run,
-          executions: wfExecutions,
-          currentPrompt: wfRun?.currentPrompt,
-          isApprovalWait,
-          onOpenArtifact: (artifactPath) => {
-            callbacks.onOpenDocument({
-              taskId: task.id,
-              taskTitle: task.title,
-              relativePath: artifactPath,
-              mode: 'preview'
-            });
-          }
-        }
-      });
-    }
-  }
-
-  if (isApprovalWait && runId) {
-    const noteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
-    if (noteEl) {
-      noteEl.oninput = () => {
-        workflowApprovalDraftByRun.set(runId, noteEl.value);
-      };
-    }
-
-    const refreshApprovalMetadata = () => {
-      clearWorkflowApprovalCacheForRun(runId);
-      const key = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
-      void transport.getWorkflowApproval(runId).then(res => {
-        workflowApprovalCache.set(key, res);
-        workflowApprovalError.delete(key);
-        try {
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        } catch (renderErr) {
-          showToast(`刷新工作流视图失败：${(renderErr as Error).message}`);
-        }
-      }).catch(err => {
-        workflowApprovalError.set(key, (err as Error).message);
-        try {
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        } catch {
-          // ignore render errors during error recovery
-        }
-      });
-    };
-
-    const refreshBtn = document.getElementById('actWfRefreshApproval') as HTMLButtonElement | null;
-    if (refreshBtn) {
-      refreshBtn.onclick = refreshApprovalMetadata;
-    }
-
-    const resolveApproval = async (approved: boolean) => {
-      const approveBtn = document.getElementById('actWfApprove') as HTMLButtonElement | null;
-      const rejectBtn = document.getElementById('actWfReject') as HTMLButtonElement | null;
-      try {
-        const currentRun = workflowRunCache.get(runId);
-        const currentKey = getWorkflowApprovalCacheKey(runId, currentRun);
-        const latestApproval = workflowApprovalCache.get(currentKey) || currentRun?.pendingApproval;
-        const nonce = latestApproval?.approvalNonce;
-        if (!nonce) {
-          showToast('尚未获取到审批凭证 (approvalNonce)，请稍候或点击刷新审批凭证');
-          return;
-        }
-        const noteElNow = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
-        const note = noteElNow?.value.trim() || undefined;
-        if (!approved && latestApproval?.requireNoteOnReject && !note) {
-          showToast('该审批步骤要求驳回时必须填写原因说明');
-          noteElNow?.focus();
-          return;
-        }
-        if (approveBtn) approveBtn.disabled = true;
-        if (rejectBtn) rejectBtn.disabled = true;
-        await transport.resolveWorkflowApproval(runId, {
-          approved,
-          approvalNonce: nonce,
-          note,
-          expectedTaskRevision: task.revision
-        });
-        workflowApprovalDraftByRun.delete(runId);
-        clearWorkflowApprovalCacheForRun(runId);
-        workflowRunLastFetchAt.delete(runId);
-        showToast(approved ? '已批准工作流审批，工作流将继续推进' : '已驳回当前工作流步骤');
-        await callbacks.onRefresh();
-      } catch (err) {
-        const handled = await handleStaleRevisionConflict(err, {
-          actionLabel: `工作流审批（工单 #${task.id}）`,
-          onRefresh: () => callbacks.onRefresh()
-        });
-        if (!handled) {
-          showToast(`工作流审批操作失败：${(err as Error).message}`);
-        }
-        clearWorkflowApprovalCacheForRun(runId);
-        workflowRunLastFetchAt.delete(runId);
-        refreshApprovalMetadata();
-        if (approveBtn) approveBtn.disabled = false;
-        if (rejectBtn) rejectBtn.disabled = false;
-      }
-    };
-
-    const approveBtn = document.getElementById('actWfApprove');
-    if (approveBtn) approveBtn.onclick = () => { void resolveApproval(true); };
-    const rejectBtn = document.getElementById('actWfReject');
-    if (rejectBtn) rejectBtn.onclick = () => { void resolveApproval(false); };
-  }
-}
-
-async function hydrateWorkflowData(
-  payload: TaskDetailPayload,
-  transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks,
-  ctx: DetailDrawerContext,
-  sessionOpenHint: string
-): Promise<void> {
-  const task = payload.detail.task;
-  const isWorkflowTask = task.executionMode === 'Workflow' || Boolean(task.workflowId || task.workflowRunId);
-  if (!isWorkflowTask) return;
-
-  const tasks: Array<Promise<boolean>> = [];
-
-  if (task.workflowId && !workflowPreviewCache.has(task.workflowId)) {
-    const key = `preview:${task.workflowId}`;
-    if (!workflowFetchInFlight.has(key)) {
-      workflowFetchInFlight.add(key);
-      tasks.push(
-        transport.validateWorkflow(task.workflowId)
-          .then(res => {
-            workflowPreviewCache.set(task.workflowId!, res);
-            return true;
-          })
-          .catch(() => false)
-          .finally(() => { workflowFetchInFlight.delete(key); })
-      );
-    }
-  }
-
-  let runUpdated = false;
-  if (task.workflowRunId) {
-    const runId = task.workflowRunId;
-    const cachedRun = workflowRunCache.get(runId);
-    const lastAt = workflowRunLastFetchAt.get(runId) || 0;
-    const isTerminalTask = ['Done', 'Cancelled'].includes(task.status);
-    const shouldRefreshRun = !cachedRun || (!isTerminalTask && Date.now() - lastAt > 3000);
-    if (shouldRefreshRun) {
-      const key = `run:${runId}`;
-      if (!workflowFetchInFlight.has(key)) {
-        workflowFetchInFlight.add(key);
-        workflowRunLastFetchAt.set(runId, Date.now());
-        tasks.push(
-          transport.getWorkflowRun(runId)
-            .then(res => {
-              if (!res?.run) return false;
-              workflowRunCache.set(runId, res);
-              if (res.run.status !== 'WaitingApproval' && !res.run.waitingApproval) {
-                clearWorkflowApprovalCacheForRun(runId);
-              } else if (res.pendingApproval?.approvalNonce) {
-                const key = getWorkflowApprovalCacheKey(runId, res);
-                workflowApprovalCache.set(key, res.pendingApproval);
-                workflowApprovalError.delete(key);
-              }
-              runUpdated = true;
-              return true;
-            })
-            .catch(() => false)
-            .finally(() => { workflowFetchInFlight.delete(key); })
-        );
-      }
-    }
-
-    const cachedAnalytics = workflowAnalyticsCache.get(runId);
-    const lastAnalyticsAt = workflowAnalyticsLastFetchAt.get(runId) || 0;
-    const shouldRefreshAnalytics = !cachedAnalytics || (!isTerminalTask && Date.now() - lastAnalyticsAt > 5000);
-    if (shouldRefreshAnalytics) {
-      const aKey = `analytics:${runId}`;
-      if (!workflowFetchInFlight.has(aKey)) {
-        workflowFetchInFlight.add(aKey);
-        workflowAnalyticsLastFetchAt.set(runId, Date.now());
-        tasks.push(
-          transport.getWorkflowAnalytics({ runId, includeRounds: true })
-            .then(res => {
-              workflowAnalyticsCache.set(runId, res);
-              workflowAnalyticsError.delete(runId);
-              return true;
-            })
-            .catch(err => {
-              workflowAnalyticsError.set(runId, (err as Error).message);
-              return true;
-            })
-            .finally(() => { workflowFetchInFlight.delete(aKey); })
-        );
-      }
-    }
-
-    const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
-    if (isApprovalWait) {
-      const currentRun = workflowRunCache.get(runId);
-      const approvalKey = getWorkflowApprovalCacheKey(runId, currentRun);
-      const hasNonce = Boolean(currentRun?.pendingApproval?.approvalNonce || workflowApprovalCache.get(approvalKey)?.approvalNonce);
-      const appKey = `approval:${approvalKey}`;
-      if (!hasNonce && !workflowFetchInFlight.has(appKey)) {
-        workflowFetchInFlight.add(appKey);
-        tasks.push(
-          transport.getWorkflowApproval(runId)
-            .then(res => {
-              const latestKey = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
-              workflowApprovalCache.set(latestKey, res);
-              workflowApprovalError.delete(latestKey);
-              return true;
-            })
-            .catch(err => {
-              const latestKey = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
-              workflowApprovalError.set(latestKey, (err as Error).message);
-              return true;
-            })
-            .finally(() => { workflowFetchInFlight.delete(appKey); })
-        );
-      }
-    } else {
-      clearWorkflowApprovalCacheForRun(runId);
-    }
-  }
-
-  if (tasks.length === 0) return;
-  try {
-    const results = await Promise.all(tasks);
-    if (mountedTaskId !== task.id) return;
-    if (results.some(Boolean)) {
-      if (runUpdated) {
-        updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
-      } else {
-        renderHumanActionDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
-  renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
-  renderGovernanceScopeSlot(payload, transport, callbacks);
-  renderCheckpointsSlot(payload, transport, callbacks);
-      }
-    }
-  } catch (err) {
-    showToast(`同步工作流详情失败：${(err as Error).message}`);
-  }
-}
-
-
-function renderGovernanceScopeSlot(
-  payload: TaskDetailPayload,
-  transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks
-): void {
-  const host = document.getElementById('detailSlotGovernance');
-  if (!host) return;
-  const task = payload.detail.task;
-  const gov = payload.detail.governance;
-  const pendingCount = gov?.pendingExpandCount ?? 0;
-  const hasGovernanceActivity = Boolean(
-    gov && (pendingCount > 0 || (gov.scopeRevision ?? 0) > 0 || (gov.excludedScopeCount ?? 0) > 0 || ['Done', 'Cancelled', 'Failed'].includes(task.status))
-  );
-
-  if (!hasGovernanceActivity) {
-    governanceDetailCache.delete(task.id);
-    host.innerHTML = '';
-    return;
-  }
-
-  const cached = governanceDetailCache.get(task.id);
-  if (!cached && !governanceFetchInFlight.has(task.id)) {
-    governanceFetchInFlight.add(task.id);
-    void transport.getTaskGovernance(task.id)
-      .then(res => {
-        governanceDetailCache.set(task.id, res);
-        if (mountedTaskId === task.id) {
-          renderGovernanceScopeSlot(payload, transport, callbacks);
-        }
-      })
-      .catch(() => {
-        // ignore transient governance fetch failure
-      })
-      .finally(() => {
-        governanceFetchInFlight.delete(task.id);
-      });
-  }
-
-  const allRevisions = cached?.scopeRevisions || [];
-  const pendingList = cached
-    ? (cached.pendingScopeRevisions && cached.pendingScopeRevisions.length > 0
-      ? cached.pendingScopeRevisions
-      : allRevisions.filter(r => r.status === 'Pending'))
-    : [];
-  const historyList = allRevisions.filter(r => r.status !== 'Pending');
-
-  if (pendingCount <= 0 && pendingList.length === 0 && historyList.length === 0) {
-    host.innerHTML = '';
-    return;
-  }
-
-  const renderStatusTag = (status: string): string => {
-    const label = SCOPE_REVISION_STATUS_LABELS[status] || status;
-    const cls = status === 'Approved'
-      ? 'tag-hash'
-      : status === 'Pending'
-        ? 'tag-warn'
-        : status === 'Rejected'
-          ? 'tag-err'
-          : '';
-    return `<span class="tag ${cls}">${esc(label)}</span>`;
-  };
-
-  host.innerHTML = `
-    <div class="section" style="${pendingCount > 0 ? 'border-color:color-mix(in srgb, var(--warn) 60%, var(--border));' : ''}">
-      <div class="section-head">
-        <h3>${pendingCount > 0 ? `⚠ 待审批扩范围申请（${pendingCount} · r${task.revision ?? 1}）` : `🛡 范围变更与豁免记录（${historyList.length} · r${task.revision ?? 1}）`}</h3>
-        <button type="button" class="btn btn-xs" id="actRefreshGovScope">刷新申请</button>
-      </div>
-      ${pendingCount > 0 && pendingList.length === 0
-        ? '<div class="text-muted" style="font-size:12px;">正在加载待审批扩范围明细…</div>'
-        : pendingList.map(req => `
-            <div class="checkpoint-row" style="margin-top:4px;flex-direction:column;align-items:stretch;gap:6px;">
-              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
-                <div style="min-width:0;flex:1;">
-                  <div>
-                    <strong>申请 #${req.id}</strong> ${renderStatusTag(req.status)}
-                    ${req.isExcludedOverride ? ' <span class="tag tag-warn">黑名单精确豁免</span>' : ''}
-                    · <span class="mono">${esc((req.addedPaths || []).join(', '))}</span>
-                  </div>
-                  ${req.reason ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">理由：${esc(req.reason)}</div>` : ''}
-                </div>
-                <button type="button" class="btn btn-success btn-xs" data-approve-scope-id="${req.id}">✓ 批准扩范围</button>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;">
-                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-                  <input type="checkbox" data-override-scope-id="${req.id}" ${req.isExcludedOverride ? 'checked' : ''} />
-                  <span>允许黑名单精确豁免 (allowExcludedOverride)</span>
-                </label>
-                <input type="text" data-approval-text-id="${req.id}" placeholder="审批意见/豁免依据（豁免时必填）" style="flex:1;min-width:160px;font-size:11.5px;padding:2px 6px;" />
-              </div>
-            </div>
-          `).join('')}
-      ${historyList.length > 0
-        ? `
-          <div style="margin-top:${pendingList.length > 0 ? '8px' : '2px'};display:flex;flex-direction:column;gap:4px;">
-            ${historyList.slice().reverse().map(rev => `
-              <div class="checkpoint-row" style="margin-top:2px;">
-                <div style="min-width:0;flex:1;font-size:12px;">
-                  <div>
-                    <strong>#${rev.id}${rev.revision > 0 ? ` · Rev.${rev.revision}` : ''}</strong>
-                    ${renderStatusTag(rev.status)}
-                    ${rev.isExcludedOverride ? ' <span class="tag tag-warn">黑名单精确豁免</span>' : ''}
-                    · <span class="mono">${esc((rev.addedPaths || []).join(', '))}</span>
-                  </div>
-                  ${(rev.approvalText || rev.reason) ? `<div class="text-muted" style="font-size:11.5px;margin-top:2px;">${esc(rev.approvalText || rev.reason || '')}</div>` : ''}
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        `
-        : ''}
-    </div>
-  `;
-
-  host.querySelector<HTMLButtonElement>('#actRefreshGovScope')?.addEventListener('click', () => {
-    governanceDetailCache.delete(task.id);
-    renderGovernanceScopeSlot(payload, transport, callbacks);
-  });
-
-  host.querySelectorAll<HTMLButtonElement>('[data-approve-scope-id]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const pendingRevisionId = Number(btn.dataset.approveScopeId);
-      const overrideEl = host.querySelector<HTMLInputElement>(`[data-override-scope-id="${pendingRevisionId}"]`);
-      const approvalInput = host.querySelector<HTMLInputElement>(`[data-approval-text-id="${pendingRevisionId}"]`);
-      const allowExcludedOverride = Boolean(overrideEl?.checked);
-      const rawApprovalText = approvalInput?.value.trim() || '';
-      const approvalText = rawApprovalText || (allowExcludedOverride ? '人工在看板 UI 批准黑名单精确豁免' : undefined);
-      btn.disabled = true;
-      void (async () => {
-        try {
-          await transport.approveExpandScope(task.id, {
-            pendingRevisionId,
-            allowExcludedOverride,
-            ...(approvalText ? { approvalText } : {}),
-            expectedRevision: task.revision
-          });
-          governanceDetailCache.delete(task.id);
-          showToast(`工单 #${task.id} 扩范围申请 #${pendingRevisionId} 已批准${allowExcludedOverride ? '（含黑名单精确豁免）' : ''}`);
-          await callbacks.onRefresh();
-        } catch (err) {
-          const handled = await handleStaleRevisionConflict(err, {
-            actionLabel: `批准工单 #${task.id} 扩范围申请 #${pendingRevisionId}`,
-            onRefresh: async () => {
-              governanceDetailCache.delete(task.id);
-              await callbacks.onRefresh();
-            }
-          });
-          if (!handled) {
-            showToast(`批准扩范围失败：${(err as Error).message}`);
-          }
-          btn.disabled = false;
-        }
-      })();
-    });
-  });
-}
-
-function renderCheckpointsSlot(
-  payload: TaskDetailPayload,
-  transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks
-): void {
-  const host = document.getElementById('detailSlotCheckpoints');
-  if (!host) return;
-  const task = payload.detail.task;
-  const isOpen = checkpointsOpenByTask.has(task.id);
-  const cached = checkpointsCache.get(task.id);
-
-  if (isOpen && !cached && !checkpointsFetchInFlight.has(task.id)) {
-    checkpointsFetchInFlight.add(task.id);
-    void transport.listCheckpoints(task.id)
-      .then(res => {
-        checkpointsCache.set(task.id, Array.isArray(res?.checkpoints) ? res.checkpoints : []);
-        if (mountedTaskId === task.id) {
-          renderCheckpointsSlot(payload, transport, callbacks);
-        }
-      })
-      .catch(() => {
-        checkpointsCache.set(task.id, []);
-        if (mountedTaskId === task.id) {
-          renderCheckpointsSlot(payload, transport, callbacks);
-        }
-      })
-      .finally(() => {
-        checkpointsFetchInFlight.delete(task.id);
-      });
-  }
-
-  const list = cached || [];
-  const rollbackForbidden = task.executionMode === 'PlanOnly';
-
-  host.innerHTML = `
-    <div class="section">
-      <div class="section-head">
-        <h3>📍 检查点（Checkpoints${cached ? ` · ${list.length}` : ''}）</h3>
-        <div class="action-bar" style="gap:5px;">
-          ${isOpen ? '<button type="button" class="btn btn-xs" id="actRefreshCheckpoints">刷新</button>' : ''}
-          <button type="button" class="btn btn-xs" id="actToggleCheckpoints">${isOpen ? '收起' : '展开管理 / 回滚'}</button>
-        </div>
-      </div>
-      ${isOpen ? `
-        <div class="action-bar" style="margin-bottom:6px;">
-          <input id="detailCheckpointLabelInput" type="text" placeholder="可选检查点标签（如 before-fix）" style="flex:1;min-width:160px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;" />
-          <button type="button" class="btn btn-primary btn-xs" id="actSaveCheckpoint">+ 保存检查点</button>
-        </div>
-        ${rollbackForbidden ? '<div class="banner banner-warn" style="margin-bottom:6px;font-size:11.5px;">🔒 PlanOnly 只读方案模式下禁止执行检查点回滚。</div>' : ''}
-        ${!cached
-          ? '<div class="text-muted" style="font-size:12px;">正在读取检查点列表…</div>'
-          : list.length === 0
-            ? '<div class="text-muted" style="font-size:12px;">暂无检查点记录。</div>'
-            : `<div class="stack-sm">
-                ${list.map(cp => `
-                  <div class="checkpoint-row">
-                    <div style="min-width:0;flex:1;">
-                      <strong class="mono">${esc(cp.checkpointId)}</strong>
-                      ${cp.label ? ` · ${esc(cp.label)}` : ''}
-                      <div class="text-muted" style="font-size:11px;">${cp.changedFileCount} 文件 · ${esc(formatTime(cp.createdAtUtc))}</div>
-                    </div>
-                    <button type="button" class="btn btn-warn btn-xs" data-rollback-cp="${esc(cp.checkpointId)}" ${rollbackForbidden ? 'disabled' : ''}>↺ 回滚到此检查点</button>
-                  </div>
-                `).join('')}
-              </div>`}
-      ` : '<div class="text-muted" style="font-size:11.5px;">支持全 VCS 检查点保存与带人工分叉保护（409 WORKSPACE_DIVERGED）的安全回滚。</div>'}
-    </div>
-  `;
-
-  host.querySelector<HTMLButtonElement>('#actToggleCheckpoints')?.addEventListener('click', () => {
-    if (checkpointsOpenByTask.has(task.id)) {
-      checkpointsOpenByTask.delete(task.id);
-    } else {
-      checkpointsOpenByTask.add(task.id);
-    }
-    renderCheckpointsSlot(payload, transport, callbacks);
-  });
-
-  host.querySelector<HTMLButtonElement>('#actRefreshCheckpoints')?.addEventListener('click', () => {
-    checkpointsCache.delete(task.id);
-    renderCheckpointsSlot(payload, transport, callbacks);
-  });
-
-  host.querySelector<HTMLButtonElement>('#actSaveCheckpoint')?.addEventListener('click', () => {
-    const inputEl = document.getElementById('detailCheckpointLabelInput') as HTMLInputElement | null;
-    const label = inputEl?.value.trim() || undefined;
-    void (async () => {
-      try {
-        await transport.saveCheckpoint(task.id, label);
-        checkpointsCache.delete(task.id);
-        showToast(`工单 #${task.id} 已保存检查点`);
-        renderCheckpointsSlot(payload, transport, callbacks);
-      } catch (err) {
-        showToast(`保存检查点失败：${(err as Error).message}`);
-      }
-    })();
-  });
-
-  host.querySelectorAll<HTMLButtonElement>('[data-rollback-cp]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const checkpointId = btn.dataset.rollbackCp || '';
-      if (!checkpointId) return;
-      btn.disabled = true;
-      void (async () => {
-        try {
-          await transport.rollbackCheckpoint(task.id, checkpointId, false);
-          checkpointsCache.delete(task.id);
-          showToast(`工单 #${task.id} 已回滚至检查点 ${checkpointId}`);
-          await callbacks.onRefresh();
-        } catch (err) {
-          const handledDiverged = await handleWorkspaceDivergedConflict(err, {
-            checkpointId,
-            onForceRollback: async () => {
-              await transport.rollbackCheckpoint(task.id, checkpointId, true);
-              checkpointsCache.delete(task.id);
-              showToast(`工单 #${task.id} 已强制回滚至检查点 ${checkpointId}`);
-              await callbacks.onRefresh();
-            }
-          });
-          if (!handledDiverged) {
-            const handledStale = await handleStaleRevisionConflict(err, {
-              actionLabel: `回滚工单 #${task.id} 检查点 ${checkpointId}`,
-              onRefresh: () => callbacks.onRefresh()
-            });
-            if (!handledStale) {
-              showToast(`回滚检查点失败：${(err as Error).message}`);
-            }
-          }
-          btn.disabled = false;
-        }
-      })();
-    });
-  });
-}
-
-function renderSteeringStatusBadge(note: TaskSteeringNote): string {
-  if (note.consumedAtUtc) {
-    if (note.deliveryChannel === 'live_delivered') {
-      return '<span class="tag tag-hash">已即时投递</span>';
-    }
-    const execHint = note.consumedByStepExecutionId ? ` · ${esc(note.consumedByStepExecutionId)}` : '';
-    return `<span class="tag tag-hash">已消费${execHint}</span>`;
-  }
-  if (note.deliveryChannel === 'degraded_to_step_boundary') {
-    return '<span class="tag tag-warn">已降级排队（下一步生效）</span>';
-  }
-  return '<span class="tag tag-warn">已排队（下一步生效）</span>';
-}
-
-function renderSteeringSlot(task: TaskItem, transport: BoardTransport): void {
-  const section = document.getElementById('detailSteeringSection');
-  const heading = document.getElementById('detailSteeringHeading');
-  const metaEl = document.getElementById('detailSteeringMeta');
-  const capHintEl = document.getElementById('detailSteeringCapHint');
-  const listEl = document.getElementById('detailSteeringList');
-  const formEl = document.getElementById('steerTaskForm') as HTMLFormElement | null;
-  if (!section || !heading || !metaEl || !capHintEl || !listEl) return;
-
-  const isTerminal = task.status === 'Done' || task.status === 'Cancelled' || Boolean(task.isArchived);
-  const cached = steeringCache.get(task.id);
-  const now = Date.now();
-  const lastFetched = steeringLastFetchAt.get(task.id) ?? 0;
-
-  if (!steeringFetchInFlight.has(task.id) && (!cached || now - lastFetched >= 5000)) {
-    steeringFetchInFlight.add(task.id);
-    steeringLastFetchAt.set(task.id, now);
-    void transport.listSteeringNotes(task.id).then(res => {
-      steeringCache.set(task.id, res);
-      if (mountedTaskId === task.id) {
-        renderSteeringSlot(task, transport);
-      }
-    }).catch(() => {
-      // 忽略暂态刷新失败，保留缓存。
-    }).finally(() => {
-      steeringFetchInFlight.delete(task.id);
-    });
-  }
-
-  const notes = cached?.notes ?? [];
-  const pendingCount = cached?.pendingCount ?? notes.filter(n => !n.consumedAtUtc).length;
-
-  // 终态且无历史补充指令时隐藏；运行中/排队/等待/规划态或已有记录时始终展示。
-  if (isTerminal && notes.length === 0) {
-    section.classList.add('hidden');
-    return;
-  }
-  section.classList.remove('hidden');
-
-  heading.textContent = pendingCount > 0
-    ? `补充指令（下一步生效 · 待消费 ${pendingCount}）`
-    : `补充指令（下一步生效 · 共 ${notes.length}）`;
-  metaEl.textContent = cached?.adapterName
-    ? `${cached.adapterName}${cached.supportsLiveSteering ? ' · 支持即时追发' : ' · 仅步骤边界安全排队'}`
-    : '';
-
-  if (cached && cached.supportsLiveSteering === false && cached.steeringDegradationReason) {
-    capHintEl.textContent = `ℹ ${cached.steeringDegradationReason}`;
-  } else if (cached && cached.supportsLiveSteering) {
-    capHintEl.textContent = '默认在下一步骤边界注入动态尾部（不破坏 Prefix Cache）；勾选即时追发可尝试原地投递活跃会话。';
-  } else {
-    capHintEl.textContent = '追加的纠偏指令默认在下一步骤边界自动注入动态尾部，无需取消或重启当前步骤。';
-  }
-
-  if (formEl) {
-    formEl.classList.toggle('hidden', isTerminal);
-  }
-
-  listEl.innerHTML = notes.length > 0
-    ? notes.map(n => `
-        <div class="msg-item ${n.consumedAtUtc ? '' : 'msg-unread'}">
-          <div class="msg-head">
-            <span><strong>${esc(n.author || 'human')}</strong> · <span class="tag">#${n.id} · r${n.baseRevision}</span> ${renderSteeringStatusBadge(n)}</span>
-            <span class="text-muted">${formatTime(n.createdAtUtc)}</span>
-          </div>
-          <div class="msg-body">${esc(n.content)}</div>
-        </div>
-      `).join('')
-    : '<div class="text-muted">暂无运行中补充指令</div>';
 }
