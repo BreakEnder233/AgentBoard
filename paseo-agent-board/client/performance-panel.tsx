@@ -1,13 +1,14 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import { useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Text, TextInput, View } from "react-native";
 import type {
   PerformancePlanSnapshot,
   PerformancePreset,
   PerformanceScheduleRule,
   runBoardActionRpc,
 } from "../shared/board";
+import { ChipButton } from "./ui-primitives";
 
 type ActionPayload = RpcInput<typeof runBoardActionRpc>;
 
@@ -500,40 +501,5 @@ export function PerformancePlanPanel({
         </View>
       ) : null}
     </View>
-  );
-}
-
-function ChipButton({
-  label,
-  active,
-  disabled,
-  theme,
-  onPress,
-}: {
-  label: string;
-  active?: boolean;
-  disabled?: boolean;
-  theme: PluginScreenProps["theme"];
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        paddingHorizontal: 8,
-        paddingVertical: 4,
-        borderRadius: 6,
-        backgroundColor: active ? theme.colors.foreground : theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Text style={{ color: active ? theme.colors.surface0 : theme.colors.foreground, fontSize: 11 }}>
-        {label}
-      </Text>
-    </Pressable>
   );
 }

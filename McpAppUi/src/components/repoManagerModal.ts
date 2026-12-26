@@ -361,7 +361,6 @@ export function createRepoManagerModal(
   transport: BoardTransport,
   callbacks: RepoManagerCallbacks
 ) {
-  const modal = document.getElementById('repoManagerModal')!;
   const bodyEl = document.getElementById('repoManagerBody')!;
   const tabReposBtn = document.getElementById('repoMgrTabReposBtn')!;
   const tabUserBtn = document.getElementById('repoMgrTabUserBtn')!;

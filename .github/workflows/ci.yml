@@ -55,8 +55,9 @@ jobs:
           npx tsc --noEmit
           node --test tests/*.test.mjs
 
-      - name: Build McpAppUi frontend
+      - name: Typecheck and verify McpAppUi frontend
         working-directory: McpAppUi
         run: |
           npm ci --no-audit --no-fund
-          npm run build
+          npm run typecheck
+          npm run check:wwwroot

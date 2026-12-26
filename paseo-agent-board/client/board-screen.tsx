@@ -504,7 +504,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
             gap: 8,
           }}
         >
-          {/* 左侧：品牌 + 仓库切换 + 视图切换 */}
+          {/* 左侧：品牌 + 仓库切换 + VCS/隔离提示 + 视图切换 */}
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "800" }}>AgentBoard</Text>
             <ChipButton
@@ -513,6 +513,36 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
               theme={theme}
               onPress={() => toggleTool("repos")}
             />
+            {data?.online && data.hasActiveRepository && data.vcsKind && data.vcsKind !== "Git" && data.vcsKind !== "Auto" ? (
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: colors.surface0,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                  {data.vcsKind === "Svn" ? "SVN" : data.vcsKind === "Directory" ? "目录" : data.vcsKind}
+                </Text>
+              </View>
+            ) : null}
+            {data?.online && data.hasActiveRepository && (data.usesInPlaceWorkspace || data.effectiveIsolationMode === "InPlaceBackup") ? (
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: "#f59e0b22",
+                  borderWidth: 1,
+                  borderColor: "#f59e0b88",
+                }}
+              >
+                <Text style={{ color: "#d97706", fontSize: 11, fontWeight: "700" }}>⚠ 原地备份</Text>
+              </View>
+            ) : null}
             {data?.online && data.hasActiveRepository ? (
               <View style={{ flexDirection: "row", gap: 4 }}>
                 <ChipButton
@@ -733,6 +763,44 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 />
               );
             })}
+          </View>
+        ) : null}
+
+        {/* 非 Git / 原地备份仓库状态提示条 */}
+        {data?.online &&
+        data.hasActiveRepository &&
+        (data.usesInPlaceWorkspace ||
+          data.effectiveIsolationMode === "InPlaceBackup" ||
+          (data.vcsKind && data.vcsKind !== "Git" && data.vcsKind !== "Auto")) ? (
+          <View
+            style={{
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderRadius: 6,
+              backgroundColor:
+                data.usesInPlaceWorkspace || data.effectiveIsolationMode === "InPlaceBackup"
+                  ? "#f59e0b16"
+                  : colors.surface0,
+              borderWidth: 1,
+              borderColor:
+                data.usesInPlaceWorkspace || data.effectiveIsolationMode === "InPlaceBackup"
+                  ? "#f59e0b66"
+                  : colors.border,
+            }}
+          >
+            <Text
+              style={{
+                color:
+                  data.usesInPlaceWorkspace || data.effectiveIsolationMode === "InPlaceBackup"
+                    ? "#d97706"
+                    : colors.foregroundMuted,
+                fontSize: 11,
+              }}
+            >
+              {data.usesInPlaceWorkspace || data.effectiveIsolationMode === "InPlaceBackup"
+                ? `⚠ 当前仓库运行于原地备份模式（${data.vcsKind === "Svn" ? "SVN" : data.vcsKind === "Directory" ? "目录" : data.vcsKind || "Git"} / ${data.effectiveIsolationMode || "InPlaceBackup"}）· ${data.isolationModeReason || "串行执行与测试，受影响文件修改前自动备份"}`
+                : `📦 非 Git 仓库（${data.vcsKind === "Svn" ? "SVN" : data.vcsKind === "Directory" ? "目录" : data.vcsKind} · ${data.effectiveIsolationMode || "Isolated"}）${data.isolationModeReason ? `· ${data.isolationModeReason}` : "· 已启用隔离工作区与基线校验"}`}
+            </Text>
           </View>
         ) : null}
       </View>

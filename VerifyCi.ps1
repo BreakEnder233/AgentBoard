@@ -140,12 +140,14 @@ try
             }
             finally { Pop-Location }
 
-            Write-Host "`n[5/5] 校验 McpAppUi 前端构建 (npm run build)..." -ForegroundColor Cyan
+            Write-Host "`n[5/5] 校验 McpAppUi 前端类型与 wwwroot 确定性 (npm run typecheck + check:wwwroot)..." -ForegroundColor Cyan
             Push-Location (Join-Path $repoRoot 'McpAppUi')
             try
             {
-                & npm run build
-                if ($LASTEXITCODE -ne 0) { throw "McpAppUi npm run build 失败（exit=$LASTEXITCODE）。" }
+                & npm run typecheck
+                if ($LASTEXITCODE -ne 0) { throw "McpAppUi npm run typecheck 失败（exit=$LASTEXITCODE）。" }
+                & npm run check:wwwroot
+                if ($LASTEXITCODE -ne 0) { throw "McpAppUi npm run check:wwwroot 失败（exit=$LASTEXITCODE）。" }
             }
             finally { Pop-Location }
         }

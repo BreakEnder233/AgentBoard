@@ -17,7 +17,7 @@ import type {
   TaskItem,
   TestRunRecord
 } from '../types';
-import { STATUS_LABELS, classifyTaskMergeFailure, confirmAction, esc, formatCountdown, formatDuration, getTaskStatusLabel, shortHash } from '../utils';
+import { classifyTaskMergeFailure, confirmAction, esc, formatCountdown, formatDuration, getTaskStatusLabel, shortHash } from '../utils';
 import { formatShortWorkflowRef } from '../utils/workflowUi';
 import { svgIcon } from '../utils/icons';
 

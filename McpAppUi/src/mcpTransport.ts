@@ -78,48 +78,13 @@ import type {
   WorkflowSkillListPayload,
   WorkflowValidatePayload
 } from './types';
+import { createStructuredApiError } from './transport/structuredError';
 import { setHostThemeHint } from './utils/theme';
 
 interface ToolResultLike {
   structuredContent?: unknown;
   content?: Array<{ type: string; text?: string }>;
   isError?: boolean;
-}
-
-type McpStructuredError = StructuredApiError;
-
-function createStructuredError(
-  message: string,
-  extra?: Record<string, unknown> | null
-): McpStructuredError {
-  const err = new Error(message) as McpStructuredError;
-  if (!extra) return err;
-  const details = extra.details && typeof extra.details === 'object' ? (extra.details as Record<string, unknown>) : undefined;
-  if (typeof extra.code === 'string' && extra.code.trim()) err.code = extra.code.trim();
-  if (typeof extra.actualSourceSha256 === 'string' && extra.actualSourceSha256.trim()) err.actualSourceSha256 = extra.actualSourceSha256.trim();
-  if (typeof extra.taskId === 'number') err.taskId = extra.taskId;
-  else if (typeof details?.taskId === 'number') err.taskId = details.taskId;
-  if (typeof extra.expectedRevision === 'number') err.expectedRevision = extra.expectedRevision;
-  else if (typeof details?.expectedRevision === 'number') err.expectedRevision = details.expectedRevision;
-  if (typeof extra.currentRevision === 'number') err.currentRevision = extra.currentRevision;
-  else if (typeof details?.currentRevision === 'number') err.currentRevision = details.currentRevision;
-  if (typeof extra.lastReason === 'string') err.lastReason = extra.lastReason;
-  if (typeof extra.retryable === 'boolean') err.retryable = extra.retryable;
-  else if (typeof details?.retryable === 'boolean') err.retryable = details.retryable;
-  if (typeof extra.checkpointId === 'string') err.checkpointId = extra.checkpointId;
-  else if (typeof details?.checkpointId === 'string') err.checkpointId = details.checkpointId;
-  if (typeof extra.expectedFingerprint === 'string') err.expectedFingerprint = extra.expectedFingerprint;
-  else if (typeof details?.expectedFingerprint === 'string') err.expectedFingerprint = details.expectedFingerprint;
-  if (typeof extra.currentFingerprint === 'string') err.currentFingerprint = extra.currentFingerprint;
-  else if (typeof details?.currentFingerprint === 'string') err.currentFingerprint = details.currentFingerprint;
-  const rawDiverged = Array.isArray(extra.divergedFiles)
-    ? extra.divergedFiles
-    : Array.isArray(details?.divergedFiles)
-      ? details.divergedFiles
-      : undefined;
-  if (rawDiverged) err.divergedFiles = rawDiverged.map(String);
-  if (details) err.details = details;
-  return err;
 }
 
 function extractStructured<T>(result: ToolResultLike): T {
@@ -136,7 +101,7 @@ function extractStructured<T>(result: ToolResultLike): T {
         ? structured.message
         : null;
     if (structuredError) {
-      throw createStructuredError(structuredError, structured);
+      throw createStructuredApiError(structuredError, structured);
     }
     const errText = result.content?.map(c => c.text ?? '').join('\n').trim() || '';
     if (errText) {
@@ -148,16 +113,16 @@ function extractStructured<T>(result: ToolResultLike): T {
             ? parsed.message
             : null;
         if (parsedMsg) {
-          throw createStructuredError(parsedMsg, { ...(structured || {}), ...parsed });
+          throw createStructuredApiError(parsedMsg, { ...(structured || {}), ...parsed });
         }
       } catch (parseErr) {
         if (parseErr instanceof Error && !(parseErr instanceof SyntaxError)) {
           throw parseErr;
         }
       }
-      throw createStructuredError(errText, structured);
+      throw createStructuredApiError(errText, structured);
     }
-    throw createStructuredError('工具调用失败', structured);
+    throw createStructuredApiError('工具调用失败', structured);
   }
   if (result.structuredContent !== undefined && result.structuredContent !== null) {
     return result.structuredContent as T;
@@ -356,7 +321,7 @@ export class McpBoardTransport implements BoardTransport {
       this.liveCallbacks?.onConnectionState?.('Connected');
       return payload;
     } catch (err) {
-      const structured = err as McpStructuredError;
+      const structured = err as StructuredApiError;
       if (
         this.pinnedRepoId &&
         (structured?.code === 'NOT_FOUND' || (structured?.message || '').includes('找不到指定仓库'))

@@ -9,8 +9,6 @@ export const EXECUTION_MODES = [
   "ExternalSession",
 ] as const;
 
-export type ExecutionMode = (typeof EXECUTION_MODES)[number];
-
 export const CREATABLE_EXECUTION_MODES = [
   "AutoImplement",
   "PlanOnly",
@@ -27,8 +25,6 @@ export const WAIT_KINDS = [
   "UserPaused",
   "HumanAction",
 ] as const;
-
-export type WaitKind = (typeof WAIT_KINDS)[number];
 
 export const boardTagSchema = z.object({
   id: z.number(),
@@ -326,8 +322,6 @@ export const userBoardConfigSchema = z.object({
   effectiveUpdateFeedUrl: z.string().optional(),
 });
 
-export type UserBoardConfig = z.infer<typeof userBoardConfigSchema>;
-
 export const updateInstallModeSchema = z.enum(["ReleaseBundle", "GitSource"]);
 export type UpdateInstallMode = z.infer<typeof updateInstallModeSchema>;
 
@@ -361,7 +355,6 @@ export const updateCheckResultSchema = z.object({
   gitBranch: z.string().nullable(),
   gitUpstream: z.string().nullable(),
 });
-export type UpdateCheckResult = z.infer<typeof updateCheckResultSchema>;
 
 export const lastUpdateResultSchema = z.object({
   finishedAtUtc: z.string(),
@@ -372,7 +365,6 @@ export const lastUpdateResultSchema = z.object({
   installMode: updateInstallModeSchema,
   message: z.string(),
 });
-export type LastUpdateResult = z.infer<typeof lastUpdateResultSchema>;
 
 export const updateStatusSchema = z.object({
   bootId: z.string(),
@@ -463,6 +455,10 @@ export const boardSnapshotOutputSchema = z.object({
   autoMergeByDefault: z.boolean(),
   requireWalkthroughByDefault: z.boolean(),
   requireParentAuditRound: z.boolean(),
+  vcsKind: z.string().optional(),
+  effectiveIsolationMode: z.string().optional(),
+  usesInPlaceWorkspace: z.boolean().optional(),
+  isolationModeReason: z.string().nullable().optional(),
   verifyPresets: z.array(z.string()),
   adapters: z.array(boardAdapterSchema),
   modelsByAdapter: z.record(z.string(), z.array(boardModelOptionSchema)),
@@ -527,8 +523,6 @@ export type TaskStageSpan = z.infer<typeof taskStageSpanSchema>;
 export const scopeRevisionStatusSchema = z
   .enum(["Approved", "Pending", "Rejected", "Superseded"])
   .or(z.string());
-
-export type ScopeRevisionStatus = z.infer<typeof scopeRevisionStatusSchema>;
 
 export const mergeFailureKindSchema = z
   .enum([
@@ -1778,7 +1772,6 @@ export const runBoardActionRpc = defineRpc({
       "steer-task",
       "ack-messages",
       "write-task-file",
-      "toggle-dispatch",
       "update-runtime",
       "fast-forward-main",
       "probe-adapter",

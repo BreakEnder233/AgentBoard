@@ -672,7 +672,7 @@ export function createExtensionPanelModal(transport: BoardTransport): ExtensionP
   refreshBtn.onclick = () => { void loadData(); };
   closeBtn.onclick = () => closeModal('extensionModal');
 
-  registerModal('extensionModal', {});
+  registerModal({ id: 'extensionModal' });
 
   return {
     async open(boardState: BoardPayload | null) {

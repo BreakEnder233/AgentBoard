@@ -352,53 +352,6 @@ export interface TaskArchiveResult {
   message: string;
 }
 
-export interface CreateTaskPayload {
-  title: string;
-  description?: string;
-  parentTaskId?: number | null;
-  priority?: number;
-  executionMode?: ExecutionMode | string;
-  workflowId?: string | null;
-  workflowInputs?: Record<string, string> | null;
-  autoMerge?: boolean;
-  requireWalkthrough?: boolean;
-  adapterName?: string;
-  model?: string;
-  verifyPreset?: string;
-  baseBranchOverride?: string | null;
-  dependencyIds?: number[];
-  tagIds?: number[];
-  allowedScopes?: string[];
-  excludedScopes?: string[];
-  publishImmediately?: boolean;
-}
-
-export interface UpdateTaskPayload {
-  title?: string;
-  description?: string;
-  parentTaskId?: number | null;
-  clearParentTaskId?: boolean;
-  priority?: number;
-  executionMode?: ExecutionMode | string;
-  workflowId?: string | null;
-  clearWorkflowId?: boolean;
-  workflowInputs?: Record<string, string> | null;
-  clearWorkflowInputs?: boolean;
-  autoMerge?: boolean;
-  requireWalkthrough?: boolean;
-  adapterName?: string;
-  model?: string;
-  useDefaultModel?: boolean;
-  verifyPreset?: string;
-  baseBranchOverride?: string | null;
-  clearBaseBranchOverride?: boolean;
-  dependencyIds?: number[];
-  tagIds?: number[];
-  allowedScopes?: string[];
-  excludedScopes?: string[];
-  expectedRevision?: number;
-}
-
 export interface BatchUpdateTasksPayload {
   taskIds: number[];
   priority?: number;
@@ -1037,6 +990,11 @@ export interface VcsCheckpointInfo {
   changedFileCount: number;
   vcsKind?: string;
   gitHeadCommit?: string | null;
+  isolationMode?: string;
+  baselineId?: string;
+  fingerprint?: string;
+  totalDeltaBytes?: number;
+  changedPaths?: string[];
 }
 
 export interface BoardActivityEvent {
@@ -1920,8 +1878,6 @@ export interface WorkflowGraphPreviewNode {
   includeDiff?: string | null;
   resourceLock?: string | null;
 }
-
-export type WorkflowGraphNode = WorkflowGraphPreviewNode;
 
 export interface WorkflowGraphPreviewEdge {
   fromStepId: string;

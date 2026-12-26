@@ -1178,6 +1178,9 @@ export function RepoManagerPanel({
               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                 {repo.isActive ? "✓ " : ""}
                 {repo.name} ({repo.baseBranch})
+                {repo.vcsKind && repo.vcsKind !== "Git" && repo.vcsKind !== "Auto"
+                  ? ` [${repo.vcsKind === "Svn" ? "SVN" : repo.vcsKind === "Directory" ? "目录" : repo.vcsKind}]`
+                  : ""}
               </Text>
               <Text style={{ color: colors.foregroundMuted, fontSize: 10 }} numberOfLines={1}>
                 {repo.path} · 活跃 {repo.activeTaskCount} / 运行 {repo.runningTaskCount}

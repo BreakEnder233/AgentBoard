@@ -763,40 +763,6 @@
   font-size: 11px;
 }
 
-/* 归档箱列表项 */
-.archive-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
-  border-radius: var(--radius-md);
-  background: var(--bg);
-  border: 1px solid var(--border-subtle);
-  cursor: pointer;
-}
-.archive-row:hover { border-color: var(--accent); }
-.archive-row-main {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-.archive-row-top {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.archive-row-title {
-  font-size: 13px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* 消息栏始终置顶且不被任何模态框遮挡 */
 .toast {
   position: fixed;
@@ -2470,21 +2436,12 @@
   gap: 4px;
   align-items: center;
 }
-.wf-lib-item-desc {
-  font-size: 11px;
-  color: var(--text-muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
 .wf-lib-inspector {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
-.wf-lib-detail-head,
 .wf-local-detail-head {
   display: flex;
   align-items: flex-start;

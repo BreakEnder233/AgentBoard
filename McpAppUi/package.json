@@ -4,12 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "check:wwwroot": "node build.mjs --check"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
   }
 }

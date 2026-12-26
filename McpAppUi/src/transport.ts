@@ -20,7 +20,6 @@ import type {
   ExtensionVerifyResult,
   FastForwardMainResult,
   FileSystemBrowseResult,
-  FollowConnectionState,
   HarnessProbeResult,
   HibernateActionOptions,
   HibernateOperationReport,
@@ -40,7 +39,6 @@ import type {
   SmartTestAutoDraftResult,
   SmartTestPreviewResult,
   SteerTaskResult,
-  StructuredApiError,
   SystemControlResult,
   SystemStatusPayload,
   TagItem,
@@ -77,6 +75,7 @@ import type {
   WorkflowSkillListPayload,
   WorkflowValidatePayload
 } from './types';
+import { createStructuredApiError } from './transport/structuredError';
 
 export interface SubmitForMergeOptions {
   skipTestCheck?: boolean;
@@ -309,36 +308,8 @@ async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!response.ok) {
-    const details = (data.details && typeof data.details === 'object' ? data.details : undefined) as Record<string, unknown> | undefined;
-    const err = new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`) as StructuredApiError;
-    err.status = response.status;
-    if (typeof data.code === 'string') err.code = data.code;
-    if (typeof data.actualSourceSha256 === 'string') err.actualSourceSha256 = data.actualSourceSha256;
-    if (typeof data.taskId === 'number') err.taskId = data.taskId;
-    else if (typeof details?.taskId === 'number') err.taskId = details.taskId;
-    if (typeof data.expectedRevision === 'number') err.expectedRevision = data.expectedRevision;
-    else if (typeof details?.expectedRevision === 'number') err.expectedRevision = details.expectedRevision;
-    if (typeof data.currentRevision === 'number') err.currentRevision = data.currentRevision;
-    else if (typeof details?.currentRevision === 'number') err.currentRevision = details.currentRevision;
-    if (typeof data.lastReason === 'string') err.lastReason = data.lastReason;
-    if (typeof data.retryable === 'boolean') err.retryable = data.retryable;
-    else if (typeof details?.retryable === 'boolean') err.retryable = details.retryable;
-    if (typeof data.checkpointId === 'string') err.checkpointId = data.checkpointId;
-    else if (typeof details?.checkpointId === 'string') err.checkpointId = details.checkpointId;
-    if (typeof data.expectedFingerprint === 'string') err.expectedFingerprint = data.expectedFingerprint;
-    else if (typeof details?.expectedFingerprint === 'string') err.expectedFingerprint = details.expectedFingerprint;
-    if (typeof data.currentFingerprint === 'string') err.currentFingerprint = data.currentFingerprint;
-    else if (typeof details?.currentFingerprint === 'string') err.currentFingerprint = details.currentFingerprint;
-    const rawDiverged = Array.isArray(data.divergedFiles)
-      ? data.divergedFiles
-      : Array.isArray(details?.divergedFiles)
-        ? details.divergedFiles
-        : undefined;
-    if (rawDiverged) {
-      err.divergedFiles = rawDiverged.map(String);
-    }
-    if (details) err.details = details;
-    throw err;
+    const message = (typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`;
+    throw createStructuredApiError(message, data, response.status);
   }
   return data as T;
 }

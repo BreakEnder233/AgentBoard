@@ -199,32 +199,6 @@
   color: var(--text-faint);
 }
 
-/* 列表与树形分支容器 */
-.board-row-list,
-.board-tree-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.tree-branch {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.tree-branch-children {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin-left: 16px;
-  padding-left: 12px;
-  border-left: 2px solid color-mix(in srgb, var(--accent) 26%, var(--border));
-}
-.tree-branch-children .tree-branch-children .tree-branch-children {
-  margin-left: 10px;
-  padding-left: 10px;
-}
-
 .tree-toggle-btn {
   display: inline-flex;
   align-items: center;
@@ -446,10 +420,6 @@
   }
   .row-right {
     justify-content: space-between;
-  }
-  .tree-branch-children {
-    margin-left: 10px;
-    padding-left: 8px;
   }
 }
 

@@ -15,7 +15,6 @@ import type {
   TaskStorageFileInfo,
   VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
-  WorkflowGraphPreviewNode,
   WorkflowPendingApprovalPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
@@ -2169,6 +2168,7 @@ function renderHumanActionDetailSlot(
         if (!rel) return;
         callbacks.onOpenDocument({
           taskId: task.id,
+          taskTitle: task.title,
           relativePath: rel,
           readOnly: isTerminal || Boolean(task.isArchived)
         });

@@ -1608,6 +1608,18 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
 
     const snapshot = asRecord(data.snapshot) ?? {};
     const config = asRecord(data.config) ?? {};
+    const vcsCapabilities = asRecord(config.vcsCapabilities) ?? {};
+    const activeRepo = repositories.find((r) => r.isActive) ?? repositories.find((r) => r.id === activeRepositoryId) ?? null;
+    const resolvedVcsKind = asString(config.vcsKind, activeRepo?.vcsKind || "Git");
+    const resolvedIsolationMode = asString(
+      vcsCapabilities.effectiveIsolationMode,
+      asString(config.workspaceIsolationMode, "Isolated"),
+    );
+    const resolvedUsesInPlace = asBoolean(
+      vcsCapabilities.usesInPlaceWorkspace,
+      resolvedIsolationMode === "InPlaceBackup",
+    );
+    const resolvedIsolationReason = asNullableString(vcsCapabilities.isolationModeReason);
     const mergeQueue = parseMergeQueue(data.mergeQueue);
     const testQueue = parseTestQueue(data.testQueue);
 
@@ -1667,6 +1679,10 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
       autoMergeByDefault: asBoolean(config.autoMergeByDefault, true),
       requireWalkthroughByDefault: asBoolean(config.requireWalkthroughByDefault, false),
       requireParentAuditRound: asBoolean(config.requireParentAuditRound, true),
+      vcsKind: resolvedVcsKind,
+      effectiveIsolationMode: resolvedIsolationMode,
+      usesInPlaceWorkspace: resolvedUsesInPlace,
+      isolationModeReason: resolvedIsolationReason,
       verifyPresets: asStringArray(config.verifyPresets),
       adapters: parseAdapters(data.adapters),
       modelsByAdapter: parseModelsByAdapter(data.modelsByAdapter),
@@ -3199,7 +3215,6 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         break;
       }
 
-      case "toggle-dispatch":
       case "update-runtime": {
         url = `${serverUrl}/api/runtime`;
         method = "PUT";
@@ -3689,6 +3704,10 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     autoMergeByDefault: true,
     requireWalkthroughByDefault: false,
     requireParentAuditRound: true,
+    vcsKind: "Git",
+    effectiveIsolationMode: "Isolated",
+    usesInPlaceWorkspace: false,
+    isolationModeReason: null,
     verifyPresets: [],
     adapters: [],
     modelsByAdapter: {},
