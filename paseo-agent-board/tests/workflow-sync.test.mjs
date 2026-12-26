@@ -1003,3 +1003,54 @@ test("paseo-agent-board aligns Manual, HumanAction, Escalated, EXECUTION_MODES, 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("server/board.ts barrel preserves all exports and runBoardAction handles explicit task lifecycle cases + rejects unknown action", async () => {
+  const expectedExports = [
+    "prependAgentBoardBinToPath",
+    "injectAgentBoardContext",
+    "isAllowedAgentBoardCliCommand",
+    "handleAgentPermissionBefore",
+    "parseWorkflowDefinition",
+    "parseWorkflowGraphPreview",
+    "parseTaskGovernanceDetail",
+    "parseWorkflowAnalyticsResult",
+    "getBoardSnapshot",
+    "getTaskDetail",
+    "queryBoardData",
+    "runBoardAction",
+  ];
+  for (const name of expectedExports) {
+    assert.equal(typeof server[name], "function", `missing server/board.ts export: ${name}`);
+  }
+
+  const originalFetch = globalThis.fetch;
+  const captured = [];
+  globalThis.fetch = async (url, init = {}) => {
+    captured.push({ url: String(url), method: init.method || "GET", body: init.body });
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    for (const action of ["publish", "start-now", "switch-new-session"]) {
+      const missingId = await server.runBoardAction({ action });
+      assert.equal(missingId.ok, false);
+      assert.match(missingId.message, /taskId/);
+
+      const okRes = await server.runBoardAction({ action, taskId: 94 });
+      assert.equal(okRes.ok, true);
+    }
+
+    assert.equal(captured.length, 3);
+    assert.match(captured[0].url, /\/api\/tasks\/94\/publish$/);
+    assert.match(captured[1].url, /\/api\/tasks\/94\/start-now$/);
+    assert.match(captured[2].url, /\/api\/tasks\/94\/switch-new-session$/);
+
+    // Runtime defensive guard: unknown action MUST NOT concatenate into /api/tasks/:id/:action
+    const unknownRes = await server.runBoardAction({ action: "evil/../path", taskId: 94 });
+    assert.equal(unknownRes.ok, false);
+    assert.match(unknownRes.message, /不支持的操作类型/);
+    assert.equal(captured.length, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
