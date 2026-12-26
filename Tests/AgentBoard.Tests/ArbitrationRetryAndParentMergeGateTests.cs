@@ -737,7 +737,10 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         CliCapabilitiesSchemaResponse submitSchema = CliCapabilitiesCatalog.BuildSchema("submit", role: "worker", includeExamples: true);
         Assert.True(submitSchema.Commands.Single().Parameters.Properties.ContainsKey("autoMerge"));
         CliCapabilitiesSchemaResponse sessionSchema = CliCapabilitiesCatalog.BuildSchema("session", role: "orchestrator", includeExamples: true);
-        Assert.True(sessionSchema.Commands.Single().Parameters.Properties.ContainsKey("adapterName"));
+        Assert.Equal(3, sessionSchema.Commands.Count);
+        Assert.True(sessionSchema.Commands.Single(c => c.Tool == "board_attach_session").Parameters.Properties.ContainsKey("adapterName"));
+        Assert.True(sessionSchema.Commands.Single(c => c.Tool == "board_bind_wait_session").Parameters.Properties.ContainsKey("adapterName"));
+        Assert.Contains(sessionSchema.Commands, c => c.Tool == "board_switch_to_new_session");
     }
 
     // 行为: 已有工作区的 Failed 子单在全 6 种 VCS+隔离模式下受控重试并重派发幂等成功，不报错不破坏既有改动

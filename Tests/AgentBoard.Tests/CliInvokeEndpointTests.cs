@@ -72,7 +72,8 @@ public sealed class CliInvokeEndpointTests : IDisposable
         Assert.Equal(39, modelVisible.Count);
         Assert.Equal(29, orchestrator.Count);
         Assert.Equal(13, worker.Count);
-        Assert.Equal(13, appOnlyTools.Count);
+        Assert.Equal(12, appOnlyTools.Count);
+        Assert.DoesNotContain("board_manage_antigravity", appOnlyTools);
 
         string userHome = Path.Combine(_tempRoot, "home-whitelist");
         string repoPath = CreateDirectoryRepo("cli-repo-main");
@@ -84,8 +85,8 @@ public sealed class CliInvokeEndpointTests : IDisposable
             workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
             activate: true);
 
-        // 1) 全部 13 个 appOnly 工具 + board_ui_call + 未知工具均必须被拒绝返回 HTTP 403 CLI_TOOL_FORBIDDEN 且附带 X-AgentBoard-Boot-Id
-        foreach (string forbiddenTool in appOnlyTools.Concat([McpToolCatalog.UI_CALL_TOOL_NAME, "board_nonexistent_tool"]))
+        // 1) 全部 12 个 appOnly 工具 + board_ui_call + 已下线 board_manage_antigravity + 未知工具均必须被拒绝返回 HTTP 403 CLI_TOOL_FORBIDDEN 且附带 X-AgentBoard-Boot-Id
+        foreach (string forbiddenTool in appOnlyTools.Concat([McpToolCatalog.UI_CALL_TOOL_NAME, "board_manage_antigravity", "board_nonexistent_tool"]))
         {
             (HttpResponseMessage resp, JsonElement body) = await PostCliInvokeAsync(
                 host.Client,
