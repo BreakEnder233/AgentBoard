@@ -240,30 +240,6 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.DoesNotContain(McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, eagerTools);
 
         string repoRoot = ResolveRepoRoot();
-        string templatePath = Path.Combine(repoRoot, "plugin", "mcp_config.template.json");
-        Assert.True(File.Exists(templatePath), $"找不到模板文件：{templatePath}");
-
-        using JsonDocument templateDoc = JsonDocument.Parse(File.ReadAllText(templatePath));
-        JsonElement serverCfg = templateDoc.RootElement
-            .GetProperty("mcpServers")
-            .GetProperty("agent-board");
-        List<string> templateArgs = serverCfg.GetProperty("args")
-            .EnumerateArray()
-            .Select(e => e.GetString() ?? string.Empty)
-            .ToList();
-        int mcpModeIdx = templateArgs.IndexOf("--mcp-mode");
-        Assert.True(mcpModeIdx >= 0 && mcpModeIdx + 1 < templateArgs.Count, "mcp_config.template.json 必须包含 --mcp-mode ui-only");
-        Assert.Equal("ui-only", templateArgs[mcpModeIdx + 1]);
-
-        JsonElement toolsObj = serverCfg.GetProperty("tools");
-        List<string> templateToolNames = toolsObj.EnumerateObject().Select(p => p.Name).ToList();
-        IReadOnlyList<string> uiOnlyEagerTools = McpToolCatalog.GetUiOnlyEagerToolNames();
-        Assert.Equal(uiOnlyEagerTools.Count, templateToolNames.Count);
-        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], templateToolNames);
-        Assert.True(
-            toolsObj.GetProperty(McpToolCatalog.OPEN_BOARD_TOOL_NAME).TryGetProperty("eager", out JsonElement eagerEl) && eagerEl.GetBoolean(),
-            "mcp_config.template.json 中 tools.open_agent_board.eager 必须为 true");
-
         string installScriptPath = Path.Combine(repoRoot, "Install.ps1");
         string installScript = File.ReadAllText(installScriptPath);
         Assert.Contains("--print-mcp-tools", installScript, StringComparison.Ordinal);

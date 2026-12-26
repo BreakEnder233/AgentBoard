@@ -162,7 +162,8 @@ internal static class WaitClient
         Func<JsonElement, bool> onSuccess,
         CancellationToken cancellationToken)
     {
-        using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
+        using SocketsHttpHandler handler = new() { UseProxy = false };
+        using HttpClient httpClient = new(handler) { Timeout = Timeout.InfiniteTimeSpan };
         string? effectiveRepo = ResolvedCliContext.FirstNonEmpty(repoOverride, context.RepoId);
 
         while (!cancellationToken.IsCancellationRequested)

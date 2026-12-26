@@ -156,16 +156,13 @@ public static class ServerHostCommandResolver
     public const string CLI_EXECUTABLE_NAME = "agentboard";
 
     /// <summary>
-    /// 统一生成托管等待命令：默认优先生成短小的 <c>agentboard wait ...</c> CLI 命令（适配 Claude Code / Paseo 权限白名单与全 5 大 Harness），
-    /// 并保留 <c>preferCli: false</c> 走底层 <c>AgentBoard.Server --wait-*</c> 兼容格式。
+    /// 统一生成托管等待命令：输出短小的 <c>agentboard wait ...</c> CLI 命令（适配 Claude Code / Paseo 权限白名单与全 5 大 Harness）。
     /// </summary>
     public static string FormatWaitCommand(
         string waitSubcommand,
         IReadOnlyList<string> positionalArgs,
         string? serverUrl = null,
-        string? repoId = null,
-        bool preferCli = true,
-        string? userHomePath = null)
+        string? repoId = null)
     {
         string normalizedKind = string.IsNullOrWhiteSpace(waitSubcommand)
             ? throw new ArgumentException("waitSubcommand 不能为空。", nameof(waitSubcommand))
@@ -175,49 +172,28 @@ public static class ServerHostCommandResolver
             : (Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL)
                 ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}");
 
-        if (preferCli)
+        List<string> tokens = [CLI_EXECUTABLE_NAME, "wait", normalizedKind];
+        foreach (string arg in positionalArgs)
         {
-            List<string> tokens = [CLI_EXECUTABLE_NAME, "wait", normalizedKind];
-            foreach (string arg in positionalArgs)
+            if (!string.IsNullOrWhiteSpace(arg))
             {
-                if (!string.IsNullOrWhiteSpace(arg))
-                {
-                    tokens.Add(FormatCliToken(arg.Trim()));
-                }
+                tokens.Add(FormatCliToken(arg.Trim()));
             }
-
-            if (!string.IsNullOrWhiteSpace(repoId))
-            {
-                tokens.Add("--repo");
-                tokens.Add(FormatCliToken(repoId.Trim()));
-            }
-
-            if (!string.IsNullOrWhiteSpace(effectiveServerUrl))
-            {
-                tokens.Add("--server");
-                tokens.Add(FormatCliToken(effectiveServerUrl));
-            }
-
-            return string.Join(' ', tokens);
         }
-
-        List<string> legacyArgs = normalizedKind switch
-        {
-            "test" when positionalArgs.Count >= 1 => ["--wait-test", positionalArgs[0], "--server-url", effectiveServerUrl],
-            "collab" when positionalArgs.Count >= 1 => ["--wait-collab", positionalArgs[0], "--server-url", effectiveServerUrl],
-            "merge" when positionalArgs.Count >= 1 => ["--wait-merge", positionalArgs[0], "--server-url", effectiveServerUrl],
-            "task" when positionalArgs.Count >= 1 => ["--wait-task", positionalArgs[0], "--server-url", effectiveServerUrl],
-            "wf-step" when positionalArgs.Count >= 2 => ["--wait-workflow-step", positionalArgs[0], "--execution-id", positionalArgs[1], "--server-url", effectiveServerUrl],
-            _ => throw new ArgumentException($"不支持的等待命令类型或参数不足：{normalizedKind}", nameof(waitSubcommand))
-        };
 
         if (!string.IsNullOrWhiteSpace(repoId))
         {
-            legacyArgs.Add("--repo-id");
-            legacyArgs.Add(repoId.Trim());
+            tokens.Add("--repo");
+            tokens.Add(FormatCliToken(repoId.Trim()));
         }
 
-        return ResolveCurrent(userHomePath).FormatCommandLine([.. legacyArgs]);
+        if (!string.IsNullOrWhiteSpace(effectiveServerUrl))
+        {
+            tokens.Add("--server");
+            tokens.Add(FormatCliToken(effectiveServerUrl));
+        }
+
+        return string.Join(' ', tokens);
     }
 
     private static string FormatCliToken(string value)

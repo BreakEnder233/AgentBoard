@@ -17,7 +17,7 @@
 | **IF-07** | `Src/AgentBoard.Protocol/CliErrorCodes.cs` | `Src/AgentBoard.Server/Mcp/` (`McpToolCatalog.cs`, `MultiRepoMcpDispatcher.cs`, `BoardMcpToolDispatcher.cs`, `McpSessionStore`) | `McpAppUi/src/mcpTransport.ts` |
 | **IF-08** | `Src/AgentBoard.Workflow/` (`WorkflowRunModels.cs`, `SqliteWorkflowRunRepository.cs`, `WorkflowSchemaDescriber.cs`, `WorkflowSkillStore.cs`) | `Src/AgentBoard.Server/Services/` (`WorkflowCoordinator`, `SessionLocalWorkflowService`)<br>`Src/AgentBoard.Server/Endpoints/WorkflowApiEndpoints.cs`<br>`Src/AgentBoard.Server/Mcp/BoardMcpWorkflowHandler.cs` | `Src/AgentBoard.Cli/CommandRouter.cs` (`wf`)<br>`plugin/skills/agent-board-orchestrator/references/workflow-playbook.md` |
 | **IF-09** | `Src/AgentBoard.Core/Storage/SqliteSteeringNoteRepository.cs`<br>`Src/AgentBoard.Core/Services/TaskSteeringService.cs` | `Src/AgentBoard.Workflow/Engine/WorkflowPromptComposer.cs`<br>`Src/AgentBoard.Server/Services/` (`TaskExecutionCoordinator`, `WorkflowCoordinator`)<br>`Src/AgentBoard.Server/Mcp/BoardMcpCollaborationHandler.cs` | `Src/AgentBoard.Adapters/` (`IHarnessAdapter.cs`, `HarnessCapabilities.cs`, `AntigravityHarnessAdapter.cs`, `PaseoHarnessAdapter.cs`, `CliHarnessAdapter.cs`, `RemoteBridgeHarnessAdapter.cs`)<br>`dsh-agent-board/`, `paseo-agent-board/`, `McpAppUi/src/` |
-| **IF-10** | `Src/AgentBoard.Core/Models/RepoKnowledgeModels.cs` (`RepoLesson`, `RepoLessonUsageStats`, `RepoLessonLifecycleReport`) | `Src/AgentBoard.Workflow/` (`WorkflowRuntimeEngine`, `WorkflowTraceExporter.cs`, `WorkflowAnalyticsAggregator.cs`, `SqliteWorkflowRunRepository.cs`)<br>`Src/AgentBoard.Core/Services/RepoKnowledgeService.cs` | `Src/AgentBoard.Server/Endpoints/WorkflowApiEndpoints.cs`<br>`Src/AgentBoard.Server/Mcp/BoardMcpWorkflowHandler.cs` |
+| **IF-10** | `Src/AgentBoard.Core/Models/RepoKnowledgeModels.cs` (`RepoLesson`, `RepoLessonUsageStats`, `RepoLessonLifecycleReport`) | `Src/AgentBoard.Workflow/` (`WorkflowRuntimeEngine`, `WorkflowTraceExporter.cs`, `WorkflowAnalyticsAggregator.cs`, `SqliteWorkflowRunRepository.cs`)<br>`Src/AgentBoard.Core/Services/RepoKnowledgeService.cs` | `Src/AgentBoard.Cli/CommandRouter.cs` (`wf lesson-lifecycle|promote-lesson|retire-lesson`)<br>`Src/AgentBoard.Server/Endpoints/WorkflowApiEndpoints.cs`<br>`Src/AgentBoard.Server/Mcp/BoardMcpWorkflowHandler.cs` |
 | **IF-11** | `Src/AgentBoard.Core/Extensions/` (`ExtensionProtocolConsts.cs`, `ExtensionModels.cs`, `BoundedExtensionSchemaValidator.cs`, `ExtensionManifestValidator.cs`, `BuiltinExtensionCatalog.cs`, `ExtensionDiscoveryService.cs`) | `Src/AgentBoard.Server/Extensions/` (`SqliteExtensionStore.cs`, `ExtensionExecutionEngine.cs`)<br>`Src/AgentBoard.Server/Endpoints/` (`MapExtensionApi`)<br>`Src/AgentBoard.Server/Mcp/BoardMcpExtensionHandler.cs` | `Src/AgentBoard.Cli/CommandRouter.cs` (`ext`)<br>`McpAppUi/src/components/extensionPanel.ts`<br>`paseo-agent-board/client/extension-panel.tsx` |
 | **IF-12** | `Src/AgentBoard.Core/Configuration/` (`UserBoardConfigStore`) | `Src/AgentBoard.Server/Services/` (`UpdateService`, `UpdateApplier`, `UpdateLockHelper`, `ServerHostCommandResolver`) | `Install.ps1`, `HotUpdate.ps1`, `InstallRelease.ps1`, `PublishRelease.ps1`, `SyncAntigravity.ps1` |
 
@@ -67,12 +67,13 @@
 ### 2.5 `IF-07`：MCP 分层目录与四层字节预算
 - **模式与工具计数**（`McpToolCatalog`）：
   - `UiOnly`：仅暴露 `open_agent_board` 与 `board_ui_call`（合计 `200..400 B`，Eager 仅 `open_agent_board`）。
-  - `Full`：总计 `52` 工具，其中模型可见 `39`、Eager `20`、Worker `13`、Orchestrator `29`、`appOnly` `13`、`UiAllowedToolNames` `42`。
-- **字节预算硬门禁**：
+  - `Full`：总计 `51` 工具，其中模型可见 `39`、Eager `20`、Worker `13`、Orchestrator `29`、`appOnly` `12`、`UiAllowedToolNames` `41`（已下线历史 `board_manage_antigravity`）。
+- **字节预算硬门禁**（`appOnly` 独立预算解耦，不挤占模型上下文预算）：
   - `MAX_SINGLE_TOOL_SCHEMA_BYTES = 2200`
   - `MAX_EAGER_TOOLS_SCHEMA_BYTES = 15000`
   - `MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES = 24000`
-  - `MAX_TOTAL_TOOLS_SCHEMA_BYTES = 28000`
+  - `MAX_APP_ONLY_TOOLS_SCHEMA_BYTES = 6000`（`McpTieredSchemaBudgetSnapshot.AppOnlySchemaBytes <= 6_000`）
+  - `MAX_TOTAL_TOOLS_SCHEMA_BYTES = 30000`（`MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES + MAX_APP_ONLY_TOOLS_SCHEMA_BYTES`）
 - **白名单与跨模式切换**：支持 `?mode=full|ui-only` 与 `X-AgentBoard-Mcp-Mode`；非 UI 会话调 `board_ui_call` 返回 `UI_CAPABILITY_REQUIRED`，越权内层工具返回 `UI_TOOL_FORBIDDEN`，`UiOnly` 下直调旧工具返回 `MCP_UI_ONLY_MODE`。
 
 ### 2.6 `IF-08` & `IF-09`：工作流、Steering 与 5 大 Harness
@@ -85,7 +86,7 @@
 ### 2.7 `IF-10`：SET 因果归因与 MDL 教训生命周期
 - **归因枚举**：`Enum_ReworkCauseKind`（`Unknown`、`ToolOrEnvError`、`StaleConflict`、`PolicyOrScopeViolation`、`CodeOrTestDefect`、`HumanIntentOrAestheticChange`）与 `Enum_CauseConfidence`（`Unknown`、`Inferred`、`Explicit`）。
 - **SQLite 与导出**：`SqliteWorkflowRunRepository` 幂等迁移步骤执行记录的 3 个归因列；`GET /api/workflows/trace?runId={runId}` 与 `GET /api/workflows/analytics` 返回 `reworkBreakdown`（`technicalReworkRate` 剔除 `HumanIntentOrAestheticChange`）。
-- **MDL 评估**：`RepoKnowledgeService.EvaluateLessonLifecycle` 输出 `CandidatePromotion`（`Skill` -> `repo:.agentboard/skills/<slug>/SKILL.md`；`CheckPreset` -> `CheckPreset:<name>`）与 `RetirementCandidate`；MCP `board_manage_workflows` 支持 `lesson_lifecycle` / `mark_promoted` / `retire`。
+- **MDL 评估与 CLI 教训生命周期闭环**：`RepoKnowledgeService.EvaluateLessonLifecycle` 输出 `CandidatePromotion`（`Skill` -> `repo:.agentboard/skills/<slug>/SKILL.md`；`CheckPreset` -> `CheckPreset:<name>`）与 `RetirementCandidate`；CLI 提供 `agentboard wf lesson-lifecycle`、`agentboard wf promote-lesson <lessonId> --target-ref <ref>` 与 `agentboard wf retire-lesson <lessonId>`（底层同源映射至 MCP `board_manage_workflows` 的 `lesson_lifecycle` / `mark_promoted` / `retire`）。
 
 ### 2.8 `IF-11`：受控扩展协议 `agentboard.extensions/1`
 - **HTTP 端点**：`GET /api/extensions`、`GET /api/extensions/{ref}/schema`、`POST /api/extensions/plan`、`POST /api/extensions/run`、`POST /api/extensions/verify`、`GET /api/extensions/jobs`（响应头 `X-AgentBoard-Protocol: agentboard.extensions/1`）。

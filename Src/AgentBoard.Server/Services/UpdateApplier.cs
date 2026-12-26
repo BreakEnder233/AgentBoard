@@ -61,7 +61,8 @@ public static class UpdateApplier
             Log("已清除历史更新结果记录（last-result.json）。");
         }
 
-        using HttpClient httpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
+        using SocketsHttpHandler handler = new() { UseProxy = false };
+        using HttpClient httpClient = new(handler) { Timeout = TimeSpan.FromSeconds(10) };
         List<string> pausedRepoIds = [];
         bool queuesRestored = false;
         string? backupDir = null;

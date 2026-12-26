@@ -1072,6 +1072,47 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             installReleaseScript,
             StringComparison.Ordinal);
 
+        // 1b. Install.ps1 与 InstallRelease.ps1 的 7 个核心共享函数保持严格一致性（不拆公共 .ps1/.psm1，改由自动化测试防漂移）
+        string[] exactParityFunctions =
+        [
+            "Sync-UserHomeSkillsAndRules",
+            "Ensure-UserPathContainsDirectory",
+            "Remove-DirectoryFromUserPath",
+            "Test-LegacyCliMcpRegistered",
+            "Write-Utf8NoBomFile",
+            "Read-OrInitUserConfig"
+        ];
+        foreach (string funcName in exactParityFunctions)
+        {
+            string installFn = NormalizePsCodeForParity(ExtractPowerShellFunctionBody(installScript, funcName));
+            string releaseFn = NormalizePsCodeForParity(ExtractPowerShellFunctionBody(installReleaseScript, funcName));
+            Assert.True(
+                string.Equals(installFn, releaseFn, StringComparison.Ordinal),
+                $"Install.ps1 与 InstallRelease.ps1 的共享函数 {funcName} 发生漂移。\n--- Install.ps1 ---\n{installFn}\n--- InstallRelease.ps1 ---\n{releaseFn}");
+        }
+
+        string installResolveHarnesses = NormalizePsCodeForParity(ExtractPowerShellFunctionBody(installScript, "Resolve-TargetHarnesses"));
+        string releaseResolveHarnesses = NormalizePsCodeForParity(ExtractPowerShellFunctionBody(installReleaseScript, "Resolve-TargetHarnesses"));
+        foreach (string requiredToken in new[]
+        {
+            "param([string]$HarnessSpec, [string]$AgPluginDir, [string]$DshDir)",
+            "@('antigravity', 'dsh', 'paseo', 'claude-code', 'codex')",
+            "Resolve-PaseoCommandPath",
+            "Get-Command 'claude'",
+            "Get-Command 'codex'"
+        })
+        {
+            Assert.Contains(requiredToken, installResolveHarnesses, StringComparison.Ordinal);
+            Assert.Contains(requiredToken, releaseResolveHarnesses, StringComparison.Ordinal);
+        }
+
+        string canonicalInstallResolve = Regex.Replace(
+            installResolveHarnesses,
+            @"\$items = (@\([^\n]+\))\nreturn \$items",
+            "return $1",
+            RegexOptions.CultureInvariant);
+        Assert.Equal(canonicalInstallResolve, releaseResolveHarnesses);
+
         // 2. HotUpdate.ps1 完整声明并透传关键参数至 Install.ps1
         foreach (string paramName in new[] { "DshProfileDir", "DefaultAdapter", "Uninstall" })
         {
@@ -1127,6 +1168,16 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
     private static string NormalizePsWhitespace(string text) =>
         Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal), @"[ \t]+", " ").Trim();
+
+    private static string NormalizePsCodeForParity(string text)
+    {
+        IEnumerable<string> codeLines = text
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Split('\n')
+            .Select(line => Regex.Replace(line, @"[ \t]+", " ").Trim())
+            .Where(line => !string.IsNullOrEmpty(line) && !line.StartsWith('#'));
+        return string.Join('\n', codeLines);
+    }
 
     private static bool IsDirectoryLinkOrReparsePoint(string path)
     {

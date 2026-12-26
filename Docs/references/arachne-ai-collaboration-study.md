@@ -1,5 +1,7 @@
 # AvroraCL/Arachne AI 协作架构深度剖析与 AgentBoard 落地总览
 
+> **历史架构调研归档（只读参考）**：本文记录早期架构对标与方案调研结论，仅作历史演进背景参考；当前现行接口契约、工具计数、CLI 命令与字节预算基线请以 [接口设计说明书（IDD）](../interfaces/design.md) 与 [协作协议规范](../protocols/arachne-collab-protocol.md) 为准。
+
 > **调研基准**：[AvroraCL/arachne](https://github.com/AvroraCL/arachne)（`v0.4.0` / commit `f5f94a6f`、`f5274076`，涵盖设计方向、研究方案、内置智能体、UI 编排、插件体系、接口规格 IRS/IDD/V&V、S-09 实测报告与核心源码），对照 AgentBoard `main` 分支原有基线及父单 `#60`（`agentboard.collab/1` 全链路升级，子单 `#61`–`#67`）的实际落地状态。
 
 ---

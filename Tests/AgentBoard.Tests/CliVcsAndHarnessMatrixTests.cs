@@ -33,7 +33,7 @@ namespace AgentBoard.Tests;
 /// 2) Paseo awaiting_permission 状态映射、codex InteractiveCli 跳过 --mode plan 与 logs assistant 摘要提取；
 /// 3) FastScopeArbiter 在 Codex -s read-only 禁写文件时通过会话摘要 JSONL/Verdict 成功裁决；
 /// 4) 6-VCS 模式（Git/SVN/Directory × Isolated/InPlaceBackup）PlanOnly 与 Workflow(read_only) 只读工作区零篡改强校验门禁；
-/// 5) ServerHostCommandResolver 优先输出 agentboard wait 命令并保留 --wait-* 兼容路径。
+/// 5) ServerHostCommandResolver 统一输出 agentboard wait 命令（已下线历史 --wait-* 路径）。
 /// </summary>
 public sealed class CliVcsAndHarnessMatrixTests : IDisposable
 {
@@ -589,16 +589,23 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         Assert.Equal("worker", bodyDoc.RootElement.GetProperty("role").GetString());
         Assert.Equal("http://127.0.0.1:46321", bodyDoc.RootElement.GetProperty("serverUrl").GetString());
 
-        // 4) ServerHostCommandResolver 优先输出 agentboard wait ...，同时保留 preferCli:false 走 --wait-* 兼容格式
+        // 4) ServerHostCommandResolver 统一输出 agentboard wait ... CLI 路径（已下线历史 --wait-* 兼容分支）
         string cliTestWait = ServerHostCommandResolver.FormatWaitCommand("test", ["run-99"], "http://127.0.0.1:46321", "repo-1");
         Assert.Equal("agentboard wait test run-99 --repo repo-1 --server http://127.0.0.1:46321", cliTestWait);
 
         string cliWfWait = ServerHostCommandResolver.FormatWaitCommand("wf-step", ["wft_1", "exec_2"], "http://127.0.0.1:46321", "repo-1");
         Assert.Equal("agentboard wait wf-step wft_1 exec_2 --repo repo-1 --server http://127.0.0.1:46321", cliWfWait);
 
-        string legacyTestWait = ServerHostCommandResolver.FormatWaitCommand("test", ["run-99"], "http://127.0.0.1:46321", "repo-1", preferCli: false);
-        Assert.Contains("--wait-test run-99", legacyTestWait);
-        Assert.Contains("--repo-id repo-1", legacyTestWait);
+        string cliCollabWait = ServerHostCommandResolver.FormatWaitCommand("collab", ["42"], "http://127.0.0.1:46321", "repo-1");
+        Assert.Equal("agentboard wait collab 42 --repo repo-1 --server http://127.0.0.1:46321", cliCollabWait);
+
+        string cliMergeWait = ServerHostCommandResolver.FormatWaitCommand("merge", ["42"], "http://127.0.0.1:46321", "repo-1");
+        Assert.Equal("agentboard wait merge 42 --repo repo-1 --server http://127.0.0.1:46321", cliMergeWait);
+
+        string cliTaskWait = ServerHostCommandResolver.FormatWaitCommand("task", ["42"], "http://127.0.0.1:46321", "repo-1");
+        Assert.Equal("agentboard wait task 42 --repo repo-1 --server http://127.0.0.1:46321", cliTaskWait);
+        Assert.DoesNotContain("--wait-", cliTestWait, StringComparison.Ordinal);
+        Assert.DoesNotContain("--wait-", cliWfWait, StringComparison.Ordinal);
     }
 
     private string CreateLightweightCaptureScript(string name, string captureFile) =>

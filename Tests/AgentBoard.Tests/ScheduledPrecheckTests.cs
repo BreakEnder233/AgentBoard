@@ -31,6 +31,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
     private readonly TaskBoardService _boardService;
     private readonly StubPrecheckRunner _stubRunner = new();
     private readonly ScheduledTaskService _scheduleService;
+    private readonly HttpClient _httpClient = new(new SocketsHttpHandler { UseProxy = false });
     private readonly BoardMcpToolDispatcher _mcp;
     private readonly TimeZoneInfo _utcTz = TimeZoneInfo.Utc;
 
@@ -65,7 +66,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
             _stubRunner);
 
         AntigravityConnectionStore agStore = new();
-        HarnessAdapterRegistry registry = new([new AntigravityHarnessAdapter(agStore, new HttpClient())]);
+        HarnessAdapterRegistry registry = new([new AntigravityHarnessAdapter(agStore, _httpClient)]);
         SessionWakeHub wakeHub = new(_notifier);
         TaskExecutionCoordinator coordinator = new(
             _boardService,
@@ -85,6 +86,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
 
     public void Dispose()
     {
+        _httpClient.Dispose();
         try
         {
             if (Directory.Exists(_tempDir))

@@ -153,7 +153,8 @@ public static class ServerRestartRunner
             : listenHost;
         string statusUrl = $"http://{connectHost}:{listenPort}/api/system/status";
 
-        using HttpClient client = new() { Timeout = TimeSpan.FromSeconds(2) };
+        using SocketsHttpHandler handler = new() { UseProxy = false };
+        using HttpClient client = new(handler) { Timeout = TimeSpan.FromSeconds(2) };
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(HEALTH_CHECK_TIMEOUT_SECONDS);
         while (DateTimeOffset.UtcNow < deadline)
         {

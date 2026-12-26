@@ -26,7 +26,7 @@ public sealed class WorkflowStepWaitSignal
 
 /// <summary>
 /// 工作流步骤执行等待中心：支撑幂等端点 GET /api/workflows/runs/{runId}/executions/{executionId}/wait
-/// 与 --wait-workflow-step CLI。
+/// 与 agentboard wait wf-step CLI。
 /// </summary>
 public sealed class WorkflowWaitHub
 {

@@ -4,10 +4,10 @@
 
 ## 一、三层工作流库与内置只读模板（`agentboard wf`）
 
-- 管理动作：`list` / `get` / `validate` / `parse` / `serialize` / `save` / `delete` / `preview` / `trace` / `skills` / `schema` / `simulate` / `analytics`。
+- 管理动作：`list` / `get` / `validate` / `parse` / `serialize` / `save` / `delete` / `preview` / `trace` / `skills` / `schema` / `simulate` / `analytics` / `lesson-lifecycle` / `promote-lesson` / `retire-lesson`。
 - 查找优先级：`repo`（`<repoRoot>/.agentboard/workflows/<id>.yaml`）> `global`（`~/.agentboard/workflows/<id>.yaml`）> `builtin`（只读内置，支持显式前缀 `builtin:`/`global:`/`repo:`）。
 - 工单启用方式：在 `agentboard task create` / `task create-batch` / `task update` / `schedule create` 指定 `--workflow-id`，或经 `agentboard tag create|update` 配置 `--default-workflow-id` 自动继承（优先级：`显式 workflowId -> Workflow` > `未传 executionMode 且标签有 defaultWorkflowId -> Workflow` > `executionMode ?? AutoImplement`）。
-- **九套内置只读模板**：
+- **十一套内置只读模板**：
   - `builtin:plan-review-implement`（`workflow`）：只读调研 → 出方案 → 方案独立审查循环 → 人工审批 → 隔离实现 → 代码验证与审阅循环 → 自动交付（冲突回流修复重验）。
   - `builtin:direct-feature`（`workflow`）：轻量 `lite`→`flash` 直通研发与验证交付流。
   - `builtin:staged-branch-delivery`（`workflow`）：`pro` 方案 → 隔离实现 → 测试审查 → `publish(merge_branch)` 合入阶段分支（如 `dev`）→ 交付前人工放行 → `deliver(merge_queue)` 合入主干。
@@ -16,6 +16,8 @@
   - `builtin:independent-review-loop`（`subflow`）：独立审查与修订有界循环。
   - `builtin:test-verify-loop`（`subflow`）：托管测试验证与修复有界循环。
   - `builtin:code-verify-review-loop`（`subflow`）：托管测试 + 候选代码审阅（桥接 `record_review`）有界循环。
+  - `builtin:dual-review-loop`（`subflow`）：双独立并发只读评审（视角互补 Reviewer A/B + `verdict_gate` 校验双审独立性与 `blockingFindings <= 0`）与一次性修订有界循环。
+  - `builtin:autonomous-opt-loop`（`workflow`）：多轮自主优化主工作流（双独立方案/代码评审、轮首全 VCS 仓外检查点与退化回滚、独占宿主资源锁、Token/成本硬预算熔断与 Pareto 多轮决策）。
 - **保存安全边界**：
   - 严禁修改或删除 `builtin:*`；
   - 调用 `agentboard wf save` 传入 `--task-id`（或处于工单绑定上下文）时一律禁止 `--scope repo`（必须用 `--scope task_worktree` 且目标路径在工单 `allowedScopes` 内）；
@@ -51,6 +53,6 @@
    - `agentboard wf analytics [--workflow-id <id>] [--limit N]` 统计跨运行步骤通过率、均耗时、分模型 Token 消耗及按 `ReworkCauseKind` 拆账的 `technicalReworkRate`（自动剔除 `HumanIntentOrAestheticChange`）。
 3. **编写 YAML 与 MDL 教训晋升/淘汰闭环**：
    - **读经验**：在 `defaults` 或步骤配置 `knowledge: { enabled: true, sourceKind: "lesson", maxItems: 5, maxBytes: 2048, query: "..." }`，派发时按预算自动检索 `RepoKnowledgeService` 并记录复用统计；
-   - **写经验与晋升**：复盘步骤配置 `governanceBridge: record_lesson`（配合 `builtin:lesson-distiller`）沉淀高信噪比教训至 `RepoLessons`；通过 `board_manage_workflows(action="lesson_lifecycle"|"mark_promoted"|"retire")` 推动高价值教训晋升为 `Skill` / `CheckPreset` 并淘汰噪声或过期教训。
+   - **写经验与晋升**：复盘步骤配置 `governanceBridge: record_lesson`（配合 `builtin:lesson-distiller`）沉淀高信噪比教训至 `RepoLessons`；通过 `agentboard wf lesson-lifecycle`、`agentboard wf promote-lesson <lessonId> --target-ref <ref>` 与 `agentboard wf retire-lesson <lessonId>` 推动高价值教训晋升为 `Skill` / `CheckPreset` 并淘汰噪声或过期教训。
 4. **静态校验 → 干跑演练 → 图预览**：依次调 `agentboard wf validate --yaml-file wf.yaml`（0 错误）、`agentboard wf simulate <id>`（无副作用演练循环边界、条件跳过、模型路由与治理/VCS/`check_preset` 预检）、`agentboard wf preview <id>`（Mermaid `flowchart TD`）。
 5. **合规落库保存**：通用流程存 `--scope global`；工单会话内（带 `taskId`）写入仓库流程库**必须**用 `--scope task_worktree` 并满足 `allowedScopes`，严禁带 `taskId` 用 `--scope repo`。

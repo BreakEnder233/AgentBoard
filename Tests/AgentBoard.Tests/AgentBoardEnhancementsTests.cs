@@ -37,6 +37,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
     private readonly CollaborationWaitHub _collabWaitHub;
     private readonly ModelCatalogService _modelCatalog;
     private readonly AntigravityConnectionStore _agStore = new();
+    private readonly HttpClient _httpClient = new(new SocketsHttpHandler { UseProxy = false });
     private readonly BoardMcpToolDispatcher _mcp;
 
     public AgentBoardEnhancementsTests()
@@ -76,7 +77,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         _boardService = new TaskBoardService(_taskRepo, _config, _notifier, _tagService, _timelineRepo, _messageService, _runtime);
         _collabWaitHub = new CollaborationWaitHub(_boardService, _messageService, _notifier);
 
-        AntigravityHarnessAdapter agAdapter = new(_agStore, new HttpClient());
+        AntigravityHarnessAdapter agAdapter = new(_agStore, _httpClient);
         HarnessAdapterRegistry registry = new([agAdapter]);
         _modelCatalog = new ModelCatalogService(registry, _config, _modelRepo, _notifier);
 
@@ -104,6 +105,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
 
     public void Dispose()
     {
+        _httpClient.Dispose();
         try
         {
             if (Directory.Exists(_tempDir))
