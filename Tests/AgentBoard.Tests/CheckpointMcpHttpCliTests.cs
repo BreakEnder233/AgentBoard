@@ -82,11 +82,14 @@ public sealed class CheckpointMcpHttpCliTests : IDisposable
         Assert.Contains("board_manage_checkpoints", McpToolCatalog.UiAllowedToolNames);
 
         McpTieredSchemaBudgetSnapshot budget = McpToolCatalog.GetSchemaBudgetSnapshot();
-        Assert.Equal(52, budget.TotalToolCount);
+        Assert.Equal(51, budget.TotalToolCount);
         Assert.Equal(39, budget.ModelVisibleToolCount);
+        Assert.Equal(12, budget.AppOnlyToolCount);
         Assert.Equal(20, budget.EagerToolCount);
         Assert.Equal(13, budget.WorkerToolCount);
+        Assert.DoesNotContain("board_manage_antigravity", McpToolCatalog.UiAllowedToolNames);
         Assert.True(budget.ModelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES);
+        Assert.True(budget.AppOnlySchemaBytes <= McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES);
         Assert.True(budget.TotalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES);
     }
 

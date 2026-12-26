@@ -542,7 +542,7 @@ public sealed class ScheduledTaskService
                 precheckCommand = NormalizePrecheckCommand(schedule.PrecheckCommand);
                 if (precheckCommand is null)
                 {
-                    legacyResult = ExecuteLegacyTriggerUnderLock(schedule, initialNow, isScheduledTick);
+                    legacyResult = ExecuteDirectTriggerUnderLock(schedule, initialNow, isScheduledTick);
                 }
                 else
                 {
@@ -655,7 +655,7 @@ public sealed class ScheduledTaskService
         }
     }
 
-    private ScheduleTriggerResult ExecuteLegacyTriggerUnderLock(
+    private ScheduleTriggerResult ExecuteDirectTriggerUnderLock(
         ScheduledTaskItem schedule,
         DateTimeOffset now,
         bool isScheduledTick)

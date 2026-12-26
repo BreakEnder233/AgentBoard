@@ -2,6 +2,7 @@ using System.Diagnostics;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
@@ -171,7 +172,7 @@ public static class ServerHostCommandResolver
             : waitSubcommand.Trim().ToLowerInvariant();
         string effectiveServerUrl = !string.IsNullOrWhiteSpace(serverUrl)
             ? serverUrl.Trim()
-            : (Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
+            : (Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL)
                 ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}");
 
         if (preferCli)

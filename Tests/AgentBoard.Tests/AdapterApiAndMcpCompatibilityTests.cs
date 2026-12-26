@@ -55,9 +55,9 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         }
     }
 
-    // 行为: AgentBoard/通用MCP适配器管理与Antigravity探活字段一致性
+    // 行为: AgentBoard/通用MCP适配器管理支持 list/probe/refresh_models，并与 AdapterManagementService 共享远程桥接持久化闭环
     [Fact]
-    public async Task BoardMcpAdapterHandler_SupportsListProbeRefresh_AndMatchesLegacyAntigravitySchema()
+    public async Task BoardMcpAdapterHandler_SupportsListProbeRefresh_AndPersistsRemoteBridgeOnProbe()
     {
         AntigravityConnectionStore agStore = new(_agPath);
         agStore.Update("127.0.0.1:19876", "csrf-ok", "proj-demo");
@@ -82,36 +82,37 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
                 BaseUrl = "http://127.0.0.1:4567"
             },
             bridgeFactory,
-            initiallyAvailable: true);
+            initiallyAvailable: false);
 
         HarnessAdapterRegistry registry = new([agAdapter]);
         registry.RegisterOrUpdateDynamic(bridgeAdapter);
 
-        BoardMcpAdapterHandler handler = new(registry);
+        string bridgeStorePath = Path.Combine(_tempDir, "adapter-bridges.json");
+        RemoteBridgeConnectionStore bridgeStore = new(bridgeStorePath);
+        BoardChangeNotifier notifier = new();
+        AdapterManagementService managementService = new(registry, bridgeStore, notifier);
+        BoardMcpAdapterHandler handler = new(managementService);
 
         object listObj = await handler.HandleManageAdapterAsync(ParseJson("""{"action":"list"}"""), CancellationToken.None);
         using JsonDocument listDoc = ToJsonDoc(listObj);
         Assert.Equal(2, listDoc.RootElement.GetProperty("adapters").GetArrayLength());
 
-        object genericProbeObj = await handler.HandleManageAdapterAsync(
+        object agProbeObj = await handler.HandleManageAdapterAsync(
             ParseJson("""{"action":"probe","adapterName":"antigravity"}"""),
             CancellationToken.None);
-        AntigravityProbeResult legacyProbe = await handler.HandleManageAntigravityAsync(
-            ParseJson("""{"action":"probe"}"""),
-            CancellationToken.None);
+        using JsonDocument agDoc = ToJsonDoc(agProbeObj);
+        Assert.True(agDoc.RootElement.GetProperty("connected").GetBoolean());
+        Assert.Equal(AdapterConsts.ADAPTER_ANTIGRAVITY, agDoc.RootElement.GetProperty("adapterName").GetString());
 
-        using JsonDocument genericDoc = ToJsonDoc(genericProbeObj);
-        using JsonDocument legacyDoc = ToJsonDoc(legacyProbe);
-        Assert.True(genericDoc.RootElement.GetProperty("connected").GetBoolean());
-        Assert.Equal(
-            legacyDoc.RootElement.GetProperty("connected").GetBoolean(),
-            genericDoc.RootElement.GetProperty("connected").GetBoolean());
-        Assert.Equal(
-            legacyDoc.RootElement.GetProperty("statusSummary").GetString(),
-            genericDoc.RootElement.GetProperty("statusSummary").GetString());
-        Assert.Equal(
-            legacyDoc.RootElement.GetProperty("message").GetString(),
-            genericDoc.RootElement.GetProperty("message").GetString());
+        // MCP 探活远程插件适配器后应自动写入 RemoteBridgeConnectionStore（与 HTTP /probe 一致）
+        object bridgeProbeObj = await handler.HandleManageAdapterAsync(
+            ParseJson("""{"action":"probe","adapterName":"deepseek-harness"}"""),
+            CancellationToken.None);
+        using JsonDocument bridgeProbeDoc = ToJsonDoc(bridgeProbeObj);
+        Assert.True(bridgeProbeDoc.RootElement.GetProperty("connected").GetBoolean());
+        Assert.True(bridgeStore.TryGet("deepseek-harness", out RemoteBridgeRegistration? persisted));
+        Assert.NotNull(persisted);
+        Assert.Equal("http://127.0.0.1:4567", persisted!.BaseUrl);
 
         object refreshObj = await handler.HandleManageAdapterAsync(
             ParseJson("""{"action":"refresh_models","adapterName":"deepseek-harness"}"""),
@@ -359,21 +360,27 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
                 $"MCP 工具 {name} 的 schema 体积为 {bytes} bytes，超过 2200 bytes 安全阈值，可能被 Antigravity 静默丢弃。");
         }
 
-        Assert.Equal(52, toolCount);
+        Assert.Equal(51, toolCount);
         Assert.Equal(39, modelVisibleSet.Count);
         Assert.Equal(20, eagerSet.Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
         Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
-        Assert.Equal(42, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.Equal(41, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.DoesNotContain("board_manage_antigravity", McpToolCatalog.UiAllowedToolNames);
+        Assert.DoesNotContain("board_manage_antigravity", modelVisibleSet);
         Assert.True(
             eagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES,
             $"Eager 20 个 MCP 工具 schema 总体积为 {eagerSchemaBytes} bytes，超过 {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
         Assert.True(
             modelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES,
             $"模型可见 39 个 MCP 工具 schema 总体积为 {modelVisibleSchemaBytes} bytes，超过 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
+        int appOnlySchemaBytes = totalParameterSchemaBytes - modelVisibleSchemaBytes;
         Assert.True(
-            totalParameterSchemaBytes <= 28000,
-            $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 28000 bytes 安全阈值。");
+            appOnlySchemaBytes <= McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES,
+            $"AppOnly 12 个 MCP 工具 schema 总体积为 {appOnlySchemaBytes} bytes，超过 {McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES} bytes 独立阈值。");
+        Assert.True(
+            totalParameterSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} bytes 安全阈值。");
 
         // 同时确认所有涉及 scope 参数的工具均在 schema description 中明确提示目录通配符写法（/**）
         Dictionary<string, JsonElement> toolsByName = doc.RootElement.EnumerateArray()

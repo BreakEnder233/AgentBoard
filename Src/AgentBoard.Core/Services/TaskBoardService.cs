@@ -5,6 +5,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Core.Services;
 
@@ -2501,7 +2502,7 @@ public sealed class TaskBoardService
         IReadOnlyList<string>? resolvedScopes = null,
         string? approvalText = null,
         string approvedBy = "user",
-        string approvalSource = "user:ui")
+        string approvalSource = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI)
     {
         TaskItem updated;
         lock (_mutationLock)

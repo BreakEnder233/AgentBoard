@@ -100,6 +100,23 @@ public sealed record ToolInvocationResult(
 /// </summary>
 public sealed class MultiRepoMcpDispatcher
 {
+    public static IReadOnlySet<string> SupportedToolNames { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "board_manage_repositories",
+        McpToolCatalog.OPEN_BOARD_TOOL_NAME,
+        "board_get_snapshot",
+        "board_manage_adapter",
+        "board_manage_performance_plans",
+        "board_manage_update",
+        "board_manage_system",
+        "board_list_models",
+        "board_get_logs",
+        "board_manage_workflows",
+        "board_workflow_run",
+        BoardMcpExtensionHandler.TOOL_NAME,
+        McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME
+    };
+
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -127,7 +144,8 @@ public sealed class MultiRepoMcpDispatcher
         SessionLocalWorkflowService? sessionLocalWorkflowService = null,
         McpSessionStore? sessionStore = null,
         ISessionHibernateCoordinator? hibernateCoordinator = null,
-        McpExposureMode defaultMcpMode = McpExposureMode.Full)
+        McpExposureMode defaultMcpMode = McpExposureMode.Full,
+        AdapterManagementService? adapterManagementService = null)
     {
         _repoManager = repoManager;
         _logger = logger;
@@ -136,10 +154,12 @@ public sealed class MultiRepoMcpDispatcher
         _hibernateCoordinator = hibernateCoordinator ?? repoManager.HibernateCoordinator;
         _sessionStore = sessionStore ?? new McpSessionStore();
         _defaultMcpMode = defaultMcpMode;
-        _globalAdapterHandler = new BoardMcpAdapterHandler(
-            repoManager.AdapterRegistry,
-            modelCatalog: null,
-            notifier: repoManager.Notifier);
+        _globalAdapterHandler = adapterManagementService is not null
+            ? new BoardMcpAdapterHandler(adapterManagementService)
+            : new BoardMcpAdapterHandler(
+                repoManager.AdapterRegistry,
+                modelCatalog: null,
+                notifier: repoManager.Notifier);
         _globalPerformanceHandler = new BoardMcpPerformanceHandler(
             performancePlanService: repoManager.PerformancePlanService,
             coordinator: null);
@@ -734,16 +754,9 @@ public sealed class MultiRepoMcpDispatcher
             if (string.Equals(toolName, "board_manage_adapter", StringComparison.Ordinal))
             {
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
-                BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
-                object payload = await handler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false);
-                return BuildSuccess(toolName, payload, ctx?.Config.RepositoryId, boundTaskId: null, sw);
-            }
-
-            if (string.Equals(toolName, "board_manage_antigravity", StringComparison.Ordinal))
-            {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
-                BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
-                object payload = await handler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false);
+                object payload = await _globalAdapterHandler
+                    .HandleManageAdapterAsync(args, cancellationToken, ctx?.ModelCatalog)
+                    .ConfigureAwait(false);
                 return BuildSuccess(toolName, payload, ctx?.Config.RepositoryId, boundTaskId: null, sw);
             }
 
@@ -1904,15 +1917,16 @@ public sealed class MultiRepoMcpDispatcher
             "board_manage_attachments" => action is "" or "list" or "read_text" or "read_content" or "open_folder",
             "board_manage_checkpoints" => action is "" or "list" or "diff",
             "board_manage_workflows" => action is "" or "list" or "get" or "validate" or "parse" or "serialize"
-                or "preview" or "trace" or "export_trace" or "skills" or "describe_schema" or "simulate" or "analytics",
+                or "preview" or "preview_graph" or "trace" or "export_trace" or "skills" or "list_skills"
+                or "describe_schema" or "simulate" or "analytics"
+                || (action == "lesson_lifecycle" && !(McpJsonArgReader.GetBool(args, "persist") ?? false)),
             "board_workflow_run" => action is "" or "status" or "current_prompt",
             "board_workflow_approval" => action is "" or "get",
-            "board_search_knowledge" => action is "" or "search" or "list",
+            "board_search_knowledge" => action is "" or "search" or "list" or "list_lessons",
             "board_manage_repositories" => action is "" or "list" or "get_user_config" or "browse_fs",
             "board_manage_tags" => action is "" or "list",
             "board_manage_schedules" => action is "" or "list",
             "board_manage_adapter" => action is "" or "list" or "probe",
-            "board_manage_antigravity" => action is "" or "status" or "probe",
             "board_manage_performance_plans" => action is "" or "list" or "get",
             "board_manage_update" => action is "" or "status" or "check",
             "board_manage_system" => action is "" or "status" or "hibernate_status",

@@ -1,15 +1,17 @@
+using AgentBoard.Protocol;
+
 namespace AgentBoard.Core.Constants;
 
 public static class UserConfigConsts
 {
-    public const string USER_HOME_ENV_VAR = "AGENTBOARD_HOME";
+    public const string USER_HOME_ENV_VAR = ProtocolConsts.ENV_HOME;
     public const string DEFAULT_USER_DIR_NAME = ".agentboard";
-    public const string USER_CONFIG_FILE_NAME = "user-config.json";
+    public const string USER_CONFIG_FILE_NAME = ProtocolConsts.USER_CONFIG_FILE_NAME;
     public const string REPOS_DATA_SUBDIR = "repos";
     public const string GLOBAL_LOGS_SUBDIR = "logs";
     public const string GLOBAL_TEST_LOGS_SUBDIR = "test-logs";
     public const string APP_SUBDIR = "app";
-    public const string UPDATES_SUBDIR = "updates";
+    public const string UPDATES_SUBDIR = ProtocolConsts.UPDATES_SUBDIR;
     public const string DEFAULT_UPDATE_FEED_URL = "https://github.com/BreakEnder233/AgentBoard/releases/latest/download/manifest.json";
     public const string ADAPTER_AUTO = "auto";
     public const string ADAPTER_TIER = "tier";

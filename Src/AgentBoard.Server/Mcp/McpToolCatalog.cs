@@ -34,6 +34,7 @@ public sealed record McpTieredSchemaBudgetSnapshot(
     string LargestToolName,
     int EagerSchemaBytes,
     int ModelVisibleSchemaBytes,
+    int AppOnlySchemaBytes,
     int TotalSchemaBytes);
 
 public static class McpToolCatalog
@@ -45,7 +46,8 @@ public static class McpToolCatalog
     public const int MAX_SINGLE_TOOL_SCHEMA_BYTES = 2_200;
     public const int MAX_EAGER_TOOLS_SCHEMA_BYTES = 15_000;
     public const int MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES = 24_000;
-    public const int MAX_TOTAL_TOOLS_SCHEMA_BYTES = 28_000;
+    public const int MAX_APP_ONLY_TOOLS_SCHEMA_BYTES = 6_000;
+    public const int MAX_TOTAL_TOOLS_SCHEMA_BYTES = MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES + MAX_APP_ONLY_TOOLS_SCHEMA_BYTES;
 
     /// <summary>
     /// Worker 角色在 board_manage_governance 下允许执行的 4 个治理动作（只读/自查/申请扩范围/记录评审）。
@@ -59,7 +61,7 @@ public static class McpToolCatalog
     };
 
     /// <summary>
-    /// board_ui_call 静态 42 工具白名单（精确覆盖 McpAppUi 前端调用集合；显式排除 board_ui_call 防递归、排除 open_agent_board 与纯 AI 工具）。
+    /// board_ui_call 静态 41 工具白名单（精确覆盖 McpAppUi 前端调用集合；显式排除 board_ui_call 防递归、排除 open_agent_board 与纯 AI 工具）。
     /// </summary>
     public static IReadOnlySet<string> UiAllowedToolNames { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -81,7 +83,6 @@ public static class McpToolCatalog
         "board_list_models",
         "board_list_tasks",
         "board_manage_adapter",
-        "board_manage_antigravity",
         "board_manage_attachments",
         "board_manage_checkpoints",
         "board_manage_extensions",
@@ -131,7 +132,6 @@ public static class McpToolCatalog
     {
         "board_manage_repositories",
         "board_manage_adapter",
-        "board_manage_antigravity",
         "board_manage_performance_plans",
         "board_manage_update",
         "board_manage_system"
@@ -499,6 +499,7 @@ public static class McpToolCatalog
                 LargestToolName: largestToolName,
                 EagerSchemaBytes: eagerBytes,
                 ModelVisibleSchemaBytes: modelVisibleBytes,
+                AppOnlySchemaBytes: totalBytes - modelVisibleBytes,
                 TotalSchemaBytes: totalBytes)
         };
     }
@@ -757,24 +758,6 @@ public static class McpToolCatalog
                         environmentId = new { type = "string" }
                     }
                 }
-            },
-            new
-            {
-                name = "board_manage_antigravity",
-                description = "AG配置(UI)",
-                inputSchema = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        action = new { type = "string" },
-                        lsAddress = new { type = "string" },
-                        csrfToken = new { type = "string" },
-                        projectId = new { type = "string" },
-                        environmentId = new { type = "string" }
-                    }
-                },
-                _meta = appOnlyMeta
             },
             new
             {

@@ -803,6 +803,34 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard wf schema"),
 
+        Cmd("wf", "wf lesson-lifecycle", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "Evaluate repository lesson lifecycle promotion and retirement candidates",
+            Schema([], new()
+            {
+                ["persist"] = Prop("boolean", "--persist", defaultVal: "false"),
+                ["minDistinctTasks"] = Prop("integer", "--min-distinct-tasks"),
+                ["minInjections"] = Prop("integer", "--min-injections"),
+                ["staleUnusedDays"] = Prop("integer", "--stale-unused-days")
+            }),
+            "agentboard wf lesson-lifecycle"),
+
+        Cmd("wf", "wf promote-lesson <lessonId>", "board_manage_workflows", RolesOrchOps, true, true, "none", false,
+            "Mark a repository lesson as promoted to a skill or check preset",
+            Schema(["lessonId"], new()
+            {
+                ["lessonId"] = Prop("integer", "--lesson-id|positional[2]"),
+                ["promotedTargetRef"] = Prop("string", "--promoted-target-ref|--promoted-ref|--target-ref|--target|positional[3]")
+            }),
+            "agentboard wf promote-lesson 12 --target-ref repo:.agentboard/skills/demo/SKILL.md"),
+
+        Cmd("wf", "wf retire-lesson <lessonId>", "board_manage_workflows", RolesOrchOps, true, true, "none", false,
+            "Retire an outdated or ineffective repository lesson",
+            Schema(["lessonId"], new()
+            {
+                ["lessonId"] = Prop("integer", "--lesson-id|positional[2]")
+            }),
+            "agentboard wf retire-lesson 12"),
+
         // ext (agentboard.extensions/1)
         Cmd("ext", "ext list", "board_manage_extensions", RolesOrchOps, false, true, "none", false,
             "List discovered declarative extensions (repo > global > builtin)",
@@ -883,18 +911,38 @@ public static class CliCapabilitiesCatalog
             "agentboard kb search \"revision\""),
 
         // session
-        Cmd("session", "session attach|bind-wait|switch-new", "board_attach_session", RolesOrchOps, true, true, "none", false,
-            "Attach, bind wait session, or switch task session",
-            Schema(["action"], new()
+        Cmd("session", "session attach <sessionId>", "board_attach_session", RolesOrchOps, true, true, "none", false,
+            "Attach an existing external harness session as a tracked task",
+            Schema(["sessionId"], new()
             {
-                ["action"] = Prop("string", "positional[1]", enumVals: ["attach", "bind-wait", "switch-new"]),
+                ["sessionId"] = Prop("string", "--session-id|positional[2]"),
+                ["title"] = Prop("string", "--title|-t"),
+                ["description"] = Prop("string", "--description|-d"),
+                ["priority"] = Prop("integer", "--priority"),
+                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for the attached session"),
+                ["autoCompleteOnIdlePush"] = Prop("boolean", "--auto-complete-on-idle-push", defaultVal: "false")
+            }),
+            "agentboard session attach sess_123 --adapter antigravity"),
+
+        Cmd("session", "session bind-wait <taskId> <sessionId>", "board_bind_wait_session", RolesOrchOps, true, true, "none", false,
+            "Register a source design session or bind an existing session to wait for prerequisites",
+            Schema(["taskId", "sessionId"], new()
+            {
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
-                ["sessionId"] = Prop("string", "--session-id|positional[2]|positional[3]"),
+                ["sessionId"] = Prop("string", "--session-id|positional[3]"),
                 ["sessionTitle"] = Prop("string", "--session-title|--title"),
-                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for attach or bind-wait source session"),
+                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for bind-wait source session"),
                 ["wakeExistingSession"] = Prop("boolean", "--wake-existing|--wake-existing-session", defaultVal: "false")
             }),
-            "agentboard session bind-wait 61"),
+            "agentboard session bind-wait 61 sess_123 --adapter antigravity"),
+
+        Cmd("session", "session switch-new <taskId>", "board_switch_to_new_session", RolesOrchOps, true, true, "none", false,
+            "Switch a bound waiting task back to launching a fresh scheduler session",
+            Schema(["taskId"], new()
+            {
+                ["taskId"] = Prop("integer", "--task-id|positional[2]")
+            }),
+            "agentboard session switch-new 61"),
 
         // ops commands
         Cmd("repo", "repo list|add|create|update|switch|remove", "board_manage_repositories", RolesOpsOnly, true, true, "none", false,

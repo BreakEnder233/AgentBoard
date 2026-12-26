@@ -168,6 +168,19 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
         Assert.Equal(Enum_ReviewVerdict.Passed, proseRes.Verdict);
         Assert.Equal("final fenced ok", proseRes.Summary);
 
+        // Case C: StructuredJsonExtractor 平衡花括号反扫（单行多 JSON + 转义引号）与最大递归深度保护
+        string singleLineMultiJson = """prefix {"noise":"a \"}\" b"} middle {"verdict":"Passed","summary":"balanced \"ok\"","findings":[]} suffix""";
+        Assert.True(ReviewVerdictJsonParser.TryParse(singleLineMultiJson, out ParsedReviewVerdict balancedParsed));
+        Assert.Equal(Enum_ReviewVerdict.Passed, balancedParsed.Verdict);
+        Assert.Equal("balanced \"ok\"", balancedParsed.Summary);
+
+        string deepNested = """{"verdict":"Passed","summary":"too-deep","findings":[]}""";
+        for (int i = 0; i < StructuredJsonExtractor.MaxParseDepth + 2; i++)
+        {
+            deepNested = $"{{\"result\":{deepNested}}}";
+        }
+        Assert.False(ReviewVerdictJsonParser.TryParse(deepNested, out _));
+
         await dirVcs.ReleaseIsolationAsync(runningTask, deleteBranch: false, CancellationToken.None);
     }
 

@@ -115,40 +115,33 @@ public static class CollaborationApiEndpoints
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                try
-                {
-                    BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                    long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedRevision);
-                    Enum_SteeringDeliveryMode deliveryMode = request.Live == true
-                        ? Enum_SteeringDeliveryMode.LiveIfSupported
-                        : ParseSteeringDeliveryMode(request.DeliveryMode);
-                    SteeringEnqueueResult result = await ctx.Coordinator.SteerTaskAsync(
-                        taskId,
-                        new EnqueueSteeringNoteRequest
-                        {
-                            Content = request.Content,
-                            Author = request.Author,
-                            DeliveryMode = deliveryMode,
-                            WorkflowRunId = request.WorkflowRunId,
-                            ExpectedRevision = expectedRevision
-                        },
-                        cancellationToken).ConfigureAwait(false);
-                    return Results.Created($"/api/tasks/{taskId}/steering/{result.Note.Id}", new
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedRevision);
+                Enum_SteeringDeliveryMode deliveryMode = request.Live == true
+                    ? Enum_SteeringDeliveryMode.LiveIfSupported
+                    : ParseSteeringDeliveryMode(request.DeliveryMode);
+                SteeringEnqueueResult result = await ctx.Coordinator.SteerTaskAsync(
+                    taskId,
+                    new EnqueueSteeringNoteRequest
                     {
-                        note = result.Note,
-                        revisionBefore = result.RevisionBefore,
-                        revisionAfter = result.RevisionAfter,
-                        liveDelivered = result.LiveDelivered,
-                        degradedToQueue = result.DegradedToQueue,
-                        degradationReason = result.DegradationReason,
-                        adapterName = result.AdapterName,
-                        supportsLiveSteering = result.SupportsLiveSteering
-                    });
-                }
-                catch (SteeringRejectedException ex)
+                        Content = request.Content,
+                        Author = request.Author,
+                        DeliveryMode = deliveryMode,
+                        WorkflowRunId = request.WorkflowRunId,
+                        ExpectedRevision = expectedRevision
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Created($"/api/tasks/{taskId}/steering/{result.Note.Id}", new
                 {
-                    return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
-                }
+                    note = result.Note,
+                    revisionBefore = result.RevisionBefore,
+                    revisionAfter = result.RevisionAfter,
+                    liveDelivered = result.LiveDelivered,
+                    degradedToQueue = result.DegradedToQueue,
+                    degradationReason = result.DegradationReason,
+                    adapterName = result.AdapterName,
+                    supportsLiveSteering = result.SupportsLiveSteering
+                });
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/start-wait", (

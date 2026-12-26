@@ -911,6 +911,121 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
         Assert.Contains("other-note", readOther.StdOut, StringComparison.Ordinal);
     }
 
+    // 行为: AgentBoard/kb list 与 wf 只读动作返回 stateChanged=false，且 wf lesson-lifecycle/promote-lesson/retire-lesson CLI 闭环与角色边界正确
+    [Fact]
+    public async Task CliReadOnlyStateChanged_AndWorkflowLessonLifecycleSubcommands_WorkEndToEnd()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-t1-cli");
+        Directory.CreateDirectory(userHome);
+        string repoRoot = Path.Combine(_tempRoot, "repo-t1-cli");
+        Directory.CreateDirectory(repoRoot);
+        File.WriteAllText(Path.Combine(repoRoot, "README.md"), "# T1 CLI\n", new UTF8Encoding(false));
+
+        await using FullTestServerHost host = await StartFullTestHostAsync(userHome);
+        BoardRepositorySummary repo = await host.Manager.AddOrCreateRepositoryAsync(
+            repoRoot,
+            name: "T1CliRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+
+        BoardRepositoryContext ctx = host.Manager.ResolveRequiredContext(repo.Id);
+        RepoLesson lessonA = ctx.KnowledgeService.RecordLesson(new RecordRepoLessonRequest
+        {
+            Title = "Lesson Promote Target",
+            Content = "Use ProtocolConsts for shared wire constants",
+            Category = "architecture"
+        });
+        RepoLesson lessonB = ctx.KnowledgeService.RecordLesson(new RecordRepoLessonRequest
+        {
+            Title = "Lesson Retire Target",
+            Content = "Outdated workaround no longer needed",
+            Category = "general"
+        });
+
+        // 1) agentboard kb list -> stateChanged == false（修复 list_lessons 动作名漂移）
+        CliRunResult kbListRes = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "kb", "list"],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, kbListRes.ExitCode);
+        using (JsonDocument kbDoc = JsonDocument.Parse(kbListRes.StdOut))
+        {
+            Assert.True(kbDoc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.False(kbDoc.RootElement.GetProperty("meta").GetProperty("stateChanged").GetBoolean());
+        }
+
+        // 2) agentboard wf skills / wf preview / wf lesson-lifecycle（只读） -> stateChanged == false
+        CliRunResult wfSkillsRes = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "wf", "skills"],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, wfSkillsRes.ExitCode);
+        using (JsonDocument skillsDoc = JsonDocument.Parse(wfSkillsRes.StdOut))
+        {
+            Assert.False(skillsDoc.RootElement.GetProperty("meta").GetProperty("stateChanged").GetBoolean());
+        }
+
+        CliRunResult wfLifecycleRes = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "wf", "lesson-lifecycle"],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, wfLifecycleRes.ExitCode);
+        using (JsonDocument lifecycleDoc = JsonDocument.Parse(wfLifecycleRes.StdOut))
+        {
+            Assert.True(lifecycleDoc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.False(lifecycleDoc.RootElement.GetProperty("meta").GetProperty("stateChanged").GetBoolean());
+            Assert.Equal(2, lifecycleDoc.RootElement.GetProperty("data").GetProperty("report").GetProperty("totalLessons").GetInt32());
+        }
+
+        // 3) agentboard wf promote-lesson / wf retire-lesson 正常推进状态并标记 stateChanged == true
+        CliRunResult promoteRes = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "wf", "promote-lesson", lessonA.Id.ToString(CultureInfo.InvariantCulture),
+                "--target-ref", "repo:.agentboard/skills/protocol-consts/SKILL.md"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, promoteRes.ExitCode);
+        using (JsonDocument promoteDoc = JsonDocument.Parse(promoteRes.StdOut))
+        {
+            Assert.True(promoteDoc.RootElement.GetProperty("meta").GetProperty("stateChanged").GetBoolean());
+            JsonElement stats = promoteDoc.RootElement.GetProperty("data").GetProperty("stats");
+            Assert.Equal(LessonLifecycleStatuses.Promoted, stats.GetProperty("lifecycleStatus").GetString());
+            Assert.Equal("repo:.agentboard/skills/protocol-consts/SKILL.md", stats.GetProperty("promotedTargetRef").GetString());
+        }
+
+        CliRunResult retireRes = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "wf", "retire-lesson", lessonB.Id.ToString(CultureInfo.InvariantCulture)
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, retireRes.ExitCode);
+        using (JsonDocument retireDoc = JsonDocument.Parse(retireRes.StdOut))
+        {
+            Assert.True(retireDoc.RootElement.GetProperty("meta").GetProperty("stateChanged").GetBoolean());
+            Assert.Equal(
+                LessonLifecycleStatuses.Retired,
+                retireDoc.RootElement.GetProperty("data").GetProperty("stats").GetProperty("lifecycleStatus").GetString());
+        }
+
+        // 4) worker 角色无权调用 wf lesson-lifecycle / promote-lesson / retire-lesson
+        CliRunResult workerDenied = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "--role", "worker", "wf", "lesson-lifecycle"],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Forbidden, workerDenied.ExitCode);
+    }
+
     private static async Task<FullTestServerHost> StartFullTestHostAsync(string userHome)
     {
         UserBoardConfigStore userConfigStore = new(userHome);

@@ -372,43 +372,30 @@ public static class WorkflowApiEndpoints
                     && !request.TaskId.HasValue
                     && !isTaskWorktreeScope;
 
-                try
+                object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
+                    request.WorkflowId,
+                    request.YamlContent,
+                    rawScope,
+                    request.TaskId,
+                    repoSelector,
+                    rejectCommandVerify: !allowCommandVerify,
+                    cancellationToken,
+                    request.ExpectedSourceSha256).ConfigureAwait(false);
+
+                if (allowCommandVerify)
                 {
-                    object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
+                    ILogger logger = loggerFactory.CreateLogger("WorkflowTrustAudit");
+                    string remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "<local>";
+                    string userAgent = httpContext.Request.Headers.UserAgent.FirstOrDefault() ?? "<unknown>";
+                    logger.LogInformation(
+                        "WorkflowCommandVerifyTrustAudit action=save_trusted_command_verify source=user:http_api workflowId={WorkflowId} scope={Scope} remoteIp={RemoteIp} userAgent={UserAgent}",
                         request.WorkflowId,
-                        request.YamlContent,
-                        rawScope,
-                        request.TaskId,
-                        repoSelector,
-                        rejectCommandVerify: !allowCommandVerify,
-                        cancellationToken,
-                        request.ExpectedSourceSha256).ConfigureAwait(false);
-
-                    if (allowCommandVerify)
-                    {
-                        ILogger logger = loggerFactory.CreateLogger("WorkflowTrustAudit");
-                        string remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "<local>";
-                        string userAgent = httpContext.Request.Headers.UserAgent.FirstOrDefault() ?? "<unknown>";
-                        logger.LogInformation(
-                            "WorkflowCommandVerifyTrustAudit action=save_trusted_command_verify source=user:http_api workflowId={WorkflowId} scope={Scope} remoteIp={RemoteIp} userAgent={UserAgent}",
-                            request.WorkflowId,
-                            rawScope ?? "<default>",
-                            remoteIp,
-                            userAgent);
-                    }
-
-                    return Results.Ok(result);
+                        rawScope ?? "<default>",
+                        remoteIp,
+                        userAgent);
                 }
-                catch (WorkflowConflictException ex)
-                {
-                    return Results.Conflict(new
-                    {
-                        error = ex.Message,
-                        code = "WORKFLOW_CONFLICT",
-                        expectedSourceSha256 = ex.ExpectedSourceSha256,
-                        actualSourceSha256 = ex.ActualSourceSha256
-                    });
-                }
+
+                return Results.Ok(result);
             }).ConfigureAwait(false));
 
         app.MapDelete("/api/workflows/item", (

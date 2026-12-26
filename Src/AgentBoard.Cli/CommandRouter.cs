@@ -1036,7 +1036,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics> ...");
+            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -1083,7 +1083,7 @@ internal static class CommandRouter
             return PrintInvokeResult(await client.InvokeToolAsync("board_workflow_run", payload, ct).ConfigureAwait(false), context);
         }
 
-        // 模板与治理态 13 动作 -> board_manage_workflows
+        // 模板与治理态 16 动作 -> board_manage_workflows
         string manageAction = sub switch
         {
             "list" => "list",
@@ -1099,6 +1099,9 @@ internal static class CommandRouter
             "schema" or "describe-schema" => "describe_schema",
             "simulate" => "simulate",
             "analytics" => "analytics",
+            "lesson-lifecycle" or "lesson_lifecycle" => "lesson_lifecycle",
+            "promote-lesson" or "mark-promoted" or "mark_promoted" => "mark_promoted",
+            "retire-lesson" or "retire" => "retire",
             _ => throw new CliUsageException($"不支持的 wf 子命令：'{sub}'。")
         };
 
@@ -1128,6 +1131,29 @@ internal static class CommandRouter
 
             ParsedCommandArgs.SetIfNotNull(payload, "runId", wfRunId);
             ParsedCommandArgs.SetIfNotNull(payload, "workflowId", wfId);
+        }
+        else if (manageAction == "lesson_lifecycle")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "persist", args.GetBool("persist"));
+            ParsedCommandArgs.SetIfNotNull(payload, "minDistinctTasks", args.GetInt("min-distinct-tasks"));
+            ParsedCommandArgs.SetIfNotNull(payload, "minInjections", args.GetInt("min-injections"));
+            ParsedCommandArgs.SetIfNotNull(payload, "staleUnusedDays", args.GetInt("stale-unused-days"));
+        }
+        else if (manageAction is "mark_promoted" or "retire")
+        {
+            long? lessonId = args.GetLong("lesson-id", "id") ?? args.TryParsePositionalLong(2);
+            if (!lessonId.HasValue || lessonId.Value <= 0)
+            {
+                throw new CliUsageException($"wf {sub} 缺少必填的教训 ID（可传位置参数或 --lesson-id <id>）。");
+            }
+
+            payload["lessonId"] = lessonId.Value;
+            if (manageAction == "mark_promoted")
+            {
+                string? targetRef = args.GetRawString("promoted-target-ref", "promoted-ref", "target-ref", "target")
+                    ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null);
+                ParsedCommandArgs.SetIfNotNull(payload, "promotedTargetRef", targetRef);
+            }
         }
         else if (manageAction is "get" or "delete" or "simulate" or "validate" or "preview_graph" or "save")
         {
@@ -1159,6 +1185,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "scriptedOutcomes", args.GetJsonNode("scripted-outcomes"));
         ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
         ParsedCommandArgs.SetIfNotNull(payload, "includeRounds", args.GetBool("include-rounds"));
+        ParsedCommandArgs.SetIfNotNull(payload, "includeLessonLifecycle", args.GetBool("include-lesson-lifecycle"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
     }

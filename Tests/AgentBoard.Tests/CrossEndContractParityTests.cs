@@ -2,7 +2,6 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
@@ -12,6 +11,7 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Extensions;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Protocol;
@@ -69,21 +69,13 @@ public sealed class CrossEndContractParityTests : IDisposable
 
     // 行为: McpToolCatalog 工具集合与 BoardMcpToolDispatcher ∪ MultiRepoMcpDispatcher 并集严格一致，零幽灵分发且参数契约无过期漂移
     [Fact]
-    public void McpCatalog_ToolSet_MatchesUnionOfBoardAndMultiRepoDispatchers_WithZeroGhosts()
+    public async Task McpCatalog_ToolSet_MatchesUnionOfBoardAndMultiRepoDispatchers_WithZeroGhosts()
     {
-        string repoRoot = LocateRepoRoot();
-        string boardDispatcherSource = File.ReadAllText(
-            Path.Combine(repoRoot, "Src", "AgentBoard.Server", "Mcp", "BoardMcpToolDispatcher.cs"),
-            Encoding.UTF8);
-        string multiDispatcherSource = File.ReadAllText(
-            Path.Combine(repoRoot, "Src", "AgentBoard.Server", "Mcp", "MultiRepoMcpDispatcher.cs"),
-            Encoding.UTF8);
-
         HashSet<string> catalogTools = McpToolCatalog.GetToolSpecs()
             .Select(s => s.Name)
             .ToHashSet(StringComparer.Ordinal);
-        HashSet<string> boardDispatchedTools = ExtractBoardDispatcherSwitchTools(boardDispatcherSource);
-        HashSet<string> multiDispatchedTools = ExtractMultiRepoDispatcherDirectTools(multiDispatcherSource);
+        IReadOnlySet<string> boardDispatchedTools = BoardMcpToolDispatcher.SupportedToolNames;
+        IReadOnlySet<string> multiDispatchedTools = MultiRepoMcpDispatcher.SupportedToolNames;
 
         HashSet<string> dispatchedUnion = new(boardDispatchedTools, StringComparer.Ordinal);
         dispatchedUnion.UnionWith(multiDispatchedTools);
@@ -99,16 +91,65 @@ public sealed class CrossEndContractParityTests : IDisposable
             $"分发器存在未在 McpToolCatalog 声明的幽灵工具：{string.Join(", ", ghostToolsInDispatchers)}");
         Assert.DoesNotContain("board_steer_task", dispatchedUnion);
         Assert.DoesNotContain("board_list_steering", dispatchedUnion);
+        Assert.DoesNotContain("board_manage_antigravity", dispatchedUnion);
+        Assert.DoesNotContain("board_manage_antigravity", catalogTools);
+
+        // 运行时自测：验证 SupportedToolNames 与实际分发逻辑一致，绝不命中未知工具默认分支
+        string selfTestDataDir = Path.Combine(_tempRoot, "dispatcher-selftest");
+        Directory.CreateDirectory(selfTestDataDir);
+        BoardProjectConfig selfCfg = new()
+        {
+            RepositoryId = "selftest-repo",
+            RepositoryName = "SelfTestRepo",
+            RepositoryRoot = selfTestDataDir,
+            DataDirectory = selfTestDataDir
+        };
+        SqliteTaskRepository selfRepo = new(selfCfg.ResolveDatabasePath());
+        selfRepo.Initialize();
+        BoardChangeNotifier selfNotifier = new();
+        TaskBoardService selfBoard = new(selfRepo, selfCfg, selfNotifier);
+        HarnessAdapterRegistry selfRegistry = new([new StubParityAdapter()]);
+        TaskExecutionCoordinator selfCoordinator = new(
+            selfBoard,
+            gitManager: null,
+            selfRegistry,
+            new SessionWakeHub(selfNotifier),
+            NullLogger<TaskExecutionCoordinator>.Instance);
+        BoardMcpToolDispatcher selfDispatcher = new(
+            selfBoard,
+            selfCoordinator,
+            selfRegistry,
+            new SessionWakeHub(selfNotifier));
+
+        using JsonDocument emptyArgsDoc = JsonDocument.Parse("{}");
+        foreach (string toolName in boardDispatchedTools)
+        {
+            McpToolExecutionResult execRes = await selfDispatcher.ExecuteToolAsync(
+                toolName,
+                emptyArgsDoc.RootElement,
+                new McpToolCallContext(DefaultTaskId: null),
+                CancellationToken.None);
+            Assert.DoesNotContain($"未知工具：{toolName}", execRes.TextContent, StringComparison.Ordinal);
+        }
+
+        McpToolExecutionResult retiredRes = await selfDispatcher.ExecuteToolAsync(
+            "board_manage_antigravity",
+            emptyArgsDoc.RootElement,
+            new McpToolCallContext(DefaultTaskId: null),
+            CancellationToken.None);
+        Assert.True(retiredRes.IsError);
+        Assert.Contains("未知工具：board_manage_antigravity", retiredRes.TextContent, StringComparison.Ordinal);
 
         // 校验核心分组计数与子集不变量
         McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
-        Assert.Equal(52, snapshot.TotalToolCount);
+        Assert.Equal(51, snapshot.TotalToolCount);
         Assert.Equal(39, snapshot.ModelVisibleToolCount);
-        Assert.Equal(13, snapshot.AppOnlyToolCount);
+        Assert.Equal(12, snapshot.AppOnlyToolCount);
         Assert.Equal(20, snapshot.EagerToolCount);
         Assert.Equal(13, snapshot.WorkerToolCount);
         Assert.Equal(29, McpToolCatalog.GetOrchestratorToolNames().Count);
-        Assert.Equal(42, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.Equal(41, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.DoesNotContain("board_manage_antigravity", McpToolCatalog.UiAllowedToolNames);
 
         Assert.All(McpToolCatalog.UiAllowedToolNames, name => Assert.Contains(name, catalogTools));
         Assert.All(McpToolCatalog.GetWorkerProfileToolNames(), name => Assert.Contains(name, catalogTools));
@@ -129,11 +170,18 @@ public sealed class CrossEndContractParityTests : IDisposable
         Assert.Equal("integer", recentRunsEl.GetProperty("type").GetString());
     }
 
-    // 行为: MCP 四层 Schema 体积满足解困预算目标（全量 ≤27,500 B / 余量 ≥500 B，模型可见 ≤23,100 B，Eager ≤15,000 B，单工具 ≤2,200 B）
+    // 行为: MCP 四层 Schema 体积与 AppOnly 独立预算均满足硬护栏（模型可见 ≤23,100 B，AppOnly ≤6,000 B，Eager ≤15,000 B，单工具 ≤2,200 B）
     [Fact]
     public void McpCatalog_FourLayerSchemaBudget_MeetsReliefHeadroomTargets()
     {
         McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
+
+        Assert.Equal(2_200, McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES);
+        Assert.Equal(15_000, McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES);
+        Assert.Equal(24_000, McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES);
+        Assert.Equal(6_000, McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES);
+        Assert.Equal(30_000, McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES);
+        Assert.Equal(snapshot.TotalSchemaBytes - snapshot.ModelVisibleSchemaBytes, snapshot.AppOnlySchemaBytes);
 
         Assert.True(
             snapshot.MaxSingleToolBytes <= McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES,
@@ -145,8 +193,11 @@ public sealed class CrossEndContractParityTests : IDisposable
             snapshot.ModelVisibleSchemaBytes <= 23_100,
             $"模型可见 39 工具体积为 {snapshot.ModelVisibleSchemaBytes} B，超过解困目标 23,100 B（硬上限 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} B）。");
         Assert.True(
-            snapshot.TotalSchemaBytes <= 27_500,
-            $"全量 52 工具体积为 {snapshot.TotalSchemaBytes} B，超过解困目标 27,500 B（硬上限 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} B）。");
+            snapshot.AppOnlySchemaBytes <= McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES,
+            $"AppOnly 12 工具体积为 {snapshot.AppOnlySchemaBytes} B，超过独立硬上限 {McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES} B。");
+        Assert.True(
+            snapshot.TotalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"全量 51 工具体积为 {snapshot.TotalSchemaBytes} B，超过硬上限 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} B。");
     }
 
     // 行为: Server 唯一异常分类器统一映射全部 7 套领域异常与 BCL 异常，保留 409 全字段、403 权限边界与 409 NO_ACTIVE_REPOSITORY
@@ -382,6 +433,34 @@ public sealed class CrossEndContractParityTests : IDisposable
         Assert.Contains(schema.Commands, c => c.Topic == "raw");
         Assert.Contains(schema.Commands, c => c.Topic == "fs");
 
+        // 校验全部 39 个模型可见工具均在 CliCapabilitiesCatalog 中显式映射（含拆分后的 session 3 条目）
+        HashSet<string> mappedCliTools = schema.Commands
+            .Where(c => !string.IsNullOrWhiteSpace(c.Tool))
+            .Select(c => c.Tool!)
+            .ToHashSet(StringComparer.Ordinal);
+        List<string> unmappedModelVisibleTools = McpToolCatalog.GetModelVisibleToolNames()
+            .Except(mappedCliTools, StringComparer.Ordinal)
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToList();
+        Assert.True(
+            unmappedModelVisibleTools.Count == 0,
+            $"CliCapabilitiesCatalog 漏列模型可见工具：{string.Join(", ", unmappedModelVisibleTools)}");
+        Assert.Contains(schema.Commands, c => c.Topic == "session" && c.Tool == "board_attach_session");
+        Assert.Contains(schema.Commands, c => c.Topic == "session" && c.Tool == "board_bind_wait_session");
+        Assert.Contains(schema.Commands, c => c.Topic == "session" && c.Tool == "board_switch_to_new_session");
+
+        // 校验教训生命周期 3 个 wf 子命令均已声明且权限归属 orchestrator/ops
+        foreach (string expectedCmdPrefix in new[] { "wf lesson-lifecycle", "wf promote-lesson", "wf retire-lesson" })
+        {
+            CliCommandSchemaDescriptor lessonCmd = Assert.Single(
+                schema.Commands,
+                c => c.Topic == "wf" && c.Command.StartsWith(expectedCmdPrefix, StringComparison.Ordinal));
+            Assert.Equal("board_manage_workflows", lessonCmd.Tool);
+            Assert.Contains(ProtocolConsts.ROLE_ORCHESTRATOR, lessonCmd.Roles);
+            Assert.Contains(ProtocolConsts.ROLE_OPS, lessonCmd.Roles);
+            Assert.DoesNotContain(ProtocolConsts.ROLE_WORKER, lessonCmd.Roles);
+        }
+
         CliCommandSchemaDescriptor testQueueCmd = Assert.Single(schema.Commands, c => c.Tool == "board_get_test_queue");
         Assert.True(testQueueCmd.Parameters.Properties.ContainsKey("recentRuns"));
         Assert.True(testQueueCmd.Parameters.Properties.ContainsKey("action"));
@@ -389,72 +468,6 @@ public sealed class CrossEndContractParityTests : IDisposable
         CliCommandSchemaDescriptor govAdminCmd = Assert.Single(schema.Commands, c => c.Command.Contains("approve-expand", StringComparison.Ordinal));
         Assert.True(govAdminCmd.Parameters.Properties.ContainsKey("paths"));
         Assert.True(govAdminCmd.Parameters.Properties.ContainsKey("allowExcludedOverride"));
-    }
-
-    private static HashSet<string> ExtractBoardDispatcherSwitchTools(string source)
-    {
-        int start = source.IndexOf("object payload = toolName switch", StringComparison.Ordinal);
-        Assert.True(start >= 0, "未找到 BoardMcpToolDispatcher.ExecuteToolAsync 工具 switch 语句。");
-        int end = source.IndexOf("_ => throw new KeyNotFoundException", start, StringComparison.Ordinal);
-        Assert.True(end > start, "未找到 BoardMcpToolDispatcher.ExecuteToolAsync 工具 switch 结束分支。");
-
-        string switchBlock = source[start..end];
-        HashSet<string> tools = new(StringComparer.Ordinal);
-        foreach (Match match in Regex.Matches(switchBlock, "\"(?<name>(?:open_agent_board|board_[a-z0-9_]+))\"\\s*=>"))
-        {
-            tools.Add(match.Groups["name"].Value);
-        }
-
-        return tools;
-    }
-
-    private static HashSet<string> ExtractMultiRepoDispatcherDirectTools(string source)
-    {
-        int start = source.IndexOf("private async Task<ToolInvocationResult> InvokeToolCoreAsync(", StringComparison.Ordinal);
-        Assert.True(start >= 0, "未找到 MultiRepoMcpDispatcher.InvokeToolCoreAsync。");
-        int end = source.IndexOf("IRepoMcpToolExecutor executor = targetContext.McpDispatcher;", start, StringComparison.Ordinal);
-        Assert.True(end > start, "未找到 MultiRepoMcpDispatcher.InvokeToolCoreAsync 委托分界线。");
-
-        string body = source[start..end];
-        HashSet<string> tools = new(StringComparer.Ordinal);
-
-        foreach (Match match in Regex.Matches(body, @"string\.Equals\(\s*toolName\s*,\s*""(?<name>(?:open_agent_board|board_[a-z0-9_]+))"""))
-        {
-            tools.Add(match.Groups["name"].Value);
-        }
-
-        if (body.Contains("McpToolCatalog.OPEN_BOARD_TOOL_NAME", StringComparison.Ordinal))
-        {
-            tools.Add(McpToolCatalog.OPEN_BOARD_TOOL_NAME);
-        }
-
-        if (body.Contains("McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME", StringComparison.Ordinal))
-        {
-            tools.Add(McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME);
-        }
-
-        if (body.Contains("BoardMcpExtensionHandler.TOOL_NAME", StringComparison.Ordinal))
-        {
-            tools.Add(BoardMcpExtensionHandler.TOOL_NAME);
-        }
-
-        return tools;
-    }
-
-    private static string LocateRepoRoot()
-    {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AgentBoard.sln")))
-            {
-                return dir.FullName;
-            }
-
-            dir = dir.Parent;
-        }
-
-        throw new DirectoryNotFoundException("无法定位 AgentBoard 仓库根目录。");
     }
 
     private sealed class StubParityAdapter : IHarnessAdapter

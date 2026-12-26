@@ -9,6 +9,7 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
@@ -192,10 +193,10 @@ string host = ReadArgValue(args, "--host") ?? initialUserConfig.ServerHost;
 int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : initialUserConfig.ServerPort;
 bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
 
-// 将当前实际监听地址注入本进程环境变量，确保生成的 --wait-* 命令与实际端口一致。
-if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")))
+// 将当前实际监听地址注入本进程环境变量，确保生成的等待命令与实际端口一致。
+if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL)))
 {
-    Environment.SetEnvironmentVariable("AGENTBOARD_SERVER_URL", $"http://{host}:{port}");
+    Environment.SetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL, $"http://{host}:{port}");
 }
 
 BoardLogStore globalLogStore = new(
@@ -325,6 +326,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp => new CliHarnessAdapter(
     logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CliHarnessAdapter>()));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
+builder.Services.AddSingleton<AdapterManagementService>();
 builder.Services.AddSingleton<BoardRepositoryManager>();
 builder.Services.AddSingleton<ISessionHibernateCoordinator>(sp =>
 {
@@ -385,7 +387,8 @@ builder.Services.AddSingleton(sp => new MultiRepoMcpDispatcher(
     sp.GetRequiredService<SessionLocalWorkflowService>(),
     sessionStore: null,
     hibernateCoordinator: sp.GetRequiredService<ISessionHibernateCoordinator>(),
-    defaultMcpMode: defaultServerMcpMode));
+    defaultMcpMode: defaultServerMcpMode,
+    adapterManagementService: sp.GetRequiredService<AdapterManagementService>()));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
 
@@ -424,6 +427,7 @@ RestoreRemoteBridgeAdapters(
     app.Services.GetRequiredService<HarnessAdapterRegistry>(),
     app.Services.GetRequiredService<IHttpClientFactory>(),
     app.Services.GetRequiredService<BoardChangeNotifier>(),
+    app.Services.GetRequiredService<ILoggerFactory>(),
     app.Logger,
     app.Lifetime.ApplicationStopping);
 
@@ -456,7 +460,7 @@ static McpExposureMode ResolveServerDefaultMcpMode(string[] cliArgs)
         return parsedCliMode;
     }
 
-    string? envMode = Environment.GetEnvironmentVariable(AgentBoard.Protocol.ProtocolConsts.ENV_MCP_MODE);
+    string? envMode = Environment.GetEnvironmentVariable(ProtocolConsts.ENV_MCP_MODE);
     if (McpToolCatalog.TryParseExposureMode(envMode, out McpExposureMode parsedEnvMode))
     {
         return parsedEnvMode;
@@ -473,7 +477,7 @@ static string ResolveCliServerUrl(string[] cliArgs)
         return explicitUrl;
     }
 
-    string? envUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL");
+    string? envUrl = Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL);
     if (!string.IsNullOrWhiteSpace(envUrl))
     {
         return envUrl;
@@ -554,6 +558,7 @@ static void RestoreRemoteBridgeAdapters(
     HarnessAdapterRegistry adapterRegistry,
     IHttpClientFactory httpClientFactory,
     BoardChangeNotifier notifier,
+    ILoggerFactory loggerFactory,
     ILogger logger,
     CancellationToken applicationStopping)
 {
@@ -569,7 +574,11 @@ static void RestoreRemoteBridgeAdapters(
 
         try
         {
-            RemoteBridgeHarnessAdapter adapter = new(reg, httpClientFactory, initiallyAvailable: false);
+            RemoteBridgeHarnessAdapter adapter = new(
+                reg,
+                httpClientFactory,
+                initiallyAvailable: false,
+                logger: loggerFactory.CreateLogger<RemoteBridgeHarnessAdapter>());
             adapterRegistry.RegisterOrUpdateDynamic(adapter);
             restored.Add(adapter);
         }

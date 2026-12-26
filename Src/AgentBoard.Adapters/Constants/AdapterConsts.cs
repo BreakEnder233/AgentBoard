@@ -1,3 +1,5 @@
+using AgentBoard.Protocol;
+
 namespace AgentBoard.Adapters.Constants;
 
 public static class AdapterConsts
@@ -25,15 +27,15 @@ public static class AdapterConsts
     public const string PASEO_PROFILE_LABEL_KEY = "agentboard_profile";
     public const string PASEO_READ_ONLY_LABEL_KEY = "read_only";
     public const string PASEO_READ_ONLY_KIND_LABEL_KEY = "read_only_kind";
-    public const string ENV_AGENTBOARD_REPO_ID = "AGENTBOARD_REPO_ID";
-    public const string ENV_AGENTBOARD_TASK_ID = "AGENTBOARD_TASK_ID";
-    public const string ENV_AGENTBOARD_SESSION_ID = "AGENTBOARD_SESSION_ID";
-    public const string ENV_AGENTBOARD_ROLE = "AGENTBOARD_ROLE";
-    public const string ENV_AGENTBOARD_TOOL_PROFILE = "AGENTBOARD_TOOL_PROFILE";
-    public const string ENV_AGENTBOARD_SERVER_URL = "AGENTBOARD_SERVER_URL";
-    public const string TOOL_PROFILE_WORKER = "worker";
-    public const string ENV_ANTIGRAVITY_CONVERSATION_ID = "ANTIGRAVITY_CONVERSATION_ID";
-    public const string ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID = "ANTIGRAVITY_ROOT_CONVERSATION_ID";
+    public const string ENV_AGENTBOARD_REPO_ID = ProtocolConsts.ENV_REPO_ID;
+    public const string ENV_AGENTBOARD_TASK_ID = ProtocolConsts.ENV_TASK_ID;
+    public const string ENV_AGENTBOARD_SESSION_ID = ProtocolConsts.ENV_SESSION_ID;
+    public const string ENV_AGENTBOARD_ROLE = ProtocolConsts.ENV_ROLE;
+    public const string ENV_AGENTBOARD_TOOL_PROFILE = ProtocolConsts.ENV_TOOL_PROFILE;
+    public const string ENV_AGENTBOARD_SERVER_URL = ProtocolConsts.ENV_SERVER_URL;
+    public const string TOOL_PROFILE_WORKER = ProtocolConsts.ROLE_WORKER;
+    public const string ENV_ANTIGRAVITY_CONVERSATION_ID = ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID;
+    public const string ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID = ProtocolConsts.ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID;
     public const int PASEO_COMMAND_TIMEOUT_SECONDS = 30;
     public const int PASEO_DAEMON_PROBE_CACHE_SECONDS = 5;
     public const int PASEO_MODEL_CACHE_SECONDS = 60;
@@ -41,12 +43,12 @@ public static class AdapterConsts
     public const int CLI_WINDOWS_SAFE_COMMAND_LINE_LENGTH = 24_000;
     public const int CLI_POSIX_SAFE_PROMPT_UTF8_BYTES = 96 * 1024;
 
-    public const string ENV_ANTIGRAVITY_LS_ADDRESS = "ANTIGRAVITY_LS_ADDRESS";
-    public const string ENV_ANTIGRAVITY_CSRF_TOKEN = "ANTIGRAVITY_CSRF_TOKEN";
-    public const string ENV_ANTIGRAVITY_PROJECT_ID = "ANTIGRAVITY_PROJECT_ID";
-    public const string ENV_PASEO_AGENT_ID = "PASEO_AGENT_ID";
-    public const string ENV_PASEO_WORKSPACE_ID = "PASEO_WORKSPACE_ID";
-    public const string ENV_PASEO_AGENT_CWD = "PASEO_AGENT_CWD";
+    public const string ENV_ANTIGRAVITY_LS_ADDRESS = ProtocolConsts.ENV_ANTIGRAVITY_LS_ADDRESS;
+    public const string ENV_ANTIGRAVITY_CSRF_TOKEN = ProtocolConsts.ENV_ANTIGRAVITY_CSRF_TOKEN;
+    public const string ENV_ANTIGRAVITY_PROJECT_ID = ProtocolConsts.ENV_ANTIGRAVITY_PROJECT_ID;
+    public const string ENV_PASEO_AGENT_ID = ProtocolConsts.ENV_PASEO_AGENT_ID;
+    public const string ENV_PASEO_WORKSPACE_ID = ProtocolConsts.ENV_PASEO_WORKSPACE_ID;
+    public const string ENV_PASEO_AGENT_CWD = ProtocolConsts.ENV_PASEO_AGENT_CWD;
 
     public const string HEADER_CONNECT_PROTOCOL_VERSION = "Connect-Protocol-Version";
     public const string HEADER_CONNECT_PROTOCOL_VALUE = "1";

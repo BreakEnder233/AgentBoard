@@ -397,7 +397,7 @@ public static class BoardApiEndpoints
                     request?.ApprovalText,
                     request?.ExpectedPlanSha256,
                     approvedBy: "user",
-                    approvalSource: "user:ui").ConfigureAwait(false);
+                    approvalSource: ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI).ConfigureAwait(false);
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
@@ -572,7 +572,7 @@ public static class BoardApiEndpoints
                     request.Reason,
                     request.ApprovalText,
                     approvedBy: "user",
-                    approvalSource: "user:ui",
+                    approvalSource: ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI,
                     expectedRevision: expectedRevision,
                     allowExcludedOverride: request.AllowExcludedOverride);
                 IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
@@ -607,7 +607,7 @@ public static class BoardApiEndpoints
                     maxAddedTestLines: request.MaxAddedTestLines,
                     maxTotalAddedTestFiles: request.MaxTotalAddedTestFiles,
                     allowUnbounded: request.AllowUnbounded,
-                    approvalSource: "user:ui");
+                    approvalSource: ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI);
                 return Results.Ok(new { waiver });
             }));
 
@@ -679,7 +679,7 @@ public static class BoardApiEndpoints
                 }
 
                 string auditorId = string.IsNullOrWhiteSpace(request.AuditorId)
-                    ? $"user:ui-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}"
+                    ? $"{ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI}-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}"
                     : request.AuditorId.Trim();
                 TaskParentAuditRound auditRound = ctx.GovernanceService.RecordParentAuditRound(
                     detail.Task,

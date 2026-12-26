@@ -25,6 +25,54 @@ namespace AgentBoard.Server.Mcp;
 
 public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 {
+    public static IReadOnlySet<string> SupportedToolNames { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "open_agent_board",
+        "board_get_snapshot",
+        "board_approve_plan",
+        "board_retry_task",
+        "board_start_task_now",
+        "board_requeue_task",
+        "board_update_runtime",
+        "board_manage_worktrees",
+        "board_fast_forward_main",
+        "board_manage_performance_plans",
+        "board_manage_adapter",
+        "board_list_tasks",
+        "board_get_task",
+        "board_create_task",
+        "board_create_task_batch",
+        "board_attach_session",
+        "board_update_task",
+        "board_complete_task",
+        "board_bind_wait_session",
+        "board_switch_to_new_session",
+        "board_publish_task",
+        "board_cancel_task",
+        "board_submit_plan",
+        "board_start_implementation",
+        "board_submit_for_merge",
+        "board_archive_task",
+        "board_report_blocked",
+        "board_manage_tags",
+        "board_list_models",
+        "board_wait_tasks",
+        "board_inspect_task_commits",
+        "board_send_message",
+        "board_list_messages",
+        "board_manage_attachments",
+        "board_force_wake",
+        "board_get_timeline",
+        "board_manage_schedules",
+        "board_run_tests",
+        "board_get_test_queue",
+        "board_get_logs",
+        "board_manage_governance",
+        "board_manage_checkpoints",
+        "board_get_progress",
+        "board_search_knowledge"
+    };
+
     private static readonly AsyncLocal<long?> AmbientExpectedRevision = new();
 
     internal static long? CurrentAmbientExpectedRevision => AmbientExpectedRevision.Value;
@@ -297,7 +345,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_manage_performance_plans" => await _performanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_manage_adapter" => await _adapterHandler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_manage_antigravity" => await _adapterHandler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
@@ -1198,7 +1245,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             approvalText,
             expectedPlanSha256,
             approvedBy: "agent",
-            approvalSource: "agent:mcp").ConfigureAwait(false);
+            approvalSource: ProtocolConsts.CHANNEL_APPROVAL_SOURCE_MCP).ConfigureAwait(false);
         bool switchedToWritableSession = wasSessionReadOnly && !updated.SessionLaunchedReadOnly;
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
@@ -1357,7 +1404,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             throw new InvalidOperationException("当前仓库未启用治理账本服务。");
         }
 
-        string agentChannelSource = channel == ToolInvocationChannel.Cli ? "agent:cli" : "agent:mcp";
+        string agentChannelSource = channel == ToolInvocationChannel.Cli
+            ? ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI
+            : ProtocolConsts.CHANNEL_APPROVAL_SOURCE_MCP;
         long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
         switch (action)
@@ -2075,7 +2124,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             throw new InvalidOperationException("仓库知识检索服务未启用。");
         }
 
-        string createdBy = channel == ToolInvocationChannel.Cli ? "agent:cli" : "agent:mcp";
+        string createdBy = channel == ToolInvocationChannel.Cli
+            ? ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI
+            : ProtocolConsts.CHANNEL_APPROVAL_SOURCE_MCP;
         string action = (McpJsonArgReader.GetString(args, "action") ?? "search").Trim().ToLowerInvariant();
         switch (action)
         {

@@ -1,3 +1,5 @@
+using AgentBoard.Protocol;
+
 namespace AgentBoard.Core.Constants;
 
 public static class BoardCoreConsts
@@ -14,8 +16,8 @@ public static class BoardCoreConsts
     public const string MODEL_SOURCE_DEFAULT = "default";
     public const string MODEL_SOURCE_TIER_PREFIX = "tier:";
     public const string MODEL_SOURCE_EXPLICIT = "explicit";
-    public const string DEFAULT_HOST = "127.0.0.1";
-    public const int DEFAULT_PORT = 18490;
+    public const string DEFAULT_HOST = ProtocolConsts.DEFAULT_HOST;
+    public const int DEFAULT_PORT = ProtocolConsts.DEFAULT_PORT;
     public const int DEFAULT_MAX_CONCURRENCY = 8;
     public const int DEFAULT_MAX_CONCURRENT_TEST_RUNS = 1;
     public const int MIN_CONCURRENT_TEST_RUNS = 1;

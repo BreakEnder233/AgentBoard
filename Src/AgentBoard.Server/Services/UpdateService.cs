@@ -15,6 +15,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
@@ -1230,7 +1231,7 @@ public sealed class UpdateService
 
     private (string BaseUrl, string Host, int Port) ResolveCurrentServerEndpoint()
     {
-        string? envUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL");
+        string? envUrl = Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL);
         if (!string.IsNullOrWhiteSpace(envUrl) &&
             Uri.TryCreate(envUrl.Trim(), UriKind.Absolute, out Uri? parsed))
         {

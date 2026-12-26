@@ -191,12 +191,13 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
         IReadOnlyList<McpToolSpec> specs = McpToolCatalog.GetToolSpecs();
         McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
 
-        Assert.Equal(52, specs.Count);
-        Assert.Equal(52, snapshot.TotalToolCount);
+        Assert.Equal(51, specs.Count);
+        Assert.Equal(51, snapshot.TotalToolCount);
         Assert.Equal(39, snapshot.ModelVisibleToolCount);
-        Assert.Equal(13, snapshot.AppOnlyToolCount);
+        Assert.Equal(12, snapshot.AppOnlyToolCount);
         Assert.Equal(20, snapshot.EagerToolCount);
         Assert.Equal(13, snapshot.WorkerToolCount);
+        Assert.DoesNotContain(specs, s => s.Name == "board_manage_antigravity");
 
         // 按真实 JSON 序列化结果独立复算四层体积，确保快照与协议输出完全一致
         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(fullDefsFirst));
@@ -248,11 +249,13 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
         Assert.Equal(maxSingle, snapshot.MaxSingleToolBytes);
         Assert.Equal(eagerBytes, snapshot.EagerSchemaBytes);
         Assert.Equal(modelVisibleBytes, snapshot.ModelVisibleSchemaBytes);
+        Assert.Equal(totalBytes - modelVisibleBytes, snapshot.AppOnlySchemaBytes);
         Assert.Equal(totalBytes, snapshot.TotalSchemaBytes);
 
         Assert.True(maxSingle <= McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES, $"单工具最大体积 {maxSingle} B > {McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES} B");
         Assert.True(eagerBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES, $"Eager 20 工具体积 {eagerBytes} B > {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} B");
-        Assert.True(modelVisibleBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES, $"模型可见 38 工具体积 {modelVisibleBytes} B > {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} B");
+        Assert.True(modelVisibleBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES, $"模型可见 39 工具体积 {modelVisibleBytes} B > {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} B");
+        Assert.True(snapshot.AppOnlySchemaBytes <= McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES, $"AppOnly 12 工具体积 {snapshot.AppOnlySchemaBytes} B > {McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES} B");
         Assert.True(totalBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES, $"全量 51 工具体积 {totalBytes} B > {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} B");
     }
 

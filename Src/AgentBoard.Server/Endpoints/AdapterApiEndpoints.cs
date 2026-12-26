@@ -19,70 +19,28 @@ public static class AdapterApiEndpoints
 {
     public static void MapAdapterApi(this WebApplication app)
     {
-        app.MapGet(ServerConsts.ROUTE_ADAPTERS_ROOT, (HarnessAdapterRegistry adapterRegistry) =>
-            ExecuteSafe(() =>
-            {
-                var adapters = adapterRegistry.GetAll().Select(adapter => BuildAdapterItemPayload(adapter, adapterRegistry)).ToList();
-                return Results.Ok(new { adapters });
-            }));
+        app.MapGet(ServerConsts.ROUTE_ADAPTERS_ROOT, (AdapterManagementService adapterManagement) =>
+            ExecuteSafe(() => Results.Ok(new { adapters = adapterManagement.ListAdapters() })));
 
         app.MapPost(ServerConsts.ROUTE_ADAPTER_PROBE, async (
             string name,
-            HarnessAdapterRegistry adapterRegistry,
-            RemoteBridgeConnectionStore connectionStore,
-            BoardChangeNotifier notifier,
+            AdapterManagementService adapterManagement,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                if (!adapterRegistry.TryResolve(name, out IHarnessAdapter? adapter) || adapter is null)
-                {
-                    return Results.NotFound(new { error = $"未注册名为 \"{name}\" 的运行环境适配器。" });
-                }
-
-                HarnessProbeResult result;
-                if (adapter is IProbeableHarnessAdapter probeable)
-                {
-                    result = await probeable.ProbeAsync(clearOnFailure: true, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    result = new HarnessProbeResult
-                    {
-                        AdapterName = adapter.Name,
-                        Connected = adapter.IsAvailable,
-                        StatusSummary = adapter.StatusSummary,
-                        Message = adapter.StatusSummary,
-                        SyncedModelCount = adapter.GetBuiltInModels().Count
-                    };
-                }
-
-                if (result.Connected && adapter is RemoteBridgeHarnessAdapter bridgeAdapter)
-                {
-                    connectionStore.Upsert(bridgeAdapter.GetRegistrationSnapshot());
-                }
-
-                notifier.NotifyChanged($"adapter_probe:{adapter.Name}");
+                HarnessProbeResult result = await adapterManagement
+                    .ProbeAsync(name, cancellationToken)
+                    .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
 
         app.MapPost(ServerConsts.ROUTE_ADAPTER_CONNECT, async (
             string name,
             ConnectAdapterApiRequest request,
-            HarnessAdapterRegistry adapterRegistry,
-            BoardChangeNotifier notifier,
+            AdapterManagementService adapterManagement,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                if (!adapterRegistry.TryResolve(name, out IHarnessAdapter? adapter) || adapter is null)
-                {
-                    return Results.NotFound(new { error = $"未注册名为 \"{name}\" 的运行环境适配器。" });
-                }
-
-                if (adapter is not IConfigurableHarnessAdapter configurable)
-                {
-                    return Results.BadRequest(new { error = $"适配器 \"{adapter.Name}\" 不支持手动连接配置。" });
-                }
-
                 HarnessConnectionRequest connRequest = new()
                 {
                     Address = !string.IsNullOrWhiteSpace(request.Address) ? request.Address : (request.LsAddress ?? string.Empty),
@@ -92,12 +50,9 @@ public static class AdapterApiEndpoints
                     Extra = request.Extra
                 };
 
-                HarnessProbeResult result = await configurable.ConnectAsync(connRequest, cancellationToken).ConfigureAwait(false);
-                if (result.Connected)
-                {
-                    notifier.NotifyChanged($"adapter_connect:{adapter.Name}");
-                }
-
+                HarnessProbeResult result = await adapterManagement
+                    .ConnectAsync(name, connRequest, cancellationToken)
+                    .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
 
@@ -178,33 +133,16 @@ public static class AdapterApiEndpoints
         app.MapPost(ServerConsts.ROUTE_ADAPTER_MODELS_REFRESH, async (
             string name,
             HttpContext httpContext,
-            HarnessAdapterRegistry adapterRegistry,
-            RemoteBridgeConnectionStore connectionStore,
+            AdapterManagementService adapterManagement,
             BoardRepositoryManager repoManager,
-            BoardChangeNotifier notifier,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                if (!adapterRegistry.TryResolve(name, out IHarnessAdapter? adapter) || adapter is null)
-                {
-                    return Results.NotFound(new { error = $"未注册名为 \"{name}\" 的运行环境适配器。" });
-                }
-
-                if (adapter is IModelRefreshableHarnessAdapter refreshable)
-                {
-                    await refreshable.RefreshModelsAsync(cancellationToken).ConfigureAwait(false);
-                    if (adapter is RemoteBridgeHarnessAdapter bridgeAdapter && bridgeAdapter.IsAvailable)
-                    {
-                        connectionStore.Upsert(bridgeAdapter.GetRegistrationSnapshot());
-                    }
-                    notifier.NotifyChanged($"adapter_models_refreshed:{adapter.Name}");
-                }
-
                 BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
-                IReadOnlyList<AdapterModelOption> models = ctx is not null
-                    ? ctx.ModelCatalog.GetModelsForAdapter(adapter.Name)
-                    : adapter.GetBuiltInModels();
-                return Results.Ok(new { adapterName = adapter.Name, models });
+                AdapterModelsRefreshResult refreshed = await adapterManagement
+                    .RefreshModelsAsync(name, ctx?.ModelCatalog, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Ok(new { adapterName = refreshed.AdapterName, models = refreshed.Models });
             }).ConfigureAwait(false));
     }
 

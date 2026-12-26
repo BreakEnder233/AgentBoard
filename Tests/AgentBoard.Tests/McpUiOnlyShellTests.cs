@@ -67,7 +67,8 @@ public sealed class McpUiOnlyShellTests : IDisposable
         IReadOnlyList<object> uiOnlyDefs = McpToolCatalog.BuildUiOnlyToolDefinitions();
         Assert.Equal(2, uiOnlyDefs.Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
-        Assert.Equal(42, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.Equal(41, McpToolCatalog.UiAllowedToolNames.Count);
+        Assert.DoesNotContain("board_manage_antigravity", McpToolCatalog.UiAllowedToolNames);
         Assert.DoesNotContain(McpToolCatalog.UI_CALL_TOOL_NAME, McpToolCatalog.UiAllowedToolNames);
         Assert.DoesNotContain(McpToolCatalog.OPEN_BOARD_TOOL_NAME, McpToolCatalog.UiAllowedToolNames);
 

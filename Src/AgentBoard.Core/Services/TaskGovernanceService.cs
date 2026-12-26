@@ -7,6 +7,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Protocol;
 using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Core.Services;
@@ -18,9 +19,9 @@ namespace AgentBoard.Core.Services;
 public sealed partial class TaskGovernanceService
 {
     public const string EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE = "policy:evidence_backed_test_repair";
-    public const string USER_UI_APPROVAL_SOURCE = "user:ui";
-    public const string AGENT_MCP_APPROVAL_SOURCE = "agent:mcp";
-    public const string AGENT_CLI_APPROVAL_SOURCE = "agent:cli";
+    public const string USER_UI_APPROVAL_SOURCE = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI;
+    public const string AGENT_MCP_APPROVAL_SOURCE = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_MCP;
+    public const string AGENT_CLI_APPROVAL_SOURCE = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI;
 
     private static readonly AsyncLocal<string?> AmbientAgentApprovalSource = new();
 

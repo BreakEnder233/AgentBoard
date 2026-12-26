@@ -12,6 +12,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
@@ -1188,7 +1189,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         string? approvalText = null,
         string? expectedPlanSha256 = null,
         string approvedBy = "user",
-        string approvalSource = "user:ui")
+        string approvalSource = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");

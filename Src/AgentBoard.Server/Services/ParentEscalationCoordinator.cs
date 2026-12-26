@@ -120,7 +120,7 @@ public sealed class ParentEscalationCoordinator
             return;
         }
 
-        // 若目标工单当前已有在线协作等待连接（--wait-collab），CollaborationWaitHub 会实时唤醒，无需额外追发。
+        // 若目标工单当前已有在线协作等待连接（agentboard wait collab），CollaborationWaitHub 会实时唤醒，无需额外追发。
         if (_collaborationWaitHub.HasActiveWaiter(targetTask.Id))
         {
             return;
@@ -352,8 +352,8 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        // 仅当父单存在活跃的 CollaborationWaitHub（--wait-collab）监听时才由其实时接收信箱唤醒；
-        // 注意：SessionWakeHub（--wait-task）只监听前置工单全部完成派发，不会因信箱消息唤醒，严禁据此跳过追发！
+        // 仅当父单存在活跃的 CollaborationWaitHub（agentboard wait collab）监听时才由其实时接收信箱唤醒；
+        // 注意：SessionWakeHub（agentboard wait task）只监听前置工单全部完成派发，不会因信箱消息唤醒，严禁据此跳过追发！
         if (_collaborationWaitHub.HasActiveWaiter(parent.Id))
         {
             _boardService.AppendTaskNotice(
@@ -1107,7 +1107,7 @@ public sealed class ParentEscalationCoordinator
             try
             {
                 string raw = File.ReadAllText(jsonPath, Encoding.UTF8);
-                if (TryParseArbiterDecisionText(raw, depth: 0, out decision, out reason))
+                if (TryParseArbiterDecisionText(raw, out decision, out reason))
                 {
                     return true;
                 }
@@ -1119,7 +1119,7 @@ public sealed class ParentEscalationCoordinator
         }
 
         if (!string.IsNullOrWhiteSpace(statusSummary) &&
-            TryParseArbiterDecisionText(statusSummary, depth: 0, out decision, out reason))
+            TryParseArbiterDecisionText(statusSummary, out decision, out reason))
         {
             return true;
         }
@@ -1145,236 +1145,49 @@ public sealed class ParentEscalationCoordinator
         return false;
     }
 
-    private static readonly string[] ArbiterEnvelopeProperties =
-        ["item", "result", "message", "content", "text", "output", "response"];
-
-    private static bool TryParseArbiterDecisionText(string? rawText, int depth, out string? decision, out string? reason)
+    private static bool TryParseArbiterDecisionText(string? rawText, out string? decision, out string? reason)
     {
-        decision = null;
-        reason = null;
-        if (depth > ReviewVerdictJsonParser.MaxParseDepth || string.IsNullOrWhiteSpace(rawText))
+        if (StructuredJsonExtractor.TryExtract(rawText, TryExtractArbiterDecisionObject, out (string Decision, string? Reason) parsed))
         {
-            return false;
-        }
-
-        string trimmed = rawText.Trim();
-        if (trimmed.StartsWith('{') && trimmed.EndsWith('}') &&
-            TryParseArbiterJsonDocument(trimmed, depth, out decision, out reason))
-        {
+            decision = parsed.Decision;
+            reason = parsed.Reason;
             return true;
         }
 
-        // 反向扫描 fenced 代码块
-        List<(int Start, int End)> fences = [];
-        int searchPos = 0;
-        while (searchPos < trimmed.Length)
-        {
-            int openIdx = trimmed.IndexOf("```", searchPos, StringComparison.Ordinal);
-            if (openIdx < 0)
-            {
-                break;
-            }
-
-            int afterOpen = openIdx + 3;
-            int newlineIdx = trimmed.IndexOf('\n', afterOpen);
-            int inlineCloseIdx = trimmed.IndexOf("```", afterOpen, StringComparison.Ordinal);
-            if (inlineCloseIdx >= 0 && (newlineIdx < 0 || inlineCloseIdx < newlineIdx))
-            {
-                fences.Add((afterOpen, inlineCloseIdx));
-                searchPos = inlineCloseIdx + 3;
-                continue;
-            }
-
-            if (newlineIdx < 0)
-            {
-                break;
-            }
-
-            int contentStart = newlineIdx + 1;
-            int closeIdx = trimmed.IndexOf("```", contentStart, StringComparison.Ordinal);
-            if (closeIdx < 0)
-            {
-                break;
-            }
-
-            fences.Add((contentStart, closeIdx));
-            searchPos = closeIdx + 3;
-        }
-
-        for (int i = fences.Count - 1; i >= 0; i--)
-        {
-            string block = trimmed[fences[i].Start..fences[i].End].Trim();
-            if (!string.IsNullOrWhiteSpace(block) &&
-                TryParseArbiterDecisionText(block, depth + 1, out decision, out reason))
-            {
-                return true;
-            }
-        }
-
-        // 反向扫描 JSONL 事件流（兼容 Codex exec --json / Claude stream-json）
-        if (trimmed.IndexOf('\n') >= 0)
-        {
-            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            for (int i = lines.Length - 1; i >= 0; i--)
-            {
-                string line = lines[i].Trim();
-                if (line.Length >= 2 && line[0] == '{' && line[^1] == '}' &&
-                    TryParseArbiterJsonDocument(line, depth, out decision, out reason))
-                {
-                    return true;
-                }
-            }
-        }
-
-        // 反向扫描平衡花括号 JSON 对象（兼容单行输出中同时包含多段 JSON 的场景）
-        for (int end = trimmed.Length - 1; end >= 0; end--)
-        {
-            if (trimmed[end] != '}')
-            {
-                continue;
-            }
-
-            int braceDepth = 0;
-            bool inString = false;
-            for (int start = end; start >= 0; start--)
-            {
-                char ch = trimmed[start];
-                if (ch == '"')
-                {
-                    int bs = 0;
-                    for (int k = start - 1; k >= 0 && trimmed[k] == '\\'; k--)
-                    {
-                        bs++;
-                    }
-
-                    if ((bs & 1) == 0)
-                    {
-                        inString = !inString;
-                    }
-                }
-
-                if (inString)
-                {
-                    continue;
-                }
-
-                if (ch == '}')
-                {
-                    braceDepth++;
-                }
-                else if (ch == '{')
-                {
-                    braceDepth--;
-                    if (braceDepth == 0)
-                    {
-                        if (TryParseArbiterJsonDocument(trimmed[start..(end + 1)], depth, out decision, out reason))
-                        {
-                            return true;
-                        }
-
-                        end = start;
-                        break;
-                    }
-                }
-            }
-        }
-
-        int firstBrace = trimmed.IndexOf('{');
-        int lastBrace = trimmed.LastIndexOf('}');
-        if (firstBrace >= 0 && lastBrace > firstBrace &&
-            TryParseArbiterJsonDocument(trimmed[firstBrace..(lastBrace + 1)], depth, out decision, out reason))
-        {
-            return true;
-        }
-
+        decision = null;
+        reason = null;
         return false;
     }
 
-    private static bool TryParseArbiterJsonDocument(string jsonText, int depth, out string? decision, out string? reason)
+    private static bool TryExtractArbiterDecisionObject(JsonElement element, out (string Decision, string? Reason) parsed)
     {
-        decision = null;
-        reason = null;
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(jsonText);
-            return TryExtractArbiterDecisionFromElement(doc.RootElement, depth, out decision, out reason);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool TryExtractArbiterDecisionFromElement(JsonElement element, int depth, out string? decision, out string? reason)
-    {
-        decision = null;
-        reason = null;
-        if (depth > ReviewVerdictJsonParser.MaxParseDepth)
+        parsed = default;
+        if (!StructuredJsonExtractor.TryGetPropertyIgnoreCase(element, "decision", out JsonElement decisionEl) ||
+            decisionEl.ValueKind != JsonValueKind.String)
         {
             return false;
         }
 
-        if (element.ValueKind == JsonValueKind.String)
-        {
-            return TryParseArbiterDecisionText(element.GetString(), depth + 1, out decision, out reason);
-        }
-
-        if (element.ValueKind == JsonValueKind.Array)
-        {
-            for (int i = element.GetArrayLength() - 1; i >= 0; i--)
-            {
-                if (TryExtractArbiterDecisionFromElement(element[i], depth + 1, out decision, out reason))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        if (element.ValueKind != JsonValueKind.Object)
+        string? normalizedDecision = decisionEl.GetString()?.Trim().ToLowerInvariant();
+        if (normalizedDecision is not ("approve" or "reject" or "escalate"))
         {
             return false;
         }
 
-        foreach (JsonProperty prop in element.EnumerateObject())
+        string? reason = null;
+        if (StructuredJsonExtractor.TryGetPropertyIgnoreCase(element, "reason", out JsonElement reasonEl) &&
+            reasonEl.ValueKind == JsonValueKind.String)
         {
-            if (string.Equals(prop.Name, "decision", StringComparison.OrdinalIgnoreCase) &&
-                prop.Value.ValueKind == JsonValueKind.String)
-            {
-                string? parsedDecision = prop.Value.GetString()?.Trim().ToLowerInvariant();
-                if (parsedDecision is "approve" or "reject" or "escalate")
-                {
-                    decision = parsedDecision;
-                    foreach (JsonProperty rProp in element.EnumerateObject())
-                    {
-                        if ((string.Equals(rProp.Name, "reason", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(rProp.Name, "summary", StringComparison.OrdinalIgnoreCase)) &&
-                            rProp.Value.ValueKind == JsonValueKind.String)
-                        {
-                            reason = rProp.Value.GetString();
-                            break;
-                        }
-                    }
-
-                    return true;
-                }
-            }
+            reason = reasonEl.GetString();
+        }
+        else if (StructuredJsonExtractor.TryGetPropertyIgnoreCase(element, "summary", out JsonElement summaryEl) &&
+                 summaryEl.ValueKind == JsonValueKind.String)
+        {
+            reason = summaryEl.GetString();
         }
 
-        foreach (string envProp in ArbiterEnvelopeProperties)
-        {
-            foreach (JsonProperty prop in element.EnumerateObject())
-            {
-                if (string.Equals(prop.Name, envProp, StringComparison.OrdinalIgnoreCase) &&
-                    TryExtractArbiterDecisionFromElement(prop.Value, depth + 1, out decision, out reason))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        parsed = (normalizedDecision, reason);
+        return true;
     }
 
     public static bool ShouldAutoWakeDesigner(string? escalationKind) =>
