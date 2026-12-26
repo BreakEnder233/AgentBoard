@@ -1,112 +1,13 @@
 using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
-using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Server.Endpoints;
-
-public sealed class SimulateWorkflowApiRequest
-{
-    public string? WorkflowId { get; set; }
-    public string? YamlContent { get; set; }
-    public string? Layer { get; set; }
-    public string? Scope { get; set; }
-    public string? Carrier { get; set; }
-    public Dictionary<string, string>? Inputs { get; set; }
-    public JsonElement? ScriptedOutcomes { get; set; }
-}
-
-public sealed class ValidateWorkflowApiRequest
-{
-    public string? WorkflowId { get; set; }
-    public string? YamlContent { get; set; }
-    public string? Layer { get; set; }
-    public string? Scope { get; set; }
-}
-
-public sealed class ParseWorkflowApiRequest
-{
-    public string? YamlContent { get; set; }
-    public string? WorkflowId { get; set; }
-    public string? Layer { get; set; }
-    public string? Scope { get; set; }
-}
-
-public sealed class SerializeWorkflowApiRequest
-{
-    public JsonElement? Definition { get; set; }
-    public string? WorkflowId { get; set; }
-    public string? Layer { get; set; }
-    public string? Scope { get; set; }
-}
-
-public sealed class SaveWorkflowApiRequest
-{
-    public string WorkflowId { get; set; } = string.Empty;
-    public string YamlContent { get; set; } = string.Empty;
-    public string? Scope { get; set; }
-    public string? Layer { get; set; }
-    public long? TaskId { get; set; }
-    public bool? TrustCommandVerify { get; set; }
-    public string? ExpectedSourceSha256 { get; set; }
-}
-
-public sealed class StartSessionLocalWorkflowApiRequest
-{
-    public string WorkflowId { get; set; } = string.Empty;
-    public Dictionary<string, string>? Inputs { get; set; }
-    public string? SessionId { get; set; }
-    public string? AdapterName { get; set; }
-    public string? Model { get; set; }
-}
-
-public sealed class AdvanceSessionLocalWorkflowApiRequest
-{
-    public string StepToken { get; set; } = string.Empty;
-    public string? StepId { get; set; }
-    public bool? Succeeded { get; set; }
-    public string? BranchName { get; set; }
-    public string? Verdict { get; set; }
-    public string? Summary { get; set; }
-    public string? Output { get; set; }
-    public string? ArtifactPath { get; set; }
-    public Dictionary<string, string>? Artifacts { get; set; }
-    public Dictionary<string, string>? Fields { get; set; }
-    public string? Error { get; set; }
-    public string? SessionId { get; set; }
-    public string? AdapterName { get; set; }
-    public string? Model { get; set; }
-    public string? ReworkCauseKind { get; set; }
-    public string? ReworkCauseNote { get; set; }
-}
-
-public sealed class ResolveWorkflowApprovalApiRequest
-{
-    public bool Approved { get; set; }
-    public string ApprovalNonce { get; set; } = string.Empty;
-    public string? Note { get; set; }
-    public List<string>? ApprovedScopes { get; set; }
-    public long? ExpectedTaskRevision { get; set; }
-    public string? ReworkCauseKind { get; set; }
-    public string? ReworkCauseNote { get; set; }
-}
-
-public sealed class UpdateLessonLifecycleApiRequest
-{
-    public string? Action { get; set; }
-    public string? Status { get; set; }
-    public string? PromotedTargetRef { get; set; }
-    public string? TargetRef { get; set; }
-}
-
-public sealed class CancelWorkflowRunApiRequest
-{
-    public string? Reason { get; set; }
-}
 
 /// <summary>
 /// 工作流库与 session_local 运行态/审批 HTTP API 端点（零仓库模式可用）。
@@ -115,35 +16,20 @@ public static class WorkflowApiEndpoints
 {
     public static void MapWorkflowApi(this WebApplication app)
     {
-        BoardMcpWorkflowHandler sharedWorkflowHandler = app.Services.GetService<BoardMcpWorkflowHandler>()
-            ?? new BoardMcpWorkflowHandler(
+        WorkflowApplicationService workflowApp = app.Services.GetService<WorkflowApplicationService>()
+            ?? new WorkflowApplicationService(
                 app.Services.GetRequiredService<BoardRepositoryManager>(),
-                app.Services.GetRequiredService<SessionLocalWorkflowService>(),
-                logger: app.Services.GetService<ILogger<BoardMcpWorkflowHandler>>());
+                app.Services.GetRequiredService<SessionLocalWorkflowService>());
 
         app.MapGet("/api/workflows", (
             string? layer,
             string? kind,
             bool? includeShadowed,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
-                WorkflowSourceLayer? layerFilter = ParseLayerOptional(layer);
-                WorkflowKind? kindFilter = ParseKindOptional(kind);
-                WorkflowLibraryStore library = workflowService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
-                IReadOnlyList<WorkflowLibrarySummary> items = library.List(layerFilter, kindFilter, includeShadowed ?? false);
-
-                return Results.Ok(new
-                {
-                    repoId = ctx?.RepoId,
-                    hasRepoLibrary = ctx is not null,
-                    globalWorkflowsRoot = library.GlobalWorkflowsRoot,
-                    repoWorkflowsRoot = library.RepoWorkflowsRoot,
-                    workflows = items
-                });
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.ListWorkflows(layer, kind, includeShadowed ?? false, repoSelector));
             }));
 
         app.MapGet("/api/workflows/item", (
@@ -159,7 +45,7 @@ public static class WorkflowApiEndpoints
                 }
 
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object item = sharedWorkflowHandler.GetWorkflowItemInternal(workflowRef, repoSelector);
+                object item = workflowApp.GetWorkflowItem(workflowRef, repoSelector);
                 return Results.Ok(item);
             }));
 
@@ -169,7 +55,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.ParseWorkflowInternal(
+                object result = workflowApp.ParseWorkflow(
                     request.YamlContent,
                     request.WorkflowId,
                     request.Layer ?? request.Scope,
@@ -188,7 +74,7 @@ public static class WorkflowApiEndpoints
                 }
 
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.SerializeWorkflowInternal(
+                object result = workflowApp.SerializeWorkflow(
                     request.Definition.Value,
                     request.WorkflowId,
                     request.Layer ?? request.Scope,
@@ -198,45 +84,30 @@ public static class WorkflowApiEndpoints
 
         app.MapPost("/api/workflows/validate", (
             ValidateWorkflowApiRequest request,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
-                WorkflowCompileResult compileResult = CompileFromRequest(request, ctx, workflowService);
-                (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) =
-                    BoardMcpWorkflowHandler.EvaluateSessionLocalDiagnostics(compileResult);
-
-                return Results.Ok(new
-                {
-                    valid = compileResult.Succeeded,
-                    hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
-                    sessionLocalCompatible,
-                    diagnostics = compileResult.Diagnostics,
-                    sessionLocalDiagnostics,
-                    preview = compileResult.Graph?.BuildPreview()
-                });
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardRepositoryContext? ctx = workflowApp.ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+                return Results.Ok(workflowApp.ValidateWorkflow(
+                    request.YamlContent,
+                    request.WorkflowId,
+                    request.Layer ?? request.Scope,
+                    ctx));
             }));
 
         app.MapPost("/api/workflows/preview-graph", (
             ValidateWorkflowApiRequest request,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
-                WorkflowCompileResult compileResult = CompileFromRequest(request, ctx, workflowService);
-                WorkflowGraphPreview? preview = compileResult.Graph?.BuildPreview();
-                return Results.Ok(new
-                {
-                    valid = compileResult.Succeeded,
-                    hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
-                    diagnostics = compileResult.Diagnostics,
-                    mermaid = preview?.Mermaid,
-                    graph = preview
-                });
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardRepositoryContext? ctx = workflowApp.ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+                return Results.Ok(workflowApp.PreviewGraph(
+                    request.YamlContent,
+                    request.WorkflowId,
+                    request.Layer ?? request.Scope,
+                    ctx));
             }));
 
         app.MapGet("/api/skills", (
@@ -247,7 +118,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.ListSkillsInternal(layer, includeShadowed ?? false, tag, repoSelector);
+                object result = workflowApp.ListSkills(layer, includeShadowed ?? false, tag, repoSelector);
                 return Results.Ok(result);
             }));
 
@@ -255,7 +126,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                WorkflowSchemaDescription schema = sharedWorkflowHandler.DescribeSchemaInternal(repoSelector);
+                WorkflowSchemaDescription schema = workflowApp.DescribeSchema(repoSelector);
                 return Results.Ok(schema);
             }));
 
@@ -266,9 +137,9 @@ public static class WorkflowApiEndpoints
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
                 Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scripted = request.ScriptedOutcomes.HasValue
-                    ? BoardMcpWorkflowHandler.ParseScriptedOutcomesElement(request.ScriptedOutcomes.Value)
+                    ? WorkflowApplicationService.ParseScriptedOutcomesElement(request.ScriptedOutcomes.Value)
                     : null;
-                WorkflowSimulationResult simResult = sharedWorkflowHandler.SimulateWorkflowInternal(
+                WorkflowSimulationResult simResult = workflowApp.SimulateWorkflow(
                     request.WorkflowId,
                     request.YamlContent,
                     request.Layer ?? request.Scope,
@@ -290,7 +161,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                WorkflowAnalyticsResult analytics = sharedWorkflowHandler.GetAnalyticsInternal(
+                WorkflowAnalyticsResult analytics = workflowApp.GetAnalytics(
                     workflowId,
                     limit ?? 50,
                     carrier,
@@ -311,7 +182,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.EvaluateLessonLifecycleInternal(
+                object result = workflowApp.EvaluateLessonLifecycle(
                     repoSelector,
                     new RepoLessonLifecycleOptions
                     {
@@ -337,7 +208,7 @@ public static class WorkflowApiEndpoints
                 }
 
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.UpdateLessonLifecycleInternal(
+                object result = workflowApp.UpdateLessonLifecycle(
                     lessonId,
                     rawStatus,
                     request.PromotedTargetRef ?? request.TargetRef,
@@ -353,7 +224,7 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                WorkflowTraceResult trace = sharedWorkflowHandler.ExportTraceInternal(taskId, runId, budgetBytes, repoSelector);
+                WorkflowTraceResult trace = workflowApp.ExportTrace(taskId, runId, budgetBytes, repoSelector);
                 return Results.Ok(trace);
             }));
 
@@ -372,7 +243,7 @@ public static class WorkflowApiEndpoints
                     && !request.TaskId.HasValue
                     && !isTaskWorktreeScope;
 
-                object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
+                object result = await workflowApp.SaveWorkflowAsync(
                     request.WorkflowId,
                     request.YamlContent,
                     rawScope,
@@ -414,7 +285,7 @@ public static class WorkflowApiEndpoints
                 }
 
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                object result = sharedWorkflowHandler.DeleteWorkflowInternal(
+                object result = workflowApp.DeleteWorkflow(
                     workflowRef,
                     layer ?? scope,
                     taskId,
@@ -458,7 +329,7 @@ public static class WorkflowApiEndpoints
                     {
                         carrierKind = WorkflowCarrierKind.TaskBound,
                         repoId = ctx.RepoId,
-                        runs = taskRuns.Select(BoardMcpWorkflowHandler.BuildSanitizedRunSummary).ToList()
+                        runs = taskRuns.Select(WorkflowApplicationService.BuildSanitizedRunSummary).ToList()
                     });
                 }
 
@@ -471,18 +342,18 @@ public static class WorkflowApiEndpoints
                 return Results.Ok(new
                 {
                     carrierKind = WorkflowCarrierKind.SessionLocal,
-                    runs = runs.Select(BoardMcpWorkflowHandler.BuildSanitizedRunSummary).ToList()
+                    runs = runs.Select(WorkflowApplicationService.BuildSanitizedRunSummary).ToList()
                 });
             }));
 
         app.MapPost("/api/workflows/runs", (
             StartSessionLocalWorkflowApiRequest request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardRepositoryContext? ctx = workflowApp.ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
                 SessionLocalWorkflowOperationResult started = workflowService.StartRun(new SessionLocalWorkflowStartRequest
                 {
                     WorkflowRef = request.WorkflowId,
@@ -496,16 +367,15 @@ public static class WorkflowApiEndpoints
 
                 if (!started.Succeeded)
                 {
-                    throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(started.Diagnostics));
+                    throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(started.Diagnostics));
                 }
 
-                return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(started));
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(started));
             }));
 
         app.MapGet("/api/workflows/runs/{runId}", (
             string runId,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService,
             ILoggerFactory loggerFactory) =>
             BoardApiEndpoints.ExecuteSafe(() =>
@@ -516,7 +386,8 @@ public static class WorkflowApiEndpoints
 
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
                     WorkflowTaskRunSnapshot snapshot = ctx.WorkflowCoordinator.GetRunSnapshot(normalizedRunId)
                         ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
                     WorkflowPendingApprovalSnapshot? pending = ctx.WorkflowCoordinator.GetPendingApproval(normalizedRunId);
@@ -525,7 +396,7 @@ public static class WorkflowApiEndpoints
                         LogHttpApprovalAudit(logger, "issue_nonce", "GET /api/workflows/runs/{runId}", httpContext, normalizedRunId, pending.TaskId, pending.StepId, approved: null, succeeded: true);
                     }
 
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildHttpTaskBoundRunDetailPayload(snapshot, pending, ctx.RepoId, auditSource));
+                    return Results.Ok(WorkflowApplicationService.BuildHttpTaskBoundRunDetailPayload(snapshot, pending, ctx.RepoId, auditSource));
                 }
 
                 if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
@@ -537,7 +408,7 @@ public static class WorkflowApiEndpoints
                         LogHttpApprovalAudit(logger, "issue_nonce", "GET /api/workflows/runs/{runId}", httpContext, normalizedRunId, taskId: null, pending.StepId, approved: null, succeeded: true);
                     }
 
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildHttpRunDetailPayload(snapshot, pending, auditSource));
+                    return Results.Ok(WorkflowApplicationService.BuildHttpRunDetailPayload(snapshot, pending, auditSource));
                 }
 
                 throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'。");
@@ -550,35 +421,34 @@ public static class WorkflowApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                WorkflowTraceResult trace = sharedWorkflowHandler.ExportTraceInternal(taskId: null, runId, budgetBytes, repoSelector);
+                WorkflowTraceResult trace = workflowApp.ExportTrace(taskId: null, runId, budgetBytes, repoSelector);
                 return Results.Ok(trace);
             }));
 
         app.MapGet("/api/workflows/runs/{runId}/prompt", (
             string runId,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string normalizedRunId = runId.Trim();
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
                     WorkflowTaskRunSnapshot snapshot = ctx.WorkflowCoordinator.GetRunSnapshot(normalizedRunId)
                         ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, ctx.RepoId));
+                    return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, ctx.RepoId));
                 }
 
                 SessionLocalWorkflowRunSnapshot localSnapshot = workflowService.GetRunSnapshotRequired(normalizedRunId);
-                return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedCurrentPromptPayload(localSnapshot));
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedCurrentPromptPayload(localSnapshot));
             }));
 
         app.MapPost("/api/workflows/runs/{runId}/advance", async (
             string runId,
             AdvanceSessionLocalWorkflowApiRequest request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
@@ -586,7 +456,8 @@ public static class WorkflowApiEndpoints
                 string normalizedRunId = runId.Trim();
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
                     WorkflowTaskOperationResult taskAdvanced = await ctx.WorkflowCoordinator
                         .AdvanceFromAgentAsync(
                             normalizedRunId,
@@ -606,7 +477,7 @@ public static class WorkflowApiEndpoints
                                 SessionId = request.SessionId,
                                 AdapterName = request.AdapterName,
                                 Model = request.Model,
-                                ReworkCauseKind = BoardMcpWorkflowHandler.ParseReworkCauseKindOptional(request.ReworkCauseKind),
+                                ReworkCauseKind = WorkflowApplicationService.ParseReworkCauseKindOptional(request.ReworkCauseKind),
                                 ReworkCauseNote = request.ReworkCauseNote
                             },
                             cancellationToken)
@@ -614,10 +485,10 @@ public static class WorkflowApiEndpoints
 
                     if (!taskAdvanced.Succeeded)
                     {
-                        throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(taskAdvanced.Diagnostics));
+                        throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(taskAdvanced.Diagnostics));
                     }
 
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedTaskBoundOperationPayload(taskAdvanced, ctx.RepoId));
+                    return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundOperationPayload(taskAdvanced, ctx.RepoId));
                 }
 
                 SessionLocalWorkflowOperationResult advanced = workflowService.AdvanceFromAgent(
@@ -642,10 +513,10 @@ public static class WorkflowApiEndpoints
 
                 if (!advanced.Succeeded)
                 {
-                    throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(advanced.Diagnostics));
+                    throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(advanced.Diagnostics));
                 }
 
-                return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(advanced));
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(advanced));
             }).ConfigureAwait(false));
 
         app.MapPost("/api/workflows/runs/{runId}/cancel", (
@@ -657,16 +528,15 @@ public static class WorkflowApiEndpoints
                 SessionLocalWorkflowOperationResult cancelled = workflowService.CancelRun(runId.Trim(), request?.Reason);
                 if (!cancelled.Succeeded)
                 {
-                    throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(cancelled.Diagnostics));
+                    throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(cancelled.Diagnostics));
                 }
 
-                return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(cancelled));
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(cancelled));
             }));
 
         app.MapGet("/api/workflows/runs/{runId}/approval", (
             string runId,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService,
             ILoggerFactory loggerFactory) =>
             BoardApiEndpoints.ExecuteSafe(() =>
@@ -677,7 +547,8 @@ public static class WorkflowApiEndpoints
 
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
                     WorkflowPendingApprovalSnapshot? taskPending = ctx.WorkflowCoordinator.GetPendingApproval(normalizedRunId);
                     LogHttpApprovalAudit(logger, "issue_nonce", "GET /api/workflows/runs/{runId}/approval", httpContext, normalizedRunId, taskPending?.TaskId, taskPending?.StepId, approved: null, succeeded: taskPending is not null);
                     if (taskPending is null)
@@ -691,7 +562,7 @@ public static class WorkflowApiEndpoints
                         });
                     }
 
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildPendingApprovalPayload(taskPending, ctx.RepoId, auditSource));
+                    return Results.Ok(WorkflowApplicationService.BuildPendingApprovalPayload(taskPending, ctx.RepoId, auditSource));
                 }
 
                 SessionLocalPendingApproval? pending = workflowService.GetPendingApproval(normalizedRunId);
@@ -706,14 +577,13 @@ public static class WorkflowApiEndpoints
                     });
                 }
 
-                return Results.Ok(BoardMcpWorkflowHandler.BuildPendingApprovalPayload(pending, auditSource));
+                return Results.Ok(WorkflowApplicationService.BuildPendingApprovalPayload(pending, auditSource));
             }));
 
         app.MapPost("/api/workflows/runs/{runId}/approval", async (
             string runId,
             ResolveWorkflowApprovalApiRequest request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
             SessionLocalWorkflowService workflowService,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
@@ -722,11 +592,12 @@ public static class WorkflowApiEndpoints
                 string normalizedRunId = runId.Trim();
                 ILogger logger = loggerFactory.CreateLogger("WorkflowApprovalAudit");
                 const string auditSource = "user:http_api";
-                Enum_ReworkCauseKind? explicitCauseKind = BoardMcpWorkflowHandler.ParseReworkCauseKindOptional(request.ReworkCauseKind);
+                Enum_ReworkCauseKind? explicitCauseKind = WorkflowApplicationService.ParseReworkCauseKindOptional(request.ReworkCauseKind);
 
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    BoardRepositoryContext ctx = ResolveTaskBoundContext(httpContext, repoManager, normalizedRunId);
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
                     long? expectedTaskRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedTaskRevision);
                     string? approvalExecutionId = ctx.WorkflowRunRepository.GetRun(normalizedRunId)?.CurrentExecutionId;
                     WorkflowTaskOperationResult taskResolved = await ctx.WorkflowCoordinator
@@ -746,7 +617,7 @@ public static class WorkflowApiEndpoints
 
                     if (!taskResolved.Succeeded)
                     {
-                        throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(taskResolved.Diagnostics));
+                        throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(taskResolved.Diagnostics));
                     }
 
                     if (!request.Approved
@@ -765,7 +636,7 @@ public static class WorkflowApiEndpoints
                         };
                     }
 
-                    return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedTaskBoundOperationPayload(taskResolved, ctx.RepoId));
+                    return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundOperationPayload(taskResolved, ctx.RepoId));
                 }
 
                 string? localApprovalExecutionId = workflowService.GetRunSnapshot(normalizedRunId)?.Run.CurrentExecutionId;
@@ -779,7 +650,7 @@ public static class WorkflowApiEndpoints
 
                 if (!resolved.Succeeded)
                 {
-                    throw new InvalidOperationException(BoardMcpWorkflowHandler.FormatDiagnostics(resolved.Diagnostics));
+                    throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(resolved.Diagnostics));
                 }
 
                 if (!request.Approved
@@ -797,7 +668,7 @@ public static class WorkflowApiEndpoints
                     resolved = resolved with { Executions = refreshed.Executions };
                 }
 
-                return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(resolved));
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(resolved));
             }).ConfigureAwait(false));
 
         app.MapGet("/api/workflows/runs/{runId}/executions/{executionId}/wait", async (
@@ -911,42 +782,6 @@ public static class WorkflowApiEndpoints
         });
     }
 
-    private static BoardRepositoryContext? ResolveOptionalOrThrowIfExplicitMissing(
-        HttpContext httpContext,
-        BoardRepositoryManager repoManager)
-    {
-        string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-        if (!string.IsNullOrWhiteSpace(repoSelector))
-        {
-            return repoManager.TryGetContext(repoSelector)
-                ?? throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
-        }
-
-        return repoManager.TryGetContext(null);
-    }
-
-    private static BoardRepositoryContext ResolveTaskBoundContext(
-        HttpContext httpContext,
-        BoardRepositoryManager repoManager,
-        string runId)
-    {
-        string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-        if (!string.IsNullOrWhiteSpace(repoSelector))
-        {
-            BoardRepositoryContext explicitCtx = repoManager.TryGetContext(repoSelector)
-                ?? throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
-            if (explicitCtx.WorkflowRunRepository.GetRun(runId) is null)
-            {
-                throw new KeyNotFoundException($"在指定仓库 '{explicitCtx.RepoId}' 中找不到 task_bound 工作流运行 '{runId}'。");
-            }
-
-            return explicitCtx;
-        }
-
-        return repoManager.FindContextOwningWorkflowRun(runId)
-            ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'（已跨全部仓库反查）。");
-    }
-
     private static void LogHttpApprovalAudit(
         ILogger logger,
         string action,
@@ -971,75 +806,5 @@ public static class WorkflowApiEndpoints
             succeeded,
             remoteIp,
             userAgent);
-    }
-
-    private static WorkflowCompileResult CompileFromRequest(
-        ValidateWorkflowApiRequest request,
-        BoardRepositoryContext? ctx,
-        SessionLocalWorkflowService workflowService)
-    {
-        WorkflowLibraryStore library = workflowService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
-        if (!string.IsNullOrWhiteSpace(request.YamlContent))
-        {
-            string bareId = "inline";
-            WorkflowSourceLayer targetLayer = ParseLayerOptional(request.Layer ?? request.Scope) ?? WorkflowSourceLayer.Global;
-            if (!string.IsNullOrWhiteSpace(request.WorkflowId))
-            {
-                if (!WorkflowLibraryStore.TryParseWorkflowRef(
-                        request.WorkflowId,
-                        out WorkflowSourceLayer? explicitLayer,
-                        out string parsedBareId,
-                        out string? parseError))
-                {
-                    return new WorkflowCompileResult(false, null, [new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。")]);
-                }
-
-                bareId = parsedBareId;
-                if (explicitLayer.HasValue)
-                {
-                    targetLayer = explicitLayer.Value;
-                }
-            }
-
-            return library.ValidateYaml(request.YamlContent, bareId, targetLayer);
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.WorkflowId))
-        {
-            return library.LoadAndCompile(request.WorkflowId.Trim());
-        }
-
-        throw new ArgumentException("需要提供 yamlContent 或 workflowId。");
-    }
-
-    private static WorkflowSourceLayer? ParseLayerOptional(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return raw.Trim().ToLowerInvariant() switch
-        {
-            "builtin" => WorkflowSourceLayer.Builtin,
-            "global" => WorkflowSourceLayer.Global,
-            "repo" => WorkflowSourceLayer.Repo,
-            _ => throw new ArgumentException($"不支持的工作流层级 '{raw}'（支持 builtin / global / repo）。")
-        };
-    }
-
-    private static WorkflowKind? ParseKindOptional(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return raw.Trim().ToLowerInvariant() switch
-        {
-            "workflow" => WorkflowKind.Workflow,
-            "subflow" => WorkflowKind.Subflow,
-            _ => throw new ArgumentException($"不支持的工作流类型 '{raw}'（支持 workflow / subflow）。")
-        };
     }
 }

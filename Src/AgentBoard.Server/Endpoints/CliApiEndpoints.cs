@@ -443,139 +443,64 @@ public static class CliApiEndpoints
                         : $"找不到目标仓库 '{routing.RepoSelector}'（或该仓库目录不可用）。");
             }
 
-            TaskDetailSnapshot? detail = ctx.BoardService.GetTaskDetail(taskId);
-            if (detail is null)
+            ParentChildRetryOutcome outcome = await ParentChildRetryService.ExecuteAsync(
+                ctx,
+                new ParentChildRetryRequest
+                {
+                    TaskId = taskId,
+                    FromTaskId = request.FromTaskId,
+                    Reason = request.Reason,
+                    Instruction = request.Instruction,
+                    RetryMode = retryMode,
+                    ExpectedRevision = effectiveIfRevision,
+                    AllowUiBypassParentCheck = false,
+                    ActorChannelSource = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI,
+                    RevisionOperationName = toolLabel,
+                    IncludeReasonInEventDetail = true
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (!outcome.Succeeded || outcome.Result is null)
             {
                 return BuildErrorResult(
-                    StatusCodes.Status404NotFound,
+                    outcome.ErrorHttpStatusCode,
                     tool: toolLabel,
-                    code: CliErrorCodes.NOT_FOUND,
-                    message: $"找不到工单 #{taskId}。");
+                    code: outcome.ErrorCode ?? CliErrorCodes.INTERNAL_ERROR,
+                    message: outcome.ErrorMessage ?? "父单受控重试失败。",
+                    details: outcome.ErrorDetails);
             }
 
-            if (!detail.Task.ParentTaskId.HasValue || detail.Task.ParentTaskId.Value != request.FromTaskId)
-            {
-                return BuildErrorResult(
-                    StatusCodes.Status403Forbidden,
-                    tool: toolLabel,
-                    code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
-                    message: $"仅目标子单 #{taskId} 的直属父单（#{(detail.Task.ParentTaskId?.ToString(CultureInfo.InvariantCulture) ?? "无")}）有权通过受控端点重试，当前 fromTaskId=#{request.FromTaskId} 不匹配。");
-            }
-
-            // 严格限定仅 Failed 状态允许父单受控重试；严禁借 TaskStateMachine.CanRetry 复活 Cancelled 工单！
-            if (detail.Task.Status != Enum_TaskStatus.Failed)
-            {
-                return BuildErrorResult(
-                    StatusCodes.Status409Conflict,
-                    tool: toolLabel,
-                    code: CliErrorCodes.GOVERNANCE_GATE,
-                    message: $"工单 #{taskId} 当前状态为 {detail.Task.Status}，受控父单重试仅允许 Failed 状态子单（严禁复活 Cancelled 或干扰其他状态工单）。",
-                    details: new
-                    {
-                        code = "RETRY_ONLY_FAILED_ALLOWED",
-                        taskId,
-                        currentStatus = detail.Task.Status.ToString()
-                    });
-            }
-
-            long revisionBefore = detail.Task.Revision;
-            try
-            {
-                ctx.BoardService.EnsureExpectedRevision(taskId, effectiveIfRevision, toolLabel);
-            }
-            catch (StaleRevisionException staleEx)
-            {
-                BoardClassifiedException classified = BoardExceptionClassifier.Classify(staleEx, BoardExceptionSurface.McpOrCli);
-                return BuildErrorResult(
-                    classified.HttpStatusCode,
-                    tool: toolLabel,
-                    code: classified.Code,
-                    message: classified.Message,
-                    details: classified.Payload);
-            }
-
-            BoardConfigHotReloader.TryRefreshMainConfigInPlace(ctx.BoardService.Config);
-            int maxParentRetries = Math.Clamp(
-                ctx.BoardService.Config.MaxParentArbitrationRetries,
-                0,
-                BoardCoreConsts.MAX_PARENT_ARBITRATION_RETRIES);
-            int usedParentRetries = ctx.BoardService.CountConsecutiveParentArbitrationRetries(taskId);
-            if (maxParentRetries <= 0 || usedParentRetries >= maxParentRetries)
-            {
-                return BuildErrorResult(
-                    StatusCodes.Status409Conflict,
-                    tool: toolLabel,
-                    code: CliErrorCodes.GOVERNANCE_GATE,
-                    message: $"子工单 #{taskId} 已达父单受控重试上限（{usedParentRetries}/{maxParentRetries} 次），已熔断停止自动重试；请升级人工排查根因后在看板 UI 手动重试。",
-                    details: new
-                    {
-                        code = "PARENT_RETRY_LIMIT_EXCEEDED",
-                        taskId,
-                        parentTaskId = request.FromTaskId,
-                        usedRetries = usedParentRetries,
-                        maxRetries = maxParentRetries,
-                        escalateToHuman = true
-                    });
-            }
-
-            string trimmedReason = request.Reason.Trim();
-            string eventDetail = $"{BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER}|from_task={request.FromTaskId}|channel={ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI}|reason={trimmedReason}";
-            string eventMsg = $"父单 #{request.FromTaskId} 受控重试失败子单（第 {usedParentRetries + 1}/{maxParentRetries} 次）：{trimmedReason}";
-
-            TaskItem updated;
-            try
-            {
-                updated = await ctx.Coordinator.RetryTaskAsync(
-                    taskId,
-                    retryMode,
-                    cancellationToken,
-                    eventMessageOverride: eventMsg,
-                    eventDetail: eventDetail,
-                    requireFailedOnly: true,
-                    expectedRevision: effectiveIfRevision,
-                    revisionOperationName: toolLabel,
-                    switchToNewSessionIfNonWorkflow: true).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                BoardClassifiedException classified = BoardExceptionClassifier.Classify(ex, BoardExceptionSurface.McpOrCli);
-                return BuildErrorResult(
-                    classified.HttpStatusCode,
-                    tool: toolLabel,
-                    code: classified.Code,
-                    message: classified.Message,
-                    details: classified.Payload);
-            }
-
+            ParentChildRetryResult retryResult = outcome.Result;
             sw.Stop();
             object data = new
             {
-                taskId = updated.Id,
-                parentTaskId = request.FromTaskId,
-                revision = updated.Revision,
-                status = updated.Status.ToString(),
-                dispatchMode = updated.DispatchMode.ToString(),
-                retryMode = retryMode.ToString(),
-                parentArbitrationRetryCount = usedParentRetries + 1,
-                maxParentArbitrationRetries = maxParentRetries,
-                reason = trimmedReason
+                taskId = retryResult.Task.Id,
+                parentTaskId = retryResult.ParentTaskId,
+                revision = retryResult.Task.Revision,
+                status = retryResult.Task.Status.ToString(),
+                dispatchMode = retryResult.Task.DispatchMode.ToString(),
+                retryMode = retryResult.RetryMode.ToString(),
+                parentArbitrationRetryCount = retryResult.ParentArbitrationRetryCount,
+                maxParentArbitrationRetries = retryResult.MaxParentArbitrationRetries,
+                instructionMessageId = retryResult.InstructionMessageId,
+                reason = retryResult.Reason
             };
             object okBody = new
             {
                 ok = true,
                 tool = toolLabel,
                 data,
-                text = $"已由父单 #{request.FromTaskId} 受控重试失败子单 #{updated.Id}（状态：{updated.Status}，第 {usedParentRetries + 1}/{maxParentRetries} 次）。",
+                text = $"已由父单 #{request.FromTaskId} 受控重试失败子单 #{retryResult.Task.Id}（状态：{retryResult.Task.Status}，第 {retryResult.ParentArbitrationRetryCount}/{retryResult.MaxParentArbitrationRetries} 次）。",
                 meta = new
                 {
                     protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
                     repoId = ctx.Config.RepositoryId,
-                    boundTaskId = updated.Id,
+                    boundTaskId = retryResult.Task.Id,
                     elapsedMs = sw.ElapsedMilliseconds,
                     bootId,
                     stateChanged = true,
-                    revisionBefore,
-                    revisionAfter = updated.Revision
+                    revisionBefore = retryResult.RevisionBefore,
+                    revisionAfter = retryResult.RevisionAfter
                 }
             };
             return Results.Text(

@@ -18,6 +18,7 @@ public sealed class CliRetryTaskRequest
 {
     public long FromTaskId { get; set; }
     public string Reason { get; set; } = string.Empty;
+    public string? Instruction { get; set; }
     public string? RepoId { get; set; }
     public string? RetryMode { get; set; }
     public long? IfRevision { get; set; }
@@ -69,6 +70,70 @@ public sealed class ServerHostDescriptor
     public string? BootId { get; set; }
 }
 
+/// <summary>
+/// 轻量用户配置投影（仅含 ServerHost/ServerPort），供 CLI 启动寻址零反射反序列化，不耦合 Core UserBoardConfig。
+/// </summary>
+public sealed class UserConfigLiteDto
+{
+    public string? ServerHost { get; set; }
+    public int? ServerPort { get; set; }
+}
+
+/// <summary>
+/// 服务端主动重启/关闭短生命周期状态文件（lifecycle-state.json）共享 Wire DTO。
+/// </summary>
+public class LifecycleStateDto
+{
+    public string Action { get; set; } = string.Empty;
+    public string Token { get; set; } = string.Empty;
+    public DateTimeOffset StartedAtUtc { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+}
+
+/// <summary>
+/// 自动更新互斥锁文件（updates/updating.lock）共享 Wire DTO。
+/// </summary>
+public class UpdateLockDto
+{
+    public string Token { get; set; } = string.Empty;
+    public DateTimeOffset StartedAtUtc { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+    public string TargetVersion { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Antigravity 握手请求共享 Wire DTO（服务端可扩展携带模型列表）。
+/// </summary>
+public class AntigravityHandshakeRequestDto
+{
+    public string LsAddress { get; set; } = string.Empty;
+    public string CsrfToken { get; set; } = string.Empty;
+    public string? ProjectId { get; set; }
+    public string? EnvironmentId { get; set; }
+}
+
+/// <summary>
+/// 系统状态响应（GET /api/system/status）共享 Wire DTO。
+/// </summary>
+public class SystemStatusLiteDto
+{
+    public string? BootId { get; set; }
+    public int Pid { get; set; }
+    public DateTimeOffset? StartedAtUtc { get; set; }
+    public string? Host { get; set; }
+    public int Port { get; set; }
+    public string? ServerUrl { get; set; }
+    public bool IsDaemon { get; set; }
+    public string? InstallMode { get; set; }
+    public string? Version { get; set; }
+    public int LoadedRepositoryCount { get; set; }
+    public int RunningTaskCount { get; set; }
+    public int ActiveMergeCount { get; set; }
+    public int ActiveTestCount { get; set; }
+    public bool IsUpdating { get; set; }
+    public string? PendingAction { get; set; }
+}
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -79,6 +144,11 @@ public sealed class ServerHostDescriptor
 [JsonSerializable(typeof(CliErrorPayload))]
 [JsonSerializable(typeof(CliInvokeResponse))]
 [JsonSerializable(typeof(ServerHostDescriptor))]
+[JsonSerializable(typeof(UserConfigLiteDto))]
+[JsonSerializable(typeof(LifecycleStateDto))]
+[JsonSerializable(typeof(UpdateLockDto))]
+[JsonSerializable(typeof(AntigravityHandshakeRequestDto))]
+[JsonSerializable(typeof(SystemStatusLiteDto))]
 [JsonSerializable(typeof(CliCapabilitiesSchemaResponse))]
 [JsonSerializable(typeof(CliCommandSchemaDescriptor))]
 [JsonSerializable(typeof(CliClosedParameterSchema))]

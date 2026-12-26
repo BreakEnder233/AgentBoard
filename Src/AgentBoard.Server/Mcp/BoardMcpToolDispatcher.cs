@@ -36,8 +36,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         "board_update_runtime",
         "board_manage_worktrees",
         "board_fast_forward_main",
-        "board_manage_performance_plans",
-        "board_manage_adapter",
         "board_list_tasks",
         "board_get_task",
         "board_create_task",
@@ -140,14 +138,11 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     private readonly BoardMcpAttachmentHandler _attachmentHandler;
     private readonly BoardMcpTestHandler _testHandler;
     private readonly BoardMcpPerformanceHandler _performanceHandler;
-    private readonly BoardMcpAdapterHandler _adapterHandler;
+    private readonly BoardMcpGovernanceHandler _governanceHandler;
     private readonly BoardLogStore? _logStore;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
-    private readonly TaskGovernanceService? _governanceService;
     private readonly ProgressSummaryService? _progressService;
-    private readonly TaskReportExportService? _reportExportService;
     private readonly RepoKnowledgeService? _knowledgeService;
-    private readonly ParentIndependentAuditService? _parentAuditService;
     private readonly ILogger<BoardMcpToolDispatcher> _logger;
 
     public BoardMcpToolDispatcher(
@@ -189,11 +184,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
         _vcsProvider = vcsProvider;
-        _governanceService = governanceService;
         _progressService = progressService;
-        _reportExportService = reportExportService;
         _knowledgeService = knowledgeService;
-        _parentAuditService = parentAuditService;
+        _ = adapterHandler;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _payloadBuilder = new BoardSnapshotPayloadBuilder(
             boardService,
@@ -223,7 +216,14 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService, boardService);
         _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver, boardService.Config.RepositoryId);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
-        _adapterHandler = adapterHandler ?? new BoardMcpAdapterHandler(adapterRegistry, modelCatalog);
+        _governanceHandler = new BoardMcpGovernanceHandler(
+            boardService,
+            coordinator,
+            messageService,
+            vcsProvider,
+            governanceService,
+            reportExportService,
+            parentAuditService);
         _logStore = logStore;
         _logger = logger ?? NullLogger<BoardMcpToolDispatcher>.Instance;
     }
@@ -343,8 +343,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_manage_performance_plans" => await _performanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_manage_adapter" => await _adapterHandler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
@@ -374,7 +372,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
-                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel).ConfigureAwait(false),
+                "board_manage_governance" => await _governanceHandler.HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel).ConfigureAwait(false),
                 "board_manage_checkpoints" => await HandleManageCheckpointsAsync(args, cancellationToken, context).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_search_knowledge" => HandleSearchKnowledge(args, context.Channel),
@@ -670,94 +668,18 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        string openHint = string.Empty;
-        if (!string.IsNullOrWhiteSpace(detail.Task.SessionId))
-        {
-            try
-            {
-                openHint = _adapterRegistry
-                    .Resolve(TaskBoardService.ResolveCurrentSessionAdapter(detail.Task))
-                    .BuildSessionOpenHint(detail.Task.SessionId);
-            }
-            catch
-            {
-                openHint = detail.Task.SessionId;
-            }
-        }
-
-        var liveStatus = await _coordinator.TryGetLiveSessionStatusFastAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-        if (includeFull)
-        {
-            return new
-            {
-                detail,
-                compact = false,
-                sessionOpenHint = openHint,
-                liveSessionState = liveStatus?.RunState.ToString(),
-                waiterConnected = _wakeHub.HasActiveWaiter(taskId),
-                collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
-                mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
-                pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
-                isStaleSession = _boardService.Runtime.IsStaleSession(taskId),
-                sessionActivity = _boardService.Runtime.GetSessionActivity(taskId),
-                latestTestRun = _testQueueService?.GetLatestRunForTask(taskId)
-            };
-        }
-
-        object compactDetail = new
-        {
-            detail.Task,
-            parentTask = detail.ParentTask is null
-                ? null
-                : new { detail.ParentTask.Id, detail.ParentTask.Title, status = detail.ParentTask.Status.ToString() },
-            detail.SubtaskProgress,
-            subtasks = detail.Subtasks.Select(s => new
-            {
-                s.Id,
-                s.Title,
-                status = s.Status.ToString(),
-                s.MergedCommitHash,
-                s.DeliveredBranchHash
-            }).ToList(),
-            detail.Tags,
-            detail.Prerequisites,
-            dependents = detail.Dependents.Select(d => new
-            {
-                d.Id,
-                d.Title,
-                status = d.Status.ToString()
-            }).ToList(),
-            detail.UnreadMessageCount,
-            messages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList(),
-            totalEventCount = detail.Events.Count,
-            events = detail.Events.TakeLast(5).Reverse().ToList(),
-            detail.Attachments,
-            detail.StorageDirPath,
-            workspaceFiles = detail.WorkspaceFiles.Select(f => new
-            {
-                f.RelativePath,
-                f.Role,
-                f.SizeBytes,
-                f.MimeType
-            }).ToList(),
-            detail.Governance
-        };
-
-        return new
-        {
-            detail = compactDetail,
-            compact = true,
-            hint = "默认返回紧凑详情（仅含未读消息与最近 5 条事件，省略 StageSpans）；传 --full 可查看完整历史，或执行 `agentboard task progress` 获取更精简进度。",
-            sessionOpenHint = openHint,
-            liveSessionState = liveStatus?.RunState.ToString(),
-            waiterConnected = _wakeHub.HasActiveWaiter(taskId),
-            collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
-            mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
-            pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
-            isStaleSession = _boardService.Runtime.IsStaleSession(taskId),
-            sessionActivity = _boardService.Runtime.GetSessionActivity(taskId),
-            latestTestRun = _testQueueService?.GetLatestRunForTask(taskId)
-        };
+        return await TaskDetailPayloadBuilder.BuildAsync(
+            detail,
+            _boardService,
+            _coordinator,
+            _adapterRegistry,
+            _wakeHub,
+            _collabWaitHub,
+            _mergeWaitHub,
+            _testQueueService,
+            includeFull,
+            includeCompactEnvelope: true,
+            cancellationToken).ConfigureAwait(false);
     }
 
     private object HandleBindWaitSession(JsonElement args)
@@ -1393,494 +1315,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         };
     }
 
-    private async Task<object> HandleManageGovernanceAsync(
-        JsonElement args,
-        CancellationToken cancellationToken,
-        long? defaultTaskId = null,
-        ToolInvocationChannel channel = ToolInvocationChannel.Mcp)
-    {
-        if (_governanceService is null)
-        {
-            throw new InvalidOperationException("当前仓库未启用治理账本服务。");
-        }
-
-        string agentChannelSource = channel == ToolInvocationChannel.Cli
-            ? ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI
-            : ProtocolConsts.CHANNEL_APPROVAL_SOURCE_MCP;
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
-        string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
-        switch (action)
-        {
-            case "get":
-                return _governanceService.GetGovernanceDetail(taskId);
-
-            case "check_scope":
-            {
-                IReadOnlyList<string> paths = McpJsonArgReader.GetStringList(args, "paths");
-                return _governanceService.CheckPathsPreview(taskId, paths);
-            }
-
-            case "request_expand":
-            {
-                IReadOnlyList<string> paths = McpJsonArgReader.GetStringList(args, "paths");
-                string reason = McpJsonArgReader.GetString(args, "reason") ?? string.Empty;
-                int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
-                long? expectedRevision = ResolveExpectedRevision(args);
-                var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(
-                    taskId,
-                    paths,
-                    reason,
-                    planVersion,
-                    expectedRevision: expectedRevision);
-                TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
-                IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
-                    revision,
-                    autoApproved,
-                    newlyAdded);
-                if (pathsToHydrate.Count > 0 && _vcsProvider is not null && t is not null)
-                {
-                    await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
-                }
-
-                long? escalatedToParentTaskId = !autoApproved ? t?.ParentTaskId : null;
-                string? nextStepHint = autoApproved
-                    ? null
-                    : escalatedToParentTaskId.HasValue
-                        ? $"已自动通知父工单 #{escalatedToParentTaskId.Value} 的设计师会话评估此申请。请执行 `agentboard collab wait {taskId} --reason \"等待父单设计师裁决扩范围申请 #{revision.Id}\"` 释放并发槽并等待裁决回复，不要直接执行 `agentboard block` 标记失败。"
-                        : "本工单无父单，扩范围申请已进入待人工审批状态，需等待人工在看板 UI 审批，请勿重复提交。";
-                return new { autoApproved, newlyAddedPaths = newlyAdded, revision, escalatedToParentTaskId, nextStepHint };
-            }
-
-            case "approve_expand":
-            {
-                long? pendingId = McpJsonArgReader.GetLong(args, "pendingRevisionId");
-                IReadOnlyList<string>? paths = McpJsonArgReader.HasProperty(args, "paths")
-                    ? McpJsonArgReader.GetStringList(args, "paths")
-                    : null;
-                string? reason = McpJsonArgReader.GetString(args, "reason");
-                string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
-                bool allowExcludedOverride = McpJsonArgReader.GetBool(args, "allowExcludedOverride") ?? false;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
-                string approvalSource = fromTaskId.HasValue
-                    ? $"agent:parent_task:{fromTaskId.Value}"
-                    : isHumanUiChannel
-                        ? TaskGovernanceService.USER_UI_APPROVAL_SOURCE
-                        : agentChannelSource;
-                string approvedBy = fromTaskId.HasValue
-                    ? $"task:#{fromTaskId.Value}"
-                    : isHumanUiChannel
-                        ? "user"
-                        : "agent";
-                long? expectedRevision = ResolveExpectedRevision(args);
-                var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
-                    taskId,
-                    pendingId,
-                    paths,
-                    reason,
-                    approvalText,
-                    approvedBy,
-                    approvalSource,
-                    fromTaskId,
-                    expectedRevision: expectedRevision,
-                    allowExcludedOverride: allowExcludedOverride);
-                IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
-                    revision,
-                    autoApproved: true,
-                    newlyAdded);
-                if (pathsToHydrate.Count > 0 && _vcsProvider is not null)
-                {
-                    TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
-                    if (t is not null)
-                    {
-                        await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                return new { revision, newlyAddedPaths = newlyAdded };
-            }
-
-            case "reject_expand":
-            {
-                long? pendingId = McpJsonArgReader.GetLong(args, "pendingRevisionId");
-                string reason = McpJsonArgReader.GetString(args, "reason")
-                    ?? McpJsonArgReader.GetString(args, "approvalText")
-                    ?? string.Empty;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
-                string rejectionSource = fromTaskId.HasValue
-                    ? $"agent:parent_task:{fromTaskId.Value}"
-                    : isHumanUiChannel
-                        ? TaskGovernanceService.USER_UI_APPROVAL_SOURCE
-                        : agentChannelSource;
-                string rejectedBy = fromTaskId.HasValue
-                    ? $"task:#{fromTaskId.Value}"
-                    : isHumanUiChannel
-                        ? "user"
-                        : "agent";
-                long? expectedRevision = ResolveExpectedRevision(args);
-                TaskScopeRevision revision = _governanceService.RejectExpandScope(
-                    taskId,
-                    pendingId,
-                    reason,
-                    rejectedBy,
-                    rejectionSource,
-                    fromTaskId,
-                    expectedRevision: expectedRevision);
-                return new { revision };
-            }
-
-            case "record_review":
-            {
-                string rawVerdict = McpJsonArgReader.RequireString(args, "verdict");
-                Enum_ReviewVerdict verdict = McpJsonArgReader.ParseEnum(rawVerdict, Enum_ReviewVerdict.None);
-                string? baseRef = McpJsonArgReader.GetString(args, "baseRef");
-                string? fingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint")?.Trim();
-                IReadOnlyDictionary<string, VcsFileEntry>? candidateFiles = null;
-                if (_vcsProvider is not null)
-                {
-                    TaskItem t = _boardService.GetTaskDetail(taskId)?.Task
-                        ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                    if (_boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
-                        _vcsProvider.Capabilities.SupportsAutoStageCommit &&
-                        !string.IsNullOrWhiteSpace(t.WorktreePath) &&
-                        Directory.Exists(t.WorktreePath))
-                    {
-                        IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetApprovedExcludedScopeExemptions(t.Id);
-                        VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
-                            t,
-                            commitSummary: null,
-                            allowedScopes: t.AllowedScopes,
-                            excludedScopes: t.ExcludedScopes,
-                            approvedExcludedExemptions: approvedExcludedExemptions.Count > 0 ? approvedExcludedExemptions : null,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
-                        if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
-                        {
-                            _boardService.AppendTaskNotice(taskId, prepResult.Notice);
-                        }
-                    }
-
-                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(t, cancellationToken).ConfigureAwait(false);
-                    string? snapCommit = snap.CommitOrRevision?.Trim();
-                    bool matchesCommitHash = _vcsProvider.Capabilities.SupportsLocalCommit &&
-                        !string.IsNullOrWhiteSpace(fingerprint) &&
-                        !string.IsNullOrWhiteSpace(snapCommit) &&
-                        (string.Equals(fingerprint, snapCommit, StringComparison.OrdinalIgnoreCase) ||
-                         (fingerprint.Length >= 7 && snapCommit.StartsWith(fingerprint, StringComparison.OrdinalIgnoreCase)));
-                    if (string.IsNullOrWhiteSpace(fingerprint) || matchesCommitHash)
-                    {
-                        fingerprint = snap.Fingerprint;
-                    }
-                    else if (!string.Equals(fingerprint, snap.Fingerprint, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new ArgumentException($"candidateFingerprint ({fingerprint}) 与当前候选树指纹 ({snap.Fingerprint}) 及当前提交 ({snapCommit ?? "-"}) 均不匹配，请省略该参数由服务端自动绑定。");
-                    }
-
-                    candidateFiles = snap.Files;
-                    if (string.IsNullOrWhiteSpace(baseRef))
-                    {
-                        baseRef = snap.BaselineId;
-                    }
-                }
-                if (string.IsNullOrWhiteSpace(fingerprint))
-                {
-                    throw new ArgumentException("缺少 candidateFingerprint 且无法从工作区自动采集。");
-                }
-                IReadOnlyList<string>? findings = McpJsonArgReader.HasProperty(args, "findings")
-                    ? McpJsonArgReader.GetStringList(args, "findings")
-                    : null;
-                string reviewer = McpJsonArgReader.GetString(args, "reviewer") ?? "agent";
-                // 安全约束：CLI/MCP 通道始终钳制 reviewerRole 为 "agent"，人工审阅仅由看板 UI 签发。
-                string? reportContent = McpJsonArgReader.GetString(args, "reportContent")
-                    ?? McpJsonArgReader.GetString(args, "summary");
-                return _governanceService.RecordReview(
-                    taskId,
-                    verdict,
-                    baseRef,
-                    fingerprint,
-                    candidateFiles,
-                    McpJsonArgReader.GetString(args, "reportPath"),
-                    reportContent,
-                    findings,
-                    reviewer,
-                    reviewerRole: "agent");
-            }
-
-            case "record_parent_audit":
-            {
-                string rawVerdict = McpJsonArgReader.RequireString(args, "verdict");
-                Enum_ReviewVerdict verdict = McpJsonArgReader.ParseEnum(rawVerdict, Enum_ReviewVerdict.None);
-                string auditorId = McpJsonArgReader.GetString(args, "auditorId")
-                    ?? McpJsonArgReader.GetString(args, "reviewer")
-                    ?? string.Empty;
-                if (string.IsNullOrWhiteSpace(auditorId))
-                {
-                    throw new ArgumentException("记录父单独立审计轮次必须提供唯一的独立审查子代理标识（auditorId）。");
-                }
-
-                TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                string? parentCandidateFingerprint = null;
-                string? auditedCommitHash = McpJsonArgReader.GetString(args, "auditedCommitHash");
-                if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) && _vcsProvider is not null)
-                {
-                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(snap.Fingerprint))
-                    {
-                        parentCandidateFingerprint = snap.Fingerprint;
-                    }
-                    if (string.IsNullOrWhiteSpace(auditedCommitHash) && !string.IsNullOrWhiteSpace(snap.CommitOrRevision))
-                    {
-                        auditedCommitHash = snap.CommitOrRevision;
-                    }
-                }
-                if (string.IsNullOrWhiteSpace(auditedCommitHash) && _vcsProvider is not null)
-                {
-                    auditedCommitHash = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
-                }
-                if (string.IsNullOrWhiteSpace(auditedCommitHash))
-                {
-                    auditedCommitHash = detail.Subtasks
-                        .Where(s => s.Status == Enum_TaskStatus.Done && !string.IsNullOrWhiteSpace(s.MergedCommitHash))
-                        .OrderBy(s => s.CompletedAtUtc ?? s.UpdatedAtUtc)
-                        .Select(s => s.MergedCommitHash)
-                        .LastOrDefault();
-                }
-
-                string? summary = McpJsonArgReader.GetString(args, "summary");
-                IReadOnlyList<string>? findings = McpJsonArgReader.HasProperty(args, "findings")
-                    ? McpJsonArgReader.GetStringList(args, "findings")
-                    : null;
-                string? reportPath = McpJsonArgReader.GetString(args, "reportPath");
-                string? reportContent = McpJsonArgReader.GetString(args, "reportContent");
-
-                TaskParentAuditRound round = _governanceService.RecordParentAuditRound(
-                    detail.Task,
-                    detail.Subtasks,
-                    verdict,
-                    auditorId,
-                    auditorRole: "independent_subagent",
-                    parentCandidateFingerprint: parentCandidateFingerprint,
-                    summary: summary,
-                    findings: findings,
-                    reportPath: reportPath,
-                    reportContent: reportContent,
-                    auditedCommitHash: auditedCommitHash);
-                int maxRounds = Math.Max(1, _boardService.Config.MaxParentAuditRounds);
-                bool auditRoundCapReached = round.RoundNumber >= maxRounds;
-                bool autoConvergedAtCap = auditRoundCapReached &&
-                    verdict == Enum_ReviewVerdict.NeedsChanges &&
-                    round.Verdict == Enum_ReviewVerdict.Passed;
-                bool escalatedToHuman = round.Verdict == Enum_ReviewVerdict.Blocked;
-                bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit
-                    ?? (_boardService.Config.VcsKind == Enum_VcsKind.Git);
-                string incrementalDiffHint = supportsLocalCommit
-                    ? (string.IsNullOrWhiteSpace(round.AuditedCommitHash)
-                        ? "最新提交"
-                        : $"git diff {round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)]}..HEAD")
-                    : $"相对上轮基线（{(string.IsNullOrWhiteSpace(round.AuditedCommitHash) ? "上轮快照" : round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)])}）的增量改动（非 Git 模式无需 git 命令）";
-
-                string nextStepHint = round.Verdict == Enum_ReviewVerdict.Passed
-                    ? (autoConvergedAtCap
-                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入审计报告并自动收敛放行 Passed。现在可进行父单收尾（`agentboard complete` 或 `agentboard submit`）。"
-                        : "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并执行 `agentboard complete` 或 `agentboard submit` 关闭父单）。")
-                    : escalatedToHuman
-                        ? (auditRoundCapReached
-                            ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
-                            : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计被标为 Blocked（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板。")
-                        : $"第 {round.RoundNumber}/{maxRounds} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题（[收尾] 改代码跑全量测试请走 `agentboard test run --wait` 托管队列），修正后执行 `agentboard audit run {taskId}` 或派遣新的独立子代理仅针对增量改动（{incrementalDiffHint}）复审。";
-                return new
-                {
-                    auditRound = round,
-                    round.RoundNumber,
-                    maxRounds,
-                    verdict = round.Verdict.ToString(),
-                    originalVerdict = verdict.ToString(),
-                    consensusReached = round.Verdict == Enum_ReviewVerdict.Passed,
-                    autoConvergedAtCap,
-                    escalatedToHuman,
-                    round.AggregateFingerprint,
-                    round.ParentCandidateFingerprint,
-                    round.AuditedCommitHash,
-                    round.BlockingFindingsCount,
-                    auditRoundCapReached,
-                    nextStepHint
-                };
-            }
-
-            case "run_parent_audit":
-            {
-                if (_parentAuditService is null)
-                {
-                    throw new InvalidOperationException("托管父单独立审计服务未启用，可降级为手工派遣独立子代理后调用 record_parent_audit。");
-                }
-
-                ParentIndependentAuditResult result = await _parentAuditService
-                    .RunAuditRoundAsync(taskId, cancellationToken)
-                    .ConfigureAwait(false);
-                return new
-                {
-                    result.Succeeded,
-                    auditRound = result.AuditRound,
-                    result.RoundNumber,
-                    result.MaxRounds,
-                    verdict = result.Verdict.ToString(),
-                    originalVerdict = result.OriginalVerdict.ToString(),
-                    result.ConsensusReached,
-                    result.AutoConvergedAtCap,
-                    result.EscalatedToHuman,
-                    result.FailureCode,
-                    result.AuditorId,
-                    result.SessionId,
-                    result.BlockingFindingsCount,
-                    result.Findings,
-                    result.Summary,
-                    result.ReportPath,
-                    result.AuditedCommitHash,
-                    result.AggregateFingerprint,
-                    result.NextStepHint
-                };
-            }
-
-            case "export_report":
-            {
-                if (_reportExportService is null)
-                {
-                    throw new InvalidOperationException("报告导出服务未启用。");
-                }
-                string? outputPath = McpJsonArgReader.GetString(args, "outputPath");
-                bool writeSkeleton = McpJsonArgReader.GetBool(args, "writeWalkthroughSkeleton") ?? false;
-                var (reportFile, walkthroughFile) = _reportExportService.ExportReport(taskId, outputPath, writeSkeleton);
-                return new { reportFile, walkthroughSkeletonFile = walkthroughFile };
-            }
-
-            case "grant_scale_waiver":
-            {
-                string reason = McpJsonArgReader.RequireString(args, "reason");
-                string? candidateFingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint");
-                int? maxAddedTestMethods = McpJsonArgReader.GetInt(args, "maxAddedTestMethods");
-                int? maxAddedTestLines = McpJsonArgReader.GetInt(args, "maxAddedTestLines");
-                int? maxTotalAddedTestFiles = McpJsonArgReader.GetInt(args, "maxTotalAddedTestFiles");
-                bool allowUnbounded = McpJsonArgReader.GetBool(args, "allowUnbounded") ?? false;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
-                string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : agentChannelSource;
-                TaskScaleWaiver waiver = _governanceService.GrantScaleWaiver(
-                    taskId,
-                    reason,
-                    grantedBy,
-                    candidateFingerprint,
-                    maxAddedTestMethods,
-                    maxAddedTestLines,
-                    maxTotalAddedTestFiles,
-                    allowUnbounded,
-                    approvalSource,
-                    callerFromTaskId: fromTaskId);
-                return new { waiver };
-            }
-
-            case "retry_child":
-            {
-                string? reason = McpJsonArgReader.GetString(args, "reason")
-                    ?? McpJsonArgReader.GetString(args, "approvalText")
-                    ?? McpJsonArgReader.GetString(args, "summary");
-                if (string.IsNullOrWhiteSpace(reason))
-                {
-                    throw new ArgumentException("重试失败子工单必须提供明确原因（reason）。");
-                }
-
-                string? instruction = McpJsonArgReader.GetString(args, "summary")
-                    ?? McpJsonArgReader.GetString(args, "approvalText");
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-
-                if (fromTaskId.HasValue && fromTaskId.Value == taskId)
-                {
-                    throw new InvalidOperationException("不允许子工单自批重试（fromTaskId 不得等于目标 taskId）。");
-                }
-
-                if (channel != ToolInvocationChannel.McpAppUi)
-                {
-                    bool hasParentAuth = detail.Task.ParentTaskId.HasValue
-                        && fromTaskId.HasValue
-                        && fromTaskId.Value > 0
-                        && fromTaskId.Value == detail.Task.ParentTaskId.Value;
-                    if (!hasParentAuth)
-                    {
-                        throw new InvalidOperationException(
-                            $"仅目标工单的父单（#{(detail.Task.ParentTaskId?.ToString() ?? "无")}）可通过 retry_child 重试失败子单；请携带正确的 fromTaskId 或在看板 UI 中手动重试。");
-                    }
-                }
-
-                if (detail.Task.Status != Enum_TaskStatus.Failed)
-                {
-                    throw new InvalidOperationException(
-                        $"工单 #{taskId} 当前状态为 {detail.Task.Status}，retry_child 仅允许重试处于 Failed 状态的子工单（已撤销 Cancelled 或等待审批/人工处理工单须由人工在看板 UI 操作）。");
-                }
-
-                long? expectedRevision = ResolveExpectedRevision(args);
-                _boardService.EnsureExpectedRevision(taskId, expectedRevision, "retry_child");
-
-                BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
-                int maxParentRetries = Math.Clamp(
-                    _boardService.Config.MaxParentArbitrationRetries,
-                    0,
-                    BoardCoreConsts.MAX_PARENT_ARBITRATION_RETRIES);
-                int usedParentRetries = _boardService.CountConsecutiveParentArbitrationRetries(taskId);
-                if (maxParentRetries <= 0 || usedParentRetries >= maxParentRetries)
-                {
-                    throw new InvalidOperationException(
-                        $"子工单 #{taskId} 已达到父单仲裁自动重试上限（{usedParentRetries}/{maxParentRetries} 次），已停止自动重试以防死循环；请人工排查根因后在看板 UI 手动重试。");
-                }
-
-                TaskMessage? sentMessage = null;
-                if (!string.IsNullOrWhiteSpace(instruction) && _messageService is not null)
-                {
-                    sentMessage = _messageService.SendMessage(taskId, new SendTaskMessageRequest
-                    {
-                        FromTaskId = fromTaskId,
-                        SenderRole = Enum_MessageSenderRole.Agent,
-                        Kind = Enum_MessageKind.Instruction,
-                        Content = instruction.Trim()
-                    });
-                }
-
-                string eventDetail = $"{BoardCoreConsts.PARENT_ARBITRATION_RETRY_MARKER}|from_task={fromTaskId ?? 0}|channel={agentChannelSource}";
-                string eventMsg = $"父单 #{fromTaskId} 仲裁重新激活失败子单（第 {usedParentRetries + 1}/{maxParentRetries} 次）：{reason.Trim()}";
-                TaskItem updated = await _coordinator.RetryTaskAsync(
-                    taskId,
-                    Enum_WorkflowRetryMode.ResumeFailedStep,
-                    cancellationToken,
-                    eventMessageOverride: eventMsg,
-                    eventDetail: eventDetail,
-                    requireFailedOnly: true,
-                    expectedRevision: expectedRevision,
-                    revisionOperationName: "retry_child",
-                    switchToNewSessionIfNonWorkflow: true).ConfigureAwait(false);
-
-                return new
-                {
-                    taskId = updated.Id,
-                    parentTaskId = fromTaskId,
-                    revision = updated.Revision,
-                    status = updated.Status.ToString(),
-                    dispatchMode = updated.DispatchMode.ToString(),
-                    parentArbitrationRetryCount = usedParentRetries + 1,
-                    maxParentArbitrationRetries = maxParentRetries,
-                    instructionMessageId = sentMessage?.Id,
-                    reason = reason.Trim()
-                };
-            }
-
-            default:
-                throw new ArgumentException($"不支持的治理操作：{action}。");
-        }
-    }
-
     private async Task<object> HandleManageCheckpointsAsync(
         JsonElement args,
         CancellationToken cancellationToken,
@@ -1903,26 +1337,26 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
         return action switch
         {
-            "save" => await ExecuteCheckpointSaveAsync(
+            "save" => await CheckpointService.ExecuteSaveAsync(
                 task,
                 McpJsonArgReader.GetString(args, "label"),
                 _vcsProvider,
                 _boardService,
                 cancellationToken).ConfigureAwait(false),
 
-            "list" => await ExecuteCheckpointListAsync(
+            "list" => await CheckpointService.ExecuteListAsync(
                 task,
                 _vcsProvider,
                 cancellationToken).ConfigureAwait(false),
 
-            "diff" => await ExecuteCheckpointDiffAsync(
+            "diff" => await CheckpointService.ExecuteDiffAsync(
                 task,
                 McpJsonArgReader.GetString(args, "fromCheckpointId") ?? McpJsonArgReader.GetString(args, "checkpointId"),
                 McpJsonArgReader.GetInt(args, "maxBytes"),
                 _vcsProvider,
                 cancellationToken).ConfigureAwait(false),
 
-            "rollback" => await ExecuteCheckpointRollbackAsync(
+            "rollback" => await CheckpointService.ExecuteRollbackAsync(
                 task,
                 McpJsonArgReader.RequireString(args, "checkpointId"),
                 _vcsProvider,
@@ -1971,119 +1405,6 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
         return McpJsonArgReader.RequireLong(args, "taskId", context.DefaultTaskId);
     }
-
-    internal static void EnsureCheckpointRollbackAllowed(
-        TaskItem task,
-        WorkflowRuntimeStateProbe? workflowStateProbe)
-        => CheckpointRollbackGuard.EnsureRollbackAllowed(task, workflowStateProbe);
-
-    internal static async Task<object> ExecuteCheckpointSaveAsync(
-        TaskItem task,
-        string? label,
-        IVcsWorkspaceProvider vcsProvider,
-        TaskBoardService boardService,
-        CancellationToken cancellationToken)
-    {
-        if (vcsProvider.Capabilities.UsesInPlaceWorkspace
-            && boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
-        {
-            throw new GovernanceGateException(
-                "CHECKPOINT_WORKSPACE_CONFLICT",
-                task.Id,
-                $"[CHECKPOINT_WORKSPACE_CONFLICT] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 无法保存检查点。");
-        }
-
-        try
-        {
-            VcsCheckpointInfo info = await vcsProvider
-                .SaveCheckpointAsync(task, label, cancellationToken)
-                .ConfigureAwait(false);
-            return new
-            {
-                taskId = task.Id,
-                checkpointId = info.CheckpointId,
-                checkpoint = info
-            };
-        }
-        catch (NotSupportedException ex)
-        {
-            throw new GovernanceGateException("CHECKPOINT_UNSUPPORTED", task.Id, ex.Message);
-        }
-    }
-
-    internal static async Task<object> ExecuteCheckpointListAsync(
-        TaskItem task,
-        IVcsWorkspaceProvider vcsProvider,
-        CancellationToken cancellationToken)
-    {
-        IReadOnlyList<VcsCheckpointInfo> checkpoints = await vcsProvider
-            .ListCheckpointsAsync(task, cancellationToken)
-            .ConfigureAwait(false);
-        return new
-        {
-            taskId = task.Id,
-            count = checkpoints.Count,
-            checkpoints
-        };
-    }
-
-    internal static async Task<object> ExecuteCheckpointDiffAsync(
-        TaskItem task,
-        string? fromCheckpointId,
-        int? maxBytes,
-        IVcsWorkspaceProvider vcsProvider,
-        CancellationToken cancellationToken)
-    {
-        int effectiveMaxBytes = maxBytes.HasValue
-            ? Math.Clamp(maxBytes.Value, 1024, 4 * 1024 * 1024)
-            : 131_072;
-        try
-        {
-            VcsCheckpointDiffResult diff = await vcsProvider
-                .DiffCheckpointAsync(task, fromCheckpointId, effectiveMaxBytes, cancellationToken)
-                .ConfigureAwait(false);
-            return new
-            {
-                taskId = task.Id,
-                mode = diff.Mode,
-                fromCheckpointId = diff.FromCheckpointId,
-                baselineId = diff.BaselineId,
-                fromGitHeadCommit = diff.FromGitHeadCommit,
-                currentGitHeadCommit = diff.CurrentGitHeadCommit,
-                files = diff.Files,
-                totalAddedLines = diff.TotalAddedLines,
-                totalRemovedLines = diff.TotalRemovedLines,
-                unifiedDiff = diff.UnifiedDiff,
-                truncated = diff.Truncated,
-                maxBytes = diff.MaxBytes
-            };
-        }
-        catch (NotSupportedException ex)
-        {
-            throw new GovernanceGateException("CHECKPOINT_UNSUPPORTED", task.Id, ex.Message);
-        }
-    }
-
-    internal static Task<object> ExecuteCheckpointRollbackAsync(
-        TaskItem task,
-        string checkpointId,
-        IVcsWorkspaceProvider vcsProvider,
-        TaskBoardService boardService,
-        WorkflowRuntimeStateProbe? workflowStateProbe,
-        CancellationToken cancellationToken,
-        VcsCheckpointRollbackOptions? options = null,
-        long? expectedRevision = null,
-        string? actorChannel = null)
-        => CheckpointRollbackGuard.ExecuteRollbackAsync(
-            task,
-            checkpointId,
-            options,
-            expectedRevision,
-            vcsProvider,
-            boardService,
-            workflowStateProbe,
-            actorChannel,
-            cancellationToken);
 
     private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {

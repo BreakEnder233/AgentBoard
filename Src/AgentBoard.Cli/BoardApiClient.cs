@@ -192,7 +192,7 @@ internal sealed class BoardApiClient : IDisposable
         {
             try
             {
-                SystemStatusLiteDto? dto = JsonSerializer.Deserialize(rawBody, CliJsonContext.Default.SystemStatusLiteDto);
+                SystemStatusLiteDto? dto = JsonSerializer.Deserialize(rawBody, CliProtocolJsonContext.Default.SystemStatusLiteDto);
                 bootId = dto?.BootId;
             }
             catch { }

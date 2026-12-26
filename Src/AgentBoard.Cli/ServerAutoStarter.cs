@@ -228,7 +228,7 @@ internal static class ServerAutoStarter
         try
         {
             string raw = File.ReadAllText(statePath);
-            LifecycleStateDto? parsed = JsonSerializer.Deserialize(raw, CliJsonContext.Default.LifecycleStateDto);
+            LifecycleStateDto? parsed = JsonSerializer.Deserialize(raw, CliProtocolJsonContext.Default.LifecycleStateDto);
             if (parsed is null ||
                 string.IsNullOrWhiteSpace(parsed.Action) ||
                 string.IsNullOrWhiteSpace(parsed.Token) ||
@@ -258,7 +258,7 @@ internal static class ServerAutoStarter
         try
         {
             string raw = File.ReadAllText(lockPath);
-            UpdateLockDto? parsed = JsonSerializer.Deserialize(raw, CliJsonContext.Default.UpdateLockDto);
+            UpdateLockDto? parsed = JsonSerializer.Deserialize(raw, CliProtocolJsonContext.Default.UpdateLockDto);
             if (parsed is null ||
                 string.IsNullOrWhiteSpace(parsed.Token) ||
                 parsed.ExpiresAtUtc <= DateTimeOffset.UtcNow)

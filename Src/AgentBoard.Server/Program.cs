@@ -372,9 +372,11 @@ builder.Services.AddSingleton(sp =>
     repoManager.AttachSessionLocalWorkflowService(service);
     return service;
 });
-builder.Services.AddSingleton<BoardMcpWorkflowHandler>(sp => new BoardMcpWorkflowHandler(
+builder.Services.AddSingleton<WorkflowApplicationService>(sp => new WorkflowApplicationService(
     sp.GetRequiredService<BoardRepositoryManager>(),
-    sp.GetRequiredService<SessionLocalWorkflowService>(),
+    sp.GetRequiredService<SessionLocalWorkflowService>()));
+builder.Services.AddSingleton<BoardMcpWorkflowHandler>(sp => new BoardMcpWorkflowHandler(
+    sp.GetRequiredService<WorkflowApplicationService>(),
     logger: sp.GetRequiredService<ILogger<BoardMcpWorkflowHandler>>()));
 builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<ServerLifecycleService>();

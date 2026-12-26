@@ -1,0 +1,1884 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Engine;
+using AgentBoard.Workflow.Storage;
+
+namespace AgentBoard.Server.Services;
+
+public sealed class WorkflowConflictException : InvalidOperationException
+{
+    public string ExpectedSourceSha256 { get; }
+    public string ActualSourceSha256 { get; }
+
+    public WorkflowConflictException(string expectedSourceSha256, string actualSourceSha256, string message)
+        : base($"[WORKFLOW_CONFLICT] {message}")
+    {
+        ExpectedSourceSha256 = expectedSourceSha256;
+        ActualSourceSha256 = actualSourceSha256;
+    }
+}
+
+/// <summary>
+/// 工作流库与运行态共享应用编排服务（供 HTTP <c>WorkflowApiEndpoints</c> 与 MCP <c>BoardMcpWorkflowHandler</c> 同级调用），
+/// 彻底消除 HTTP Endpoints 对 MCP 层的反向依赖。
+/// </summary>
+public sealed class WorkflowApplicationService
+{
+    public const string TaskBoundRunIdPrefix = "wft_";
+
+    private static readonly JsonSerializerOptions DefinitionJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new FlexibleSnakeCaseEnumConverterFactory() }
+    };
+
+    private readonly BoardRepositoryManager _repoManager;
+    private readonly SessionLocalWorkflowService _sessionLocalService;
+
+    public WorkflowApplicationService(
+        BoardRepositoryManager repoManager,
+        SessionLocalWorkflowService sessionLocalService)
+    {
+        _repoManager = repoManager ?? throw new ArgumentNullException(nameof(repoManager));
+        _sessionLocalService = sessionLocalService ?? throw new ArgumentNullException(nameof(sessionLocalService));
+    }
+
+    public BoardRepositoryManager RepositoryManager => _repoManager;
+    public SessionLocalWorkflowService SessionLocalService => _sessionLocalService;
+
+    public object ListWorkflows(
+        string? rawLayer,
+        string? rawKind,
+        bool includeShadowed,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ListWorkflows(rawLayer, rawKind, includeShadowed, ctx);
+    }
+
+    public object ListWorkflows(
+        string? rawLayer,
+        string? rawKind,
+        bool includeShadowed,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowSourceLayer? layerFilter = ParseSourceLayerOptional(rawLayer);
+        WorkflowKind? kindFilter = ParseWorkflowKindOptional(rawKind);
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        IReadOnlyList<WorkflowLibrarySummary> items = library.List(layerFilter, kindFilter, includeShadowed);
+
+        return new
+        {
+            repoId = ctx?.RepoId,
+            hasRepoLibrary = ctx is not null,
+            globalWorkflowsRoot = library.GlobalWorkflowsRoot,
+            repoWorkflowsRoot = library.RepoWorkflowsRoot,
+            workflows = items
+        };
+    }
+
+    public object GetWorkflowItem(string workflowRef, string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return GetWorkflowItem(workflowRef, ctx);
+    }
+
+    public object GetWorkflowItem(string workflowRef, BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (!library.TryGet(workflowRef, out WorkflowSourceDocument? doc, out string? error) || doc is null)
+        {
+            throw new KeyNotFoundException(error ?? $"未找到工作流 '{workflowRef}'。");
+        }
+
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(doc.YamlContent);
+        WorkflowCompileResult compiled = library.LoadAndCompile(doc.CanonicalRef);
+        bool hasComments = WorkflowYamlSerializer.HasYamlComments(doc.YamlContent);
+        WorkflowGraphPreview? preview = compiled.Graph?.BuildPreview();
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compiled);
+
+        return new
+        {
+            canonicalRef = doc.CanonicalRef,
+            bareId = doc.BareId,
+            layer = doc.Layer,
+            isReadOnly = doc.IsReadOnly,
+            sourceSha256 = doc.SourceSha256,
+            filePath = doc.FilePath,
+            yamlContent = doc.YamlContent,
+            definition = parsed.Succeeded ? parsed.Definition : null,
+            hasComments,
+            valid = compiled.Succeeded,
+            hasCommandVerify = compiled.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(parsed.Definition),
+            hasCheckPresetVerify = compiled.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(parsed.Definition),
+            sessionLocalCompatible,
+            sessionLocalDiagnostics,
+            diagnostics = compiled.Diagnostics,
+            preview
+        };
+    }
+
+    public object ParseWorkflow(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ParseWorkflow(yamlContent, workflowId, rawLayer, ctx);
+    }
+
+    public object ParseWorkflow(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        string effectiveYaml = yamlContent ?? string.Empty;
+        bool hasComments = WorkflowYamlSerializer.HasYamlComments(effectiveYaml);
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(effectiveYaml);
+
+        WorkflowCompileResult compileResult;
+        if (!parsed.Succeeded)
+        {
+            compileResult = new WorkflowCompileResult(
+                false,
+                null,
+                parsed.Error is not null
+                    ? [parsed.Error]
+                    : [new WorkflowDiagnostic("YAML_PARSE_ERROR", "工作流 YAML 解析失败。")]);
+        }
+        else if (!TryResolveValidationTarget(
+            workflowId,
+            rawLayer,
+            fallbackBareId: WorkflowLimits.IsValidBareWorkflowId(parsed.Definition?.Id) ? parsed.Definition!.Id : "inline",
+            out string bareId,
+            out WorkflowSourceLayer targetLayer,
+            out WorkflowDiagnostic? idError))
+        {
+            compileResult = new WorkflowCompileResult(false, null, [idError!]);
+        }
+        else
+        {
+            compileResult = library.ValidateYaml(effectiveYaml, bareId, targetLayer);
+        }
+
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+        return new
+        {
+            valid = compileResult.Succeeded,
+            definition = parsed.Succeeded ? parsed.Definition : null,
+            hasComments,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(parsed.Definition),
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(parsed.Definition),
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
+        };
+    }
+
+    public object SerializeWorkflow(
+        JsonElement definitionElement,
+        string? workflowId,
+        string? rawLayer,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return SerializeWorkflow(definitionElement, workflowId, rawLayer, ctx);
+    }
+
+    public object SerializeWorkflow(
+        JsonElement definitionElement,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowDefinition definition = ParseWorkflowDefinitionFromJson(definitionElement);
+        string yamlContent = WorkflowYamlSerializer.Serialize(definition);
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        WorkflowCompileResult compileResult = TryResolveValidationTarget(
+            workflowId,
+            rawLayer,
+            fallbackBareId: WorkflowLimits.IsValidBareWorkflowId(definition.Id) ? definition.Id.Trim() : "inline",
+            out string bareId,
+            out WorkflowSourceLayer targetLayer,
+            out WorkflowDiagnostic? idError)
+            ? library.ValidateYaml(yamlContent, bareId, targetLayer)
+            : new WorkflowCompileResult(false, null, [idError!]);
+
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+        return new
+        {
+            valid = compileResult.Succeeded,
+            yamlContent,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(definition),
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(definition),
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
+        };
+    }
+
+    public WorkflowCompileResult CompileWorkflow(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        string? trimmedId = workflowId?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(yamlContent))
+        {
+            string bareId = "inline";
+            WorkflowSourceLayer targetLayer = ParseSourceLayerOptional(rawLayer) ?? WorkflowSourceLayer.Global;
+
+            if (!string.IsNullOrWhiteSpace(trimmedId))
+            {
+                if (!WorkflowLibraryStore.TryParseWorkflowRef(trimmedId, out WorkflowSourceLayer? explicitLayer, out string parsedBareId, out string? parseError))
+                {
+                    return new WorkflowCompileResult(false, null, [new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。")]);
+                }
+
+                bareId = parsedBareId;
+                if (explicitLayer.HasValue)
+                {
+                    targetLayer = explicitLayer.Value;
+                }
+            }
+
+            return library.ValidateYaml(yamlContent, bareId, targetLayer);
+        }
+
+        if (!string.IsNullOrWhiteSpace(trimmedId))
+        {
+            return library.LoadAndCompile(trimmedId);
+        }
+
+        throw new ArgumentException("需要提供 yamlContent 或 workflowId。");
+    }
+
+    public object ValidateWorkflow(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowCompileResult compileResult = CompileWorkflow(yamlContent, workflowId, rawLayer, ctx);
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+
+        return new
+        {
+            valid = compileResult.Succeeded,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
+        };
+    }
+
+    public object PreviewGraph(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowCompileResult compileResult = CompileWorkflow(yamlContent, workflowId, rawLayer, ctx);
+        WorkflowGraphPreview? preview = compileResult.Graph?.BuildPreview();
+        return new
+        {
+            valid = compileResult.Succeeded,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
+            diagnostics = compileResult.Diagnostics,
+            mermaid = preview?.Mermaid,
+            graph = preview
+        };
+    }
+
+    public async Task<object> SaveWorkflowAsync(
+        string workflowId,
+        string yamlContent,
+        string? rawScope,
+        long? taskId,
+        string? repoSelector,
+        bool rejectCommandVerify,
+        CancellationToken cancellationToken = default,
+        string? expectedSourceSha256 = null)
+    {
+        if (string.IsNullOrWhiteSpace(workflowId))
+        {
+            throw new ArgumentException("缺少必填字符串参数：workflowId");
+        }
+
+        if (string.IsNullOrWhiteSpace(yamlContent))
+        {
+            throw new ArgumentException("缺少必填字符串参数：yamlContent");
+        }
+
+        if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                workflowId,
+                out WorkflowSourceLayer? explicitLayer,
+                out string bareId,
+                out string? parseError))
+        {
+            throw new ArgumentException(parseError ?? $"无效的工作流 ID：{workflowId}");
+        }
+
+        if (explicitLayer == WorkflowSourceLayer.Builtin)
+        {
+            throw new InvalidOperationException("[BUILTIN_READ_ONLY] builtin:* 为只读内置工作流，严禁修改或覆盖。");
+        }
+
+        WorkflowSaveScope scope = ParseSaveScope(rawScope, explicitLayer);
+
+        // V4 铁律：只要传入 taskId（无论是否 InPlaceBackup）一律拒绝 scope="repo"！
+        if (taskId.HasValue && scope == WorkflowSaveScope.Repo)
+        {
+            throw new InvalidOperationException(
+                "[TASK_REPO_SAVE_FORBIDDEN] 传入 taskId 时严禁使用 scope=\"repo\" 直接写入主仓库，请改用 scope=\"task_worktree\" 写入工单隔离工作区，或使用 scope=\"global\"。");
+        }
+
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        string? worktreeRoot = null;
+
+        if (scope == WorkflowSaveScope.Repo)
+        {
+            ctx ??= _repoManager.ResolveRequiredContext(repoSelector);
+        }
+        else if (scope == WorkflowSaveScope.TaskWorktree)
+        {
+            if (!taskId.HasValue)
+            {
+                throw new ArgumentException("scope=\"task_worktree\" 必须提供 taskId。");
+            }
+
+            ctx ??= _repoManager.ResolveRequiredContext(repoSelector);
+            TaskDetailSnapshot detail = ctx.BoardService.GetTaskDetail(taskId.Value)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId.Value}。");
+
+            if (detail.Task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
+            {
+                throw new InvalidOperationException($"[WORKSPACE_NOT_ACTIVE] 工单 #{taskId.Value} 已终结（{detail.Task.Status}），不存在活跃工作区。");
+            }
+
+            if (string.IsNullOrWhiteSpace(detail.Task.WorktreePath) || !Directory.Exists(detail.Task.WorktreePath))
+            {
+                throw new InvalidOperationException($"[WORKSPACE_NOT_ACTIVE] 工单 #{taskId.Value} 尚未创建或不存在活跃隔离工作区（Worktree），无法写入 scope=\"task_worktree\"。");
+            }
+
+            if (ctx.VcsProvider.Capabilities.UsesInPlaceWorkspace
+                && ctx.BoardService.HasActiveInPlaceWorkspaceHolder(taskId.Value, out long holderTaskId))
+            {
+                throw new InvalidOperationException(
+                    $"[WORKSPACE_NOT_ACTIVE] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{taskId.Value} 没有活跃工作区写入权限。");
+            }
+
+            bool hasActiveWorkspace = await ctx.VcsProvider
+                .HasActiveWorkspaceAsync(detail.Task, cancellationToken)
+                .ConfigureAwait(false);
+            if (!hasActiveWorkspace)
+            {
+                throw new InvalidOperationException(
+                    $"[WORKSPACE_NOT_ACTIVE] 工单 #{taskId.Value} 当前未持有有效活跃隔离工作区，无法写入 scope=\"task_worktree\"。");
+            }
+
+            string targetRelativePath = $"{WorkflowLibraryStore.RepoRelativeWorkflowsDir}/{bareId}.yaml";
+            ScopeEvaluationResult scopeCheck = ctx.GovernanceService.CheckPathsPreview(taskId.Value, [targetRelativePath]);
+            if (scopeCheck.IsViolation)
+            {
+                throw new InvalidOperationException(
+                    $"[SCOPE_VIOLATION] 目标路径 '{targetRelativePath}' 超出工单 #{taskId.Value} 批准修改范围（AllowedScopes）或命中黑名单（ExcludedScopes），请先执行 `agentboard scope expand {taskId.Value} --paths \"...\"` 申请扩范围。");
+            }
+
+            worktreeRoot = detail.Task.WorktreePath;
+        }
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (!string.IsNullOrWhiteSpace(expectedSourceSha256))
+        {
+            WorkflowSourceLayer targetLayer = scope == WorkflowSaveScope.Global
+                ? WorkflowSourceLayer.Global
+                : WorkflowSourceLayer.Repo;
+            if (explicitLayer.HasValue && explicitLayer.Value != targetLayer)
+            {
+                throw new InvalidOperationException(
+                    $"[SCOPE_PREFIX_MISMATCH] 显式前缀 '{explicitLayer.Value}' 与保存范围 '{scope}' 不匹配。");
+            }
+
+            string? targetRoot = scope switch
+            {
+                WorkflowSaveScope.Global => library.GlobalWorkflowsRoot,
+                WorkflowSaveScope.Repo => library.RepoWorkflowsRoot,
+                WorkflowSaveScope.TaskWorktree => string.IsNullOrWhiteSpace(worktreeRoot)
+                    ? null
+                    : Path.Combine(Path.GetFullPath(worktreeRoot), ".agentboard", "workflows"),
+                _ => null
+            };
+
+            WorkflowCompileResult precheck = library.ValidateYaml(yamlContent, bareId, targetLayer, targetRoot);
+            if (!precheck.Succeeded || precheck.Graph is null)
+            {
+                throw new InvalidOperationException(FormatDiagnostics(precheck.Diagnostics));
+            }
+
+            if (rejectCommandVerify && precheck.Graph.HasCommandVerify)
+            {
+                throw new InvalidOperationException(
+                    "[COMMAND_VERIFY_SAVE_FORBIDDEN] 当前保存策略禁止写入包含 verify(mode: command) 的工作流定义。");
+            }
+
+            WorkflowLibraryStore checkStore = scope == WorkflowSaveScope.TaskWorktree
+                ? new WorkflowLibraryStore(library.GlobalWorkflowsRoot, worktreeRoot)
+                : library;
+            string targetRef = $"{(targetLayer == WorkflowSourceLayer.Global ? "global" : "repo")}:{bareId}";
+            if (checkStore.TryGet(targetRef, out WorkflowSourceDocument? existingDoc, out _)
+                && existingDoc is not null)
+            {
+                string expected = expectedSourceSha256.Trim();
+                if (!string.Equals(existingDoc.SourceSha256, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new WorkflowConflictException(
+                        expected,
+                        existingDoc.SourceSha256,
+                        $"工作流 '{targetRef}' 已被并发修改（当前 SHA-256：{existingDoc.SourceSha256}，预期：{expected}），请刷新后重试。");
+                }
+            }
+        }
+
+        WorkflowSaveResult saveResult = library.Save(
+            workflowId,
+            yamlContent,
+            scope,
+            new WorkflowSaveOptions
+            {
+                RejectCommandVerify = rejectCommandVerify,
+                WorktreeRoot = worktreeRoot
+            });
+
+        if (!saveResult.Succeeded || saveResult.Document is null)
+        {
+            throw new InvalidOperationException(FormatDiagnostics(saveResult.Diagnostics));
+        }
+
+        _repoManager.Notifier.NotifyChanged($"workflow_saved:{saveResult.Document.CanonicalRef}");
+
+        return new
+        {
+            saved = true,
+            scope,
+            canonicalRef = saveResult.Document.CanonicalRef,
+            bareId = saveResult.Document.BareId,
+            layer = saveResult.Document.Layer,
+            filePath = saveResult.Document.FilePath,
+            sourceSha256 = saveResult.Document.SourceSha256,
+            hasCommandVerify = saveResult.CompiledGraph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = saveResult.CompiledGraph?.HasCheckPresetVerify ?? false,
+            diagnostics = saveResult.Diagnostics
+        };
+    }
+
+    public object DeleteWorkflow(
+        string workflowId,
+        string? rawLayer,
+        long? taskId,
+        string? repoSelector)
+    {
+        if (string.IsNullOrWhiteSpace(workflowId))
+        {
+            throw new ArgumentException("缺少必填字符串参数：workflowId");
+        }
+
+        if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                workflowId,
+                out WorkflowSourceLayer? explicitLayer,
+                out _,
+                out string? parseError))
+        {
+            throw new ArgumentException(parseError ?? $"无效的工作流 ID：{workflowId}");
+        }
+
+        WorkflowSourceLayer targetLayer = ParseSourceLayerOptional(rawLayer)
+            ?? explicitLayer
+            ?? WorkflowSourceLayer.Global;
+
+        if (targetLayer == WorkflowSourceLayer.Builtin || explicitLayer == WorkflowSourceLayer.Builtin)
+        {
+            throw new InvalidOperationException("[BUILTIN_READ_ONLY] builtin:* 为只读内置工作流，严禁删除。");
+        }
+
+        if (taskId.HasValue && targetLayer == WorkflowSourceLayer.Repo)
+        {
+            throw new InvalidOperationException("[TASK_REPO_DELETE_FORBIDDEN] 传入 taskId 时严禁删除主仓库工作流定义。");
+        }
+
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        if (targetLayer == WorkflowSourceLayer.Repo)
+        {
+            ctx ??= _repoManager.ResolveRequiredContext(repoSelector);
+        }
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (!library.Delete(workflowId, targetLayer, out string? error))
+        {
+            throw new InvalidOperationException(error ?? $"删除工作流 '{workflowId}' 失败。");
+        }
+
+        _repoManager.Notifier.NotifyChanged($"workflow_deleted:{workflowId}");
+        return new
+        {
+            deleted = true,
+            workflowId,
+            layer = targetLayer
+        };
+    }
+
+    public object ListSkills(
+        string? rawLayer,
+        bool includeShadowed,
+        string? tag,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ListSkills(rawLayer, includeShadowed, tag, ctx);
+    }
+
+    public object ListSkills(
+        string? rawLayer,
+        bool includeShadowed,
+        string? tag,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowSkillLayer? layerFilter = ParseSkillLayerOptional(rawLayer);
+        WorkflowSkillStore skillStore = _sessionLocalService.CreateSkillStore(ctx?.Config.RepositoryRoot);
+        IReadOnlyList<WorkflowSkillSummary> skills = skillStore.List(layerFilter, includeShadowed, tag);
+        return new
+        {
+            repoId = ctx?.RepoId,
+            hasRepoLibrary = ctx is not null,
+            globalSkillsRoot = skillStore.GlobalSkillsRoot,
+            repoSkillsRoot = skillStore.RepoSkillsRoot,
+            skills
+        };
+    }
+
+    public WorkflowSchemaDescription DescribeSchema(string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return DescribeSchema(ctx);
+    }
+
+    public WorkflowSchemaDescription DescribeSchema(BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        AgentBoard.Core.Configuration.UserModelTiersConfig tiersConfig = ctx?.Config.UserModelTiers
+            ?? _repoManager.UserConfigStore.Load().ModelTiers;
+        Dictionary<string, WorkflowSchemaModelTier> tiers = new(StringComparer.Ordinal)
+        {
+            ["lite"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Lite.AdapterName) ? null : tiersConfig.Lite.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Lite.Model) ? null : tiersConfig.Lite.Model),
+            ["flash"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Flash.AdapterName) ? null : tiersConfig.Flash.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Flash.Model) ? null : tiersConfig.Flash.Model),
+            ["pro"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Pro.AdapterName) ? null : tiersConfig.Pro.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Pro.Model) ? null : tiersConfig.Pro.Model)
+        };
+
+        List<string> availableAdapters = _repoManager.AdapterRegistry
+            .GetAll()
+            .Where(a => a.IsAvailable)
+            .Select(a => a.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        List<string> verifyPresets = [];
+        List<WorkflowSchemaCheckPreset> checkPresets = [];
+        if (ctx is not null)
+        {
+            verifyPresets = ctx.Config.VerifyPresets.Keys
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (!verifyPresets.Contains("default", StringComparer.OrdinalIgnoreCase)
+                && ctx.Config.VerifyCommands.Count > 0)
+            {
+                verifyPresets.Insert(0, "default");
+            }
+
+            checkPresets = ctx.Config.CheckPresets
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new WorkflowSchemaCheckPreset(
+                    kv.Key,
+                    string.IsNullOrWhiteSpace(kv.Value.Description) ? null : kv.Value.Description.Trim(),
+                    kv.Value.TimeoutSeconds))
+                .ToList();
+        }
+
+        return WorkflowSchemaDescriber.Describe(new WorkflowSchemaContext
+        {
+            Library = library,
+            SkillStore = library.SkillStore,
+            RepoId = ctx?.RepoId,
+            ModelTiers = tiers,
+            AvailableAdapters = availableAdapters,
+            VerifyPresets = verifyPresets,
+            CheckPresets = checkPresets
+        });
+    }
+
+    public WorkflowSimulationResult SimulateWorkflow(
+        string? workflowId,
+        string? yamlContent,
+        string? rawLayer,
+        string? rawCarrier,
+        IReadOnlyDictionary<string, string>? inputs,
+        IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scriptedOutcomes,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return SimulateWorkflow(workflowId, yamlContent, rawLayer, rawCarrier, inputs, scriptedOutcomes, ctx);
+    }
+
+    public WorkflowSimulationResult SimulateWorkflow(
+        string? workflowId,
+        string? yamlContent,
+        string? rawLayer,
+        string? rawCarrier,
+        IReadOnlyDictionary<string, string>? inputs,
+        IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scriptedOutcomes,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowCarrierKind carrier = ParseCarrierKindOptional(rawCarrier)
+            ?? (ctx is not null ? WorkflowCarrierKind.TaskBound : WorkflowCarrierKind.SessionLocal);
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        WorkflowCompileResult compileResult;
+        if (!string.IsNullOrWhiteSpace(yamlContent))
+        {
+            string bareId = "inline";
+            WorkflowSourceLayer targetLayer = ParseSourceLayerOptional(rawLayer) ?? WorkflowSourceLayer.Global;
+            if (!string.IsNullOrWhiteSpace(workflowId))
+            {
+                if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                        workflowId,
+                        out WorkflowSourceLayer? explicitLayer,
+                        out string parsedBareId,
+                        out string? parseError))
+                {
+                    return new WorkflowSimulationResult(
+                        Succeeded: false,
+                        WorkflowId: workflowId,
+                        WorkflowName: workflowId,
+                        CarrierKind: carrier,
+                        FinalStatus: null,
+                        OutcomeSummary: null,
+                        TotalStepsExecuted: 0,
+                        MaxTotalStepsTriggered: false,
+                        LoopTriggers: [],
+                        Steps: [],
+                        ResolvedRouting: [],
+                        GovernancePrecheck: [],
+                        Diagnostics: [new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。")]);
+                }
+
+                bareId = parsedBareId;
+                if (explicitLayer.HasValue)
+                {
+                    targetLayer = explicitLayer.Value;
+                }
+            }
+
+            compileResult = library.ValidateYaml(yamlContent, bareId, targetLayer);
+        }
+        else if (!string.IsNullOrWhiteSpace(workflowId))
+        {
+            compileResult = library.LoadAndCompile(workflowId.Trim());
+        }
+        else
+        {
+            throw new ArgumentException("simulate 需要提供 workflowId 或 yamlContent。");
+        }
+
+        if (!compileResult.Succeeded || compileResult.Graph is null)
+        {
+            return new WorkflowSimulationResult(
+                Succeeded: false,
+                WorkflowId: workflowId ?? "inline",
+                WorkflowName: workflowId ?? "inline",
+                CarrierKind: carrier,
+                FinalStatus: null,
+                OutcomeSummary: null,
+                TotalStepsExecuted: 0,
+                MaxTotalStepsTriggered: false,
+                LoopTriggers: [],
+                Steps: [],
+                ResolvedRouting: [],
+                GovernancePrecheck: [],
+                Diagnostics: compileResult.Diagnostics);
+        }
+
+        CompiledWorkflowGraph graph = compileResult.Graph;
+        Func<CompiledWorkflowStep, string?, string?, WorkflowSimulatedRouting>? routingResolver = ctx is not null
+            ? (step, adapter, model) => ctx.WorkflowCoordinator.ResolveSimulatedRouting(step, adapter, model)
+            : null;
+        IReadOnlyList<WorkflowDiagnostic>? extraPrecheck = ctx is not null && carrier == WorkflowCarrierKind.TaskBound
+            ? ctx.WorkflowCoordinator.BuildSimulationGovernancePrecheck(graph, inputs)
+            : null;
+
+        return WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = carrier,
+            Inputs = inputs,
+            ScriptedOutcomes = scriptedOutcomes,
+            StepRoutingResolver = routingResolver,
+            AdditionalGovernancePrecheck = extraPrecheck,
+            SkillResolver = library.SkillStore
+        });
+    }
+
+    public object EvaluateLessonLifecycle(
+        string? repoSelector,
+        RepoLessonLifecycleOptions? options = null)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        RepoLessonLifecycleReport report = ctx.KnowledgeService.EvaluateLessonLifecycle(options);
+        return new
+        {
+            repoId = ctx.RepoId,
+            report
+        };
+    }
+
+    public object UpdateLessonLifecycle(
+        long lessonId,
+        string status,
+        string? promotedRef,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        RepoLessonUsageStats stats = ctx.KnowledgeService.UpdateLessonLifecycle(lessonId, status, promotedRef);
+        return new
+        {
+            repoId = ctx.RepoId,
+            updated = true,
+            stats
+        };
+    }
+
+    public WorkflowAnalyticsResult GetAnalytics(
+        string? workflowId,
+        int limit,
+        string? carrier,
+        string? repoSelector,
+        string? runId = null,
+        bool includeRounds = false,
+        bool includeLessonLifecycle = false)
+    {
+        string? normalizedRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
+        if (normalizedRunId is not null)
+        {
+            return GetSingleRunAnalytics(normalizedRunId, workflowId, carrier, repoSelector, includeRounds, includeLessonLifecycle);
+        }
+
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return GetAnalytics(workflowId, limit, carrier, ctx, includeRounds, includeLessonLifecycle);
+    }
+
+    public WorkflowAnalyticsResult GetAnalytics(
+        string? workflowId,
+        int limit,
+        string? carrier,
+        BoardRepositoryContext? ctx,
+        bool includeRounds = false,
+        bool includeLessonLifecycle = false)
+    {
+        int clampedLimit = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
+        string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
+        bool includeTaskBound = normalizedCarrier is "all" or "task_bound" or "taskbound";
+        bool includeSessionLocal = normalizedCarrier is "all" or "session_local" or "sessionlocal";
+        if (!includeTaskBound && !includeSessionLocal)
+        {
+            throw new ArgumentException($"无效的 carrier 参数：{carrier}（允许值：all / task_bound / session_local）。");
+        }
+
+        List<WorkflowRunAnalyticsInput> combined = [];
+        string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+
+        if (includeTaskBound && ctx is not null)
+        {
+            int fetchLimit = normalizedFilter is null ? clampedLimit : Math.Min(1000, clampedLimit * 4);
+            IReadOnlyList<WorkflowRunRecord> taskRuns = ctx.WorkflowCoordinator.ListRuns(
+                status: null,
+                activeOnly: false,
+                limit: fetchLimit,
+                offset: 0);
+            foreach (WorkflowRunRecord run in taskRuns)
+            {
+                if (normalizedFilter is not null
+                    && !WorkflowAnalyticsAggregator.MatchesWorkflowFilter(run.WorkflowId, normalizedFilter))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = ctx.WorkflowRunRepository.GetStepExecutions(run.RunId);
+                combined.Add(new WorkflowRunAnalyticsInput(run, executions));
+            }
+        }
+
+        if (includeSessionLocal)
+        {
+            combined.AddRange(_sessionLocalService.CollectAnalyticsInputs(normalizedFilter, clampedLimit));
+        }
+
+        List<WorkflowRunAnalyticsInput> ordered = combined
+            .OrderByDescending(i => i.Run.CreatedAtUtc)
+            .Take(clampedLimit)
+            .ToList();
+
+        WorkflowAnalyticsResult aggregated = WorkflowAnalyticsAggregator.Aggregate(
+            ordered,
+            workflowIdFilter: normalizedFilter,
+            runIdFilter: null,
+            includeRounds: includeRounds);
+
+        if (includeLessonLifecycle && ctx is not null)
+        {
+            RepoLessonLifecycleReport lifecycle = ctx.KnowledgeService.EvaluateLessonLifecycle(
+                new RepoLessonLifecycleOptions { PersistStatusTransitions = false });
+            return aggregated with { LessonLifecycle = lifecycle };
+        }
+
+        return aggregated;
+    }
+
+    public WorkflowTraceResult ExportTrace(
+        long? taskId,
+        string? runId,
+        int? budgetBytes,
+        string? repoSelector)
+    {
+        string? normalizedRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
+        if (!taskId.HasValue && normalizedRunId is null)
+        {
+            throw new ArgumentException("export_trace 需要提供 taskId 或 runId。");
+        }
+
+        int resolvedBudget = budgetBytes ?? WorkflowTraceExporter.DefaultBudgetBytes;
+
+        if (normalizedRunId is not null)
+        {
+            if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+            {
+                if (taskId.HasValue)
+                {
+                    throw new ArgumentException($"session_local 运行 '{normalizedRunId}' 不绑定工单，不能同时指定 taskId=#{taskId.Value}。");
+                }
+
+                SessionLocalWorkflowRunSnapshot snapshot = _sessionLocalService.GetRunSnapshotRequired(normalizedRunId);
+                return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+                {
+                    RepoId = snapshot.Run.RepoId,
+                    WorkflowRun = snapshot.Run,
+                    StepExecutions = snapshot.Executions,
+                    BudgetBytes = resolvedBudget
+                });
+            }
+
+            if (normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+            {
+                BoardRepositoryContext runCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                WorkflowTaskRunSnapshot snapshot = runCtx.WorkflowCoordinator.GetRunSnapshot(normalizedRunId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
+
+                if (taskId.HasValue && snapshot.Run.TaskId != taskId.Value)
+                {
+                    throw new ArgumentException($"工作流运行 '{normalizedRunId}' 属于工单 #{snapshot.Run.TaskId}，与指定的 taskId=#{taskId.Value} 不一致。");
+                }
+
+                long? resolvedTaskId = taskId ?? snapshot.Run.TaskId;
+                TaskDetailSnapshot? detail = resolvedTaskId.HasValue ? runCtx.BoardService.GetTaskDetail(resolvedTaskId.Value) : null;
+                TaskGovernanceDetail? gov = resolvedTaskId.HasValue && detail is not null
+                    ? runCtx.GovernanceService.GetGovernanceDetail(resolvedTaskId.Value)
+                    : null;
+                IReadOnlyList<TestRunSpan> testSpans = resolvedTaskId.HasValue
+                    ? runCtx.TimelineRepository.GetAllTestRunSpans().Where(s => s.TaskId == resolvedTaskId.Value).ToList()
+                    : [];
+
+                return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+                {
+                    RepoId = runCtx.RepoId,
+                    TaskDetail = detail,
+                    Governance = gov,
+                    TestRunSpans = testSpans,
+                    WorkflowRun = snapshot.Run,
+                    StepExecutions = snapshot.Executions,
+                    BudgetBytes = resolvedBudget
+                });
+            }
+
+            throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        BoardRepositoryContext taskCtx = _repoManager.ResolveRequiredContext(repoSelector);
+        TaskDetailSnapshot taskDetail = taskCtx.BoardService.GetTaskDetail(taskId!.Value)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId.Value}。");
+        TaskGovernanceDetail taskGov = taskCtx.GovernanceService.GetGovernanceDetail(taskId.Value);
+        IReadOnlyList<TestRunSpan> taskTestSpans = taskCtx.TimelineRepository
+            .GetAllTestRunSpans()
+            .Where(s => s.TaskId == taskId.Value)
+            .ToList();
+
+        WorkflowRunRecord? linkedRun = !string.IsNullOrWhiteSpace(taskDetail.Task.WorkflowRunId)
+            ? taskCtx.WorkflowRunRepository.GetRun(taskDetail.Task.WorkflowRunId)
+            : taskCtx.WorkflowRunRepository.GetLatestRunByTaskId(taskId.Value);
+        IReadOnlyList<WorkflowStepExecutionRecord> stepExecutions = linkedRun is not null
+            ? taskCtx.WorkflowRunRepository.GetStepExecutions(linkedRun.RunId)
+            : [];
+
+        return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+        {
+            RepoId = taskCtx.RepoId,
+            TaskDetail = taskDetail,
+            Governance = taskGov,
+            TestRunSpans = taskTestSpans,
+            WorkflowRun = linkedRun,
+            StepExecutions = stepExecutions,
+            BudgetBytes = resolvedBudget
+        });
+    }
+
+    public BoardRepositoryContext? ResolveOptionalOrThrowIfExplicitMissing(string? repoSelector)
+    {
+        if (!string.IsNullOrWhiteSpace(repoSelector))
+        {
+            return _repoManager.TryGetContext(repoSelector)
+                ?? throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+        }
+
+        return _repoManager.TryGetContext(null);
+    }
+
+    public BoardRepositoryContext ResolveTaskBoundContext(string runId, string? repoSelector)
+    {
+        if (!string.IsNullOrWhiteSpace(repoSelector))
+        {
+            BoardRepositoryContext explicitCtx = _repoManager.TryGetContext(repoSelector)
+                ?? throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+            if (explicitCtx.WorkflowRunRepository.GetRun(runId) is null)
+            {
+                throw new KeyNotFoundException($"在指定仓库 '{explicitCtx.RepoId}' 中找不到 task_bound 工作流运行 '{runId}'。");
+            }
+
+            return explicitCtx;
+        }
+
+        BoardRepositoryContext? ownerCtx = _repoManager.FindContextOwningWorkflowRun(runId);
+        if (ownerCtx is null)
+        {
+            throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'（已跨全部仓库反查）。");
+        }
+
+        return ownerCtx;
+    }
+
+    public static (List<WorkflowDiagnostic> Diagnostics, bool Compatible) EvaluateSessionLocalDiagnostics(WorkflowCompileResult compileResult)
+    {
+        List<WorkflowDiagnostic> sessionLocalDiagnostics = [];
+        if (compileResult.Succeeded && compileResult.Graph is not null)
+        {
+            if (compileResult.Graph.HasCommandVerify)
+            {
+                sessionLocalDiagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_COMMAND_VERIFY_UNSUPPORTED",
+                    "包含 verify(mode: command) 的工作流不支持在 session_local 模式运行。"));
+            }
+
+            if (compileResult.Graph.HasParallel)
+            {
+                sessionLocalDiagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_PARALLEL_DEGRADED",
+                    "包含 kind: parallel 步骤的工作流在 session_local 模式下将降级为同会话多 Token 串行分支推进（无法跨会话并发）。",
+                    IsWarning: true));
+            }
+
+            sessionLocalDiagnostics.AddRange(
+                WorkflowGuardEvaluator.ValidateCarrierCompatibility(compileResult.Graph, WorkflowCarrierKind.SessionLocal));
+        }
+
+        bool sessionLocalCompatible = compileResult.Succeeded
+            && compileResult.Graph is not null
+            && !sessionLocalDiagnostics.Any(d => !d.IsWarning);
+
+        return (sessionLocalDiagnostics, sessionLocalCompatible);
+    }
+
+    public static bool ShouldSuppressStepToken(WorkflowRunRecord run, CompiledWorkflowStep? currentStep = null)
+    {
+        if (run.IsTerminal
+            || run.Status is WorkflowRunStatus.WaitingApproval or WorkflowRunStatus.WaitingVerify or WorkflowRunStatus.WaitingMerge)
+        {
+            return true;
+        }
+
+        CompiledWorkflowStep? resolvedStep = currentStep;
+        if (resolvedStep is null && !string.IsNullOrWhiteSpace(run.CurrentStepId) && !string.IsNullOrWhiteSpace(run.CompiledGraphJson))
+        {
+            try
+            {
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                resolvedStep = graph.FindStep(run.CurrentStepId);
+            }
+            catch
+            {
+                // Ignore deserialization error for summary sanitization; treat non-AI conservatively only when known.
+            }
+        }
+
+        if (resolvedStep is not null
+            && resolvedStep.Kind is WorkflowStepKind.Approval or WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish or WorkflowStepKind.Parallel)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static object BuildSanitizedRunSummary(WorkflowRunRecord run) => BuildSanitizedRunSummary(run, currentStep: null);
+
+    public static object BuildSanitizedRunSummary(WorkflowRunRecord run, CompiledWorkflowStep? currentStep)
+    {
+        bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
+        return new
+        {
+            runId = run.RunId,
+            carrierKind = run.CarrierKind,
+            taskId = run.TaskId,
+            repoId = run.RepoId,
+            workflowId = run.WorkflowId,
+            workflowName = run.WorkflowName,
+            workflowSourceSha256 = run.WorkflowSourceSha256,
+            status = run.Status,
+            isTerminal = run.IsTerminal,
+            waitingApproval,
+            currentStepId = run.CurrentStepId,
+            currentExecutionId = run.CurrentExecutionId,
+            activeSubflowDomainId = run.ActiveSubflowDomainId,
+            currentStepToken = suppressToken ? null : run.CurrentStepToken,
+            totalStepsExecuted = run.TotalStepsExecuted,
+            stepGlobalAttempts = run.StepGlobalAttempts,
+            loopDomainIterations = run.LoopDomainIterations,
+            storageDirPath = run.StorageDirPath,
+            outcomeSummary = run.OutcomeSummary,
+            lastError = run.LastError,
+            createdAtUtc = run.CreatedAtUtc,
+            updatedAtUtc = run.UpdatedAtUtc,
+            completedAtUtc = run.CompletedAtUtc
+        };
+    }
+
+    public static object BuildSanitizedExecutionSummary(WorkflowStepExecutionRecord exec)
+    {
+        return new
+        {
+            executionId = exec.ExecutionId,
+            sequence = exec.Sequence,
+            stepId = exec.StepId,
+            stepKind = exec.StepKind,
+            subflowInstanceId = exec.SubflowInstanceId,
+            subflowDomainId = exec.SubflowDomainId,
+            globalAttempt = exec.GlobalAttempt,
+            loopIteration = exec.LoopIteration,
+            status = exec.Status,
+            adapterName = exec.AdapterName,
+            model = exec.Model,
+            verdict = exec.Verdict,
+            nextStepId = exec.NextStepId,
+            transitionEdgeKind = exec.TransitionEdgeKind,
+            summary = exec.Output?.Summary,
+            artifactPath = exec.Output?.ArtifactPath,
+            advanceRejectionCount = exec.AdvanceRejectionCount,
+            reworkCauseKind = exec.ReworkCauseKind,
+            reworkCauseConfidence = exec.ReworkCauseConfidence,
+            reworkCauseNote = exec.ReworkCauseNote,
+            error = exec.Error,
+            inputTokens = exec.InputTokens,
+            outputTokens = exec.OutputTokens,
+            cachedTokens = exec.CachedTokens,
+            estimatedCostUsd = exec.EstimatedCostUsd,
+            startedAtUtc = exec.StartedAtUtc,
+            endedAtUtc = exec.EndedAtUtc
+        };
+    }
+
+    public static object BuildSanitizedCurrentPromptPayload(SessionLocalWorkflowRunSnapshot snapshot)
+    {
+        WorkflowRunRecord run = snapshot.Run;
+        bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
+            ? snapshot.Graph.FindStep(run.CurrentStepId)
+            : null;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
+        ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
+
+        return new
+        {
+            runId = run.RunId,
+            workflowId = run.WorkflowId,
+            workflowName = run.WorkflowName,
+            status = run.Status,
+            isTerminal = run.IsTerminal,
+            waitingApproval,
+            storageDirPath = run.StorageDirPath,
+            stepId = currentStep?.Id,
+            stepTitle = prompt?.StepTitle,
+            stepKind = currentStep?.Kind,
+            globalAttempt = prompt?.GlobalAttempt,
+            loopIteration = prompt?.LoopIteration,
+            stepToken = suppressToken ? null : run.CurrentStepToken,
+            effectiveSessionMode = prompt?.EffectiveSessionMode,
+            appliedSessionLocalFallback = prompt?.AppliedSessionLocalFallback,
+            prompt = prompt?.RenderedPrompt,
+            fullPrompt = waitingApproval
+                ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
+                : suppressToken && currentStep?.Kind != WorkflowStepKind.Parallel
+                    ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
+                    : prompt?.FullPrompt,
+            outputs = prompt?.RenderedOutputs,
+            artifactPaths = prompt?.RenderedArtifactPaths,
+            branches = currentStep?.Kind == WorkflowStepKind.Decision
+                ? currentStep.Branches.Select(b => new
+                {
+                    name = b.Name,
+                    target = b.Target,
+                    role = b.Role,
+                    countsTowardLoop = b.EffectiveCountsTowardLoop,
+                    description = b.Description
+                }).ToList()
+                : null,
+            outcomeSummary = run.OutcomeSummary,
+            lastError = run.LastError
+        };
+    }
+
+    public static object BuildSanitizedRunSnapshotPayload(SessionLocalWorkflowRunSnapshot snapshot)
+    {
+        return new
+        {
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedCurrentPromptPayload(snapshot),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    public static object BuildHttpRunDetailPayload(
+        SessionLocalWorkflowRunSnapshot snapshot,
+        SessionLocalPendingApproval? pendingApproval,
+        string auditSource = "user:http_api")
+    {
+        return new
+        {
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedCurrentPromptPayload(snapshot),
+            pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, auditSource),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    public static object BuildSanitizedTaskBoundCurrentPromptPayload(WorkflowTaskRunSnapshot snapshot, string? repoId = null)
+    {
+        WorkflowRunRecord run = snapshot.Run;
+        bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
+            ? snapshot.Graph.FindStep(run.CurrentStepId)
+            : null;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
+        ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
+
+        return new
+        {
+            runId = run.RunId,
+            taskId = run.TaskId,
+            repoId = repoId ?? run.RepoId,
+            workflowId = run.WorkflowId,
+            workflowName = run.WorkflowName,
+            status = run.Status,
+            isTerminal = run.IsTerminal,
+            waitingApproval,
+            storageDirPath = run.StorageDirPath,
+            stepId = currentStep?.Id,
+            stepTitle = prompt?.StepTitle,
+            stepKind = currentStep?.Kind,
+            globalAttempt = prompt?.GlobalAttempt,
+            loopIteration = prompt?.LoopIteration,
+            stepToken = suppressToken ? null : run.CurrentStepToken,
+            effectiveSessionMode = prompt?.EffectiveSessionMode,
+            prompt = prompt?.RenderedPrompt,
+            fullPrompt = waitingApproval
+                ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
+                : suppressToken
+                    ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
+                    : prompt?.FullPrompt,
+            outputs = prompt?.RenderedOutputs,
+            artifactPaths = prompt?.RenderedArtifactPaths,
+            branches = currentStep?.Kind == WorkflowStepKind.Decision
+                ? currentStep.Branches.Select(b => new
+                {
+                    name = b.Name,
+                    target = b.Target,
+                    role = b.Role,
+                    countsTowardLoop = b.EffectiveCountsTowardLoop,
+                    description = b.Description
+                }).ToList()
+                : null,
+            outcomeSummary = run.OutcomeSummary,
+            lastError = run.LastError
+        };
+    }
+
+    public static object BuildSanitizedTaskBoundRunSnapshotPayload(WorkflowTaskRunSnapshot snapshot, string? repoId = null)
+    {
+        return new
+        {
+            repoId = repoId ?? snapshot.Run.RepoId,
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    public static object BuildHttpTaskBoundRunDetailPayload(
+        WorkflowTaskRunSnapshot snapshot,
+        WorkflowPendingApprovalSnapshot? pendingApproval,
+        string? repoId = null,
+        string auditSource = "user:http_api")
+    {
+        return new
+        {
+            repoId = repoId ?? snapshot.Run.RepoId,
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, repoId ?? snapshot.Run.RepoId, auditSource),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    public static object BuildSanitizedTaskBoundOperationPayload(WorkflowTaskOperationResult result, string? repoId = null)
+    {
+        if (result.Run is null || result.Graph is null)
+        {
+            return new
+            {
+                succeeded = result.Succeeded,
+                bouncedToQueuedForInPlace = result.BouncedToQueuedForInPlace,
+                diagnostics = result.Diagnostics
+            };
+        }
+
+        WorkflowTaskRunSnapshot snapshot = new(
+            result.Run,
+            result.Graph,
+            result.Executions,
+            result.CurrentPrompt);
+
+        return new
+        {
+            succeeded = result.Succeeded,
+            repoId = repoId ?? result.Run.RepoId,
+            bouncedToQueuedForInPlace = result.BouncedToQueuedForInPlace,
+            run = BuildSanitizedRunSummary(result.Run),
+            maxTotalSteps = result.Graph.MaxTotalSteps,
+            currentPrompt = result.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            executions = result.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
+            diagnostics = result.Diagnostics
+        };
+    }
+
+    public static object BuildPendingApprovalPayload(SessionLocalPendingApproval pending, string auditSource)
+    {
+        return new
+        {
+            runId = pending.RunId,
+            carrierKind = WorkflowCarrierKind.SessionLocal,
+            waitingApproval = true,
+            workflowId = pending.WorkflowId,
+            workflowName = pending.WorkflowName,
+            stepId = pending.StepId,
+            stepTitle = pending.StepTitle,
+            prompt = pending.Prompt,
+            artifactPaths = pending.ArtifactPaths,
+            storageDirPath = pending.StorageDirPath,
+            requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalNonce = pending.ApprovalNonce,
+            auditSource,
+            createdAtUtc = pending.CreatedAtUtc,
+            updatedAtUtc = pending.UpdatedAtUtc
+        };
+    }
+
+    public static object BuildPendingApprovalPayload(WorkflowPendingApprovalSnapshot pending, string? repoId, string auditSource)
+    {
+        return new
+        {
+            runId = pending.RunId,
+            carrierKind = WorkflowCarrierKind.TaskBound,
+            taskId = pending.TaskId,
+            taskRevision = pending.TaskRevision,
+            repoId,
+            waitingApproval = true,
+            workflowId = pending.WorkflowId,
+            workflowName = pending.WorkflowName,
+            stepId = pending.StepId,
+            stepTitle = pending.StepTitle,
+            prompt = pending.Prompt,
+            artifactPaths = pending.ArtifactPaths,
+            storageDirPath = pending.StorageDirPath,
+            requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalNonce = pending.ApprovalNonce,
+            auditSource,
+            createdAtUtc = pending.CreatedAtUtc,
+            updatedAtUtc = pending.UpdatedAtUtc
+        };
+    }
+
+    public static object BuildSanitizedOperationPayload(SessionLocalWorkflowOperationResult result)
+    {
+        if (result.Run is null || result.Graph is null)
+        {
+            return new
+            {
+                succeeded = result.Succeeded,
+                diagnostics = result.Diagnostics
+            };
+        }
+
+        SessionLocalWorkflowRunSnapshot snapshot = new(
+            result.Run,
+            result.Graph,
+            result.Executions,
+            result.CurrentPrompt);
+
+        return new
+        {
+            succeeded = result.Succeeded,
+            run = BuildSanitizedRunSummary(result.Run),
+            maxTotalSteps = result.Graph.MaxTotalSteps,
+            currentPrompt = result.Run.IsTerminal ? null : BuildSanitizedCurrentPromptPayload(snapshot),
+            autoAdvancedSteps = result.AutoAdvancedExecutions.Select(BuildSanitizedExecutionSummary).ToList(),
+            executions = result.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
+            diagnostics = result.Diagnostics
+        };
+    }
+
+    public static string FormatDiagnostics(IReadOnlyList<WorkflowDiagnostic> diagnostics)
+    {
+        if (diagnostics.Count == 0)
+        {
+            return "工作流操作失败。";
+        }
+
+        return string.Join("；", diagnostics.Select(d => $"[{d.Code}] {d.Message}"));
+    }
+
+    public static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesFromJson(
+        JsonElement container,
+        string propertyName)
+    {
+        if (container.ValueKind != JsonValueKind.Object || !container.TryGetProperty(propertyName, out JsonElement prop))
+        {
+            return null;
+        }
+
+        return ParseScriptedOutcomesElement(prop);
+    }
+
+    public static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesElement(JsonElement prop)
+    {
+        if (prop.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>> map = new(StringComparer.Ordinal);
+        foreach (JsonProperty entry in prop.EnumerateObject())
+        {
+            List<WorkflowScriptedOutcome> outcomes = [];
+            if (entry.Value.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement elem in entry.Value.EnumerateArray())
+                {
+                    WorkflowScriptedOutcome? parsed = ParseSingleScriptedOutcome(elem);
+                    if (parsed is not null)
+                    {
+                        outcomes.Add(parsed);
+                    }
+                }
+            }
+            else
+            {
+                WorkflowScriptedOutcome? parsed = ParseSingleScriptedOutcome(entry.Value);
+                if (parsed is not null)
+                {
+                    outcomes.Add(parsed);
+                }
+            }
+
+            if (outcomes.Count > 0)
+            {
+                map[entry.Name] = outcomes;
+            }
+        }
+
+        return map;
+    }
+
+    public static Enum_ReworkCauseKind? ParseReworkCauseKindOptional(string? rawCause)
+    {
+        if (string.IsNullOrWhiteSpace(rawCause))
+        {
+            return null;
+        }
+
+        if (!WorkflowRuntimeEngine.TryParseReworkCauseKind(rawCause, out Enum_ReworkCauseKind parsed))
+        {
+            throw new ArgumentException(
+                $"无效的返工因果归因标签 '{rawCause}'（允许值：Unknown / ToolOrEnvError / StaleConflict / PolicyOrScopeViolation / CodeOrTestDefect / HumanIntentOrAestheticChange）。");
+        }
+
+        return parsed;
+    }
+
+    public static WorkflowSourceLayer? ParseSourceLayerOptional(string? rawLayer)
+    {
+        if (string.IsNullOrWhiteSpace(rawLayer))
+        {
+            return null;
+        }
+
+        return rawLayer.Trim().ToLowerInvariant() switch
+        {
+            "builtin" => WorkflowSourceLayer.Builtin,
+            "global" => WorkflowSourceLayer.Global,
+            "repo" => WorkflowSourceLayer.Repo,
+            _ => throw new ArgumentException($"不支持的工作流层级 '{rawLayer}'（支持 builtin / global / repo）。")
+        };
+    }
+
+    public static WorkflowKind? ParseWorkflowKindOptional(string? rawKind)
+    {
+        if (string.IsNullOrWhiteSpace(rawKind))
+        {
+            return null;
+        }
+
+        return rawKind.Trim().ToLowerInvariant() switch
+        {
+            "workflow" => WorkflowKind.Workflow,
+            "subflow" => WorkflowKind.Subflow,
+            _ => throw new ArgumentException($"不支持的工作流类型 '{rawKind}'（支持 workflow / subflow）。")
+        };
+    }
+
+    public static WorkflowDefinition ParseWorkflowDefinitionFromJson(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException("definition 必须是有效的 JSON 对象。");
+        }
+
+        WorkflowDefinition? definition;
+        try
+        {
+            definition = element.Deserialize<WorkflowDefinition>(DefinitionJsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException($"definition JSON 反序列化失败：{ex.Message}", ex);
+        }
+
+        if (definition is null)
+        {
+            throw new ArgumentException("definition 不能为空。");
+        }
+
+        definition.Inputs ??= new Dictionary<string, WorkflowInputSpec>(StringComparer.Ordinal);
+        definition.Exits ??= [];
+        definition.Steps ??= [];
+        if (definition.Defaults is not null)
+        {
+            definition.Defaults.Skills ??= [];
+        }
+
+        foreach (WorkflowStepDefinition step in definition.Steps)
+        {
+            step.Skills ??= [];
+            step.Outputs ??= [];
+            step.ArtifactPaths ??= [];
+            step.Args ??= [];
+            step.Checks ??= [];
+            step.Branches ??= [];
+            step.ParallelBranches ??= [];
+            foreach (WorkflowParallelBranchDefinition parallelBranch in step.ParallelBranches)
+            {
+                parallelBranch.Skills ??= [];
+                parallelBranch.Outputs ??= [];
+            }
+            step.With ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            step.Exits ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            if (step.Check is not null)
+            {
+                step.Check.PassValues ??= [];
+                step.Check.FailValues ??= [];
+                step.Check.Checks ??= [];
+            }
+
+            if (step.ExitConditions is not null)
+            {
+                step.ExitConditions.Checks ??= [];
+            }
+        }
+
+        return definition;
+    }
+
+    private WorkflowAnalyticsResult GetSingleRunAnalytics(
+        string normalizedRunId,
+        string? workflowId,
+        string? carrier,
+        string? repoSelector,
+        bool includeRounds,
+        bool includeLessonLifecycle)
+    {
+        string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
+        bool includeTaskBound = normalizedCarrier is "all" or "task_bound" or "taskbound";
+        bool includeSessionLocal = normalizedCarrier is "all" or "session_local" or "sessionlocal";
+        if (!includeTaskBound && !includeSessionLocal)
+        {
+            throw new ArgumentException($"无效的 carrier 参数：{carrier}（允许值：all / task_bound / session_local）。");
+        }
+
+        string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+        List<WorkflowRunAnalyticsInput> inputs = [];
+        BoardRepositoryContext? resolvedRepoCtx = null;
+
+        if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+        {
+            if (includeSessionLocal)
+            {
+                SessionLocalWorkflowRunSnapshot snapshot = _sessionLocalService.GetRunSnapshotRequired(normalizedRunId);
+                inputs.Add(new WorkflowRunAnalyticsInput(snapshot.Run, snapshot.Executions));
+            }
+        }
+        else if (normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            if (includeTaskBound)
+            {
+                resolvedRepoCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                WorkflowRunRecord run = resolvedRepoCtx.WorkflowRunRepository.GetRun(normalizedRunId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = resolvedRepoCtx.WorkflowRunRepository.GetStepExecutions(normalizedRunId);
+                inputs.Add(new WorkflowRunAnalyticsInput(run, executions));
+            }
+        }
+        else
+        {
+            throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        WorkflowAnalyticsResult aggregated = WorkflowAnalyticsAggregator.Aggregate(
+            inputs,
+            workflowIdFilter: normalizedFilter,
+            runIdFilter: normalizedRunId,
+            includeRounds: includeRounds);
+
+        if (includeLessonLifecycle)
+        {
+            resolvedRepoCtx ??= ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+            if (resolvedRepoCtx is not null)
+            {
+                RepoLessonLifecycleReport lifecycle = resolvedRepoCtx.KnowledgeService.EvaluateLessonLifecycle(
+                    new RepoLessonLifecycleOptions { PersistStatusTransitions = false });
+                return aggregated with { LessonLifecycle = lifecycle };
+            }
+        }
+
+        return aggregated;
+    }
+
+    private static bool TryResolveValidationTarget(
+        string? workflowId,
+        string? rawLayer,
+        string fallbackBareId,
+        out string bareId,
+        out WorkflowSourceLayer targetLayer,
+        out WorkflowDiagnostic? errorDiagnostic)
+    {
+        bareId = fallbackBareId;
+        targetLayer = ParseSourceLayerOptional(rawLayer) ?? WorkflowSourceLayer.Global;
+        errorDiagnostic = null;
+
+        if (string.IsNullOrWhiteSpace(workflowId))
+        {
+            return true;
+        }
+
+        if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                workflowId,
+                out WorkflowSourceLayer? explicitLayer,
+                out string parsedBareId,
+                out string? parseError))
+        {
+            errorDiagnostic = new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。");
+            return false;
+        }
+
+        bareId = parsedBareId;
+        if (explicitLayer.HasValue)
+        {
+            targetLayer = explicitLayer.Value;
+        }
+
+        return true;
+    }
+
+    private static bool HasCommandVerifyInDefinition(WorkflowDefinition? definition)
+    {
+        return definition?.Steps.Any(s =>
+            s.Kind == WorkflowStepKind.Verify
+            && (s.VerifyMode == WorkflowVerifyMode.Command
+                || string.Equals(s.Mode?.Trim(), "command", StringComparison.OrdinalIgnoreCase))) ?? false;
+    }
+
+    private static bool HasCheckPresetVerifyInDefinition(WorkflowDefinition? definition)
+    {
+        return definition?.Steps.Any(s =>
+            s.Kind == WorkflowStepKind.Verify
+            && (s.VerifyMode == WorkflowVerifyMode.CheckPreset
+                || string.Equals(s.Mode?.Trim(), "check_preset", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.Mode?.Trim(), "checkpreset", StringComparison.OrdinalIgnoreCase))) ?? false;
+    }
+
+    private static WorkflowSaveScope ParseSaveScope(string? rawScope, WorkflowSourceLayer? explicitLayer)
+    {
+        if (string.IsNullOrWhiteSpace(rawScope))
+        {
+            return explicitLayer == WorkflowSourceLayer.Repo
+                ? WorkflowSaveScope.Repo
+                : WorkflowSaveScope.Global;
+        }
+
+        return rawScope.Trim().ToLowerInvariant() switch
+        {
+            "global" => WorkflowSaveScope.Global,
+            "repo" => WorkflowSaveScope.Repo,
+            "task_worktree" or "taskworktree" or "worktree" => WorkflowSaveScope.TaskWorktree,
+            _ => throw new ArgumentException($"不支持的保存范围 '{rawScope}'（支持 global / repo / task_worktree）。")
+        };
+    }
+
+    private static WorkflowSkillLayer? ParseSkillLayerOptional(string? rawLayer)
+    {
+        if (string.IsNullOrWhiteSpace(rawLayer))
+        {
+            return null;
+        }
+
+        return rawLayer.Trim().ToLowerInvariant() switch
+        {
+            "repo" => WorkflowSkillLayer.Repo,
+            "global" => WorkflowSkillLayer.Global,
+            "user" => WorkflowSkillLayer.User,
+            "builtin" => WorkflowSkillLayer.Builtin,
+            _ => throw new ArgumentException($"无效的 Skill 层级：{rawLayer}（支持 repo / global / user / builtin）。")
+        };
+    }
+
+    private static WorkflowCarrierKind? ParseCarrierKindOptional(string? rawCarrier)
+    {
+        if (string.IsNullOrWhiteSpace(rawCarrier))
+        {
+            return null;
+        }
+
+        return rawCarrier.Trim().ToLowerInvariant() switch
+        {
+            "session_local" or "sessionlocal" => WorkflowCarrierKind.SessionLocal,
+            "task_bound" or "taskbound" => WorkflowCarrierKind.TaskBound,
+            _ => throw new ArgumentException($"无效的 carrier 参数：{rawCarrier}（支持 session_local / task_bound）。")
+        };
+    }
+
+    private static WorkflowScriptedOutcome? ParseSingleScriptedOutcome(JsonElement elem)
+    {
+        if (elem.ValueKind == JsonValueKind.String)
+        {
+            string val = elem.GetString()?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(val))
+            {
+                return null;
+            }
+
+            string lower = val.ToLowerInvariant();
+            bool? succeeded = lower switch
+            {
+                "pass" or "passed" or "ok" or "approve" or "approved" or "true" => true,
+                "fail" or "failed" or "error" or "reject" or "rejected" or "false" => false,
+                _ => null
+            };
+            bool? approved = lower switch
+            {
+                "approve" or "approved" => true,
+                "reject" or "rejected" => false,
+                _ => null
+            };
+            return new WorkflowScriptedOutcome
+            {
+                Succeeded = succeeded,
+                Approved = approved,
+                Verdict = val
+            };
+        }
+
+        if (elem.ValueKind == JsonValueKind.True || elem.ValueKind == JsonValueKind.False)
+        {
+            bool b = elem.GetBoolean();
+            return new WorkflowScriptedOutcome { Succeeded = b, Approved = b, Verdict = b ? "pass" : "fail" };
+        }
+
+        if (elem.ValueKind == JsonValueKind.Object)
+        {
+            return new WorkflowScriptedOutcome
+            {
+                Succeeded = TryGetJsonBool(elem, "succeeded"),
+                Approved = TryGetJsonBool(elem, "approved"),
+                BranchName = TryGetJsonString(elem, "branchName") ?? TryGetJsonString(elem, "branch"),
+                Verdict = TryGetJsonString(elem, "verdict"),
+                Summary = TryGetJsonString(elem, "summary"),
+                Error = TryGetJsonString(elem, "error")
+            };
+        }
+
+        return null;
+    }
+
+    private static string? TryGetJsonString(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(propertyName, out JsonElement prop))
+        {
+            return null;
+        }
+
+        return prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
+    }
+
+    private static bool? TryGetJsonBool(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(propertyName, out JsonElement prop)
+            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return prop.GetBoolean();
+        }
+
+        return null;
+    }
+
+    private sealed class FlexibleSnakeCaseEnumConverterFactory : JsonConverterFactory
+    {
+        public override bool CanConvert(Type typeToConvert)
+        {
+            Type effective = Nullable.GetUnderlyingType(typeToConvert) ?? typeToConvert;
+            return effective.IsEnum;
+        }
+
+        public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options)
+        {
+            Type? underlying = Nullable.GetUnderlyingType(typeToConvert);
+            Type enumType = underlying ?? typeToConvert;
+            Type converterType = underlying is not null
+                ? typeof(NullableFlexibleEnumConverter<>).MakeGenericType(enumType)
+                : typeof(FlexibleEnumConverter<>).MakeGenericType(enumType);
+            return (JsonConverter)Activator.CreateInstance(converterType)!;
+        }
+
+        private static TEnum ParseEnum<TEnum>(ref Utf8JsonReader reader) where TEnum : struct, Enum
+        {
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int numVal) && Enum.IsDefined(typeof(TEnum), numVal))
+            {
+                return (TEnum)Enum.ToObject(typeof(TEnum), numVal);
+            }
+
+            if (reader.TokenType != JsonTokenType.String)
+            {
+                throw new JsonException($"枚举 {typeof(TEnum).Name} 需要字符串值。");
+            }
+
+            string raw = reader.GetString()?.Trim() ?? string.Empty;
+            string compact = raw.Replace("_", string.Empty, StringComparison.Ordinal)
+                .Replace("-", string.Empty, StringComparison.Ordinal);
+            if (Enum.TryParse(compact, ignoreCase: true, out TEnum parsed))
+            {
+                return parsed;
+            }
+
+            throw new JsonException($"无效的 {typeof(TEnum).Name} 枚举值 '{raw}'。");
+        }
+
+        private sealed class FlexibleEnumConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
+        {
+            public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+                => ParseEnum<TEnum>(ref reader);
+
+            public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+                => writer.WriteStringValue(value.ToString());
+        }
+
+        private sealed class NullableFlexibleEnumConverter<TEnum> : JsonConverter<TEnum?> where TEnum : struct, Enum
+        {
+            public override TEnum? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType == JsonTokenType.Null)
+                {
+                    return null;
+                }
+
+                if (reader.TokenType == JsonTokenType.String && string.IsNullOrWhiteSpace(reader.GetString()))
+                {
+                    return null;
+                }
+
+                return ParseEnum<TEnum>(ref reader);
+            }
+
+            public override void Write(Utf8JsonWriter writer, TEnum? value, JsonSerializerOptions options)
+            {
+                if (value.HasValue)
+                {
+                    writer.WriteStringValue(value.Value.ToString());
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+            }
+        }
+    }
+}

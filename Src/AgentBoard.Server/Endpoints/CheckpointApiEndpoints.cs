@@ -1,6 +1,6 @@
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Vcs;
-using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
@@ -24,8 +24,8 @@ public static class CheckpointApiEndpoints
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
                     ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointListAsync(task, ctx.VcsProvider, cancellationToken)
+                object result = await CheckpointService
+                    .ExecuteListAsync(task, ctx.VcsProvider, cancellationToken)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
@@ -41,8 +41,8 @@ public static class CheckpointApiEndpoints
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
                     ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointSaveAsync(task, request?.Label, ctx.VcsProvider, ctx.BoardService, cancellationToken)
+                object result = await CheckpointService
+                    .ExecuteSaveAsync(task, request?.Label, ctx.VcsProvider, ctx.BoardService, cancellationToken)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
@@ -60,8 +60,8 @@ public static class CheckpointApiEndpoints
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
                     ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                object result = await BoardMcpToolDispatcher
-                    .ExecuteCheckpointDiffAsync(task, fromCheckpointId ?? from, maxBytes, ctx.VcsProvider, cancellationToken)
+                object result = await CheckpointService
+                    .ExecuteDiffAsync(task, fromCheckpointId ?? from, maxBytes, ctx.VcsProvider, cancellationToken)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
@@ -76,15 +76,10 @@ public static class CheckpointApiEndpoints
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 TaskItem task = ctx.BoardService.GetTaskDetail(taskId)?.Task
                     ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-                string fingerprint = await ctx.VcsProvider
-                    .ComputeWorkspaceFingerprintAsync(task, cancellationToken)
+                object result = await CheckpointService
+                    .ExecuteFingerprintAsync(task, ctx.VcsProvider, cancellationToken)
                     .ConfigureAwait(false);
-                return Results.Ok(new
-                {
-                    taskId = task.Id,
-                    revision = task.Revision,
-                    workspaceFingerprint = fingerprint
-                });
+                return Results.Ok(result);
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/checkpoints/rollback", async (
@@ -106,17 +101,17 @@ public static class CheckpointApiEndpoints
                         ? request!.ExpectedWorkspaceFingerprint
                         : request?.ExpectedFingerprint
                 };
-                object result = await CheckpointRollbackGuard
+                object result = await CheckpointService
                     .ExecuteRollbackAsync(
                         task,
                         request?.CheckpointId ?? string.Empty,
-                        options,
-                        expectedRevision,
                         ctx.VcsProvider,
                         ctx.BoardService,
                         ctx.Coordinator.WorkflowStateProbe,
-                        actorChannel: "http",
-                        cancellationToken)
+                        cancellationToken,
+                        options,
+                        expectedRevision,
+                        actorChannel: "http")
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
@@ -158,17 +153,17 @@ public static class CheckpointApiEndpoints
                                 ? expectedWorkspaceFingerprint
                                 : expectedFingerprint))
                 };
-                object result = await CheckpointRollbackGuard
+                object result = await CheckpointService
                     .ExecuteRollbackAsync(
                         task,
                         checkpointId,
-                        options,
-                        resolvedRevision,
                         ctx.VcsProvider,
                         ctx.BoardService,
                         ctx.Coordinator.WorkflowStateProbe,
-                        actorChannel: "http",
-                        cancellationToken)
+                        cancellationToken,
+                        options,
+                        resolvedRevision,
+                        actorChannel: "http")
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
@@ -185,18 +180,4 @@ public static class CheckpointApiEndpoints
             return result;
         }
     }
-}
-
-public sealed class SaveCheckpointApiRequest
-{
-    public string? Label { get; set; }
-}
-
-public sealed class RollbackCheckpointApiRequest
-{
-    public string? CheckpointId { get; set; }
-    public bool? Force { get; set; }
-    public string? ExpectedWorkspaceFingerprint { get; set; }
-    public string? ExpectedFingerprint { get; set; }
-    public long? ExpectedRevision { get; set; }
 }

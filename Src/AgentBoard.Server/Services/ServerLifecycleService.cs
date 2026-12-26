@@ -6,6 +6,7 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
@@ -20,23 +21,17 @@ public sealed record ServerRuntimeMetadata(
     public string ServerUrl => $"http://{Host}:{Port}";
 }
 
-public sealed class SystemStatusPayload
+public sealed class SystemStatusPayload : SystemStatusLiteDto
 {
-    public string BootId { get; set; } = string.Empty;
-    public int Pid { get; set; }
-    public DateTimeOffset StartedAtUtc { get; set; }
-    public string Host { get; set; } = BoardCoreConsts.DEFAULT_HOST;
-    public int Port { get; set; } = BoardCoreConsts.DEFAULT_PORT;
-    public string ServerUrl { get; set; } = string.Empty;
-    public bool IsDaemon { get; set; }
-    public Enum_UpdateInstallMode InstallMode { get; set; } = Enum_UpdateInstallMode.GitSource;
-    public string Version { get; set; } = string.Empty;
-    public int LoadedRepositoryCount { get; set; }
-    public int RunningTaskCount { get; set; }
-    public int ActiveMergeCount { get; set; }
-    public int ActiveTestCount { get; set; }
-    public bool IsUpdating { get; set; }
-    public string? PendingAction { get; set; }
+    public SystemStatusPayload()
+    {
+        BootId = string.Empty;
+        Host = BoardCoreConsts.DEFAULT_HOST;
+        Port = BoardCoreConsts.DEFAULT_PORT;
+        ServerUrl = string.Empty;
+        InstallMode = Enum_UpdateInstallMode.GitSource.ToString();
+        Version = string.Empty;
+    }
 }
 
 public sealed class SystemControlResult
@@ -144,7 +139,7 @@ public sealed class ServerLifecycleService
             Port = _runtimeMetadata.Port,
             ServerUrl = _runtimeMetadata.ServerUrl,
             IsDaemon = _runtimeMetadata.IsDaemon,
-            InstallMode = updateStatus.InstallMode,
+            InstallMode = updateStatus.InstallMode.ToString(),
             Version = updateStatus.CurrentVersion,
             LoadedRepositoryCount = loadedContexts.Count,
             RunningTaskCount = runningTaskCount,

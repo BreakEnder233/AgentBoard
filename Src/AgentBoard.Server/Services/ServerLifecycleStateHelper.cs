@@ -2,15 +2,19 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
-public sealed class ServerLifecycleStateInfo
+public sealed class ServerLifecycleStateInfo : LifecycleStateDto
 {
-    public string Action { get; set; } = string.Empty;
-    public string Token { get; set; } = string.Empty;
-    public DateTimeOffset StartedAtUtc { get; set; }
-    public DateTimeOffset ExpiresAtUtc { get; set; }
+    internal static ServerLifecycleStateInfo FromDto(LifecycleStateDto dto) => new()
+    {
+        Action = dto.Action,
+        Token = dto.Token,
+        StartedAtUtc = dto.StartedAtUtc,
+        ExpiresAtUtc = dto.ExpiresAtUtc
+    };
 }
 
 /// <summary>
@@ -22,13 +26,6 @@ public static class ServerLifecycleStateHelper
     public const string STATE_FILE_NAME = "lifecycle-state.json";
     public const string ACTION_RESTARTING = "Restarting";
     public const string ACTION_SHUTTING_DOWN = "ShuttingDown";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        WriteIndented = true
-    };
 
     public static string GetStateFilePath(string? userHomePath = null)
     {
@@ -86,7 +83,7 @@ public static class ServerLifecycleStateHelper
             ExpiresAtUtc = now.Add(ttl)
         };
 
-        string json = JsonSerializer.Serialize(info, JsonOptions);
+        string json = SerializeIndented(info);
         string tempPath = $"{statePath}.{Guid.NewGuid():N}.tmp";
         try
         {
@@ -152,7 +149,8 @@ public static class ServerLifecycleStateHelper
                     return null;
                 }
 
-                return JsonSerializer.Deserialize<ServerLifecycleStateInfo>(raw, JsonOptions);
+                LifecycleStateDto? dto = JsonSerializer.Deserialize(raw, CliProtocolJsonContext.Default.LifecycleStateDto);
+                return dto is null ? null : ServerLifecycleStateInfo.FromDto(dto);
             }
             catch (IOException) when (attempt < 2)
             {
@@ -165,6 +163,17 @@ public static class ServerLifecycleStateHelper
         }
 
         return null;
+    }
+
+    private static string SerializeIndented(LifecycleStateDto dto)
+    {
+        using MemoryStream ms = new();
+        using (Utf8JsonWriter writer = new(ms, new JsonWriterOptions { Indented = true }))
+        {
+            JsonSerializer.Serialize(writer, dto, CliProtocolJsonContext.Default.LifecycleStateDto);
+        }
+
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     private static bool FixedTimeTokensEqual(string a, string b)

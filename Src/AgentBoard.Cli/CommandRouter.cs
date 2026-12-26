@@ -160,7 +160,7 @@ internal static class CommandRouter
         {
             try
             {
-                SystemStatusLiteDto? status = JsonSerializer.Deserialize(rawBody, CliJsonContext.Default.SystemStatusLiteDto);
+                SystemStatusLiteDto? status = JsonSerializer.Deserialize(rawBody, CliProtocolJsonContext.Default.SystemStatusLiteDto);
                 if (status is not null)
                 {
                     Console.WriteLine($"AgentBoard Server {status.Version} ({status.ServerUrl}) | PID={status.Pid} | BootId={status.BootId} | Repos={status.LoadedRepositoryCount} | Running={status.RunningTaskCount}");

@@ -12,7 +12,6 @@ using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Logging;
-using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
@@ -103,34 +102,14 @@ public static class BoardApiEndpoints
                     return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
                 }
 
-                string openHint = string.Empty;
-                if (!string.IsNullOrWhiteSpace(detail.Task.SessionId))
-                {
-                    try
-                    {
-                        string currentAdapter = TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
-                        openHint = adapterRegistry.Resolve(currentAdapter).BuildSessionOpenHint(detail.Task.SessionId);
-                    }
-                    catch
-                    {
-                        openHint = detail.Task.SessionId;
-                    }
-                }
-
-                var liveStatus = await ctx.Coordinator.TryGetLiveSessionStatusFastAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-                return Results.Ok(new
-                {
+                object payload = await TaskDetailPayloadBuilder.BuildAsync(
+                    ctx,
                     detail,
-                    sessionOpenHint = openHint,
-                    liveSessionState = liveStatus?.RunState.ToString(),
-                    waiterConnected = ctx.WakeHub.HasActiveWaiter(taskId),
-                    collabWaiterConnected = ctx.CollaborationWaitHub.HasActiveWaiter(taskId),
-                    mergeWaiterConnected = ctx.MergeWaitHub.HasActiveWaiter(taskId),
-                    pendingMergeRetry = ctx.MergeWaitHub.HasPendingRetry(taskId),
-                    isStaleSession = ctx.BoardService.Runtime.IsStaleSession(taskId),
-                    sessionActivity = ctx.BoardService.Runtime.GetSessionActivity(taskId),
-                    latestTestRun = ctx.TestQueueService.GetLatestRunForTask(taskId)
-                });
+                    adapterRegistry,
+                    includeFull: true,
+                    includeCompactEnvelope: false,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(payload);
             }).ConfigureAwait(false));
 
         app.MapGet("/api/tasks/{taskId:long}/wait-merge", async (

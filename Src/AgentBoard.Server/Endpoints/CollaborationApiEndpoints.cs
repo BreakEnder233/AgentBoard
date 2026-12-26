@@ -288,11 +288,3 @@ public static class CollaborationApiEndpoints
         throw new ArgumentException($"不支持的补充指令投递模式：{raw}（仅支持 NextStepBoundary | LiveIfSupported）。");
     }
 }
-
-public sealed record SteerTaskApiRequest(
-    string Content,
-    string? Author = null,
-    string? DeliveryMode = null,
-    bool? Live = null,
-    string? WorkflowRunId = null,
-    long? ExpectedRevision = null);

@@ -3,15 +3,19 @@ using System.Text;
 using System.Text.Json;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Services;
 
-public sealed class UpdateLockInfo
+public sealed class UpdateLockInfo : UpdateLockDto
 {
-    public string Token { get; set; } = string.Empty;
-    public DateTimeOffset StartedAtUtc { get; set; }
-    public DateTimeOffset ExpiresAtUtc { get; set; }
-    public string TargetVersion { get; set; } = string.Empty;
+    internal static UpdateLockInfo FromDto(UpdateLockDto dto) => new()
+    {
+        Token = dto.Token,
+        StartedAtUtc = dto.StartedAtUtc,
+        ExpiresAtUtc = dto.ExpiresAtUtc,
+        TargetVersion = dto.TargetVersion
+    };
 }
 
 /// <summary>
@@ -21,13 +25,6 @@ public sealed class UpdateLockInfo
 public static class UpdateLockHelper
 {
     public const string LOCK_FILE_NAME = "updating.lock";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        WriteIndented = true
-    };
 
     public static string GetLockFilePath(string? userHomePath = null)
     {
@@ -79,7 +76,7 @@ public static class UpdateLockHelper
             TargetVersion = (targetVersion ?? string.Empty).Trim()
         };
 
-        string json = JsonSerializer.Serialize(info, JsonOptions);
+        string json = SerializeIndented(info);
         string tempPath = $"{lockPath}.{Guid.NewGuid():N}.tmp";
         try
         {
@@ -172,12 +169,24 @@ public static class UpdateLockHelper
                 return null;
             }
 
-            return JsonSerializer.Deserialize<UpdateLockInfo>(json, JsonOptions);
+            UpdateLockDto? dto = JsonSerializer.Deserialize(json, CliProtocolJsonContext.Default.UpdateLockDto);
+            return dto is null ? null : UpdateLockInfo.FromDto(dto);
         }
         catch
         {
             return null;
         }
+    }
+
+    private static string SerializeIndented(UpdateLockDto dto)
+    {
+        using MemoryStream ms = new();
+        using (Utf8JsonWriter writer = new(ms, new JsonWriterOptions { Indented = true }))
+        {
+            JsonSerializer.Serialize(writer, dto, CliProtocolJsonContext.Default.UpdateLockDto);
+        }
+
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     private static bool FixedTimeTokensEqual(string expected, string actual)

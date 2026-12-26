@@ -156,7 +156,7 @@ internal sealed class ResolvedCliContext
             try
             {
                 string raw = File.ReadAllText(userConfigPath);
-                UserConfigLiteDto? cfg = System.Text.Json.JsonSerializer.Deserialize(raw, CliJsonContext.Default.UserConfigLiteDto);
+                UserConfigLiteDto? cfg = System.Text.Json.JsonSerializer.Deserialize(raw, CliProtocolJsonContext.Default.UserConfigLiteDto);
                 if (cfg is not null && (!string.IsNullOrWhiteSpace(cfg.ServerHost) || cfg.ServerPort is > 0))
                 {
                     string host = string.IsNullOrWhiteSpace(cfg.ServerHost) ? ProtocolConsts.DEFAULT_HOST : cfg.ServerHost.Trim();

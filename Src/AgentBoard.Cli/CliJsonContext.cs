@@ -8,60 +8,12 @@ using AgentBoard.Protocol;
 
 namespace AgentBoard.Cli;
 
-internal sealed class UserConfigLiteDto
-{
-    public string? ServerHost { get; set; }
-    public int? ServerPort { get; set; }
-}
-
-internal sealed class LifecycleStateDto
-{
-    public string Action { get; set; } = string.Empty;
-    public string Token { get; set; } = string.Empty;
-    public DateTimeOffset StartedAtUtc { get; set; }
-    public DateTimeOffset ExpiresAtUtc { get; set; }
-}
-
-internal sealed class UpdateLockDto
-{
-    public string Token { get; set; } = string.Empty;
-    public DateTimeOffset StartedAtUtc { get; set; }
-    public DateTimeOffset ExpiresAtUtc { get; set; }
-    public string TargetVersion { get; set; } = string.Empty;
-}
-
 internal sealed class AgEnvSyncCacheDto
 {
     public string EnvHash { get; set; } = string.Empty;
     public string ServerUrl { get; set; } = string.Empty;
     public string? BootId { get; set; }
     public DateTimeOffset SyncedAtUtc { get; set; }
-}
-
-internal sealed class AntigravityHandshakeRequestDto
-{
-    public string LsAddress { get; set; } = string.Empty;
-    public string CsrfToken { get; set; } = string.Empty;
-    public string? ProjectId { get; set; }
-}
-
-internal sealed class SystemStatusLiteDto
-{
-    public string? BootId { get; set; }
-    public int Pid { get; set; }
-    public DateTimeOffset? StartedAtUtc { get; set; }
-    public string? Host { get; set; }
-    public int Port { get; set; }
-    public string? ServerUrl { get; set; }
-    public bool IsDaemon { get; set; }
-    public string? InstallMode { get; set; }
-    public string? Version { get; set; }
-    public int LoadedRepositoryCount { get; set; }
-    public int RunningTaskCount { get; set; }
-    public int ActiveMergeCount { get; set; }
-    public int ActiveTestCount { get; set; }
-    public bool IsUpdating { get; set; }
-    public string? PendingAction { get; set; }
 }
 
 internal sealed class SyncEnvResultDto
@@ -86,12 +38,7 @@ internal sealed class VersionInfoDto
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     PropertyNameCaseInsensitive = true)]
-[JsonSerializable(typeof(UserConfigLiteDto))]
-[JsonSerializable(typeof(LifecycleStateDto))]
-[JsonSerializable(typeof(UpdateLockDto))]
 [JsonSerializable(typeof(AgEnvSyncCacheDto))]
-[JsonSerializable(typeof(AntigravityHandshakeRequestDto))]
-[JsonSerializable(typeof(SystemStatusLiteDto))]
 [JsonSerializable(typeof(SyncEnvResultDto))]
 [JsonSerializable(typeof(VersionInfoDto))]
 [JsonSerializable(typeof(CliInvokeRequest))]

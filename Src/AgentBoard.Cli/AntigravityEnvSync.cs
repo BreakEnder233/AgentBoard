@@ -298,7 +298,7 @@ internal static class AntigravityEnvSync
             {
                 try
                 {
-                    SystemStatusLiteDto? status = JsonSerializer.Deserialize(body, CliJsonContext.Default.SystemStatusLiteDto);
+                    SystemStatusLiteDto? status = JsonSerializer.Deserialize(body, CliProtocolJsonContext.Default.SystemStatusLiteDto);
                     bodyBootId = status?.BootId;
                 }
                 catch
@@ -329,7 +329,7 @@ internal static class AntigravityEnvSync
             CsrfToken = csrfToken,
             ProjectId = projectId
         };
-        string json = CliJson.Serialize(payload, CliJsonContext.Default.AntigravityHandshakeRequestDto, pretty: false);
+        string json = CliJson.Serialize(payload, CliProtocolJsonContext.Default.AntigravityHandshakeRequestDto, pretty: false);
         using StringContent content = new(json, Encoding.UTF8, "application/json");
         using HttpResponseMessage resp = await httpClient
             .PostAsync($"{normalizedServer}{ProtocolConsts.ROUTE_ANTIGRAVITY_HANDSHAKE}", content, cancellationToken)
