@@ -194,26 +194,21 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is not null)
         {
-            _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
-            if (!inPlaceManifest.IsDelivered && !inPlaceManifest.IsRolledBack)
-            {
-                if (task.Status != Enum_TaskStatus.Done)
-                {
-                    await RollbackInPlaceAsync(task, inPlaceManifest, cancellationToken).ConfigureAwait(false);
-                    inPlaceManifest.IsRolledBack = true;
-                }
-                else
-                {
-                    inPlaceManifest.IsDelivered = true;
-                }
-
-                SaveInPlaceManifest(task.Id, inPlaceManifest);
-            }
-
-            _watcherRegistry.ClearDirtyPaths(task.Id);
-            CleanBackupFoldersSafe(inPlaceManifest);
-            VcsCheckpointStore.CleanupTaskCheckpoints(_config, Enum_VcsKind.Svn, task.Id);
-            ReleaseInPlaceLock(task.Id);
+            await InPlaceReleaseWorkflow.ExecuteAsync(
+                _config,
+                Enum_VcsKind.Svn,
+                task.Id,
+                treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                isDelivered: inPlaceManifest.IsDelivered,
+                isRolledBack: inPlaceManifest.IsRolledBack,
+                _leaseLockStore,
+                rollbackAsync: ct => RollbackInPlaceAsync(task, inPlaceManifest, ct),
+                markRolledBack: () => inPlaceManifest.IsRolledBack = true,
+                markDelivered: () => inPlaceManifest.IsDelivered = true,
+                saveManifest: () => SaveInPlaceManifest(task.Id, inPlaceManifest),
+                cancellationToken,
+                watcherRegistry: _watcherRegistry,
+                cleanupBackups: () => CleanBackupFoldersSafe(inPlaceManifest)).ConfigureAwait(false);
             return;
         }
 
@@ -332,7 +327,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             }
         }
 
-        if (inPlaceManifest.ScopeBackups.TryGetValue(normalized, out DirectorySnapshotWorkspaceProvider.BaselineEntry? scopeBase))
+        if (inPlaceManifest.ScopeBackups.TryGetValue(normalized, out BaselineEntry? scopeBase))
         {
             string backupRoot = !string.IsNullOrWhiteSpace(inPlaceManifest.ScopeBackupRootPath)
                 ? inPlaceManifest.ScopeBackupRootPath
@@ -463,13 +458,38 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             return await _snapshotEngine.VerifyCleanAsync(task, cancellationToken).ConfigureAwait(false);
         }
 
-        CommandExecutionResult? statusRes = await RunSvnSafeAsync(["status"], cancellationToken).ConfigureAwait(false);
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        List<string> statusArgs;
+        if (inPlaceManifest is not null && inPlaceManifest.ScopedRoots.Count > 0)
+        {
+            List<string> statusPatterns = [.. inPlaceManifest.ScopedRoots];
+            foreach (string preDirtyPath in inPlaceManifest.PreExistingDirty.Keys)
+            {
+                statusPatterns.Add(preDirtyPath);
+            }
+
+            if (_watcherRegistry.TryGetDirtyPaths(task.Id, out ConcurrentDictionary<string, byte>? watchedDirty) &&
+                watchedDirty is not null)
+            {
+                foreach (string dirtyPath in watchedDirty.Keys)
+                {
+                    statusPatterns.Add(dirtyPath);
+                }
+            }
+
+            statusArgs = BuildSvnStatusArgs(repoRoot, statusPatterns, out _);
+        }
+        else
+        {
+            statusArgs = ["status", "--ignore-externals"];
+        }
+
+        CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
         if (statusRes is null || !statusRes.Succeeded)
         {
             return false;
         }
 
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
         if (!TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> entries))
         {
@@ -924,7 +944,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
             // 阶段 3：扫描并预备份批准范围（scopeBackup）内的干净基线文件
             long scopeBackupStart = Stopwatch.GetTimestamp();
-            Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
             bool scopeTruncated = false;
             if (preBackupPatterns.Count > 0)
             {
@@ -947,7 +967,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
             // 阶段 4：StatIndex（已声明范围时直接跳过全仓扫描；未声明范围时默认在 InPlaceBackup 大仓模式下亦跳过，仅显式开启开关时构建）
             long statIndexStart = Stopwatch.GetTimestamp();
-            Dictionary<string, DirectorySnapshotWorkspaceProvider.StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
             bool statTruncated = scopeTruncated;
             bool fullStatIndexBuilt = false;
             bool statSkipped = true;
@@ -971,7 +991,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
                 {
                     if (!preExistingDirty.ContainsKey(file.RelativePath) && !scopeBackups.ContainsKey(file.RelativePath))
                     {
-                        statIndex[file.RelativePath] = new DirectorySnapshotWorkspaceProvider.StatIndexEntry
+                        statIndex[file.RelativePath] = new StatIndexEntry
                         {
                             SizeBytes = file.SizeBytes,
                             LastWriteTicksUtc = file.LastWriteTicksUtc
@@ -1090,7 +1110,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             }
 
             FileInfo fi = new(full);
-            if (manifest.StatIndex.TryGetValue(relPath, out DirectorySnapshotWorkspaceProvider.StatIndexEntry? origStat))
+            if (manifest.StatIndex.TryGetValue(relPath, out StatIndexEntry? origStat))
             {
                 return fi.Length == origStat.SizeBytes && fi.LastWriteTimeUtc.Ticks == origStat.LastWriteTicksUtc;
             }
@@ -1843,8 +1863,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             if (parsed is not null)
             {
                 parsed.PreExistingDirty = new Dictionary<string, SvnPreDirtyEntry>(parsed.PreExistingDirty, StringComparer.OrdinalIgnoreCase);
-                parsed.ScopeBackups = new Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry>(parsed.ScopeBackups, StringComparer.OrdinalIgnoreCase);
-                parsed.StatIndex = new Dictionary<string, DirectorySnapshotWorkspaceProvider.StatIndexEntry>(parsed.StatIndex, StringComparer.OrdinalIgnoreCase);
+                parsed.ScopeBackups = new Dictionary<string, BaselineEntry>(parsed.ScopeBackups, StringComparer.OrdinalIgnoreCase);
+                parsed.StatIndex = new Dictionary<string, StatIndexEntry>(parsed.StatIndex, StringComparer.OrdinalIgnoreCase);
             }
             return parsed;
         }
@@ -2351,8 +2371,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         public string? ScopeBackupRootPath { get; set; }
         public List<string> ScopedRoots { get; set; } = [];
         public Dictionary<string, SvnPreDirtyEntry> PreExistingDirty { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry> ScopeBackups { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, DirectorySnapshotWorkspaceProvider.StatIndexEntry> StatIndex { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, BaselineEntry> ScopeBackups { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, StatIndexEntry> StatIndex { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool StatIndexTruncated { get; set; }
         public bool FullStatIndexBuilt { get; set; }
     }

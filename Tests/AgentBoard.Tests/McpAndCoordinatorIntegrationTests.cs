@@ -6,6 +6,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
@@ -18,7 +19,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly TaskBoardService _boardService;
-    private readonly FakeGitWorkspaceManager _fakeGit;
+    private readonly FakeVcsWorkspaceProvider _fakeGit;
     private readonly FakeHarnessAdapter _fakeAdapter;
     private readonly SessionWakeHub _wakeHub;
     private readonly TaskExecutionCoordinator _coordinator;
@@ -43,11 +44,11 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         repository.Initialize();
         BoardChangeNotifier notifier = new();
         _boardService = new TaskBoardService(repository, config, notifier);
-        _fakeGit = new FakeGitWorkspaceManager();
+        _fakeGit = new FakeVcsWorkspaceProvider();
         _fakeAdapter = new FakeHarnessAdapter("fake");
         HarnessAdapterRegistry registry = new([_fakeAdapter]);
         _wakeHub = new SessionWakeHub(notifier);
-        _coordinator = new TaskExecutionCoordinator(_boardService, _fakeGit, registry, _wakeHub, NullLogger<TaskExecutionCoordinator>.Instance);
+        _coordinator = new TaskExecutionCoordinator(_boardService, registry, _wakeHub, NullLogger<TaskExecutionCoordinator>.Instance, _fakeGit);
         _mcp = new BoardMcpToolDispatcher(_boardService, _coordinator, registry, _wakeHub);
     }
 
@@ -407,8 +408,9 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         Assert.True(sw.ElapsedMilliseconds < 700, $"Expected fast timeout return, elapsed={sw.ElapsedMilliseconds}ms");
     }
 
-    internal sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
+    internal sealed class FakeVcsWorkspaceProvider : IVcsWorkspaceProvider
     {
+        public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
         public string? BaseHeadHash { get; set; } = "base0000000";
 
         public MergeExecutionResult NextMergeResult { get; set; } = new()
@@ -418,37 +420,65 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
             PushedToRemote = true
         };
 
-        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(BaseHeadHash);
-        }
-
-        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new WorktreeLease
-            {
-                BranchName = $"task/t-{taskId}",
-                WorktreePath = $"D:/fake-wt/t-{taskId}",
-                BaseCommitHash = "0000000000"
-            });
-        }
-
         public List<long> RemovedWorktreeTaskIds { get; } = [];
 
-        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken)
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) =>
+            Task.FromResult(BaseHeadHash);
+
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease
+            {
+                BranchName = $"task/t-{task.Id}",
+                WorkspacePath = $"D:/fake-wt/t-{task.Id}",
+                BaselineId = "0000000000"
+            });
+
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
         {
-            RemovedWorktreeTaskIds.Add(taskId);
+            RemovedWorktreeTaskIds.Add(task.Id);
             return Task.CompletedTask;
         }
 
-        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(NextMergeResult);
-        }
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(null);
 
-        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new TaskCommitInspection
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot
+            {
+                BaselineId = BaseHeadHash ?? string.Empty,
+                Fingerprint = "fp-fake",
+                CommitOrRevision = "branchcommit123456",
+                IsClean = true
+            });
+
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsApplyResult
+            {
+                Succeeded = NextMergeResult.Succeeded,
+                DeliveredRef = NextMergeResult.MergedCommitHash,
+                TreeOrManifestHash = NextMergeResult.MergedTreeHash ?? NextMergeResult.MergedCommitHash,
+                BaseHeadHash = NextMergeResult.BaseHeadHash,
+                FailureKind = NextMergeResult.FailureKind,
+                FailureReason = NextMergeResult.FailureReason,
+                OutputLog = NextMergeResult.OutputLog,
+                PushedToRemote = NextMergeResult.PushedToRemote
+            });
+
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("branchcommit123456");
+
+        public Task<VcsCommitInspection?> InspectCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection
             {
                 TaskId = task.Id,
                 BranchName = task.BranchName,
@@ -458,22 +488,13 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
                 MergedCommitHash = task.MergedCommitHash,
                 DeliveredBranchHash = task.DeliveredBranchHash
             });
-        }
 
-        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken)
-        {
-            return Task.FromResult("branchcommit123456");
-        }
-
-        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken)
-        {
-            return Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-        }
-
-        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(targets.Count);
-        }
+        public Task<int> CleanupOrphanWorkspacesAsync(
+            IReadOnlyList<VcsOrphanWorkspaceInfo> targets,
+            bool deleteBranches,
+            IReadOnlyDictionary<long, TaskItem>? taskById,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(targets.Count);
     }
 
     internal sealed class FakeHarnessAdapter(string name) : IHarnessAdapter

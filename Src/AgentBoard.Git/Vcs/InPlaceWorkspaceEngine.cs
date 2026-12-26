@@ -215,7 +215,7 @@ internal static class InPlaceWorkspaceEngine
     public static void CopyFilesToBackupMap(
         IReadOnlyList<ProbedFileInfo> files,
         string backupRoot,
-        Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry> targetMap,
+        Dictionary<string, BaselineEntry> targetMap,
         CancellationToken cancellationToken)
     {
         if (files.Count == 0)
@@ -223,7 +223,7 @@ internal static class InPlaceWorkspaceEngine
             return;
         }
 
-        DirectorySnapshotWorkspaceProvider.BaselineEntry[] entries = new DirectorySnapshotWorkspaceProvider.BaselineEntry[files.Count];
+        BaselineEntry[] entries = new BaselineEntry[files.Count];
         Parallel.For(
             0,
             files.Count,
@@ -234,7 +234,7 @@ internal static class InPlaceWorkspaceEngine
                 string dstPath = Path.Combine(backupRoot, src.RelativePath.Replace('/', Path.DirectorySeparatorChar));
                 VcsFileSystemHelper.CopyFilePreservingTimestamp(src.FullPath, dstPath, src.LastWriteTicksUtc);
 
-                entries[i] = new DirectorySnapshotWorkspaceProvider.BaselineEntry
+                entries[i] = new BaselineEntry
                 {
                     RelativePath = src.RelativePath,
                     SizeBytes = src.SizeBytes,
@@ -244,7 +244,7 @@ internal static class InPlaceWorkspaceEngine
                 };
             });
 
-        foreach (DirectorySnapshotWorkspaceProvider.BaselineEntry entry in entries)
+        foreach (BaselineEntry entry in entries)
         {
             targetMap[entry.RelativePath] = entry;
         }
@@ -506,7 +506,7 @@ internal static class InPlaceWorkspaceEngine
     public static void RestoreScopeBackupIfNeeded(
         string targetPath,
         string? backupRoot,
-        DirectorySnapshotWorkspaceProvider.BaselineEntry scopeEntry,
+        BaselineEntry scopeEntry,
         bool checkShaFirst)
     {
         if (!string.IsNullOrWhiteSpace(backupRoot) && !string.IsNullOrWhiteSpace(scopeEntry.BackupRelativePath))

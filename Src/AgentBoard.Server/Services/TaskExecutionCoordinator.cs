@@ -82,17 +82,16 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
-        IGitWorkspaceManager? gitManager,
         HarnessAdapterRegistry adapterRegistry,
         SessionWakeHub wakeHub,
         ILogger<TaskExecutionCoordinator> logger,
+        IVcsWorkspaceProvider? vcsProvider = null,
         TagService? tagService = null,
         CollaborationWaitHub? collaborationWaitHub = null,
         MergeWaitHub? mergeWaitHub = null,
         TaskMessageService? messageService = null,
         IMergeProgressObserver? mergeProgressObserver = null,
         AdapterPromptProfileResolver? promptProfileResolver = null,
-        IVcsWorkspaceProvider? vcsProvider = null,
         TaskGovernanceService? governanceService = null,
         IProcessRunner? processRunner = null,
         TaskDeliveryGateService? deliveryGateService = null,
@@ -103,9 +102,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     {
         _boardService = boardService;
         _processRunner = processRunner ?? new ProcessRunner();
-        _vcsProvider = vcsProvider ?? (gitManager is not null
-            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, _processRunner)
-            : new DirectorySnapshotWorkspaceProvider(boardService.Config));
+        _vcsProvider = vcsProvider ?? new DirectorySnapshotWorkspaceProvider(boardService.Config);
         _governanceService = governanceService;
         _deliveryGateService = deliveryGateService;
         _independentDiffReviewService = independentDiffReviewService;
@@ -130,6 +127,50 @@ public sealed class TaskExecutionCoordinator : IDisposable
             logger,
             onEnterInFlight: EnterInFlightDispatch,
             onExitInFlight: ExitInFlightDispatch);
+    }
+
+    public TaskExecutionCoordinator(
+        TaskBoardService boardService,
+        GitWorkspaceManager? gitManager,
+        HarnessAdapterRegistry adapterRegistry,
+        SessionWakeHub wakeHub,
+        ILogger<TaskExecutionCoordinator> logger,
+        TagService? tagService = null,
+        CollaborationWaitHub? collaborationWaitHub = null,
+        MergeWaitHub? mergeWaitHub = null,
+        TaskMessageService? messageService = null,
+        IMergeProgressObserver? mergeProgressObserver = null,
+        AdapterPromptProfileResolver? promptProfileResolver = null,
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TaskGovernanceService? governanceService = null,
+        IProcessRunner? processRunner = null,
+        TaskDeliveryGateService? deliveryGateService = null,
+        IndependentDiffReviewService? independentDiffReviewService = null,
+        TaskLedgerService? ledgerService = null,
+        TestExecutionQueueService? testQueueService = null,
+        TaskSteeringService? steeringService = null)
+        : this(
+            boardService,
+            adapterRegistry,
+            wakeHub,
+            logger,
+            vcsProvider ?? (gitManager is not null
+                ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, processRunner ?? new ProcessRunner())
+                : null),
+            tagService,
+            collaborationWaitHub,
+            mergeWaitHub,
+            messageService,
+            mergeProgressObserver,
+            promptProfileResolver,
+            governanceService,
+            processRunner,
+            deliveryGateService,
+            independentDiffReviewService,
+            ledgerService,
+            testQueueService,
+            steeringService)
+    {
     }
 
     public void AttachWorkflowCoordinator(WorkflowCoordinator workflowCoordinator)

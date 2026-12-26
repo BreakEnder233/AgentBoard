@@ -8,6 +8,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
@@ -68,10 +69,10 @@ public sealed class ScheduledPrecheckTests : IDisposable
         SessionWakeHub wakeHub = new(_notifier);
         TaskExecutionCoordinator coordinator = new(
             _boardService,
-            new NoopGitManager(),
             registry,
             wakeHub,
             NullLogger<TaskExecutionCoordinator>.Instance,
+            new NoopVcsWorkspaceProvider(),
             _tagService);
         _mcp = new BoardMcpToolDispatcher(
             _boardService,
@@ -668,23 +669,32 @@ public sealed class ScheduledPrecheckTests : IDisposable
         }
     }
 
-    private sealed class NoopGitManager : IGitWorkspaceManager
+    private sealed class NoopVcsWorkspaceProvider : IVcsWorkspaceProvider
     {
-        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken) =>
+        public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) =>
             Task.FromResult<string?>("deadbeef");
-        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken) =>
-            Task.FromResult(new WorktreeLease { BranchName = $"task/t-{taskId}", WorktreePath = Path.GetTempPath(), BaseCommitHash = "deadbeef" });
-        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken) =>
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease { BranchName = $"task/t-{task.Id}", WorkspacePath = Path.GetTempPath(), BaselineId = "deadbeef" });
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) =>
             Task.CompletedTask;
-        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult(new MergeExecutionResult { Succeeded = true, MergedCommitHash = "deadbeef" });
-        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
-            Task.FromResult(new TaskCommitInspection { TaskId = task.Id });
-        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult("deadbeef");
-        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) =>
-            Task.FromResult(0);
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(null);
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot { BaselineId = "deadbeef", Fingerprint = "deadbeef", CommitOrRevision = "deadbeef", IsClean = true });
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsApplyResult { Succeeded = true, DeliveredRef = "deadbeef" });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("deadbeef");
+        public Task<VcsCommitInspection?> InspectCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection { TaskId = task.Id });
     }
 }

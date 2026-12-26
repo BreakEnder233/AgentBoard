@@ -24,7 +24,7 @@ public sealed class MergeQueueBackgroundService : BackgroundService
         BoardChangeNotifier notifier,
         ILogger<MergeQueueBackgroundService> logger,
         TestExecutionQueueService? testQueueService = null,
-        IGitWorkspaceManager? gitWorkspaceManager = null,
+        GitWorkspaceManager? gitWorkspaceManager = null,
         IVcsWorkspaceProvider? vcsProvider = null)
     {
         _boardService = boardService;

@@ -7,6 +7,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
@@ -170,10 +171,10 @@ public sealed class TestExecutionQueueTests : IDisposable
         SessionWakeHub wakeHub = new(_notifier);
         TaskExecutionCoordinator coordinator = new(
             _boardService,
-            new NoopGitManager(),
             registry,
             wakeHub,
-            NullLogger<TaskExecutionCoordinator>.Instance);
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            new NoopVcsWorkspaceProvider());
         BoardMcpToolDispatcher mcp = new(
             _boardService,
             coordinator,
@@ -221,10 +222,10 @@ public sealed class TestExecutionQueueTests : IDisposable
         SessionWakeHub wakeHub = new(_notifier);
         TaskExecutionCoordinator coordinator = new(
             _boardService,
-            new NoopGitManager(),
             registry,
             wakeHub,
-            NullLogger<TaskExecutionCoordinator>.Instance);
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            new NoopVcsWorkspaceProvider());
         BoardMcpToolDispatcher mcp = new(
             _boardService,
             coordinator,
@@ -308,13 +309,13 @@ public sealed class TestExecutionQueueTests : IDisposable
         TestRunRecord run2 = _testQueue.EnqueueTaskTestRun(queuedTestTask.Id);
 
         TaskExecutionCoordinator coordinator = new(
-            _boardService, new NoopGitManager(), new HarnessAdapterRegistry([new NoopAdapter()]),
-            new SessionWakeHub(_notifier), NullLogger<TaskExecutionCoordinator>.Instance);
+            _boardService, new HarnessAdapterRegistry([new NoopAdapter()]),
+            new SessionWakeHub(_notifier), NullLogger<TaskExecutionCoordinator>.Instance, new NoopVcsWorkspaceProvider());
         TaskMessageService messageService = new(_repo, new SqliteTaskMessageRepository(Path.Combine(_tempDir, "board.db")), _notifier);
         ExternalSessionMonitorBackgroundService monitor = new(
-            _boardService, coordinator, new NoopGitManager(),
+            _boardService, coordinator,
             new CollaborationWaitHub(_boardService, messageService, _notifier), new MergeWaitHub(_boardService, _notifier),
-            _testQueue, NullLogger<ExternalSessionMonitorBackgroundService>.Instance);
+            _testQueue, NullLogger<ExternalSessionMonitorBackgroundService>.Instance, new NoopVcsWorkspaceProvider());
 
         DateTimeOffset t0 = DateTimeOffset.UtcNow;
         await monitor.PollManagedSessionHealthAsync(t0);
@@ -645,19 +646,29 @@ public sealed class TestExecutionQueueTests : IDisposable
         public string BuildSessionOpenHint(string sessionId) => sessionId;
     }
 
-    private sealed class NoopGitManager : IGitWorkspaceManager
+    private sealed class NoopVcsWorkspaceProvider : IVcsWorkspaceProvider
     {
-        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("h");
-        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken) =>
-            Task.FromResult(new WorktreeLease { BranchName = $"task/t-{taskId}", WorktreePath = Path.GetTempPath(), BaseCommitHash = "h" });
-        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult(new MergeExecutionResult { Succeeded = true, MergedCommitHash = "h" });
-        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
-            Task.FromResult(new TaskCommitInspection { TaskId = task.Id });
-        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult("h");
-        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) => Task.FromResult(0);
+        public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("h");
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease { BranchName = $"task/t-{task.Id}", WorkspacePath = Path.GetTempPath(), BaselineId = "h" });
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(null);
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot { BaselineId = "h", Fingerprint = "h", CommitOrRevision = "h", IsClean = true });
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsApplyResult { Succeeded = true, DeliveredRef = "h" });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult<string?>("h");
+        public Task<VcsCommitInspection?> InspectCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection { TaskId = task.Id });
     }
 }

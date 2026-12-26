@@ -308,17 +308,16 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
-            gitManager: null,
             adapterRegistry,
             WakeHub,
             scopedLoggerFactory.CreateLogger<TaskExecutionCoordinator>(),
+            VcsProvider,
             TagService,
             CollaborationWaitHub,
             MergeWaitHub,
             MessageService,
             MergeProgressTracker,
             PromptProfileResolver,
-            VcsProvider,
             GovernanceService,
             processRunner,
             DeliveryGateService,
@@ -375,18 +374,16 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 notifier,
                 scopedLoggerFactory.CreateLogger<MergeQueueBackgroundService>(),
                 TestQueueService,
-                gitWorkspaceManager: null,
-                VcsProvider),
+                vcsProvider: VcsProvider),
             new ExternalSessionMonitorBackgroundService(
                 BoardService,
                 Coordinator,
-                gitManager: null,
                 CollaborationWaitHub,
                 MergeWaitHub,
                 TestQueueService,
                 scopedLoggerFactory.CreateLogger<ExternalSessionMonitorBackgroundService>(),
-                WakeHub,
-                VcsProvider)
+                VcsProvider,
+                WakeHub)
         ];
 
         scopedLoggerFactory.CreateLogger<BoardRepositoryContext>().LogInformation(

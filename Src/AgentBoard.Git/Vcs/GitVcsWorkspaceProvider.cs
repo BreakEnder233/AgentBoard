@@ -12,7 +12,7 @@ using AgentBoard.Git.Services;
 namespace AgentBoard.Git.Vcs;
 
 /// <summary>
-/// Git 仓库的 VCS 中立层适配器：复用既有 <see cref="IGitWorkspaceManager"/>（Worktree 池与合并锁不变），
+/// Git 仓库的 VCS 中立层适配器：复用既有 <see cref="GitWorkspaceManager"/>（Worktree 池与合并锁不变），
 /// 补充候选版本哈希采集（工作区实读防 CRLF 偏差）与变基后推送前字节/范围双门禁。
 /// </summary>
 public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
@@ -20,7 +20,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     private const string ISOLATED_PINNED_REASON = "配置强制使用完整 Git Worktree 隔离模式（WorkspaceIsolationMode=Isolated）。";
     private const string INPLACE_PINNED_REASON = "配置强制使用 Git 原地局部备份模式（WorkspaceIsolationMode=InPlaceBackup）。";
 
-    private readonly IGitWorkspaceManager _gitManager;
+    private readonly GitWorkspaceManager _gitManager;
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
     private readonly VcsCheckpointRollbackCoordinator _checkpointCoordinator;
@@ -28,7 +28,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     private readonly InPlaceWorkspaceEngine.IsolationModeProbeCache _probeCache = new();
 
     public GitVcsWorkspaceProvider(
-        IGitWorkspaceManager gitManager,
+        GitWorkspaceManager gitManager,
         BoardProjectConfig config,
         IProcessRunner processRunner)
     {
@@ -48,7 +48,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         }
     }
 
-    public IGitWorkspaceManager GitManager => _gitManager;
+    public GitWorkspaceManager GitManager => _gitManager;
 
     public void InvalidateIsolationModeCache() => _probeCache.Invalidate();
 
@@ -60,10 +60,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     public async Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
     {
         WorkspaceSizeProbeResult probe = await ProbeAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
-        if (probe.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup &&
-            _gitManager is GitWorkspaceManager concreteManager)
+        if (probe.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
         {
-            WorktreeLease inPlaceLease = await concreteManager.CreateInPlaceTaskWorktreeAsync(
+            WorktreeLease inPlaceLease = await _gitManager.CreateInPlaceTaskWorktreeAsync(
                 task.Id,
                 task.BaseBranchOverride,
                 cancellationToken).ConfigureAwait(false);
@@ -73,14 +72,12 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                 BaselineId = inPlaceLease.BaseCommitHash,
                 BranchName = inPlaceLease.BranchName,
                 IsInPlace = true,
-                BackupPath = concreteManager.GetInPlaceBackupPath(task.Id),
+                BackupPath = _gitManager.GetInPlaceBackupPath(task.Id),
                 IsolationReason = probe.Reason
             };
         }
 
-        WorktreeLease lease = _gitManager is GitWorkspaceManager worktreeManager
-            ? await worktreeManager.CreateTaskWorktreeAsync(task.Id, task.BaseBranchOverride, cancellationToken).ConfigureAwait(false)
-            : await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+        WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, task.BaseBranchOverride, cancellationToken).ConfigureAwait(false);
         return new VcsWorkspaceLease
         {
             WorkspacePath = lease.WorktreePath,
@@ -93,11 +90,10 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     {
         try
         {
-            if (_gitManager is GitWorkspaceManager concreteManager &&
-                (concreteManager.IsInPlaceTaskWorkspace(task.Id) ||
-                 RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot)))
+            if (_gitManager.IsInPlaceTaskWorkspace(task.Id) ||
+                RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
             {
-                await concreteManager.RemoveTaskWorktreeAsync(
+                await _gitManager.RemoveTaskWorktreeAsync(
                     task.Id,
                     task.BranchName,
                     task.WorktreePath,
@@ -281,9 +277,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return VcsPrepareCandidateResult.NoOp;
         }
 
-        if (_gitManager is GitWorkspaceManager inPlaceConcrete && inPlaceConcrete.IsInPlaceTaskWorkspace(task.Id))
+        if (_gitManager.IsInPlaceTaskWorkspace(task.Id))
         {
-            IReadOnlyCollection<string> protectedUntracked = inPlaceConcrete.GetInPlaceProtectedUntrackedFiles(task.Id);
+            IReadOnlyCollection<string> protectedUntracked = _gitManager.GetInPlaceProtectedUntrackedFiles(task.Id);
             if (protectedUntracked.Count > 0)
             {
                 HashSet<string> protectedSet = new(protectedUntracked, StringComparer.OrdinalIgnoreCase);
@@ -650,14 +646,12 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         string? targetBranchOverride,
         CancellationToken cancellationToken)
     {
-        MergeExecutionResult mergeResult = _gitManager is GitWorkspaceManager concreteManager
-            ? await concreteManager.RebaseVerifyAndMergeAsync(
-                task,
-                expectedSubmittedCandidate?.Fingerprint,
-                preCommitGuard,
-                targetBranchOverride,
-                cancellationToken).ConfigureAwait(false)
-            : await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
+        MergeExecutionResult mergeResult = await _gitManager.RebaseVerifyAndMergeAsync(
+            task,
+            expectedSubmittedCandidate?.Fingerprint,
+            preCommitGuard,
+            targetBranchOverride,
+            cancellationToken).ConfigureAwait(false);
 
         return new VcsApplyResult
         {
@@ -682,19 +676,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         bool allowForceWithLease,
         CancellationToken cancellationToken)
     {
-        if (_gitManager is not GitWorkspaceManager concreteManager)
-        {
-            return new VcsBranchPublishResult
-            {
-                Succeeded = false,
-                RemoteBranch = remoteBranchName ?? task.BranchName,
-                FailureKind = Enum_MergeFailureKind.WorkspaceInvalid,
-                FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
-                FailureReason = "[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 Git 管理器不支持远端分支推送。"
-            };
-        }
-
-        return await concreteManager
+        return await _gitManager
             .PushBranchAsync(task, remoteBranchName, allowForceWithLease, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -706,7 +688,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
         CancellationToken cancellationToken)
     {
-        if (!Capabilities.SupportsMultiBranchMerge || _gitManager is not GitWorkspaceManager concreteManager)
+        if (!Capabilities.SupportsMultiBranchMerge)
         {
             return new VcsBranchPublishResult
             {
@@ -718,7 +700,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             };
         }
 
-        return await concreteManager
+        return await _gitManager
             .MergeBranchForwardOnlyAsync(task, targetBranch, expectedSubmittedCandidate, preCommitGuard, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -748,17 +730,10 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return Task.FromResult(false);
         }
 
-        if (_gitManager is GitWorkspaceManager concreteManager)
+        if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot) ||
+            _gitManager.IsInPlaceTaskWorkspace(task.Id))
         {
-            if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot) ||
-                concreteManager.IsInPlaceTaskWorkspace(task.Id))
-            {
-                return Task.FromResult(concreteManager.HasActiveInPlaceLease(task.Id));
-            }
-        }
-        else if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
-        {
-            return Task.FromResult(false);
+            return Task.FromResult(_gitManager.HasActiveInPlaceLease(task.Id));
         }
 
         return Task.FromResult(VcsDetectionHelper.IsGitDirectory(task.WorktreePath));
@@ -857,9 +832,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         int cleaned = 0;
         if (gitTargets.Count > 0)
         {
-            cleaned += _gitManager is GitWorkspaceManager concreteGitManager
-                ? await concreteGitManager.CleanupOrphanWorktreesAsync(gitTargets, deleteBranches, taskById, cancellationToken).ConfigureAwait(false)
-                : await _gitManager.CleanupOrphanWorktreesAsync(gitTargets, deleteBranches, cancellationToken).ConfigureAwait(false);
+            cleaned += await _gitManager
+                .CleanupOrphanWorktreesAsync(gitTargets, deleteBranches, taskById, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (snapshotTargets.Count > 0)
@@ -1219,9 +1194,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         string workDir,
         CancellationToken cancellationToken)
     {
-        bool isInPlace = _gitManager is GitWorkspaceManager cm && cm.IsInPlaceTaskWorkspace(task.Id);
-        GitInPlaceWorkspaceManager.GitInPlaceManifest? inPlaceManifest = isInPlace && _gitManager is GitWorkspaceManager concrete
-            ? concrete.TryLoadInPlaceManifest(task.Id)
+        bool isInPlace = _gitManager.IsInPlaceTaskWorkspace(task.Id);
+        GitInPlaceWorkspaceManager.GitInPlaceManifest? inPlaceManifest = isInPlace
+            ? _gitManager.TryLoadInPlaceManifest(task.Id)
             : null;
         Enum_WorkspaceIsolationMode isolationMode = isInPlace
             ? Enum_WorkspaceIsolationMode.InPlaceBackup
@@ -1490,16 +1465,16 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return string.Empty;
         }
 
-        if (_gitManager is GitWorkspaceManager concreteManager && concreteManager.IsInPlaceTaskWorkspace(taskId))
+        if (_gitManager.IsInPlaceTaskWorkspace(taskId))
         {
-            return concreteManager.FilterInPlacePorcelainStatus(taskId, porcelainOutput);
+            return _gitManager.FilterInPlacePorcelainStatus(taskId, porcelainOutput);
         }
 
         return porcelainOutput;
     }
 
     private long? TryGetActiveInPlaceHolderTaskId()
-        => _gitManager is GitWorkspaceManager concrete && concrete.HasActiveInPlaceHolder(out long holderTaskId)
+        => _gitManager.HasActiveInPlaceHolder(out long holderTaskId)
             ? holderTaskId
             : null;
 

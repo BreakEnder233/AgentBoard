@@ -30,24 +30,45 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     public ExternalSessionMonitorBackgroundService(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
-        IGitWorkspaceManager? gitManager,
+        CollaborationWaitHub collaborationWaitHub,
+        MergeWaitHub mergeWaitHub,
+        TestExecutionQueueService testQueueService,
+        ILogger<ExternalSessionMonitorBackgroundService> logger,
+        IVcsWorkspaceProvider? vcsProvider = null,
+        SessionWakeHub? wakeHub = null)
+    {
+        _boardService = boardService;
+        _coordinator = coordinator;
+        _vcsProvider = vcsProvider;
+        _collaborationWaitHub = collaborationWaitHub;
+        _mergeWaitHub = mergeWaitHub;
+        _testQueueService = testQueueService;
+        _logger = logger;
+        _wakeHub = wakeHub;
+    }
+
+    public ExternalSessionMonitorBackgroundService(
+        TaskBoardService boardService,
+        TaskExecutionCoordinator coordinator,
+        GitWorkspaceManager? gitManager,
         CollaborationWaitHub collaborationWaitHub,
         MergeWaitHub mergeWaitHub,
         TestExecutionQueueService testQueueService,
         ILogger<ExternalSessionMonitorBackgroundService> logger,
         SessionWakeHub? wakeHub = null,
         IVcsWorkspaceProvider? vcsProvider = null)
+        : this(
+            boardService,
+            coordinator,
+            collaborationWaitHub,
+            mergeWaitHub,
+            testQueueService,
+            logger,
+            vcsProvider ?? (gitManager is not null
+                ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, new ProcessRunner())
+                : null),
+            wakeHub)
     {
-        _boardService = boardService;
-        _coordinator = coordinator;
-        _vcsProvider = vcsProvider ?? (gitManager is not null
-            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, new ProcessRunner())
-            : null);
-        _collaborationWaitHub = collaborationWaitHub;
-        _mergeWaitHub = mergeWaitHub;
-        _testQueueService = testQueueService;
-        _logger = logger;
-        _wakeHub = wakeHub;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

@@ -14,6 +14,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
@@ -262,23 +263,24 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
 
         FakeMonitorAdapter adapter = new() { NextRunState = Enum_SessionRunState.NotFound };
         HarnessAdapterRegistry registry = new([adapter]);
+        FakeMonitorVcsProvider fakeVcs = new(_tempDir);
         TaskExecutionCoordinator coordinator = new(
             board,
-            new FakeMonitorGitManager(_tempDir),
             registry,
             wakeHub,
             NullLogger<TaskExecutionCoordinator>.Instance,
+            fakeVcs,
             collaborationWaitHub: collabWaitHub,
             mergeWaitHub: mergeWaitHub,
             messageService: msgService);
         ExternalSessionMonitorBackgroundService monitor = new(
             board,
             coordinator,
-            new FakeMonitorGitManager(_tempDir),
             collabWaitHub,
             mergeWaitHub,
             testQueue,
             NullLogger<ExternalSessionMonitorBackgroundService>.Instance,
+            fakeVcs,
             wakeHub);
 
         // 1) UserPaused 工单在 SweepExpiredWaitingTasks 下绝不被自动唤醒
@@ -894,36 +896,38 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         public string BuildSessionOpenHint(string sessionId) => sessionId;
     }
 
-    private sealed class FakeMonitorGitManager(string root) : IGitWorkspaceManager
+    private sealed class FakeMonitorVcsProvider(string root) : IVcsWorkspaceProvider
     {
-        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken) =>
-            Task.FromResult(new WorktreeLease
-            {
-                BranchName = $"task/t-{taskId}",
-                WorktreePath = Path.Combine(root, $"wt-{taskId}"),
-                BaseCommitHash = "base-sha"
-            });
-
-        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken) =>
+        public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) =>
             Task.FromResult<string?>("base-sha");
-
-        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult(new MergeExecutionResult { Succeeded = true, MergedCommitHash = "base-sha" });
-
-        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult("base-sha");
-
-        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken) =>
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease
+            {
+                BranchName = $"task/t-{task.Id}",
+                WorkspacePath = Path.Combine(root, $"wt-{task.Id}"),
+                BaselineId = "base-sha"
+            });
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) =>
             Task.CompletedTask;
-
-        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
-            Task.FromResult(new TaskCommitInspection { TaskId = task.Id });
-
-        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-
-        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) =>
-            Task.FromResult(0);
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(null);
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot { BaselineId = "base-sha", Fingerprint = "base-sha", CommitOrRevision = "base-sha", IsClean = true });
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsApplyResult { Succeeded = true, DeliveredRef = "base-sha" });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("base-sha");
+        public Task<VcsCommitInspection?> InspectCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection { TaskId = task.Id });
     }
 
     private static async Task<string> WaitAndReadNonEmptyTextAsync(string path, string description, int timeoutMs = 15000)

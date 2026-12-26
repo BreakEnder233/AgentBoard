@@ -6,6 +6,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
@@ -27,7 +28,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     private readonly MergeWaitHub _mergeWaitHub;
     private readonly SessionWakeHub _wakeHub;
     private readonly RecordingAdapter _adapter = new();
-    private readonly StubMergeGitManager _gitManager = new();
+    private readonly StubMergeVcsProvider _gitManager = new();
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly BoardMcpToolDispatcher _mcp;
 
@@ -58,10 +59,10 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         _wakeHub = new SessionWakeHub(_notifier);
         _coordinator = new TaskExecutionCoordinator(
             _boardService,
-            _gitManager,
             registry,
             _wakeHub,
             NullLogger<TaskExecutionCoordinator>.Instance,
+            _gitManager,
             mergeWaitHub: _mergeWaitHub,
             messageService: _messageService);
 
@@ -689,8 +690,9 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         public string BuildSessionOpenHint(string sessionId) => $"conversation://{sessionId}";
     }
 
-    private sealed class StubMergeGitManager : IGitWorkspaceManager
+    private sealed class StubMergeVcsProvider : IVcsWorkspaceProvider
     {
+        public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
         public MergeExecutionResult NextMergeResult { get; set; } = new()
         {
             Succeeded = true,
@@ -698,21 +700,39 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
             OutputLog = "merged ok"
         };
 
-        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken) =>
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) =>
             Task.FromResult<string?>("abc123456789");
-        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken) =>
-            Task.FromResult(new WorktreeLease { BranchName = $"task/t-{taskId}", WorktreePath = Path.GetTempPath(), BaseCommitHash = "abc123456789" });
-        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken) =>
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsWorkspaceLease { BranchName = $"task/t-{task.Id}", WorkspacePath = Path.GetTempPath(), BaselineId = "abc123456789" });
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) =>
             Task.CompletedTask;
-        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult(NextMergeResult);
-        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
-            Task.FromResult(new TaskCommitInspection { TaskId = task.Id });
-        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
-            Task.FromResult("abc123456789");
-        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
-        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) =>
-            Task.FromResult(0);
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlySet<string>?>(null);
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsCandidateSnapshot { BaselineId = "abc123456789", Fingerprint = "abc123456789", CommitOrRevision = "abc123456789", IsClean = true });
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new VcsApplyResult
+            {
+                Succeeded = NextMergeResult.Succeeded,
+                DeliveredRef = NextMergeResult.MergedCommitHash,
+                TreeOrManifestHash = NextMergeResult.MergedTreeHash ?? NextMergeResult.MergedCommitHash,
+                BaseHeadHash = NextMergeResult.BaseHeadHash,
+                FailureKind = NextMergeResult.FailureKind,
+                FailureReason = NextMergeResult.FailureReason,
+                OutputLog = NextMergeResult.OutputLog,
+                PushedToRemote = NextMergeResult.PushedToRemote
+            });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<string?> VerifyReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("abc123456789");
+        public Task<VcsCommitInspection?> InspectCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection { TaskId = task.Id });
     }
 }

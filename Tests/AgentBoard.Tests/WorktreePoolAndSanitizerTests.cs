@@ -368,10 +368,10 @@ public sealed class WorktreePoolAndSanitizerTests : IDisposable
         });
         services.AddSingleton<TaskBoardService>();
         services.AddSingleton<IProcessRunner, ProcessRunner>();
-        services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
+        services.AddSingleton<GitWorkspaceManager>();
 
         using ServiceProvider provider = services.BuildServiceProvider();
-        IGitWorkspaceManager resolved = provider.GetRequiredService<IGitWorkspaceManager>();
+        GitWorkspaceManager resolved = provider.GetRequiredService<GitWorkspaceManager>();
         Assert.IsType<GitWorkspaceManager>(resolved);
     }
 

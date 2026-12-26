@@ -13,7 +13,7 @@ using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Git.Services;
 
-public sealed class GitWorkspaceManager : IGitWorkspaceManager
+public sealed class GitWorkspaceManager
 {
     private const int DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED = 4;
     private const int DEFAULT_MAX_TRANSIENT_PUSH_RETRIES = 3;

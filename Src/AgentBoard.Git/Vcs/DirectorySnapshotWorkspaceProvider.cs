@@ -321,40 +321,35 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         return BuildAndSaveManifest(taskId, entries, isScopedCopy: false, scopedRoots: [], baselineIdOverride);
     }
 
-    public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
+    public async Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
     {
-        _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
         BaselineManifest? manifest = LoadManifestOrNull(task.Id);
 
         if (manifest is { IsInPlaceBackup: true })
         {
-            if (!manifest.IsDelivered && !manifest.IsRolledBack)
-            {
-                if (task.Status != Enum_TaskStatus.Done)
+            await InPlaceReleaseWorkflow.ExecuteAsync(
+                _config,
+                _capabilities.VcsKind,
+                task.Id,
+                treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                isDelivered: manifest.IsDelivered,
+                isRolledBack: manifest.IsRolledBack,
+                _leaseLockStore,
+                rollbackAsync: _ =>
                 {
                     RollbackInPlaceBackup(task.Id, manifest);
-                    manifest.IsRolledBack = true;
-                }
-                else
-                {
-                    manifest.IsDelivered = true;
-                }
-
-                SaveManifest(task.Id, manifest);
-            }
-
-            if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath) &&
-                !RepositorySizeProber.IsSameOrAncestorPath(manifest.BackupRootPath, _config.RepositoryRoot))
-            {
-                VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
-            }
-
-            _watcherRegistry.ClearDirtyPaths(task.Id);
-            VcsCheckpointStore.CleanupTaskCheckpoints(_config, _capabilities.VcsKind, task.Id);
-            ReleaseInPlaceLock(task.Id);
-            return Task.CompletedTask;
+                    return Task.CompletedTask;
+                },
+                markRolledBack: () => manifest.IsRolledBack = true,
+                markDelivered: () => manifest.IsDelivered = true,
+                saveManifest: () => SaveManifest(task.Id, manifest),
+                cancellationToken,
+                watcherRegistry: _watcherRegistry,
+                cleanupBackups: () => VcsFileSystemHelper.CleanDirectorySafeIfNotRepoRoot(manifest.BackupRootPath, _config.RepositoryRoot)).ConfigureAwait(false);
+            return;
         }
 
+        _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
         if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
             !RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
         {
@@ -363,7 +358,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
         VcsCheckpointStore.CleanupTaskCheckpoints(_config, _capabilities.VcsKind, task.Id);
         ReleaseInPlaceLockIfOwned(task.Id);
-        return Task.CompletedTask;
     }
 
     public Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)
@@ -1234,10 +1228,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
     private void SaveManifest(long taskId, BaselineManifest manifest)
     {
-        string path = GetManifestPath(taskId);
-        string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
-        File.Move(tmp, path, overwrite: true);
+        InPlaceLeaseLockStore.WriteTextAtomic(
+            GetManifestPath(taskId),
+            JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
     }
 
     private ScopePathMatcher.ScopeRuleSet BuildEffectiveIgnoreRules(bool skipInRepoDynamicExclusions = false)
@@ -1929,20 +1922,5 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         public Dictionary<string, BaselineEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, StatIndexEntry> StatIndex { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool StatIndexTruncated { get; set; }
-    }
-
-    public sealed class BaselineEntry
-    {
-        public string RelativePath { get; set; } = string.Empty;
-        public long SizeBytes { get; set; }
-        public long LastWriteTicksUtc { get; set; }
-        public string Sha256 { get; set; } = string.Empty;
-        public string? BackupRelativePath { get; set; }
-    }
-
-    public sealed class StatIndexEntry
-    {
-        public long SizeBytes { get; set; }
-        public long LastWriteTicksUtc { get; set; }
     }
 }

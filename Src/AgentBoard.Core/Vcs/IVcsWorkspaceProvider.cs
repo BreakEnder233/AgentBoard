@@ -98,6 +98,8 @@ public interface IVcsWorkspaceProvider
         });
     Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken);
     Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken);
+    string FilterInPlacePorcelainStatus(long taskId, string porcelainOutput)
+        => porcelainOutput ?? string.Empty;
     Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)
         => Task.CompletedTask;
     void InvalidateIsolationModeCache() { }

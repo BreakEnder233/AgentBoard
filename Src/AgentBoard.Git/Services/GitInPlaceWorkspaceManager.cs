@@ -264,7 +264,16 @@ internal sealed class GitInPlaceWorkspaceManager
                 continue;
             }
 
-            string fullPath = Path.Combine(repoRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+            string fullPath;
+            try
+            {
+                fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, norm);
+            }
+            catch
+            {
+                kept.Add(rawLine);
+                continue;
+            }
             if (isDirHint || Directory.Exists(fullPath))
             {
                 if (!Directory.Exists(fullPath))
@@ -321,110 +330,103 @@ internal sealed class GitInPlaceWorkspaceManager
             cancellationToken,
             ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
 
-        if (!treatAsDelivered && !manifest.IsDelivered && !manifest.IsRolledBack)
-        {
-            await RunGitAsync(["reset", "--hard"], repoRoot, cancellationToken).ConfigureAwait(false);
-            await RemoveTaskCreatedUntrackedFilesAsync(repoRoot, manifest, cancellationToken).ConfigureAwait(false);
-            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, manifest.OriginalBranch, manifest.OriginalHeadHash, allowForce: true, cancellationToken).ConfigureAwait(false);
-
-            if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
+        await InPlaceReleaseWorkflow.ExecuteAsync(
+            _config,
+            Core.Enums.Enum_VcsKind.Git,
+            taskId,
+            treatAsDelivered,
+            manifest.IsDelivered,
+            manifest.IsRolledBack,
+            _leaseLockStore,
+            rollbackAsync: async ct =>
             {
-                string currentAfter = await TryGetCurrentBranchAsync(repoRoot, cancellationToken).ConfigureAwait(false) ?? string.Empty;
-                if (!string.Equals(currentAfter, effectiveBranch, StringComparison.Ordinal))
+                await RunGitAsync(["reset", "--hard"], repoRoot, ct).ConfigureAwait(false);
+                await RemoveTaskCreatedUntrackedFilesAsync(repoRoot, manifest, ct).ConfigureAwait(false);
+                await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, manifest.OriginalBranch, manifest.OriginalHeadHash, allowForce: true, ct).ConfigureAwait(false);
+
+                if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
                 {
-                    await RunGitAsync(["branch", "-D", effectiveBranch], repoRoot, cancellationToken).ConfigureAwait(false);
+                    string currentAfter = await TryGetCurrentBranchAsync(repoRoot, ct).ConfigureAwait(false) ?? string.Empty;
+                    if (!string.Equals(currentAfter, effectiveBranch, StringComparison.Ordinal))
+                    {
+                        await RunGitAsync(["branch", "-D", effectiveBranch], repoRoot, ct).ConfigureAwait(false);
+                    }
                 }
-            }
 
-            if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath))
+                if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath))
+                {
+                    RestoreTrackedDirtyFiles(repoRoot, manifest.BackupRootPath, manifest.PreExistingTrackedDirty, skipPaths: null, preserveDir: null);
+                    VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
+                }
+
+                if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
+                {
+                    await GitWorkspaceHookGuard.RestoreInPlaceAsync(
+                        _processRunner,
+                        _config,
+                        repoRoot,
+                        manifest.HadOriginalWorktreeHooksPath,
+                        manifest.OriginalWorktreeHooksPath,
+                        manifest.HookGuardDirectory,
+                        ct).ConfigureAwait(false);
+                    manifest.HookGuardInstalled = false;
+                }
+            },
+            markRolledBack: () => manifest.IsRolledBack = true,
+            markDelivered: () => manifest.IsDelivered = true,
+            saveManifest: () => SaveManifest(taskId, manifest),
+            cancellationToken,
+            finalizeDeliveredOrTerminalAsync: async ct =>
             {
-                RestoreTrackedDirtyFiles(repoRoot, manifest.BackupRootPath, manifest.PreExistingTrackedDirty, skipPaths: null, preserveDir: null);
-                VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
-            }
+                // 已交付收尾：切离任务分支（若当前仍在任务分支，如 AutoMerge=false），使用非强制切分支保护工作区未提交/已交付改动。
+                string? currentBranch = await TryGetCurrentBranchAsync(repoRoot, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(effectiveBranch) &&
+                    string.Equals(currentBranch, effectiveBranch, StringComparison.Ordinal))
+                {
+                    string fallbackBranch = !string.IsNullOrWhiteSpace(manifest.OriginalBranch) &&
+                                            !string.Equals(manifest.OriginalBranch, effectiveBranch, StringComparison.Ordinal)
+                        ? manifest.OriginalBranch
+                        : _config.BaseBranch;
+                    await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, fallbackBranch, manifest.OriginalHeadHash, allowForce: false, ct).ConfigureAwait(false);
+                }
 
-            if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
-            {
-                await GitWorkspaceHookGuard.RestoreInPlaceAsync(
-                    _processRunner,
-                    _config,
-                    repoRoot,
-                    manifest.HadOriginalWorktreeHooksPath,
-                    manifest.OriginalWorktreeHooksPath,
-                    manifest.HookGuardDirectory,
-                    cancellationToken).ConfigureAwait(false);
-                manifest.HookGuardInstalled = false;
-            }
+                if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
+                {
+                    string currentAfter = await TryGetCurrentBranchAsync(repoRoot, ct).ConfigureAwait(false) ?? string.Empty;
+                    if (!string.Equals(currentAfter, effectiveBranch, StringComparison.Ordinal))
+                    {
+                        await RunGitAsync(["branch", "-D", effectiveBranch], repoRoot, ct).ConfigureAwait(false);
+                    }
+                }
 
-            manifest.IsRolledBack = true;
-            SaveManifest(taskId, manifest);
-            VcsCheckpointStore.CleanupTaskCheckpoints(_config, Core.Enums.Enum_VcsKind.Git, taskId);
-            ReleaseLock(taskId);
-            return;
-        }
+                if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath))
+                {
+                    string preserveDir = Path.Combine(GetTaskDir(taskId), "pre-dirty-preserved");
+                    RestoreTrackedDirtyFiles(
+                        repoRoot,
+                        manifest.BackupRootPath,
+                        manifest.PreExistingTrackedDirty,
+                        manifest.DeliveredPaths,
+                        preserveDir);
+                    VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
+                }
 
-        // 防御性兜底：严禁对已标记完成或 treatAsDelivered=true 的工单执行破坏性 git reset --hard；
-        // 并持久化 IsDelivered=true，防止后续重复清理触发回滚。
-        bool manifestDirty = false;
-        if (treatAsDelivered && !manifest.IsDelivered)
-        {
-            manifest.IsDelivered = true;
-            manifestDirty = true;
-        }
+                if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
+                {
+                    await GitWorkspaceHookGuard.RestoreInPlaceAsync(
+                        _processRunner,
+                        _config,
+                        repoRoot,
+                        manifest.HadOriginalWorktreeHooksPath,
+                        manifest.OriginalWorktreeHooksPath,
+                        manifest.HookGuardDirectory,
+                        ct).ConfigureAwait(false);
+                    manifest.HookGuardInstalled = false;
+                    return true;
+                }
 
-        // 已交付收尾：切离任务分支（若当前仍在任务分支，如 AutoMerge=false），使用非强制切分支保护工作区未提交/已交付改动。
-        string? currentBranch = await TryGetCurrentBranchAsync(repoRoot, cancellationToken).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(effectiveBranch) &&
-            string.Equals(currentBranch, effectiveBranch, StringComparison.Ordinal))
-        {
-            string fallbackBranch = !string.IsNullOrWhiteSpace(manifest.OriginalBranch) &&
-                                    !string.Equals(manifest.OriginalBranch, effectiveBranch, StringComparison.Ordinal)
-                ? manifest.OriginalBranch
-                : _config.BaseBranch;
-            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, fallbackBranch, manifest.OriginalHeadHash, allowForce: false, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
-        {
-            string currentAfter = await TryGetCurrentBranchAsync(repoRoot, cancellationToken).ConfigureAwait(false) ?? string.Empty;
-            if (!string.Equals(currentAfter, effectiveBranch, StringComparison.Ordinal))
-            {
-                await RunGitAsync(["branch", "-D", effectiveBranch], repoRoot, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath))
-        {
-            string preserveDir = Path.Combine(GetTaskDir(taskId), "pre-dirty-preserved");
-            RestoreTrackedDirtyFiles(
-                repoRoot,
-                manifest.BackupRootPath,
-                manifest.PreExistingTrackedDirty,
-                manifest.DeliveredPaths,
-                preserveDir);
-            VcsFileSystemHelper.CleanDirectorySafe(manifest.BackupRootPath);
-        }
-
-        if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
-        {
-            await GitWorkspaceHookGuard.RestoreInPlaceAsync(
-                _processRunner,
-                _config,
-                repoRoot,
-                manifest.HadOriginalWorktreeHooksPath,
-                manifest.OriginalWorktreeHooksPath,
-                manifest.HookGuardDirectory,
-                cancellationToken).ConfigureAwait(false);
-            manifest.HookGuardInstalled = false;
-            manifestDirty = true;
-        }
-
-        if (manifestDirty)
-        {
-            SaveManifest(taskId, manifest);
-        }
-
-        VcsCheckpointStore.CleanupTaskCheckpoints(_config, Core.Enums.Enum_VcsKind.Git, taskId);
-        ReleaseLock(taskId);
+                return false;
+            }).ConfigureAwait(false);
     }
 
     private async Task SwitchAwayFromTaskBranchAsync(
@@ -497,9 +499,9 @@ internal sealed class GitInPlaceWorkspaceManager
                 continue;
             }
 
-            string fullPath = Path.Combine(repoRoot, norm.Replace('/', Path.DirectorySeparatorChar));
             try
             {
+                string fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, norm);
                 if (File.Exists(fullPath))
                 {
                     VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(fullPath, repoRoot);
@@ -549,7 +551,15 @@ internal sealed class GitInPlaceWorkspaceManager
             return;
         }
 
-        string fullPath = Path.Combine(repoRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+        string fullPath;
+        try
+        {
+            fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, norm);
+        }
+        catch
+        {
+            return;
+        }
         if (File.Exists(fullPath))
         {
             FileInfo fi = new(fullPath);
@@ -587,11 +597,19 @@ internal sealed class GitInPlaceWorkspaceManager
             return;
         }
 
-        string fullPath = Path.Combine(repoRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+        string fullPath;
+        try
+        {
+            fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, norm);
+        }
+        catch
+        {
+            return;
+        }
         if (File.Exists(fullPath))
         {
             FileInfo fi = new(fullPath);
-            string dstPath = Path.Combine(backupDir, norm.Replace('/', Path.DirectorySeparatorChar));
+            string dstPath = VcsFileSystemHelper.ResolveSafeTargetPath(backupDir, norm);
             VcsFileSystemHelper.CopyFilePreservingTimestamp(fullPath, dstPath, fi.LastWriteTimeUtc.Ticks);
 
             list.Add(new GitPreDirtyEntry
@@ -624,31 +642,27 @@ internal sealed class GitInPlaceWorkspaceManager
             try
             {
                 string? backupFile = !string.IsNullOrWhiteSpace(entry.BackupRelativePath)
-                    ? Path.Combine(backupDir, entry.BackupRelativePath.Replace('/', Path.DirectorySeparatorChar))
+                    ? VcsFileSystemHelper.ResolveSafeTargetPath(backupDir, entry.BackupRelativePath)
                     : null;
 
                 if (skipPaths is not null && skipPaths.Contains(entry.RelativePath))
                 {
                     if (!string.IsNullOrEmpty(preserveDir) && !string.IsNullOrEmpty(backupFile) && File.Exists(backupFile))
                     {
-                        string preservedTarget = Path.Combine(preserveDir, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                        string? pParent = Path.GetDirectoryName(preservedTarget);
-                        if (!string.IsNullOrEmpty(pParent)) Directory.CreateDirectory(pParent);
-                        File.Copy(backupFile, preservedTarget, overwrite: true);
+                        string preservedTarget = VcsFileSystemHelper.ResolveSafeTargetPath(preserveDir, entry.RelativePath);
+                        VcsFileSystemHelper.CopyFilePreservingTimestamp(backupFile, preservedTarget, entry.LastWriteTicksUtc);
                     }
                     continue;
                 }
 
-                string targetPath = Path.Combine(repoRoot, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                if (entry.ExistedOnDisk && !string.IsNullOrEmpty(backupFile) && File.Exists(backupFile))
-                {
-                    VcsFileSystemHelper.CopyFilePreservingTimestamp(backupFile, targetPath, entry.LastWriteTicksUtc);
-                }
-                else if (!entry.ExistedOnDisk && File.Exists(targetPath))
-                {
-                    VcsFileSystemHelper.ClearReadOnlyAttribute(targetPath);
-                    File.Delete(targetPath);
-                }
+                InPlaceWorkspaceEngine.RestorePreExistingDirtyFile(
+                    repoRoot,
+                    backupDir,
+                    entry.RelativePath,
+                    entry.ExistedOnDisk,
+                    entry.BackupRelativePath,
+                    entry.LastWriteTicksUtc,
+                    pruneEmptyParentsOnDelete: false);
             }
             catch { }
         }

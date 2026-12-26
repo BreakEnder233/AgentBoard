@@ -142,7 +142,7 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         Assert.False(gitB.HasActiveInPlaceLease(claimedB.Id));
 
         // 再次调用 5 参数 RemoveTaskWorktreeAsync（默认 treatAsDelivered=false）也不得回滚已 Done 工单
-        await ((IGitWorkspaceManager)gitB).RemoveTaskWorktreeAsync(claimedB.Id, leaseB.BranchName, leaseB.WorkspacePath, deleteBranch: false, CancellationToken.None);
+        await gitB.RemoveTaskWorktreeAsync(claimedB.Id, leaseB.BranchName, leaseB.WorkspacePath, deleteBranch: false, CancellationToken.None);
         Assert.Equal("manual-uncommitted-delivery\n", File.ReadAllText(Path.Combine(repoB, "app.txt")));
         Assert.Equal("manual-new-content\n", File.ReadAllText(Path.Combine(repoB, "manual-new-file.txt")));
     }
@@ -282,10 +282,11 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         using SvnWorkspaceProvider provider = new(config, fakeSvn);
         TaskItem task = new() { Id = 201, Title = "SVN Clean Check", WorktreePath = repoDir };
 
-        // 1. 干净 working copy -> true
+        // 1. 干净 working copy -> true，且固定透传 --ignore-externals
         fakeSvn.StatusOutput = string.Empty;
         fakeSvn.StatusExitCode = 0;
         Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+        Assert.Contains(fakeSvn.StatusArgHistory, args => args.SequenceEqual(["status", "--ignore-externals"]));
 
         // 2. 存在未提交修改 -> false
         fakeSvn.StatusOutput = "M       src/App.cs\n";
@@ -372,6 +373,101 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         // 6. 新增非预存脏改动 -> 必须判定为脏
         fakeSvn.StatusOutput = "M       src/predirty.txt\nD       src/predeleted.txt\nM       src/clean.txt\n";
         Assert.False(await provider.VerifyCleanAsync(task, CancellationToken.None));
+
+        task.Status = Enum_TaskStatus.Cancelled;
+        await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
+    }
+
+    // 行为: SvnWorkspaceProvider.VerifyCleanAsync 在含 ScopedRoots 的 InPlaceBackup 模式下，
+    // 必须透传 --ignore-externals，且将 ScopedRoots ∪ PreExistingDirty.Keys ∪ _watcherRegistry 越界脏路径并集传入 svn status，绝不漏检越界改动
+    [Fact]
+    public async Task SvnInPlaceBackup_VerifyCleanAsync_UsesIgnoreExternalsAndDetectsOutOfScopeWatcherDirtyPath()
+    {
+        string repoDir = CreateSubDir("svn-scoped-watcher-clean");
+        string dataDir = CreateSubDir("svn-scoped-watcher-clean-data");
+        string wtDir = CreateSubDir("svn-scoped-watcher-clean-wt");
+        Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+        Directory.CreateDirectory(Path.Combine(repoDir, "outside"));
+        string preDirtyFile = Path.Combine(repoDir, "src", "predirty.txt");
+        string outsideFile = Path.Combine(repoDir, "outside", "leaked.txt");
+        File.WriteAllText(preDirtyFile, "orig-pre\n", new UTF8Encoding(false));
+        File.WriteAllText(outsideFile, "outside-v0\n", new UTF8Encoding(false));
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "SvnScopedWatcherCleanRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            VcsKind = Enum_VcsKind.Svn,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        };
+
+        bool outsideDirtyOnDisk = false;
+        FakeSvnRawBytesRunner fakeSvn = new(new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase))
+        {
+            StatusHandler = args =>
+            {
+                bool fullScan = args.Count <= 2;
+                bool checksSrc = fullScan || args.Skip(2).Any(a => a.Equals("src", StringComparison.OrdinalIgnoreCase) || a.StartsWith("src/", StringComparison.OrdinalIgnoreCase));
+                bool checksOutside = fullScan || args.Skip(2).Any(a => a.Equals("outside", StringComparison.OrdinalIgnoreCase) || a.Equals("outside/leaked.txt", StringComparison.OrdinalIgnoreCase));
+                StringBuilder sb = new();
+                if (checksSrc)
+                {
+                    sb.AppendLine("M       src/predirty.txt");
+                }
+                if (outsideDirtyOnDisk && checksOutside)
+                {
+                    sb.AppendLine("M       outside/leaked.txt");
+                }
+                return new CommandExecutionResult { ExitCode = 0, StandardOutput = sb.ToString() };
+            }
+        };
+
+        using SvnWorkspaceProvider provider = new(config, fakeSvn);
+        TaskItem task = new()
+        {
+            Id = 206,
+            Title = "SVN Scoped VerifyClean OutOfScope Watcher Guard",
+            AllowedScopes = ["src/"]
+        };
+
+        VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+        Assert.True(lease.IsInPlace);
+        task.WorktreePath = lease.WorkspacePath;
+        task.BaselineCommitHash = lease.BaselineId;
+
+        // 1. 仅存在未改动的预存脏文件：必须定点传 --ignore-externals 与 src（不触发全仓扫描），返回干净 true
+        fakeSvn.StatusArgHistory.Clear();
+        Assert.True(await provider.VerifyCleanAsync(task, CancellationToken.None));
+        string[] initialArgs = Assert.Single(fakeSvn.StatusArgHistory);
+        Assert.Equal("status", initialArgs[0]);
+        Assert.Contains("--ignore-externals", initialArgs);
+        Assert.Contains("src", initialArgs);
+        Assert.DoesNotContain("outside/leaked.txt", initialArgs);
+
+        // 2. 在 ScopedRoots 之外写入越界改动：_watcherRegistry 捕获后，VerifyCleanAsync 必须并入 svn status 目标并判定为脏 false
+        outsideDirtyOnDisk = true;
+        File.WriteAllText(outsideFile, "leaked-out-of-scope-edit\n", new UTF8Encoding(false));
+
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        bool cleanAfterLeak = true;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cleanAfterLeak = await provider.VerifyCleanAsync(task, CancellationToken.None);
+            if (!cleanAfterLeak)
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
+
+        Assert.False(cleanAfterLeak);
+        string[] leakArgs = fakeSvn.StatusArgHistory[^1];
+        Assert.Equal("status", leakArgs[0]);
+        Assert.Contains("--ignore-externals", leakArgs);
+        Assert.Contains("src", leakArgs);
+        Assert.Contains("outside/leaked.txt", leakArgs);
 
         task.Status = Enum_TaskStatus.Cancelled;
         await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
@@ -1192,6 +1288,8 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         public string StatusOutput { get; set; } = string.Empty;
         public int StatusExitCode { get; set; }
         public int RawCatCallCount { get; private set; }
+        public List<string[]> StatusArgHistory { get; } = [];
+        public Func<IReadOnlyList<string>, CommandExecutionResult>? StatusHandler { get; set; }
 
         public Task<CommandExecutionResult> RunAsync(
             string fileName,
@@ -1211,6 +1309,12 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
 
             if (arguments.Count > 0 && string.Equals(arguments[0], "status", StringComparison.OrdinalIgnoreCase))
             {
+                StatusArgHistory.Add([.. arguments]);
+                if (StatusHandler is not null)
+                {
+                    return Task.FromResult(StatusHandler(arguments));
+                }
+
                 return Task.FromResult(new CommandExecutionResult
                 {
                     ExitCode = StatusExitCode,

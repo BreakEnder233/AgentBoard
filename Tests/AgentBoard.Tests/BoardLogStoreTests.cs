@@ -104,10 +104,10 @@ public sealed class BoardLogStoreTests : IDisposable
         SessionWakeHub wakeHub = new(notifier);
         TaskExecutionCoordinator coordinator = new(
             boardService,
-            new McpAndCoordinatorIntegrationTests.FakeGitWorkspaceManager(),
             registry,
             wakeHub,
-            NullLogger<TaskExecutionCoordinator>.Instance);
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            new McpAndCoordinatorIntegrationTests.FakeVcsWorkspaceProvider());
 
         using BoardLogStore logStore = new(config.ResolveLogsRootPath(), config.ResolveTestLogsRootPath());
         logStore.Append(LogLevel.Warning, "AgentBoard.Test", 0, "工单 #7 出现超时警告");

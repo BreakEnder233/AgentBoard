@@ -27,7 +27,7 @@ public sealed partial class TaskSessionArchiveService
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
         ILogger logger,
-        IGitWorkspaceManager? gitManager = null,
+        GitWorkspaceManager? gitManager = null,
         IVcsWorkspaceProvider? vcsProvider = null,
         TestExecutionQueueService? testQueueService = null)
     {

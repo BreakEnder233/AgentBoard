@@ -482,9 +482,7 @@ public static class BoundedVcsDiffBuilder
         string effectiveStatus = string.Empty;
         if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
         {
-            effectiveStatus = vcsProvider is GitVcsWorkspaceProvider gitProvider
-                ? gitProvider.FilterInPlacePorcelainStatus(task.Id, statusRes.StandardOutput)
-                : statusRes.StandardOutput;
+            effectiveStatus = vcsProvider.FilterInPlacePorcelainStatus(task.Id, statusRes.StandardOutput);
         }
         else if (!candidate.IsClean && candidate.DirtyFiles.Count > 0)
         {

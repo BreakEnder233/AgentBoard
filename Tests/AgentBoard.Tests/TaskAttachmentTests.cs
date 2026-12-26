@@ -60,10 +60,10 @@ public sealed class TaskAttachmentTests : IDisposable
         CollaborationWaitHub collabHub = new(_boardService, _messageService, notifier);
         TaskExecutionCoordinator coordinator = new(
             _boardService,
-            new McpAndCoordinatorIntegrationTests.FakeGitWorkspaceManager(),
             registry,
             wakeHub,
             NullLogger<TaskExecutionCoordinator>.Instance,
+            new McpAndCoordinatorIntegrationTests.FakeVcsWorkspaceProvider(),
             collaborationWaitHub: collabHub,
             messageService: _messageService);
 

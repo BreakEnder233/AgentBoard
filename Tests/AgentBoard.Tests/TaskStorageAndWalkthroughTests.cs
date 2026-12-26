@@ -56,10 +56,10 @@ public sealed class TaskStorageAndWalkthroughTests : IDisposable
         SessionWakeHub wakeHub = new(notifier);
         _coordinator = new TaskExecutionCoordinator(
             _boardService,
-            new McpAndCoordinatorIntegrationTests.FakeGitWorkspaceManager(),
             registry,
             wakeHub,
-            NullLogger<TaskExecutionCoordinator>.Instance);
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            new McpAndCoordinatorIntegrationTests.FakeVcsWorkspaceProvider());
 
         _mcp = new BoardMcpToolDispatcher(
             _boardService,
