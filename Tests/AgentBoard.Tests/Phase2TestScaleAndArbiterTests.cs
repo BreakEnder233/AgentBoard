@@ -484,6 +484,9 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         Assert.Equal("TEST_SCALE_POLICY_VIOLATION", zcEx.Code);
         Assert.Contains("文件数", zcEx.Message);
         Assert.DoesNotContain(zcEx.SuggestedActions, a => a.Contains("board_send_message", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(zcEx.SuggestedActions, a => a.Contains("看板 UI", StringComparison.Ordinal));
+        Assert.Contains(zcEx.SuggestedActions, a => a.Contains($"agentboard gov grant-scale-waiver {standaloneZeroCommit.Id}", StringComparison.Ordinal));
+        Assert.Contains(zcEx.SuggestedActions, a => a.Contains($"POST /api/tasks/{standaloneZeroCommit.Id}/governance/grant-scale-waiver", StringComparison.Ordinal));
 
         TaskScaleWaiver uiUnbounded = gov.GrantScaleWaiver(standaloneTask.Id, "人工UI放行", "user", allowUnbounded: true, approvalSource: "user:ui");
         Assert.True(uiUnbounded.AllowUnbounded);

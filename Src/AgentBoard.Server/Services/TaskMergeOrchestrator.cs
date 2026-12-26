@@ -1,0 +1,1018 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.Prompts;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Services;
+
+namespace AgentBoard.Server.Services;
+
+/// <summary>
+/// 工单交付与串行合入编排协作者：
+/// 负责 <see cref="SubmitTaskDeliverableAsync"/> 全门禁交卷、<see cref="ProcessMergeAsync"/> 串行合入/独立 Diff 审阅/失败重试编排，
+/// 以及 <see cref="NotifyOriginalSessionMergedAsync"/> 合入完成后的跨会话通知与只读基线刷新。
+/// </summary>
+public sealed class TaskMergeOrchestrator
+{
+    private readonly TaskBoardService _boardService;
+    private readonly IVcsWorkspaceProvider _vcsProvider;
+    private readonly IProcessRunner _processRunner;
+    private readonly TaskGovernanceService? _governanceService;
+    private readonly TaskDeliveryGateService? _deliveryGateService;
+    private readonly IndependentDiffReviewService? _independentDiffReviewService;
+    private readonly TestExecutionQueueService? _testQueueService;
+    private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TaskMessageService? _messageService;
+    private readonly IMergeProgressObserver? _mergeProgressObserver;
+    private readonly AdapterPromptProfileResolver _promptProfileResolver;
+    private readonly MergeRetryCoordinator _mergeRetryCoordinator;
+    private readonly ILogger _logger;
+    private readonly Func<IWorkflowMergeObserver?> _getWorkflowMergeObserver;
+    private readonly Func<TaskItem, string, CancellationToken, Task> _tryRecordTaskLedgerAsync;
+
+    public TaskMergeOrchestrator(
+        TaskBoardService boardService,
+        IVcsWorkspaceProvider vcsProvider,
+        IProcessRunner processRunner,
+        HarnessAdapterRegistry adapterRegistry,
+        AdapterPromptProfileResolver promptProfileResolver,
+        MergeRetryCoordinator mergeRetryCoordinator,
+        ILogger logger,
+        Func<IWorkflowMergeObserver?> getWorkflowMergeObserver,
+        Func<TaskItem, string, CancellationToken, Task> tryRecordTaskLedgerAsync,
+        TaskGovernanceService? governanceService = null,
+        TaskDeliveryGateService? deliveryGateService = null,
+        IndependentDiffReviewService? independentDiffReviewService = null,
+        TestExecutionQueueService? testQueueService = null,
+        MergeWaitHub? mergeWaitHub = null,
+        TaskMessageService? messageService = null,
+        IMergeProgressObserver? mergeProgressObserver = null)
+    {
+        _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
+        _vcsProvider = vcsProvider ?? throw new ArgumentNullException(nameof(vcsProvider));
+        _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
+        _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
+        _promptProfileResolver = promptProfileResolver ?? throw new ArgumentNullException(nameof(promptProfileResolver));
+        _mergeRetryCoordinator = mergeRetryCoordinator ?? throw new ArgumentNullException(nameof(mergeRetryCoordinator));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _getWorkflowMergeObserver = getWorkflowMergeObserver ?? throw new ArgumentNullException(nameof(getWorkflowMergeObserver));
+        _tryRecordTaskLedgerAsync = tryRecordTaskLedgerAsync ?? throw new ArgumentNullException(nameof(tryRecordTaskLedgerAsync));
+        _governanceService = governanceService;
+        _deliveryGateService = deliveryGateService;
+        _independentDiffReviewService = independentDiffReviewService;
+        _testQueueService = testQueueService;
+        _mergeWaitHub = mergeWaitHub;
+        _messageService = messageService;
+        _mergeProgressObserver = mergeProgressObserver;
+    }
+
+    public async Task ProcessMergeAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("开始处理工单 #{TaskId} 的串行校验与交付", task.Id);
+        _mergeProgressObserver?.BeginMerge(task.Id, task.Title);
+        try
+        {
+            TaskGovernanceService.EnsureTaskScopeConfigNotCorrupted(task, "合入交付");
+            TaskDetailSnapshot? preMergeDetail = _boardService.GetTaskDetail(task.Id);
+            if (preMergeDetail is not null)
+            {
+                TaskGovernanceService.EnsureTaskScopeConfigNotCorrupted(preMergeDetail.Task, "合入交付");
+            }
+
+            IReadOnlySet<string>? preMergeChangedPaths = null;
+            try
+            {
+                preMergeChangedPaths = await _vcsProvider.ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "工单 #{TaskId} 合并前采集改动文件列表失败（不影响合入）", task.Id);
+            }
+
+            TaskRoundRecord? submittedRound = _governanceService?.GetLatestSubmittedRound(task.Id);
+            VcsCandidateSnapshot? expectedSubmitted = BuildExpectedCandidateSnapshot(task, submittedRound);
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted, cancellationToken);
+            IWorkflowMergeObserver? workflowMergeObserver = _getWorkflowMergeObserver();
+            string? targetBranchOverride = workflowMergeObserver is WorkflowCoordinator wfCoordinator
+                ? wfCoordinator.ResolveActiveDeliverTargetBranch(task.Id)
+                : null;
+
+            TaskDetailSnapshot? taskDetailSnapshot = _boardService.GetTaskDetail(task.Id);
+            bool isParentWrapUpWithoutWorktree = taskDetailSnapshot?.Subtasks.Count > 0 &&
+                string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                string.IsNullOrWhiteSpace(task.BranchName);
+            bool requiresIndependentDiffReview = !isParentWrapUpWithoutWorktree &&
+                _boardService.Config.IndependentDiffReview.Enabled &&
+                _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+                _independentDiffReviewService is not null &&
+                !HasMatchingPassedReview(task, expectedSubmitted?.Fingerprint);
+
+            VcsApplyResult applyResult;
+            if (requiresIndependentDiffReview && _vcsProvider.Capabilities.UsesInPlaceWorkspace)
+            {
+                // InPlaceBackup 模式仅有一份工作区，严禁并发运行独立审查与测试/合入，必须先串行执行只读 Diff 审查。
+                IndependentDiffReviewResult serialReview = await _independentDiffReviewService!
+                    .ReviewCandidateAsync(task, expectedSubmitted, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!serialReview.Passed)
+                {
+                    Enum_MergeFailureKind serialKind = string.Equals(serialReview.FailureCode, "READ_ONLY_REVIEW_MUTATED_WORKTREE", StringComparison.Ordinal)
+                        ? Enum_MergeFailureKind.DeliveryVerificationFailed
+                        : Enum_MergeFailureKind.VerifyFailed;
+                    applyResult = new VcsApplyResult
+                    {
+                        Succeeded = false,
+                        FailureKind = serialKind,
+                        FailureReason = FormatDiffReviewFailure(serialReview),
+                        OutputLog = FormatDiffReviewLog(serialReview)
+                    };
+                }
+                else
+                {
+                    applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                        task,
+                        expectedSubmitted,
+                        preCommitGuard,
+                        targetBranchOverride,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else if (requiresIndependentDiffReview)
+            {
+                using CancellationTokenSource reviewCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task<IndependentDiffReviewResult> parallelReviewTask = _independentDiffReviewService!
+                    .ReviewCandidateAsync(task, expectedSubmitted, reviewCts.Token);
+                IndependentDiffReviewResult? completedReviewInGuard = null;
+                Func<VcsPreCommitGuardContext, Task<string?>> effectiveGuard = async ctx =>
+                {
+                    if (preCommitGuard is not null)
+                    {
+                        string? baseErr = await preCommitGuard(ctx).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(baseErr))
+                        {
+                            return baseErr;
+                        }
+                    }
+
+                    IndependentDiffReviewResult reviewRes = await parallelReviewTask.ConfigureAwait(false);
+                    completedReviewInGuard = reviewRes;
+                    return reviewRes.Passed ? null : FormatDiffReviewFailure(reviewRes);
+                };
+
+                try
+                {
+                    applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                        task,
+                        expectedSubmitted,
+                        effectiveGuard,
+                        targetBranchOverride,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (!parallelReviewTask.IsCompleted)
+                    {
+                        reviewCts.Cancel();
+                    }
+                    try
+                    {
+                        await parallelReviewTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 已在 guard 中处理或提前中止清理，吞掉避免未观察异常。
+                    }
+                }
+
+                // 正常审查驳回（NeedsChanges/Timeout）退回开发修复并自动重试（VerifyFailed）；仅只读篡改工作区保留 DeliveryVerificationFailed 阻断。
+                if (!applyResult.Succeeded &&
+                    completedReviewInGuard is { Passed: false } &&
+                    applyResult.FailureKind == Enum_MergeFailureKind.DeliveryVerificationFailed &&
+                    !string.Equals(completedReviewInGuard.FailureCode, "READ_ONLY_REVIEW_MUTATED_WORKTREE", StringComparison.Ordinal) &&
+                    !string.IsNullOrWhiteSpace(applyResult.FailureReason) &&
+                    applyResult.FailureReason.StartsWith(completedReviewInGuard.FailureCode ?? "INDEPENDENT_REVIEW_FAILED", StringComparison.Ordinal))
+                {
+                    applyResult = new VcsApplyResult
+                    {
+                        Succeeded = false,
+                        DeliveredRef = applyResult.DeliveredRef,
+                        TreeOrManifestHash = applyResult.TreeOrManifestHash,
+                        BaseHeadHash = applyResult.BaseHeadHash,
+                        DeliveredFiles = applyResult.DeliveredFiles,
+                        AutoMergedFiles = applyResult.AutoMergedFiles,
+                        Conflicts = applyResult.Conflicts,
+                        FailureKind = Enum_MergeFailureKind.VerifyFailed,
+                        FailureReason = applyResult.FailureReason,
+                        OutputLog = string.IsNullOrWhiteSpace(applyResult.OutputLog)
+                            ? FormatDiffReviewLog(completedReviewInGuard)
+                            : $"{applyResult.OutputLog}\n\n{FormatDiffReviewLog(completedReviewInGuard)}"
+                    };
+                }
+            }
+            else
+            {
+                applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                    task,
+                    expectedSubmitted,
+                    preCommitGuard,
+                    targetBranchOverride,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (applyResult.Succeeded && !string.IsNullOrWhiteSpace(applyResult.DeliveredRef))
+            {
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "归还或清理任务工作区");
+                bool worktreeCleaned = true;
+                string? cleanupWarning = null;
+                try
+                {
+                    if (_testQueueService is not null)
+                    {
+                        await _testQueueService
+                            .CancelRunsForTaskAsync(task.Id, "工单合入完成释放工作区前清理残留测试", cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    await _vcsProvider.ReleaseIsolationAsync(
+                        task,
+                        deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    worktreeCleaned = false;
+                    cleanupWarning = ex.Message;
+                    _logger.LogWarning(ex, "工单 #{TaskId} 交付成功，但清理隔离工作区时出现警告", task.Id);
+                }
+
+                _governanceService?.RecordDeliveredChangeSet(task, _boardService.Config.VcsKind, applyResult, expectedSubmitted);
+
+                IReadOnlySet<string>? deliveredChangedPaths = applyResult.DeliveredFiles.Count > 0
+                    ? applyResult.DeliveredFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    : preMergeChangedPaths;
+
+                bool handledByWorkflow = false;
+                if (workflowMergeObserver?.HasActiveWorkflowRun(task.Id) == true)
+                {
+                    handledByWorkflow = await workflowMergeObserver
+                        .OnMergeSucceededAsync(task, applyResult, worktreeCleaned, deliveredChangedPaths, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                if (!handledByWorkflow)
+                {
+                    _boardService.MarkMergeSucceeded(
+                        task.Id,
+                        applyResult.DeliveredRef,
+                        applyResult.OutputLog,
+                        clearWorktreeLocation: worktreeCleaned,
+                        changedFiles: deliveredChangedPaths);
+                }
+
+                if (applyResult.PushedToRemote && !applyResult.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(applyResult.LocalBaseBranchSyncMessage))
+                {
+                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{applyResult.LocalBaseBranchSyncMessage}");
+                }
+
+                if (!worktreeCleaned && !string.IsNullOrWhiteSpace(cleanupWarning))
+                {
+                    _boardService.AppendTaskNotice(task.Id, $"交付已完成，但清理隔离工作区失败，请稍后手动清理：{cleanupWarning}");
+                }
+
+                await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, targetBranchOverride, cancellationToken).ConfigureAwait(false);
+                await _tryRecordTaskLedgerAsync(task, TaskExecutionCoordinator.ResolveLedgerPhase(task), cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("工单 #{TaskId} 已成功交付，Ref={Commit}", task.Id, applyResult.DeliveredRef);
+                return;
+            }
+
+            string failureReason = applyResult.FailureReason ?? "未知交付错误";
+
+            // 活跃 Workflow 拥有合并失败单控权：彻底跳过 MarkMergeRetryNeededWithOutcome 与 MergeRetryCoordinator，
+            // 由 IWorkflowMergeObserver 清 MergeLockTaskId 并单事务推进 onMergeFail。
+            if (workflowMergeObserver?.HasActiveWorkflowRun(task.Id) == true)
+            {
+                bool handledByWorkflow = await workflowMergeObserver
+                    .OnMergeFailedAsync(task, applyResult, failureReason, cancellationToken)
+                    .ConfigureAwait(false);
+                if (handledByWorkflow)
+                {
+                    return;
+                }
+            }
+
+            MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
+                task.Id,
+                failureReason,
+                applyResult.OutputLog,
+                applyResult.FailureKind,
+                applyResult.BaseHeadHash);
+            TaskItem updated = retryOutcome.Task;
+
+            if (updated.Status == Enum_TaskStatus.Running)
+            {
+                string? fullLogFilePath = TryPersistMergeFailureLog(updated, applyResult.OutputLog);
+                MergeFailureDiagnostics diagnostics = MergeFailureDiagnosticsExtractor.Extract(
+                    applyResult.FailureKind,
+                    failureReason,
+                    applyResult.OutputLog,
+                    applyResult.Conflicts,
+                    fullLogFilePath);
+                HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(updated));
+                string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
+                    updated,
+                    failureReason,
+                    applyResult.OutputLog,
+                    applyResult.FailureKind,
+                    retryProfile,
+                    _boardService.Config,
+                    _vcsProvider.Capabilities,
+                    diagnostics,
+                    fullLogFilePath);
+                await _mergeRetryCoordinator.HandleRetryableFailureAsync(
+                    retryOutcome,
+                    failureReason,
+                    retryPrompt,
+                    cancellationToken,
+                    diagnostics).ConfigureAwait(false);
+            }
+            else if (updated.Status == Enum_TaskStatus.Failed)
+            {
+                await _tryRecordTaskLedgerAsync(updated, TaskExecutionCoordinator.ResolveLedgerPhase(updated), cancellationToken).ConfigureAwait(false);
+                _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+            }
+        }
+        finally
+        {
+            _mergeProgressObserver?.EndMerge(task.Id);
+        }
+    }
+
+    public async Task NotifyOriginalSessionMergedAsync(
+        TaskItem task,
+        string mergedCommitHash,
+        bool worktreeCleaned,
+        string? targetBranchOverride,
+        CancellationToken cancellationToken)
+    {
+        string baseBranch = !string.IsNullOrWhiteSpace(targetBranchOverride)
+            ? targetBranchOverride.Trim()
+            : (!string.IsNullOrWhiteSpace(task.BaseBranchOverride) ? task.BaseBranchOverride.Trim() : _boardService.Config.BaseBranch);
+        string shortCommit = mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)];
+        string cleanupSuffix = worktreeCleaned ? "分支与 Worktree 已自动清理" : "Worktree 清理出现警告，请留意事件日志";
+        string mergedMessage = $"工单 #{task.Id} 已正式合入 {baseBranch}（提交：{shortCommit}），{cleanupSuffix}，任务已完成。";
+
+        _governanceService?.ClearTaskReadOnlyBaselines(task.Id);
+        // 合法合入主干后同步推进共享主仓上的活跃只读基线，避免并发 PlanOnly / Workflow(read_only) 被误判篡改
+        _governanceService?.RefreshSharedMainReadOnlyBaselines(_boardService.Config.RepositoryRoot);
+        bool wokeWaiter = _mergeWaitHub?.NotifyMerged(task.Id, mergedCommitHash, baseBranch, mergedMessage) == true;
+        bool updatedMetadata = false;
+
+        List<string> allSessionIds = [];
+        HashSet<string> seenSessions = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(task.SessionId) && seenSessions.Add(task.SessionId.Trim()))
+        {
+            allSessionIds.Add(task.SessionId.Trim());
+        }
+        foreach (string sid in task.SessionIds)
+        {
+            if (!string.IsNullOrWhiteSpace(sid) && seenSessions.Add(sid.Trim()))
+            {
+                allSessionIds.Add(sid.Trim());
+            }
+        }
+
+        foreach (TaskSessionRecord rec in task.SessionRecords)
+        {
+            if (!string.IsNullOrWhiteSpace(rec.SessionId) && seenSessions.Add(rec.SessionId.Trim()))
+            {
+                allSessionIds.Add(rec.SessionId.Trim());
+            }
+        }
+
+        if (allSessionIds.Count > 0)
+        {
+            foreach (string sid in allSessionIds)
+            {
+                try
+                {
+                    string sessionAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
+                    IHarnessAdapter adapter = _adapterRegistry.Resolve(sessionAdapterName);
+                    if (!adapter.IsAvailable)
+                    {
+                        continue;
+                    }
+
+                    bool isCurrentSession = string.Equals(sid, task.SessionId, StringComparison.OrdinalIgnoreCase);
+                    bool ok = await adapter.MarkSessionMergedAsync(
+                        sid,
+                        task.Id,
+                        isCurrentSession ? task.SessionTitle : null,
+                        mergedCommitHash,
+                        cancellationToken).ConfigureAwait(false);
+                    updatedMetadata |= ok;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "同步更新工单 #{TaskId} 关联会话 {SessionId} 合入状态失败", task.Id, sid);
+                }
+            }
+        }
+
+        if (wokeWaiter || !worktreeCleaned)
+        {
+            try
+            {
+                _messageService?.SendMessage(task.Id, new SendTaskMessageRequest
+                {
+                    SenderRole = Enum_MessageSenderRole.System,
+                    Kind = Enum_MessageKind.Notice,
+                    Content = mergedMessage
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "写入工单 #{TaskId} 合入系统通知消息失败", task.Id);
+            }
+        }
+
+        if (wokeWaiter || updatedMetadata)
+        {
+            string notifyDetail = wokeWaiter && updatedMetadata
+                ? "已唤醒等待中的原会话并同步更新会话合入标识。"
+                : wokeWaiter
+                    ? "已唤醒等待中的原会话告知合入完成。"
+                    : "已同步更新原会话标题与 merged 标签标识合入完成。";
+            _boardService.AppendTaskNotice(task.Id, notifyDetail);
+        }
+    }
+
+    public async Task<TaskItem> SubmitTaskDeliverableAsync(
+        long taskId,
+        string? completionSummary,
+        CancellationToken cancellationToken,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null,
+        IReadOnlyList<string>? unresolved = null,
+        bool? autoMergeOverride = null,
+        bool skipTestCheck = false,
+        bool allowWorkflowEngineCaller = false,
+        bool pushBranchOnBranchOnly = false,
+        string? remoteBranchOnBranchOnly = null,
+        string? selfReviewSummary = null,
+        IReadOnlyList<string>? reviewFindings = null)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        TaskGovernanceService.EnsureTaskScopeConfigNotCorrupted(detail.Task, "提交交付物");
+
+        // 入口优先校验 Walkthrough（若附带 walkthroughContent 则先行落盘），未填写时立即拦截。
+        string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(
+            taskId,
+            walkthroughDocPath,
+            walkthroughContent);
+
+        _mergeWaitHub?.ClearPendingRetry(taskId);
+
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+
+        bool isParentWrapUpWithoutWorktree = detail.Subtasks.Count > 0 &&
+            string.IsNullOrWhiteSpace(detail.Task.WorktreePath) &&
+            string.IsNullOrWhiteSpace(detail.Task.BranchName);
+        bool isUnscopedExternal = detail.Task.ExecutionMode == Enum_ExecutionMode.ExternalSession &&
+            detail.Task.AllowedScopes.Count == 0 &&
+            _boardService.Config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope &&
+            _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.None;
+        bool applyCodeGates = !isParentWrapUpWithoutWorktree && !isUnscopedExternal;
+        bool effectiveAutoMerge = autoMergeOverride ?? detail.Task.AutoMerge;
+        bool asyncSubmitEligible = _boardService.Config.EnableAsyncSubmitVerification &&
+            effectiveAutoMerge &&
+            _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
+        bool asyncIndependentReviewEnabled = asyncSubmitEligible &&
+            _boardService.Config.IndependentDiffReview.Enabled &&
+            _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+            _independentDiffReviewService is not null;
+
+        if (applyCodeGates &&
+            _boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
+            _vcsProvider.Capabilities.SupportsAutoStageCommit)
+        {
+            IReadOnlyList<string> approvedExcludedExemptions = _governanceService?.GetApprovedExcludedScopeExemptions(detail.Task.Id) ?? [];
+            VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
+                detail.Task,
+                completionSummary,
+                detail.Task.AllowedScopes,
+                detail.Task.ExcludedScopes,
+                approvedExcludedExemptions,
+                cancellationToken).ConfigureAwait(false);
+            if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
+            {
+                _boardService.AppendTaskNotice(taskId, prepResult.Notice);
+            }
+        }
+
+        VcsCandidateSnapshot? candidate = null;
+        IReadOnlySet<string>? preChangedPaths = null;
+
+        // 防父单 [收尾] 审计修复静默遗落在未合入分支/隔离目录（全 6 VCS 统一提前拦截，避免被前置门禁遮蔽或写入 SubmittedCandidate 副作用）：
+        // 仅当顶层父单存在实际代码改动、当前 AutoMerge=false、仓库默认合入主干、且调用方未显式传 autoMergeOverride=false 时阻断。
+        bool isTopLevelParent = detail.Subtasks.Count > 0 && !detail.Task.ParentTaskId.HasValue;
+        if (isTopLevelParent &&
+            applyCodeGates &&
+            !effectiveAutoMerge &&
+            _boardService.Config.AutoMergeByDefault &&
+            autoMergeOverride != false)
+        {
+            try
+            {
+                preChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 无法探测时按工作区存在潜在改动保守检查
+            }
+
+            bool hasActualCodeChanges = preChangedPaths is null
+                ? !string.IsNullOrWhiteSpace(detail.Task.WorktreePath)
+                : preChangedPaths.Count > 0;
+            if (hasActualCodeChanges)
+            {
+                string changedPreview = preChangedPaths is { Count: > 0 }
+                    ? string.Join("、", preChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(6).Select(p => $"`{p}`")) +
+                      (preChangedPaths.Count > 6 ? $" 等共 {preChangedPaths.Count} 个文件" : string.Empty)
+                    : "收尾工作区存在代码改动";
+                throw new GovernanceGateException(
+                    "PARENT_CODE_FIX_UNMERGED",
+                    detail.Task.Id,
+                    $"顶层父单 #{detail.Task.Id} 在收尾工作区存在实际代码改动（{changedPreview}），但当前 AutoMerge=false 且仓库默认合入主干（AutoMergeByDefault=true），直接分支交付会导致修复静默遗落在未合入分支/隔离目录。请显式二选一确认交付方式。",
+                    suggestedActions:
+                    [
+                        $"agentboard submit {detail.Task.Id} --auto-merge true -m \"...\"（合入主干）",
+                        $"agentboard submit {detail.Task.Id} --auto-merge false -m \"...\"（确认仅留分支/隔离交付）"
+                    ]);
+            }
+        }
+
+        if (applyCodeGates && _deliveryGateService is not null && !asyncSubmitEligible)
+        {
+            await _deliveryGateService
+                .EnsureSubmitTestVerificationAsync(detail.Task, effectiveAutoMerge, skipTestCheck, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (applyCodeGates && (_governanceService is not null || !_vcsProvider.Capabilities.SupportsLocalCommit))
+        {
+            preChangedPaths ??= await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (_governanceService is not null && preChangedPaths is not null)
+            {
+                _governanceService.EnsureScopeAllowedForDelivery(detail.Task, preChangedPaths, notifyParentOnBlock: true);
+            }
+
+            if (_vcsProvider.Capabilities.SupportsLocalCommit && !effectiveAutoMerge)
+            {
+                // 分支交付模式先跑分支/干净度校验，保留原有标准报错信息。
+                await _vcsProvider.VerifyReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+
+            candidate = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (_vcsProvider.Capabilities.SupportsLocalCommit &&
+                candidate.Files.Count == 0 &&
+                preChangedPaths is { Count: > 0 })
+            {
+                // 兼容仅存在 mock Git manager 返回路径列表的场景。
+                Dictionary<string, VcsFileEntry> synthesized = new(StringComparer.OrdinalIgnoreCase);
+                foreach (string p in preChangedPaths)
+                {
+                    synthesized[p] = new VcsFileEntry
+                    {
+                        RelativePath = p,
+                        ChangeKind = VcsFileChangeKind.Modified
+                    };
+                }
+                candidate = new VcsCandidateSnapshot
+                {
+                    BaselineId = candidate.BaselineId,
+                    Fingerprint = !string.IsNullOrWhiteSpace(candidate.Fingerprint) ? candidate.Fingerprint : (detail.Task.BranchName ?? $"branch-{taskId}"),
+                    CommitOrRevision = candidate.CommitOrRevision,
+                    Files = synthesized,
+                    ChangedPaths = new HashSet<string>(preChangedPaths, StringComparer.OrdinalIgnoreCase),
+                    IsClean = candidate.IsClean,
+                    DirtyFiles = candidate.DirtyFiles
+                };
+            }
+
+            if (_governanceService is not null)
+            {
+                IReadOnlySet<string> changedForScope = candidate.ChangedPaths.Count > 0
+                    ? candidate.ChangedPaths
+                    : (preChangedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                _governanceService.EnsureScopeAllowedForDelivery(detail.Task, changedForScope, candidate.Fingerprint, notifyParentOnBlock: true);
+                if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(detail.Task.Id).Count > 0)
+                {
+                    TaskDeliveryGateService repairGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
+                    await repairGate
+                        .EnsureEvidenceBackedTestRepairsValidAsync(detail.Task, changedForScope, cancellationToken, candidate.Fingerprint)
+                        .ConfigureAwait(false);
+                }
+                if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+                {
+                    _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
+                }
+
+                VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
+                if (scalePolicy.Enabled && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                {
+                    Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
+                    if (filesToEvaluate.Count > 0)
+                    {
+                        TaskScaleWaiver? activeWaiver = _governanceService.GetActiveScaleWaiver(detail.Task.Id, candidate.Fingerprint);
+                        TestDiffGuardResult guardResult = await TestDiffGuardEvaluator.EvaluateAsync(
+                            detail.Task.WorktreePath,
+                            candidate.BaselineId,
+                            filesToEvaluate,
+                            scalePolicy,
+                            activeWaiver,
+                            _processRunner,
+                            supportsGitDiff: _vcsProvider.Capabilities.SupportsLocalCommit,
+                            vcsProvider: _vcsProvider,
+                            task: detail.Task,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        if (!guardResult.Passed)
+                        {
+                            string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", guardResult.Violations)}";
+                            if (scalePolicy.BlockOnViolation)
+                            {
+                                List<string> suggestions = detail.Task.ParentTaskId.HasValue
+                                    ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\""]
+                                    : [$"请通过 CLI（agentboard gov grant-scale-waiver {detail.Task.Id}）或 REST（POST /api/tasks/{detail.Task.Id}/governance/grant-scale-waiver）授予定量豁免，或精简/拆分新增测试规模。"];
+                                throw new GovernanceGateException(
+                                    "TEST_SCALE_POLICY_VIOLATION",
+                                    detail.Task.Id,
+                                    summaryText,
+                                    candidateFingerprint: candidate.Fingerprint,
+                                    suggestedActions: suggestions);
+                            }
+
+                            _boardService.AppendTaskNotice(detail.Task.Id, $"[ScalePolicyWarning] {summaryText}");
+                        }
+                    }
+                }
+
+                if (!asyncIndependentReviewEnabled)
+                {
+                    bool allowInlineSelfReview = _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+                        !_boardService.Config.IndependentDiffReview.Enabled;
+                    if (allowInlineSelfReview)
+                    {
+                        _governanceService.TryRecordInlineSelfReviewForSubmit(
+                            detail.Task,
+                            candidate.BaselineId,
+                            candidate.Fingerprint,
+                            candidate.Files,
+                            selfReviewSummary,
+                            completionSummary,
+                            reviewFindings);
+                    }
+
+                    _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
+                }
+
+                _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
+            }
+        }
+        else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        {
+            _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint: null);
+        }
+
+        if (!effectiveAutoMerge)
+        {
+            string? verifiedRef = _vcsProvider.Capabilities.SupportsLocalCommit
+                ? await _vcsProvider.VerifyReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false)
+                : null;
+            string deliveredRef = !string.IsNullOrWhiteSpace(verifiedRef)
+                ? verifiedRef
+                : (!string.IsNullOrWhiteSpace(candidate?.CommitOrRevision)
+                    ? candidate.CommitOrRevision
+                    : (candidate?.Fingerprint ?? $"snap-{taskId}"));
+
+            VcsBranchPublishResult? pushedBranchResult = null;
+            if (pushBranchOnBranchOnly)
+            {
+                pushedBranchResult = await _vcsProvider.PushBranchAsync(
+                    detail.Task,
+                    remoteBranchOnBranchOnly,
+                    allowForceWithLease: true,
+                    cancellationToken).ConfigureAwait(false);
+                if (!pushedBranchResult.Succeeded)
+                {
+                    throw new InvalidOperationException(
+                        pushedBranchResult.FailureReason ?? $"推送分支到远端 '{remoteBranchOnBranchOnly ?? detail.Task.BranchName}' 失败。");
+                }
+            }
+
+            IReadOnlySet<string>? branchChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
+                ? candidate.ChangedPaths
+                : preChangedPaths;
+            if (branchChangedPaths is null)
+            {
+                try
+                {
+                    branchChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "工单 #{TaskId} 分支交付前采集改动文件列表失败（不影响交付）", taskId);
+                }
+            }
+
+            TaskItem deliveredTask = _boardService.MarkDeliveredOnBranch(
+                taskId,
+                deliveredRef,
+                completionSummary,
+                validatedWalkthrough,
+                changedFiles: branchChangedPaths,
+                allowWorkflowEngineCaller: allowWorkflowEngineCaller);
+
+            if (pushedBranchResult is { Succeeded: true })
+            {
+                _boardService.AppendTaskNotice(
+                    taskId,
+                    $"分支交付已完成并推送至远端分支 '{pushedBranchResult.RemoteBranch}'（提交：{deliveredRef[..Math.Min(12, deliveredRef.Length)]}）。");
+            }
+
+            if (applyCodeGates && _governanceService is not null && candidate is not null)
+            {
+                _governanceService.RecordDeliveredChangeSet(
+                    deliveredTask,
+                    _boardService.Config.VcsKind,
+                    new VcsApplyResult
+                    {
+                        Succeeded = true,
+                        DeliveredRef = deliveredRef,
+                        TreeOrManifestHash = candidate.Fingerprint,
+                        BaseHeadHash = candidate.BaselineId,
+                        DeliveredFiles = candidate.Files,
+                        PushedToRemote = pushedBranchResult?.PushedToRemote ?? false,
+                        OutputLog = pushedBranchResult is { Succeeded: true }
+                            ? $"已通过范围与审阅门禁并推送至远端分支 {pushedBranchResult.RemoteBranch}。"
+                            : "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
+                    },
+                    candidate);
+            }
+
+            if (_vcsProvider.Capabilities.UsesInPlaceWorkspace)
+            {
+                if (_testQueueService is not null)
+                {
+                    await _testQueueService
+                        .CancelRunsForTaskAsync(taskId, "分支/隔离交付释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                await _vcsProvider.ReleaseIsolationAsync(deliveredTask, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                _boardService.ClearWorktreeLocation(taskId);
+            }
+
+            await _tryRecordTaskLedgerAsync(deliveredTask, TaskExecutionCoordinator.ResolveLedgerPhase(deliveredTask), cancellationToken).ConfigureAwait(false);
+            return deliveredTask;
+        }
+
+        return _boardService.MarkSubmittedForMerge(
+            taskId,
+            completionSummary,
+            validatedWalkthrough,
+            allowWorkflowEngineCaller: allowWorkflowEngineCaller);
+    }
+
+    public static Dictionary<string, VcsFileEntry> BuildFilesForScaleEvaluation(VcsCandidateSnapshot candidate)
+    {
+        Dictionary<string, VcsFileEntry> result = new(candidate.Files, StringComparer.OrdinalIgnoreCase);
+        foreach (string dirtyLine in candidate.DirtyFiles)
+        {
+            if (string.IsNullOrWhiteSpace(dirtyLine))
+            {
+                continue;
+            }
+
+            VcsFileChangeKind kind = VcsFileChangeKind.Modified;
+            string relRaw = dirtyLine;
+            if (dirtyLine.Length > 3 && dirtyLine[2] == ' ')
+            {
+                string code = dirtyLine[..2];
+                relRaw = dirtyLine[3..].Trim();
+                if (code == "??" || code.Contains('A'))
+                {
+                    kind = VcsFileChangeKind.Added;
+                }
+                else if (code.Contains('D'))
+                {
+                    kind = VcsFileChangeKind.Deleted;
+                }
+            }
+
+            int arrowIdx = relRaw.IndexOf(" -> ", StringComparison.Ordinal);
+            if (arrowIdx >= 0)
+            {
+                relRaw = relRaw[(arrowIdx + 4)..];
+            }
+
+            string norm = ScopePathMatcher.NormalizePath(relRaw.Trim('"'), allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(norm) &&
+                (!result.TryGetValue(norm, out VcsFileEntry? existing) ||
+                 (kind != VcsFileChangeKind.Modified && existing.ChangeKind == VcsFileChangeKind.Modified)))
+            {
+                result[norm] = new VcsFileEntry
+                {
+                    RelativePath = norm,
+                    ChangeKind = kind
+                };
+            }
+        }
+
+        foreach (string cleanPath in candidate.ChangedPaths)
+        {
+            string norm = ScopePathMatcher.NormalizePath(cleanPath, allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(norm) && !result.ContainsKey(norm))
+            {
+                result[norm] = new VcsFileEntry
+                {
+                    RelativePath = norm,
+                    ChangeKind = VcsFileChangeKind.Modified
+                };
+            }
+        }
+
+        return result;
+    }
+
+    private static VcsCandidateSnapshot? BuildExpectedCandidateSnapshot(TaskItem task, TaskRoundRecord? submittedRound)
+    {
+        if (submittedRound is null || string.IsNullOrWhiteSpace(submittedRound.CandidateFingerprint))
+        {
+            return null;
+        }
+
+        return new VcsCandidateSnapshot
+        {
+            BaselineId = submittedRound.SubmittedBaselineId ?? task.BaselineCommitHash ?? string.Empty,
+            Fingerprint = submittedRound.CandidateFingerprint,
+            Files = new Dictionary<string, VcsFileEntry>(submittedRound.SubmittedCandidateFiles, StringComparer.OrdinalIgnoreCase),
+            ChangedPaths = new HashSet<string>(submittedRound.SubmittedCandidateFiles.Keys, StringComparer.OrdinalIgnoreCase),
+            IsClean = true
+        };
+    }
+
+    private Func<VcsPreCommitGuardContext, Task<string?>>? BuildPreCommitGuard(
+        TaskItem task,
+        VcsCandidateSnapshot? expectedSubmitted,
+        CancellationToken cancellationToken)
+    {
+        if (_governanceService is null)
+        {
+            return null;
+        }
+
+        return async ctx =>
+        {
+            ScopeEvaluationResult eval = _governanceService.EvaluateChangedPaths(task, ctx.CandidateFiles.Keys);
+            if (eval.ShouldBlock)
+            {
+                if (eval.ExcludedViolations.Count > 0)
+                {
+                    return $"推送前门禁拦截：存在触犯已排除黑名单的文件改动：{string.Join("、", eval.ExcludedViolations.Take(8))}";
+                }
+                if (eval.OutOfScopeFiles.Count > 0)
+                {
+                    return $"推送前门禁拦截：存在超出批准范围的文件改动：{string.Join("、", eval.OutOfScopeFiles.Take(8))}";
+                }
+                return "推送前门禁拦截：工单未声明批准改动范围（RequireScope）。";
+            }
+
+            if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(task.Id).Count > 0)
+            {
+                TaskDeliveryGateService repairGate = _deliveryGateService
+                    ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
+                try
+                {
+                    await repairGate.EnsureEvidenceBackedTestRepairsValidAsync(
+                        task,
+                        ctx.CandidateFiles.Keys.ToList(),
+                        cancellationToken,
+                        expectedSubmitted?.Fingerprint,
+                        candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
+                        baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
+                }
+                catch (GovernanceGateException gex)
+                {
+                    return $"推送前门禁拦截（{gex.Code}）：{gex.Message}";
+                }
+            }
+
+            if (expectedSubmitted is not null && expectedSubmitted.Files.Count > 0)
+            {
+                foreach ((string relPath, VcsFileEntry actualEntry) in ctx.CandidateFiles)
+                {
+                    if (!expectedSubmitted.Files.TryGetValue(relPath, out VcsFileEntry? expectedEntry))
+                    {
+                        if (ctx.IsGitRebase && ctx.UpstreamChangedPaths.Contains(relPath))
+                        {
+                            ctx.AutoMergedFiles.Add(relPath);
+                            continue;
+                        }
+
+                        return $"交付字节校验失败：推送前出现了交卷清单之外的文件改动 {relPath}（当前 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。";
+                    }
+
+                    bool hasExpectedSha = !string.IsNullOrWhiteSpace(expectedEntry.Sha256) || expectedEntry.ChangeKind == VcsFileChangeKind.Deleted;
+                    if (actualEntry.ChangeKind != expectedEntry.ChangeKind ||
+                        (hasExpectedSha && !string.Equals(actualEntry.Sha256, expectedEntry.Sha256, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (ctx.IsGitRebase && ctx.UpstreamChangedPaths.Contains(relPath))
+                        {
+                            ctx.AutoMergedFiles.Add(relPath);
+                            if (_boardService.Config.BlockPushOnAutoMergedByteDrift)
+                            {
+                                return $"交付字节校验失败：文件 {relPath} 因并发变基自动合并导致内容偏移（策略 BlockPushOnAutoMergedByteDrift=true）。";
+                            }
+                            continue;
+                        }
+
+                        return $"交付字节校验失败：文件 {relPath} 交付内容与交卷版本不一致（期望 {expectedEntry.Sha256 ?? expectedEntry.ChangeKind.ToString()}，实测 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。";
+                    }
+                }
+            }
+
+            return null;
+        };
+    }
+
+    private bool HasMatchingPassedReview(TaskItem task, string? expectedFingerprint)
+    {
+        if (_governanceService is null)
+        {
+            return false;
+        }
+
+        TaskReviewRecord? latest = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
+        if (latest is null || latest.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedFingerprint))
+        {
+            return true;
+        }
+
+        return string.Equals(latest.CandidateFingerprint, expectedFingerprint, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatDiffReviewFailure(IndependentDiffReviewResult reviewRes)
+    {
+        string findingsText = reviewRes.Findings.Count > 0
+            ? $"（发现 {reviewRes.Findings.Count} 项：{string.Join("；", reviewRes.Findings.Take(5))}）"
+            : string.Empty;
+        string codePart = string.IsNullOrWhiteSpace(reviewRes.FailureCode) ? "INDEPENDENT_REVIEW_FAILED" : reviewRes.FailureCode;
+        return $"{codePart}：{reviewRes.Summary}{findingsText}";
+    }
+
+    private static string FormatDiffReviewLog(IndependentDiffReviewResult reviewRes)
+    {
+        if (reviewRes.Findings.Count == 0)
+        {
+            return reviewRes.Summary;
+        }
+
+        return $"{reviewRes.Summary}\n" + string.Join("\n", reviewRes.Findings.Select(f => $"- {f}"));
+    }
+
+    private string? TryPersistMergeFailureLog(TaskItem task, string? outputLog)
+    {
+        if (string.IsNullOrWhiteSpace(outputLog))
+        {
+            return null;
+        }
+
+        try
+        {
+            string storageDir = _boardService.Storage.GetTaskStorageDir(task.Id, createIfMissing: true);
+            string diagDir = Path.Combine(storageDir, "merge-failures");
+            Directory.CreateDirectory(diagDir);
+            string fileName = $"retry-{task.RetryCount}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}.log";
+            string fullPath = Path.Combine(diagDir, fileName);
+            File.WriteAllText(fullPath, outputLog, System.Text.Encoding.UTF8);
+            return fullPath;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "落盘工单 #{TaskId} 合并失败完整日志失败（忽略非致命异常）", task.Id);
+            return null;
+        }
+    }
+}

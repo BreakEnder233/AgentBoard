@@ -1,10 +1,5 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-using System.Threading.Channels;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -12,11 +7,9 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
-using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Services.Presets;
-using AgentBoard.Git.Vcs;
 using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Server.Services;
@@ -27,23 +20,17 @@ namespace AgentBoard.Server.Services;
 /// </summary>
 public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailureEvidenceProvider, IAsyncDisposable
 {
-    private const string DEFAULT_FALLBACK_TEST_TARGET = ".";
-    private const string DOTNET_EXECUTABLE = "dotnet";
     private const int STEP_SNIPPET_LIMIT = 2400;
 
     private readonly TaskBoardService _boardService;
     private readonly IProcessRunner _processRunner;
     private readonly BoardChangeNotifier _notifier;
     private readonly ILogger<TestExecutionQueueService> _logger;
-    private readonly ITaskTimelineRepository? _timelineRepository;
-    private readonly ITestQueueStateRepository? _stateRepository;
     private readonly TestDurationStatsService? _durationStats;
     private readonly TestProfilerService? _testProfiler;
     private readonly SmartTestAdvisorService _smartTestAdvisor;
-    private readonly Channel<PersistenceWorkItem>? _persistenceChannel;
-    private readonly Task? _persistenceWorkerTask;
-    private readonly ConcurrentDictionary<string, long> _latestQueuedRunPersistenceVersions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<(long TaskId, string PresetKey), long> _latestVerifiedTreePersistenceVersions = new();
+    private readonly TestQueuePersistenceWorker _persistenceWorker;
+    private readonly VerifiedTreeReuseService _verifiedTreeService;
     private volatile IVcsWorkspaceProvider? _vcsProvider;
     private volatile Action<long, string, string>? _workflowTestCancelHandler;
     private readonly Lock _syncRoot = new();
@@ -52,11 +39,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private readonly Dictionary<string, TestQueueEntry> _allRuns = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _runEnqueueSequence = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _completedOrder = [];
-    private readonly Dictionary<(long TaskId, string PresetKey), VerifiedTreeRecord> _verifiedTrees = [];
     private readonly Dictionary<long, TestFailureEvidence> _latestFailureEvidence = [];
-    private long _persistenceVersion;
     private long _nextEnqueueSequence;
-    private int _disposed;
 
     public TestExecutionQueueService(
         TaskBoardService boardService,
@@ -74,8 +58,6 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         _processRunner = processRunner;
         _notifier = notifier;
         _logger = logger;
-        _timelineRepository = timelineRepository;
-        _stateRepository = stateRepository;
         _durationStats = durationStats;
         _vcsProvider = vcsProvider;
         _testProfiler = testProfiler;
@@ -85,16 +67,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             notifier,
             durationStats,
             testProfiler);
-        if (_stateRepository is not null || _timelineRepository is not null)
-        {
-            _persistenceChannel = Channel.CreateUnbounded<PersistenceWorkItem>(new UnboundedChannelOptions
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false
-            });
-            _persistenceWorkerTask = Task.Run(ProcessPersistenceQueueAsync);
-        }
+        _persistenceWorker = new TestQueuePersistenceWorker(stateRepository, timelineRepository, logger);
+        _verifiedTreeService = new VerifiedTreeReuseService(boardService, processRunner, logger, _syncRoot, () => _vcsProvider);
         RestorePersistedState();
     }
 
@@ -120,39 +94,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         }
     }
 
-    public async Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
+    public Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
         long taskId,
         string? verifyPreset,
         string? filter,
         CancellationToken cancellationToken)
-    {
-        if (!string.IsNullOrWhiteSpace(filter))
-        {
-            return MergeConflictPrecheckResult.NoConflict();
-        }
-
-        if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsMerge)
-        {
-            return MergeConflictPrecheckResult.NoConflict();
-        }
-
-        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
-        if (detail is null || string.IsNullOrWhiteSpace(detail.Task.WorktreePath) || !Directory.Exists(detail.Task.WorktreePath))
-        {
-            return MergeConflictPrecheckResult.NoConflict();
-        }
-
-        string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? detail.Task.VerifyPreset : verifyPreset.Trim();
-        if (string.Equals(resolvedPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase) ||
-            VerifiedTreeReuseMatcher.IsDocsOnlyPreset(resolvedPreset))
-        {
-            return MergeConflictPrecheckResult.NoConflict();
-        }
-
-        return await GitMergeConflictPrechecker
-            .CheckAsync(_processRunner, _boardService.Config, detail.Task.WorktreePath, cancellationToken)
-            .ConfigureAwait(false);
-    }
+        => _verifiedTreeService.CheckMergeConflictsBeforeTestAsync(taskId, verifyPreset, filter, cancellationToken);
 
     public TestRunRecord EnqueueTaskTestRun(
         long taskId,
@@ -208,49 +155,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics, isWorkflowManaged: isWorkflowManaged, fastSlot: fastSlot);
     }
 
-    public async Task<DocsOnlyShortcutResult> TryCheckDocsOnlyShortcutAsync(
+    public Task<DocsOnlyShortcutResult> TryCheckDocsOnlyShortcutAsync(
         long taskId,
         string? filter,
         string? testTarget,
         CancellationToken cancellationToken)
-    {
-        if (!string.IsNullOrWhiteSpace(filter) || !string.IsNullOrWhiteSpace(testTarget))
-        {
-            return new DocsOnlyShortcutResult(IsDocsOnly: false, ChangedPaths: []);
-        }
-
-        TaskItem? task = _boardService.GetTask(taskId);
-        if (task is null ||
-            task.IsArchived ||
-            task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled ||
-            _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true ||
-            string.IsNullOrWhiteSpace(task.WorktreePath) ||
-            !Directory.Exists(task.WorktreePath))
-        {
-            return new DocsOnlyShortcutResult(IsDocsOnly: false, ChangedPaths: []);
-        }
-
-        BoardProjectConfig effectiveConfig = BoardConfigHotReloader
-            .ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath)
-            .EffectiveConfig;
-
-        await PrepareCandidateIfEnabledAsync(task, effectiveConfig, cancellationToken).ConfigureAwait(false);
-
-        (bool isDocsOnly, IReadOnlyList<string> changedPaths) = await EvaluateDocsOnlyChangedPathsAsync(
-            task,
-            effectiveConfig,
-            cancellationToken).ConfigureAwait(false);
-        bool needsManualCommit = false;
-        if (isDocsOnly &&
-            (_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
-            !effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit)
-        {
-            (bool clean, _, _) = await CaptureWorktreeTreeStateAsync(task.WorktreePath, task).ConfigureAwait(false);
-            needsManualCommit = !clean;
-        }
-
-        return new DocsOnlyShortcutResult(isDocsOnly, changedPaths, needsManualCommit);
-    }
+        => _verifiedTreeService.TryCheckDocsOnlyShortcutAsync(taskId, filter, testTarget, cancellationToken);
 
     private async Task<TestRunRecord> EnqueueTaskTestRunAsyncInternal(
         long taskId,
@@ -264,7 +174,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
 
-        await PrepareCandidateIfEnabledAsync(task, effectiveConfig, cancellationToken).ConfigureAwait(false);
+        await _verifiedTreeService.PrepareCandidateIfEnabledAsync(task, effectiveConfig, cancellationToken).ConfigureAwait(false);
 
         bool stepsExpanded = false;
         bool isFullSuiteRun = false;
@@ -272,28 +182,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         if (kind == Enum_TestRunKind.Preset &&
             steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
         {
-            List<string> rawCommands = steps
-                .Select(s => s.ShellCommand ?? s.DisplayCommand)
-                .ToList();
-            SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
-                rawCommands,
-                task.WorktreePath!,
-                effectiveConfig,
-                _processRunner,
-                cancellationToken,
-                _boardService.Runtime.EffectiveTestMaxCpuCores,
-                vcsProvider: _vcsProvider,
-                task: task,
-                historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
-            steps = expandResult.Steps
-                .Select(TestRunStepSpec.FromExpandedVerifyStep)
-                .ToList();
+            (SmartTestExpansionResult expandResult, List<TestRunStepSpec> expandedSpecs, bool fullSuite) =
+                await ExpandSmartStepsAsync(steps, task.WorktreePath!, effectiveConfig, task, resolvedPreset, kind, cancellationToken).ConfigureAwait(false);
+            steps = expandedSpecs;
             diagnostics = expandResult.Diagnostics;
             stepsExpanded = true;
-            isFullSuiteRun = expandResult.IsFullSuiteRun ||
-                (!expandResult.ContainsSmartToken &&
-                 kind == Enum_TestRunKind.Preset &&
-                 TestCoverageDropGuard.IsImplicitFullSuitePreset(resolvedPreset, rawCommands));
+            isFullSuiteRun = fullSuite;
         }
         else
         {
@@ -302,6 +196,38 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         }
 
         return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged, isFullSuiteRun: isFullSuiteRun, fastSlot: fastSlot);
+    }
+
+    private async Task<(SmartTestExpansionResult Result, List<TestRunStepSpec> Specs, bool IsFullSuiteRun)> ExpandSmartStepsAsync(
+        IReadOnlyList<TestRunStepSpec> sourceSteps,
+        string workingDirectory,
+        BoardProjectConfig effectiveConfig,
+        TaskItem? task,
+        string verifyPreset,
+        Enum_TestRunKind kind,
+        CancellationToken cancellationToken)
+    {
+        List<string> rawCommands = sourceSteps
+            .Select(s => s.ShellCommand ?? s.DisplayCommand)
+            .ToList();
+        SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
+            rawCommands,
+            workingDirectory,
+            effectiveConfig,
+            _processRunner,
+            cancellationToken,
+            _boardService.Runtime.EffectiveTestMaxCpuCores,
+            vcsProvider: _vcsProvider,
+            task: task,
+            historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+        List<TestRunStepSpec> expandedSpecs = expandResult.Steps
+            .Select(TestRunStepSpec.FromExpandedVerifyStep)
+            .ToList();
+        bool isFullSuiteRun = expandResult.IsFullSuiteRun ||
+            (!expandResult.ContainsSmartToken &&
+             kind == Enum_TestRunKind.Preset &&
+             TestCoverageDropGuard.IsImplicitFullSuitePreset(verifyPreset, rawCommands));
+        return (expandResult, expandedSpecs, isFullSuiteRun);
     }
 
     private (TaskItem Task, BoardProjectConfig EffectiveConfig, IReadOnlyList<TestDiagnosticItem> ReloadDiagnostics, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
@@ -333,7 +259,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? task.VerifyPreset : verifyPreset.Trim();
         string? normalizedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
         string? normalizedTarget = string.IsNullOrWhiteSpace(testTarget) ? null : testTarget.Trim();
-        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget, task.WorktreePath, reloadResult.EffectiveConfig);
+        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = _verifiedTreeService.BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget, task.WorktreePath, reloadResult.EffectiveConfig);
         return (task, reloadResult.EffectiveConfig, reloadResult.Diagnostics, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps);
     }
 
@@ -357,7 +283,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         bool isFastFiltered = kind == Enum_TestRunKind.Filtered &&
             (fastSlot || !string.IsNullOrWhiteSpace(normalizedFilter) || !string.IsNullOrWhiteSpace(normalizedTarget));
         bool useFastFilteredSlot = fastSlot && kind == Enum_TestRunKind.Filtered;
-        bool isFastLightweight = kind == Enum_TestRunKind.Preset && steps.Count > 0 && !ContainsHeavyBuildOrTestStep(steps);
+        bool isFastLightweight = kind == Enum_TestRunKind.Preset && steps.Count > 0 && !VerifiedTreeReuseService.ContainsHeavyBuildOrTestStep(steps);
         int effectivePriority = isMergeLockOwner
             ? BoardCoreConsts.TEST_PRIORITY_MERGE_LOCK_BOOST + task.Priority
             : retryTotal > 0
@@ -405,6 +331,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
         lock (_syncRoot)
         {
+            // 并发锁序不变量（严禁移出 _syncRoot）：
+            // CancelTaskAsync 先将工单置为 Cancelled 再调用 CancelRunsForTask 获取 _syncRoot 清理排队/运行项；
+            // 本处必须在持有 _syncRoot 期间读取 _boardService.GetTask(task.Id)，与取消路径构成严格 happens-before，
+            // 防止已撤销/归档工单的迟到测试请求穿透入队（且 _boardService.GetTask 内部不反向获取本队列 _syncRoot，无循环锁）。
             TaskItem? latestTask = _boardService.GetTask(task.Id);
             if (latestTask is null || latestTask.IsArchived || latestTask.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
             {
@@ -431,11 +361,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 if (existing.TaskId == task.Id && existing.Kind != Enum_TestRunKind.MergeVerify)
                 {
                     _queued.RemoveAt(i);
-                    EnqueueDeleteQueuedRunUnderLock(existing.RunId);
+                    _persistenceWorker.EnqueueDeleteQueuedRun(existing.RunId);
                     existing.MarkCancelled($"已被工单 #{task.Id} 的新测试请求 {runId} 替代。");
                     existing.DisposeCancellation();
                     RecordCompletedUnderLock(existing);
-                    EnqueueRecordSpanCompletedUnderLock(existing.SpanRunId, Enum_TestRunStatus.Cancelled, existing.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                    _persistenceWorker.EnqueueRecordSpanCompleted(existing.SpanRunId, Enum_TestRunStatus.Cancelled, existing.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                     cancelledOld.Add(existing);
                 }
             }
@@ -443,8 +373,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             _allRuns[runId] = entry;
             _runEnqueueSequence[runId] = ++_nextEnqueueSequence;
             InsertQueuedSortedUnderLock(entry);
-            EnqueuePersistQueuedRunUnderLock(entry, normalizedTarget);
-            EnqueueRecordSpanEnqueuedUnderLock(entry);
+            _persistenceWorker.EnqueuePersistQueuedRun(entry, normalizedTarget);
+            _persistenceWorker.EnqueueRecordSpanEnqueued(entry);
             PumpQueueUnderLock(hasExecutableMergeWork);
             snapshot = entry.ToRecord(GetQueuePositionUnderLock(entry.RunId));
         }
@@ -496,7 +426,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             _allRuns[runId] = entry;
             _runEnqueueSequence[runId] = ++_nextEnqueueSequence;
             InsertQueuedSortedUnderLock(entry);
-            EnqueueRecordSpanEnqueuedUnderLock(entry);
+            _persistenceWorker.EnqueueRecordSpanEnqueued(entry);
             PumpQueueUnderLock(hasExecutableMergeWork);
         }
 
@@ -514,7 +444,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     {
                         entry.MarkCancelled("合并验证排队期间被取消。");
                         RecordCompletedUnderLock(entry);
-                        EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                        _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                         cancelledFromQueue = true;
                     }
                 }
@@ -564,8 +494,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         long taskId,
         string verifyPreset,
         string treeHash,
-        out string? verifiedRunId) =>
-        TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, effectiveConfig: null, out verifiedRunId);
+        out string? verifiedRunId)
+        => _verifiedTreeService.TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, out verifiedRunId);
 
     public bool TryFindReusableVerifiedTree(
         long taskId,
@@ -573,171 +503,28 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         string treeHash,
         BoardProjectConfig? effectiveConfig,
         out string? verifiedRunId)
-    {
-        verifiedRunId = null;
-        if (string.IsNullOrWhiteSpace(treeHash))
-        {
-            return false;
-        }
-
-        BoardProjectConfig dominanceConfig = ResolveEffectiveDominanceConfig(effectiveConfig);
-        string presetKey = NormalizePresetKey(verifyPreset);
-        string normalizedTree = treeHash.Trim();
-        lock (_syncRoot)
-        {
-            if (_verifiedTrees.TryGetValue((taskId, presetKey), out VerifiedTreeRecord? exact) &&
-                string.Equals(exact.TreeHash, normalizedTree, StringComparison.OrdinalIgnoreCase))
-            {
-                verifiedRunId = exact.RunId;
-                return true;
-            }
-
-            VerifiedTreeRecord? covering = _verifiedTrees
-                .Where(pair => pair.Key.TaskId == taskId &&
-                               string.Equals(pair.Value.TreeHash, normalizedTree, StringComparison.OrdinalIgnoreCase) &&
-                               dominanceConfig.DoesVerifyPresetCover(pair.Key.PresetKey, presetKey))
-                .Select(pair => pair.Value)
-                .OrderByDescending(v => v.VerifiedAtUtc)
-                .FirstOrDefault();
-            if (covering is not null)
-            {
-                verifiedRunId = covering.RunId;
-                return true;
-            }
-        }
-
-        return false;
-    }
+        => _verifiedTreeService.TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, effectiveConfig, out verifiedRunId);
 
     public bool TryGetVerifiedTreeRecord(
         long taskId,
         string? verifyPreset,
-        [NotNullWhen(true)] out PersistedVerifiedTree? record) =>
-        TryGetVerifiedTreeRecord(taskId, verifyPreset, effectiveConfig: null, out record);
+        [NotNullWhen(true)] out PersistedVerifiedTree? record)
+        => _verifiedTreeService.TryGetVerifiedTreeRecord(taskId, verifyPreset, out record);
 
     public bool TryGetVerifiedTreeRecord(
         long taskId,
         string? verifyPreset,
         BoardProjectConfig? effectiveConfig,
         [NotNullWhen(true)] out PersistedVerifiedTree? record)
-    {
-        BoardProjectConfig dominanceConfig = ResolveEffectiveDominanceConfig(effectiveConfig);
-        string presetKey = NormalizePresetKey(verifyPreset);
-        lock (_syncRoot)
-        {
-            KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord>? best = _verifiedTrees
-                .Where(pair => pair.Key.TaskId == taskId &&
-                               (string.Equals(pair.Key.PresetKey, presetKey, StringComparison.OrdinalIgnoreCase) ||
-                                dominanceConfig.DoesVerifyPresetCover(pair.Key.PresetKey, presetKey)))
-                .OrderByDescending(pair => pair.Value.VerifiedAtUtc)
-                .ThenByDescending(pair => string.Equals(pair.Key.PresetKey, presetKey, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
-                .Cast<KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord>?>()
-                .FirstOrDefault();
-            if (best is { } matched)
-            {
-                record = new PersistedVerifiedTree
-                {
-                    TaskId = taskId,
-                    PresetKey = matched.Key.PresetKey,
-                    TreeHash = matched.Value.TreeHash,
-                    CommitHash = matched.Value.CommitHash,
-                    RunId = matched.Value.RunId,
-                    VerifiedAtUtc = matched.Value.VerifiedAtUtc
-                };
-                return true;
-            }
-        }
-
-        record = null;
-        return false;
-    }
-
-    private BoardProjectConfig ResolveEffectiveDominanceConfig(BoardProjectConfig? overrideConfig)
-    {
-        if (overrideConfig is not null)
-        {
-            return overrideConfig;
-        }
-
-        return BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, _boardService.Config.RepositoryRoot).EffectiveConfig;
-    }
+        => _verifiedTreeService.TryGetVerifiedTreeRecord(taskId, verifyPreset, effectiveConfig, out record);
 
     public bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset)
-    {
-        return TryGetVerifiedTreeRecord(taskId, verifyPreset, out _);
-    }
+        => _verifiedTreeService.HasAnyVerifiedTreeForTask(taskId, verifyPreset);
 
-    public async Task<SubmitTestVerificationCheckResult> CheckTaskVerifiedForSubmitAsync(
+    public Task<SubmitTestVerificationCheckResult> CheckTaskVerifiedForSubmitAsync(
         TaskItem task,
         CancellationToken cancellationToken)
-    {
-        if (!_boardService.Config.RequireTestBeforeSubmit ||
-            string.Equals(task.VerifyPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
-        {
-            return new SubmitTestVerificationCheckResult(IsAllowed: true);
-        }
-
-        if (string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
-        {
-            return new SubmitTestVerificationCheckResult(IsAllowed: true);
-        }
-
-        (bool clean, _, string? treeHash) = await CaptureWorktreeTreeStateAsync(task.WorktreePath, task).ConfigureAwait(false);
-        if (!clean || string.IsNullOrWhiteSpace(treeHash))
-        {
-            // 留给后续 git 交付校验给出标准的工作区未提交报错。
-            return new SubmitTestVerificationCheckResult(IsAllowed: true);
-        }
-
-        List<VerifiedTreeRecord> taskRecords;
-        lock (_syncRoot)
-        {
-            taskRecords = _verifiedTrees
-                .Where(pair => pair.Key.TaskId == task.Id)
-                .Select(pair => pair.Value)
-                .ToList();
-        }
-
-        foreach (VerifiedTreeRecord record in taskRecords)
-        {
-            if (string.Equals(record.TreeHash, treeHash, StringComparison.OrdinalIgnoreCase))
-            {
-                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
-            }
-
-            if ((_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
-                await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
-                    _processRunner,
-                    task.WorktreePath,
-                    record.TreeHash,
-                    treeHash,
-                    cancellationToken,
-                    _boardService.Config.NonCodeDocPatterns,
-                    ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
-            {
-                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
-            }
-        }
-
-        BoardProjectConfig effectiveConfig = BoardConfigHotReloader
-            .ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath)
-            .EffectiveConfig;
-        (bool isDocsOnly, _) = await EvaluateDocsOnlyChangedPathsAsync(task, effectiveConfig, cancellationToken)
-            .ConfigureAwait(false);
-        if (isDocsOnly)
-        {
-            return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
-        }
-
-        string recommendedPreset = _boardService.Config.VerifyPresets.ContainsKey("affected")
-            ? "affected"
-            : BoardCoreConsts.VERIFY_PRESET_DEFAULT;
-        return new SubmitTestVerificationCheckResult(
-            IsAllowed: false,
-            HeadTreeHash: treeHash,
-            RecommendedPreset: recommendedPreset,
-            BlockReason: $"提交前校验未通过：当前提交（tree {treeHash[..Math.Min(12, treeHash.Length)]}）尚未通过任何托管测试预设。请先执行 `agentboard test run {task.Id} --preset \"{recommendedPreset}\" --wait`（或默认预设）验证并修复受影响的旧测试后再提交。");
-    }
+        => _verifiedTreeService.CheckTaskVerifiedForSubmitAsync(task, cancellationToken);
 
     public void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult)
     {
@@ -953,33 +740,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 return false;
             }
 
-            EnqueueDeleteQueuedRunUnderLock(entry.RunId);
+            _persistenceWorker.EnqueueDeleteQueuedRun(entry.RunId);
             entry.MarkCancelled(string.IsNullOrWhiteSpace(reason) ? "排队中的测试任务已被取消。" : reason.Trim());
             entry.DisposeCancellation();
             RecordCompletedUnderLock(entry);
-            EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+            _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
             cancelled = entry;
         }
 
         cancelled.SlotGrantedTcs?.TrySetCanceled();
         cancelled.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_cancelled:{cancelled.TaskId}");
-
-        if (cancelled.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(cancelled.TaskId) == true)
-        {
-            try
-            {
-                _workflowTestCancelHandler?.Invoke(
-                    cancelled.TaskId,
-                    cancelled.RunId,
-                    cancelled.Summary ?? "排队中的工作流托管测试任务已被人工取消。");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "回调处理工作流托管测试取消事件失败（TaskId={TaskId}, RunId={RunId}）", cancelled.TaskId, cancelled.RunId);
-            }
-        }
-
+        NotifyWorkflowCancelledIfNeeded(cancelled, cancelled.Summary ?? "排队中的工作流托管测试任务已被人工取消。", "回调处理工作流托管测试取消事件失败");
         return true;
     }
 
@@ -996,33 +768,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         CancellationToken cancellationToken = default)
     {
         (int totalCancelled, List<Task> runningTasks) = CancelRunsForTaskCore(taskId, reason);
-        if (runningTasks.Count > 0)
-        {
-            TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
-            Task waitAll = Task.WhenAll(runningTasks);
-            try
-            {
-                if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
-                {
-                    await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (TimeoutException)
-            {
-                _logger.LogWarning(
-                    "等待工单 #{TaskId} 运行中测试中止退出超时（>{TimeoutMs}ms），继续后续清理。",
-                    taskId,
-                    timeout.TotalMilliseconds);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                // 运行任务以取消状态收尾，属于预期行为。
-            }
-        }
+        await WaitForRunningCancellationsAsync(
+            runningTasks,
+            waitRunningTimeout ?? TimeSpan.FromSeconds(10),
+            $"等待工单 #{taskId} 运行中测试中止退出超时",
+            cancellationToken).ConfigureAwait(false);
 
         if (totalCancelled > 0)
         {
@@ -1053,13 +803,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 _queued.RemoveAt(i);
                 if (!queuedEntry.IsExternalSlotLease)
                 {
-                    EnqueueDeleteQueuedRunUnderLock(queuedEntry.RunId);
+                    _persistenceWorker.EnqueueDeleteQueuedRun(queuedEntry.RunId);
                 }
 
                 queuedEntry.MarkCancelled(effectiveReason);
                 queuedEntry.DisposeCancellation();
                 RecordCompletedUnderLock(queuedEntry);
-                EnqueueRecordSpanCompletedUnderLock(queuedEntry.SpanRunId, Enum_TestRunStatus.Cancelled, queuedEntry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                _persistenceWorker.EnqueueRecordSpanCompleted(queuedEntry.SpanRunId, Enum_TestRunStatus.Cancelled, queuedEntry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                 cancelledQueued.Add(queuedEntry);
             }
 
@@ -1077,23 +827,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             _latestFailureEvidence.Remove(taskId);
         }
 
-        foreach (TestQueueEntry q in cancelledQueued)
-        {
-            q.SlotGrantedTcs?.TrySetCanceled();
-            q.SignalCompleted();
-
-            if (q.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(q.TaskId) == true)
-            {
-                try
-                {
-                    _workflowTestCancelHandler?.Invoke(q.TaskId, q.RunId, effectiveReason);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "回调处理工作流托管测试取消事件失败（TaskId={TaskId}, RunId={RunId}）", q.TaskId, q.RunId);
-                }
-            }
-        }
+        SignalCancelledQueuedEntries(cancelledQueued, effectiveReason, "回调处理工作流托管测试取消事件失败");
 
         if (cancelledQueued.Count > 0 || runningToCancel.Count > 0)
         {
@@ -1134,11 +868,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 }
 
                 _queued.RemoveAt(i);
-                EnqueueDeleteQueuedRunUnderLock(queuedEntry.RunId);
+                _persistenceWorker.EnqueueDeleteQueuedRun(queuedEntry.RunId);
                 queuedEntry.MarkCancelled(effectiveReason);
                 queuedEntry.DisposeCancellation();
                 RecordCompletedUnderLock(queuedEntry);
-                EnqueueRecordSpanCompletedUnderLock(queuedEntry.SpanRunId, Enum_TestRunStatus.Cancelled, queuedEntry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                _persistenceWorker.EnqueueRecordSpanCompleted(queuedEntry.SpanRunId, Enum_TestRunStatus.Cancelled, queuedEntry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                 cancelledQueued.Add(queuedEntry);
             }
 
@@ -1154,23 +888,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
         }
 
-        foreach (TestQueueEntry q in cancelledQueued)
-        {
-            q.SlotGrantedTcs?.TrySetCanceled();
-            q.SignalCompleted();
-
-            if (q.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(q.TaskId) == true)
-            {
-                try
-                {
-                    _workflowTestCancelHandler?.Invoke(q.TaskId, q.RunId, effectiveReason);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "休眠取消排队中工作流托管测试回调失败（TaskId={TaskId}, RunId={RunId}）", q.TaskId, q.RunId);
-                }
-            }
-        }
+        SignalCancelledQueuedEntries(cancelledQueued, effectiveReason, "休眠取消排队中工作流托管测试回调失败");
 
         if (cancelledQueued.Count == 0 && runningToCancel.Count == 0)
         {
@@ -1179,36 +897,77 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
         _notifier.NotifyChanged("test_queue_suspended_for_hibernate");
 
-        if (runningToCancel.Count > 0)
-        {
-            TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
-            Task waitAll = Task.WhenAll(runningToCancel.Select(e => (Task)e.CompletionTcs.Task));
-            try
-            {
-                if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
-                {
-                    await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (TimeoutException)
-            {
-                _logger.LogWarning(
-                    "休眠挂起等待 {Count} 个运行中托管测试中止退出超时（>{TimeoutMs}ms），继续后续休眠流程。",
-                    runningToCancel.Count,
-                    timeout.TotalMilliseconds);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                // 运行任务以取消状态收尾，属于预期行为。
-            }
-        }
+        await WaitForRunningCancellationsAsync(
+            runningToCancel.Select(e => (Task)e.CompletionTcs.Task).ToList(),
+            waitRunningTimeout ?? TimeSpan.FromSeconds(10),
+            $"休眠挂起等待 {runningToCancel.Count} 个运行中托管测试中止退出超时",
+            cancellationToken).ConfigureAwait(false);
 
         await FlushPersistenceAsync(cancellationToken).ConfigureAwait(false);
         return cancelledQueued.Count + runningToCancel.Count;
+    }
+
+    private void SignalCancelledQueuedEntries(
+        IReadOnlyList<TestQueueEntry> cancelledQueued,
+        string reason,
+        string callbackErrorLabel)
+    {
+        foreach (TestQueueEntry q in cancelledQueued)
+        {
+            q.SlotGrantedTcs?.TrySetCanceled();
+            q.SignalCompleted();
+            NotifyWorkflowCancelledIfNeeded(q, reason, callbackErrorLabel);
+        }
+    }
+
+    private void NotifyWorkflowCancelledIfNeeded(TestQueueEntry entry, string reason, string callbackErrorLabel)
+    {
+        if (!entry.IsWorkflowManaged && _boardService.WorkflowStateProbe?.IsWaitingVerify(entry.TaskId) != true)
+        {
+            return;
+        }
+
+        try
+        {
+            _workflowTestCancelHandler?.Invoke(entry.TaskId, entry.RunId, reason);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "{Label}（TaskId={TaskId}, RunId={RunId}）", callbackErrorLabel, entry.TaskId, entry.RunId);
+        }
+    }
+
+    private async Task WaitForRunningCancellationsAsync(
+        IReadOnlyList<Task> runningTasks,
+        TimeSpan timeout,
+        string timeoutWarningPrefix,
+        CancellationToken cancellationToken)
+    {
+        if (runningTasks.Count == 0)
+        {
+            return;
+        }
+
+        Task waitAll = Task.WhenAll(runningTasks);
+        try
+        {
+            if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            {
+                await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("{Prefix}（>{TimeoutMs}ms），继续后续流程。", timeoutWarningPrefix, timeout.TotalMilliseconds);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 运行任务以取消状态收尾，属于预期行为。
+        }
     }
 
     private int GetEffectiveMaxConcurrentTestRuns()
@@ -1463,7 +1222,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             entry.MarkCompleted(finalStatus, summary, error, reusableForMerge: false);
             endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
             RecordCompletedUnderLock(entry);
-            EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, finalStatus, endedAtUtc);
+            _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
             PumpQueueUnderLock(hasExecutableMergeWork);
         }
 
@@ -1504,13 +1263,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             TestQueueEntry next = _queued[nextIndex];
             _queued.RemoveAt(nextIndex);
 
-            if (!next.IsExternalSlotLease && !TryValidateTaskLeaseSync(next, out _, out string? leaseReason))
+            if (!next.IsExternalSlotLease && !_verifiedTreeService.TryValidateTaskLeaseSync(next, out _, out string? leaseReason))
             {
-                EnqueueDeleteQueuedRunUnderLock(next.RunId);
+                _persistenceWorker.EnqueueDeleteQueuedRun(next.RunId);
                 next.MarkCancelled(leaseReason!);
                 next.DisposeCancellation();
                 RecordCompletedUnderLock(next);
-                EnqueueRecordSpanCompletedUnderLock(next.SpanRunId, Enum_TestRunStatus.Cancelled, next.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                _persistenceWorker.EnqueueRecordSpanCompleted(next.SpanRunId, Enum_TestRunStatus.Cancelled, next.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                 next.SignalCompleted();
                 TestQueueEntry stale = next;
                 _ = Task.Run(() =>
@@ -1533,10 +1292,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             if (!next.IsExternalSlotLease)
             {
-                EnqueueDeleteQueuedRunUnderLock(next.RunId);
+                _persistenceWorker.EnqueueDeleteQueuedRun(next.RunId);
             }
 
-            EnqueueRecordSpanStartedUnderLock(next);
+            _persistenceWorker.EnqueueRecordSpanStarted(next);
 
             if (next.IsExternalSlotLease)
             {
@@ -1811,7 +1570,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
 
             (bool preLeaseValid, TaskItem? entryTask, string? preLeaseReason) =
-                await ValidateTaskLeaseAsync(entry, runToken).ConfigureAwait(false);
+                await _verifiedTreeService.ValidateTaskLeaseAsync(entry, runToken).ConfigureAwait(false);
             if (!preLeaseValid)
             {
                 await CompleteCancelledManagedEntryAsync(entry, preLeaseReason ?? $"工单 #{entry.TaskId} 工作区租约失效，已取消残留测试。", logPath: null).ConfigureAwait(false);
@@ -1844,7 +1603,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
                     if (entry.Kind == Enum_TestRunKind.Preset)
                     {
-                        (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask, runToken).ConfigureAwait(false);
+                        (bool preClean, string? preCommitHash, string? preTreeHash) = await _verifiedTreeService.CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask, runToken).ConfigureAwait(false);
                         entry.PreClean = preClean;
                         entry.CommitHash = preCommitHash;
                         entry.TreeHash = preTreeHash;
@@ -1853,30 +1612,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
                     if (!entry.StepsExpanded && entry.Steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
                     {
-                        List<string> rawCommands = entry.Steps
-                            .Select(s => s.ShellCommand ?? s.DisplayCommand)
-                            .ToList();
-                        SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
-                            rawCommands,
-                            entry.WorkingDirectory,
-                            effectiveConfig,
-                            _processRunner,
-                            runToken,
-                            _boardService.Runtime.EffectiveTestMaxCpuCores,
-                            vcsProvider: _vcsProvider,
-                            task: entryTask,
-                            historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
-                        List<TestRunStepSpec> expandedSpecs = expandResult.Steps
-                            .Select(TestRunStepSpec.FromExpandedVerifyStep)
-                            .ToList();
+                        (SmartTestExpansionResult expandResult, List<TestRunStepSpec> expandedSpecs, bool fullSuite) =
+                            await ExpandSmartStepsAsync(entry.Steps, entry.WorkingDirectory, effectiveConfig, entryTask, entry.VerifyPreset, entry.Kind, runToken).ConfigureAwait(false);
                         lock (_syncRoot)
                         {
                             entry.ReplaceSteps(expandedSpecs);
                             entry.AddDiagnostics(expandResult.Diagnostics);
-                            entry.IsFullSuiteRun = expandResult.IsFullSuiteRun ||
-                                (!expandResult.ContainsSmartToken &&
-                                 entry.Kind == Enum_TestRunKind.Preset &&
-                                 TestCoverageDropGuard.IsImplicitFullSuitePreset(entry.VerifyPreset, rawCommands));
+                            entry.IsFullSuiteRun = fullSuite;
                         }
                         effectiveConfig = expandResult.EffectiveConfig;
                         profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
@@ -1992,7 +1734,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             if (wasCancelled || entry.IsRunCancellationRequested)
             {
                 string cancelReason = entry.CancelReason ?? failureMessage ?? $"工单 #{entry.TaskId} 的托管测试任务已被取消。";
-                string? cancelLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? cancelLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 await CompleteCancelledManagedEntryAsync(entry, cancelReason, cancelLogPath).ConfigureAwait(false);
                 finalized = true;
                 return;
@@ -2006,33 +1748,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && entry.PreClean && !string.IsNullOrWhiteSpace(entry.TreeHash))
                 {
-                    (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask, runToken).ConfigureAwait(false);
-                    if (postClean && !string.IsNullOrWhiteSpace(postTreeHash))
-                    {
-                        if (string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase))
-                        {
-                            reusableForMerge = true;
-                            verifiedTreeHash = postTreeHash;
-                            verifiedCommitHash = !string.IsNullOrWhiteSpace(postCommitHash) ? postCommitHash : entry.CommitHash;
-                        }
-                        else if ((_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
-                                 await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
-                                     _processRunner,
-                                     entry.WorkingDirectory,
-                                     entry.TreeHash,
-                                     postTreeHash,
-                                     runToken,
-                                     _boardService.Config.NonCodeDocPatterns,
-                                     ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
-                        {
-                            reusableForMerge = true;
-                            verifiedTreeHash = postTreeHash;
-                            verifiedCommitHash = !string.IsNullOrWhiteSpace(postCommitHash) ? postCommitHash : entry.CommitHash;
-                            fullLog.AppendLine("[GitAfter] 测试期间仅非代码文档变更，仍保持已验证代码树缓存有效。");
-                        }
-                    }
-
-                    fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} commit={verifiedCommitHash ?? "-"} reusableForMerge={reusableForMerge}");
+                    (reusableForMerge, verifiedTreeHash, verifiedCommitHash) = await _verifiedTreeService
+                        .EvaluatePostRunTreeReusabilityAsync(entry, entryTask, fullLog, runToken)
+                        .ConfigureAwait(false);
                 }
 
                 long? fullBaselineCases = entry.IsFullSuiteRun ? _testProfiler?.GetFullSuiteBaselineCases() : null;
@@ -2071,7 +1789,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 string cancelReason = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试任务在后置校验阶段被取消。";
                 fullLog.AppendLine($"[Cancelled] {cancelReason}");
-                string? cancelLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? cancelLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 await CompleteCancelledManagedEntryAsync(entry, cancelReason, cancelLogPath).ConfigureAwait(false);
                 finalized = true;
                 return;
@@ -2081,7 +1799,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 string cancelReason = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试任务已被取消。";
                 fullLog.AppendLine($"[Cancelled] {cancelReason}");
-                string? cancelLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? cancelLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 await CompleteCancelledManagedEntryAsync(entry, cancelReason, cancelLogPath).ConfigureAwait(false);
                 finalized = true;
                 return;
@@ -2089,12 +1807,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             // 第三层归属校验：写入已验证缓存或失败证据前再次核验工单非终态且租约未漂移；漂移立即按 Cancelled 结单。
             (bool postLeaseValid, _, string? postLeaseReason) =
-                await ValidateTaskLeaseAsync(entry, CancellationToken.None).ConfigureAwait(false);
+                await _verifiedTreeService.ValidateTaskLeaseAsync(entry, CancellationToken.None).ConfigureAwait(false);
             if (!postLeaseValid)
             {
                 string driftReason = postLeaseReason ?? $"工单 #{entry.TaskId} 工作区租约已漂移，取消本次托管测试结果。";
                 fullLog.AppendLine($"[LeaseDrift] {driftReason}（禁止写入已验证代码树缓存与失败证据）");
-                string? driftLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? driftLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 await CompleteCancelledManagedEntryAsync(entry, driftReason, driftLogPath).ConfigureAwait(false);
                 finalized = true;
                 return;
@@ -2150,7 +1868,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             TestFailureEvidence? capturedFailureEvidence = null;
             if (!allSucceeded)
             {
-                IReadOnlyList<string> discoveredRoots = MergeDiscoveredTestRoots(
+                IReadOnlyList<string> discoveredRoots = VerifiedTreeReuseService.MergeDiscoveredTestRoots(
                     _boardService.Config.RepositoryRoot,
                     entry.WorkingDirectory,
                     effectiveConfig.SmartTest);
@@ -2165,7 +1883,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     discoveredRoots);
             }
 
-            string? logPath = TryPersistLogFile(entry.RunId, fullLogText);
+            string? logPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLogText);
             string summary = allSucceeded
                 ? (reusableForMerge
                     ? $"全部 {stepResults.Count} 步验证通过（代码树干净，合并队列变基无代码文件冲突时将直接复用本次结果）。"
@@ -2188,14 +1906,24 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     _latestFailureEvidence.Remove(entry.TaskId);
                     if (reusableForMerge && !string.IsNullOrWhiteSpace(verifiedTreeHash))
                     {
-                        string presetKey = NormalizePresetKey(entry.VerifyPreset);
                         long currentSeq = _runEnqueueSequence.GetValueOrDefault(entry.RunId);
-                        if (!_verifiedTrees.TryGetValue((entry.TaskId, presetKey), out VerifiedTreeRecord? existingTree) ||
-                            currentSeq >= existingTree.EnqueueSequence)
+                        if (_verifiedTreeService.TryRecordVerifiedTreeUnderLock(
+                                entry.TaskId,
+                                entry.VerifyPreset,
+                                verifiedTreeHash,
+                                verifiedCommitHash,
+                                entry.RunId,
+                                currentSeq,
+                                out string presetKey,
+                                out DateTimeOffset verifiedAtUtc))
                         {
-                            DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
-                            _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc, currentSeq);
-                            EnqueuePersistVerifiedTreeUnderLock(entry.TaskId, presetKey, verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
+                            _persistenceWorker.EnqueuePersistVerifiedTree(
+                                entry.TaskId,
+                                presetKey,
+                                verifiedTreeHash,
+                                verifiedCommitHash,
+                                entry.RunId,
+                                verifiedAtUtc);
                         }
                     }
                 }
@@ -2205,7 +1933,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 }
 
                 RecordCompletedUnderLock(entry);
-                EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, finalStatus, endedAtUtc);
+                _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
                 PumpQueueUnderLock(hasExecutableMergeWork);
             }
 
@@ -2221,7 +1949,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 string cancelReason = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试任务已被取消。";
                 fullLog.AppendLine($"[Cancelled] {cancelReason}");
-                string? cancelLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? cancelLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 await CompleteCancelledManagedEntryAsync(entry, cancelReason, cancelLogPath).ConfigureAwait(false);
                 finalized = true;
             }
@@ -2232,7 +1960,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             if (!finalized)
             {
                 fullLog.AppendLine($"[FatalException] {ex}");
-                string? errLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+                string? errLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
                 bool hasExecutableMergeWorkOnError = _boardService.HasExecutableMergeWork();
                 DateTimeOffset endedAtUtc;
                 lock (_syncRoot)
@@ -2243,7 +1971,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     entry.MarkCompleted(Enum_TestRunStatus.Failed, $"托管测试异常终止：{ex.Message}", ex.Message, reusableForMerge: false);
                     endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
                     RecordCompletedUnderLock(entry);
-                    EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, Enum_TestRunStatus.Failed, endedAtUtc);
+                    _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Failed, endedAtUtc);
                     PumpQueueUnderLock(hasExecutableMergeWorkOnError);
                 }
 
@@ -2266,40 +1994,6 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         }
     }
 
-    private static IReadOnlyList<string> MergeDiscoveredTestRoots(
-        string? repoRoot,
-        string? workingDirectory,
-        SmartTestConfig? smartTestConfig)
-    {
-        List<string> merged = [];
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-
-        void CollectFrom(string? dir)
-        {
-            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-            {
-                return;
-            }
-
-            foreach (string root in SmartTestPresetResolver.DiscoverTestProjectRoots(dir, smartTestConfig))
-            {
-                if (!string.IsNullOrWhiteSpace(root) && seen.Add(root))
-                {
-                    merged.Add(root);
-                }
-            }
-        }
-
-        CollectFrom(repoRoot);
-        if (!string.IsNullOrWhiteSpace(workingDirectory) &&
-            !string.Equals(NormalizeDirectoryPath(workingDirectory), NormalizeDirectoryPath(repoRoot ?? string.Empty), StringComparison.OrdinalIgnoreCase))
-        {
-            CollectFrom(workingDirectory);
-        }
-
-        return merged;
-    }
-
     private async Task CompleteCancelledManagedEntryAsync(TestQueueEntry entry, string reason, string? logPath)
     {
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
@@ -2315,7 +2009,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             entry.MarkCancelled(reason);
             endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
             RecordCompletedUnderLock(entry);
-            EnqueueRecordSpanCompletedUnderLock(entry.SpanRunId, Enum_TestRunStatus.Cancelled, endedAtUtc);
+            _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, endedAtUtc);
             PumpQueueUnderLock(hasExecutableMergeWork);
         }
 
@@ -2323,86 +2017,6 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
         entry.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_cancelled:{entry.TaskId}");
-    }
-
-    private bool TryValidateTaskLeaseSync(TestQueueEntry entry, out TaskItem? task, out string? mismatchReason)
-    {
-        task = _boardService.GetTask(entry.TaskId);
-        if (task is null)
-        {
-            mismatchReason = $"工单 #{entry.TaskId} 已不存在，取消残留托管测试。";
-            return false;
-        }
-
-        if (task.IsArchived || task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
-        {
-            mismatchReason = $"工单 #{entry.TaskId} 已处于终态（{task.Status}），取消残留托管测试。";
-            return false;
-        }
-
-        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
-        {
-            mismatchReason = $"工单 #{entry.TaskId} 当前处于休眠挂起状态，取消或延后托管测试以避免越权占用工作区。";
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(task.WorktreePath) ||
-            !Directory.Exists(entry.WorkingDirectory) ||
-            !string.Equals(
-                NormalizeDirectoryPath(task.WorktreePath),
-                NormalizeDirectoryPath(entry.WorkingDirectory),
-                StringComparison.OrdinalIgnoreCase))
-        {
-            mismatchReason = $"工单 #{entry.TaskId} 绑定工作区已变更或已释放，取消残留托管测试。";
-            return false;
-        }
-
-        bool isGitMode = _vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit;
-        if (isGitMode &&
-            !string.IsNullOrWhiteSpace(entry.ExpectedBranchName) &&
-            !string.Equals(task.BranchName?.Trim(), entry.ExpectedBranchName, StringComparison.OrdinalIgnoreCase))
-        {
-            mismatchReason = $"工单 #{entry.TaskId} 绑定分支已变更（预期 {entry.ExpectedBranchName}，实际 {task.BranchName ?? "-"}），取消残留托管测试。";
-            return false;
-        }
-
-        mismatchReason = null;
-        return true;
-    }
-
-    private async Task<(bool Valid, TaskItem? Task, string? Reason)> ValidateTaskLeaseAsync(
-        TestQueueEntry entry,
-        CancellationToken cancellationToken)
-    {
-        if (!TryValidateTaskLeaseSync(entry, out TaskItem? task, out string? syncReason))
-        {
-            return (false, task, syncReason);
-        }
-
-        if (_vcsProvider is not null)
-        {
-            bool hasActive;
-            try
-            {
-                hasActive = await _vcsProvider.HasActiveWorkspaceAsync(task!, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return (false, task, entry.CancelReason ?? $"工单 #{entry.TaskId} 托管测试已被取消。");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "校验工单 #{TaskId} 活动工作区租约失败", entry.TaskId);
-                hasActive = false;
-            }
-
-            if (!hasActive)
-            {
-                return (false, task, $"工单 #{entry.TaskId} 已不再持有有效工作区租约（VCS 校验未通过），取消残留托管测试。");
-            }
-        }
-
-        return (true, task, null);
     }
 
     private async Task YieldEntryAtStepBoundaryAsync(TestQueueEntry entry, int nextStepIndex, int totalSteps)
@@ -2419,7 +2033,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         entry.LogBuffer.AppendLine($"[Yield] {waitReason}");
 
         // 先通过后台串行 Channel 落盘本轮 Yielded 时段，再将内存状态切回 Queued，避免调用方看到 Queued 时段尚未写入。
-        EnqueueRecordSpanCompleted(previousSpanId, Enum_TestRunStatus.Yielded, yieldedAtUtc);
+        lock (_syncRoot)
+        {
+            _persistenceWorker.EnqueueRecordSpanCompleted(previousSpanId, Enum_TestRunStatus.Yielded, yieldedAtUtc);
+        }
         await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
 
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
@@ -2429,197 +2046,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             entry.StepResults = [.. entry.AccumulatedStepResults];
             entry.MarkYieldedToQueue(nextStepIndex, waitReason);
             InsertQueuedSortedUnderLock(entry);
-            EnqueuePersistQueuedRunUnderLock(entry, entry.TestTarget);
-            EnqueueRecordSpanEnqueuedUnderLock(entry, yieldedAtUtc);
+            _persistenceWorker.EnqueuePersistQueuedRun(entry, entry.TestTarget);
+            _persistenceWorker.EnqueueRecordSpanEnqueued(entry, yieldedAtUtc);
             PumpQueueUnderLock(hasExecutableMergeWork);
         }
 
         _notifier.NotifyChanged($"test_queue_yielded:{entry.TaskId}");
-    }
-
-    private void EnqueueRecordSpanEnqueuedUnderLock(TestQueueEntry entry, DateTimeOffset? overrideEnqueuedAtUtc = null)
-    {
-        if (_timelineRepository is null || _persistenceChannel is null)
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.RecordSpanEnqueued,
-            version,
-            RunId: entry.SpanRunId,
-            TaskId: entry.TaskId,
-            RunKind: entry.Kind,
-            VerifyPreset: entry.VerifyPreset,
-            TimestampUtc: overrideEnqueuedAtUtc ?? entry.EnqueuedAtUtc));
-    }
-
-    private void EnqueueRecordSpanStartedUnderLock(TestQueueEntry entry)
-    {
-        if (_timelineRepository is null || _persistenceChannel is null)
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.RecordSpanStarted,
-            version,
-            RunId: entry.SpanRunId,
-            TaskId: entry.TaskId,
-            RunKind: entry.Kind,
-            VerifyPreset: entry.VerifyPreset,
-            TimestampUtc: DateTimeOffset.UtcNow));
-    }
-
-    private void EnqueueRecordSpanCompletedUnderLock(string runId, Enum_TestRunStatus status, DateTimeOffset endedAtUtc)
-    {
-        if (_timelineRepository is null || _persistenceChannel is null || string.IsNullOrWhiteSpace(runId))
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.RecordSpanCompleted,
-            version,
-            RunId: runId,
-            RunStatus: status,
-            TimestampUtc: endedAtUtc));
-    }
-
-    private void EnqueueRecordSpanCompleted(string runId, Enum_TestRunStatus status, DateTimeOffset endedAtUtc)
-    {
-        if (_timelineRepository is null || _persistenceChannel is null || string.IsNullOrWhiteSpace(runId))
-        {
-            return;
-        }
-
-        lock (_syncRoot)
-        {
-            EnqueueRecordSpanCompletedUnderLock(runId, status, endedAtUtc);
-        }
-    }
-
-    private async Task PrepareCandidateIfEnabledAsync(
-        TaskItem task,
-        BoardProjectConfig effectiveConfig,
-        CancellationToken cancellationToken)
-    {
-        if (_vcsProvider is null ||
-            !effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit ||
-            !_vcsProvider.Capabilities.SupportsAutoStageCommit)
-        {
-            return;
-        }
-
-        IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetApprovedExcludedScopeExemptions(task.Id) ?? [];
-        VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
-            task,
-            commitSummary: null,
-            task.AllowedScopes,
-            task.ExcludedScopes,
-            approvedExcludedExemptions,
-            cancellationToken).ConfigureAwait(false);
-        if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
-        {
-            _boardService.AppendTaskNotice(task.Id, prepResult.Notice);
-        }
-    }
-
-    private async Task<(bool IsDocsOnly, IReadOnlyList<string> ChangedPaths)> EvaluateDocsOnlyChangedPathsAsync(
-        TaskItem task,
-        BoardProjectConfig effectiveConfig,
-        CancellationToken cancellationToken)
-    {
-        IReadOnlyList<string> changedPaths = await SmartTestStepExpander
-            .CollectChangedPathsAsync(task.WorktreePath!, effectiveConfig, _processRunner, cancellationToken, _vcsProvider, task)
-            .ConfigureAwait(false);
-        bool isDocsOnly = changedPaths.Count > 0 &&
-            NonCodePathClassifier.AreAllNonCodeDocPaths(changedPaths, effectiveConfig.NonCodeDocPatterns);
-        return (isDocsOnly, changedPaths);
-    }
-
-    private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(
-        string worktreePath,
-        TaskItem? task = null,
-        CancellationToken cancellationToken = default)
-    {
-        if (_vcsProvider is not null && (!_vcsProvider.Capabilities.SupportsLocalCommit || _vcsProvider.Capabilities.UsesInPlaceWorkspace))
-        {
-            try
-            {
-                TaskItem targetTask = task ?? new TaskItem { WorktreePath = worktreePath };
-                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(targetTask, cancellationToken).ConfigureAwait(false);
-                return (snap.IsClean, snap.CommitOrRevision, snap.Fingerprint);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                return (false, null, null);
-            }
-        }
-
-        try
-        {
-            TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds);
-            CommandExecutionResult statusRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["status", "--porcelain"],
-                worktreePath,
-                gitTimeout,
-                cancellationToken).ConfigureAwait(false);
-
-            bool clean = statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput);
-
-            CommandExecutionResult headRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["rev-parse", "HEAD"],
-                worktreePath,
-                gitTimeout,
-                cancellationToken).ConfigureAwait(false);
-
-            CommandExecutionResult treeRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["rev-parse", "HEAD^{tree}"],
-                worktreePath,
-                gitTimeout,
-                cancellationToken).ConfigureAwait(false);
-
-            string? commitHash = headRes.Succeeded ? headRes.StandardOutput.Trim() : null;
-            string? treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : null;
-            return (clean, commitHash, treeHash);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return (false, null, null);
-        }
-    }
-
-    private string? TryPersistLogFile(string runId, string content)
-    {
-        try
-        {
-            string dbDir = Path.GetDirectoryName(_boardService.Config.ResolveDatabasePath()) ?? _boardService.Config.RepositoryRoot;
-            string logDir = Path.Combine(dbDir, BoardCoreConsts.DEFAULT_TEST_LOG_SUBDIR);
-            Directory.CreateDirectory(logDir);
-            string logPath = Path.Combine(logDir, $"run-{runId}.log");
-            File.WriteAllText(logPath, content, Encoding.UTF8);
-            return logPath;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "保存托管测试日志 {RunId} 失败", runId);
-            return null;
-        }
     }
 
     private void InsertQueuedSortedUnderLock(TestQueueEntry entry)
@@ -2671,658 +2103,24 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         return $"{prefix}{taskId}-{DateTimeOffset.UtcNow:HHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
     }
 
-    private static string NormalizePresetKey(string? verifyPreset)
-    {
-        return string.IsNullOrWhiteSpace(verifyPreset)
-            ? BoardCoreConsts.VERIFY_PRESET_DEFAULT
-            : verifyPreset.Trim().ToLowerInvariant();
-    }
-
-    private static string TrimTail(string text, int maxLength)
-    {
-        if (string.IsNullOrEmpty(text) || text.Length <= maxLength)
-        {
-            return text;
-        }
-
-        return text[^maxLength..];
-    }
-
-    private static bool ContainsHeavyBuildOrTestStep(IReadOnlyList<TestRunStepSpec> steps)
-    {
-        foreach (TestRunStepSpec step in steps)
-        {
-            if (string.Equals(step.Executable, DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) &&
-                step.Arguments is { Count: > 0 } &&
-                (string.Equals(step.Arguments[0], "build", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(step.Arguments[0], "test", StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-
-            string commandText = !string.IsNullOrWhiteSpace(step.ShellCommand)
-                ? step.ShellCommand
-                : step.DisplayCommand;
-            if (commandText.Contains("dotnet build", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("dotnet test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("pytest", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("vitest", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("jest", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("cargo test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("cargo build", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("go test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("npm test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("pnpm test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("yarn test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("mvn test", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("gradle test", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private (Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) BuildSteps(
-        string resolvedPreset,
-        string? normalizedFilter,
-        string? normalizedTarget,
-        string? workingDirectory,
-        BoardProjectConfig? overrideConfig = null)
-    {
-        BoardProjectConfig cfg = overrideConfig ?? _boardService.Config;
-        if (normalizedFilter is not null)
-        {
-            string? customTemplate = cfg.SmartTest?.FilterCommandTemplate;
-            if (!string.IsNullOrWhiteSpace(customTemplate))
-            {
-                string renderedTarget = !string.IsNullOrWhiteSpace(normalizedTarget)
-                    ? normalizedTarget
-                    : (!string.IsNullOrWhiteSpace(cfg.DefaultTestTarget)
-                        ? cfg.DefaultTestTarget.Trim()
-                        : string.Empty);
-                string cmd = customTemplate.Trim()
-                    .Replace("{filter}", normalizedFilter, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{target}", renderedTarget, StringComparison.OrdinalIgnoreCase)
-                    .Trim();
-                return (Enum_TestRunKind.Filtered,
-                [
-                    new TestRunStepSpec
-                    {
-                        DisplayCommand = cmd,
-                        ShellCommand = cmd
-                    }
-                ]);
-            }
-
-            string target = ResolveDefaultFilterTestTarget(normalizedTarget, workingDirectory, cfg);
-            return (Enum_TestRunKind.Filtered,
-            [
-                new TestRunStepSpec
-                {
-                    DisplayCommand = $"dotnet build {target}",
-                    Executable = DOTNET_EXECUTABLE,
-                    Arguments = ["build", target]
-                },
-                new TestRunStepSpec
-                {
-                    DisplayCommand = $"dotnet test {target} --no-build --filter \"{normalizedFilter}\"",
-                    Executable = DOTNET_EXECUTABLE,
-                    Arguments = ["test", target, "--no-build", "--filter", normalizedFilter]
-                }
-            ]);
-        }
-
-        List<TestRunStepSpec> steps = cfg
-            .ResolveVerifyCommands(resolvedPreset)
-            .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
-            .Select(cmd => new TestRunStepSpec
-            {
-                DisplayCommand = cmd.Trim(),
-                ShellCommand = cmd.Trim()
-            })
-            .ToList();
-
-        if (steps.Count == 0)
-        {
-            throw new InvalidOperationException($"验证预设 '{resolvedPreset}' 未配置任何可执行命令。");
-        }
-
-        return (Enum_TestRunKind.Preset, steps);
-    }
-
-    private string ResolveDefaultFilterTestTarget(string? normalizedTarget, string? workingDirectory, BoardProjectConfig? overrideConfig = null)
-    {
-        BoardProjectConfig cfg = overrideConfig ?? _boardService.Config;
-        if (!string.IsNullOrWhiteSpace(normalizedTarget))
-        {
-            return normalizedTarget;
-        }
-
-        if (!string.IsNullOrWhiteSpace(cfg.DefaultTestTarget))
-        {
-            return cfg.DefaultTestTarget.Trim();
-        }
-
-        string? searchRoot = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
-            ? workingDirectory
-            : (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryRoot) && Directory.Exists(_boardService.Config.RepositoryRoot)
-                ? _boardService.Config.RepositoryRoot
-                : null);
-
-        if (!string.IsNullOrWhiteSpace(searchRoot))
-        {
-            string? detected = TryDetectDotnetTarget(searchRoot);
-            if (!string.IsNullOrWhiteSpace(detected))
-            {
-                return detected;
-            }
-        }
-
-        return DEFAULT_FALLBACK_TEST_TARGET;
-    }
-
-    private static string? TryDetectDotnetTarget(string rootDir)
-    {
-        try
-        {
-            string? rootSln = Directory.EnumerateFiles(rootDir, "*.sln", SearchOption.TopDirectoryOnly)
-                .Concat(Directory.EnumerateFiles(rootDir, "*.slnx", SearchOption.TopDirectoryOnly))
-                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                .FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(rootSln))
-            {
-                return Path.GetRelativePath(rootDir, rootSln).Replace('\\', '/');
-            }
-
-            foreach (string subDir in Directory.EnumerateDirectories(rootDir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-            {
-                string dirName = Path.GetFileName(subDir);
-                if (dirName.StartsWith('.') ||
-                    string.Equals(dirName, "node_modules", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(dirName, "bin", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(dirName, "obj", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(dirName, "local", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(dirName, "Temp", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string? childSln = Directory.EnumerateFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly)
-                    .Concat(Directory.EnumerateFiles(subDir, "*.slnx", SearchOption.TopDirectoryOnly))
-                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(childSln))
-                {
-                    return Path.GetRelativePath(rootDir, childSln).Replace('\\', '/');
-                }
-            }
-        }
-        catch
-        {
-            // 自动探测失败时退化为当前目录 "."。
-        }
-
-        return null;
-    }
-
     private void RestorePersistedState()
     {
-        if (_stateRepository is null)
-        {
-            return;
-        }
-
-        try
-        {
-            IReadOnlyList<PersistedVerifiedTree> trees = _stateRepository.LoadVerifiedTrees();
-            IReadOnlyList<PersistedQueuedTestRun> queuedRuns = _stateRepository.LoadQueuedRuns();
-            Dictionary<long, TaskItem> taskById = _boardService
-                .ListTasks(new TaskFilterQuery { IncludeArchived = true })
-                .ToDictionary(item => item.Id);
-            bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
-            List<string> staleRunIdsToDelete = [];
-            int restoredQueuedCount = 0;
-
-            lock (_syncRoot)
+        _persistenceWorker.RestorePersistedState(
+            _boardService,
+            _syncRoot,
+            _verifiedTreeService,
+            entry =>
             {
-                foreach (PersistedVerifiedTree tree in trees)
-                {
-                    _verifiedTrees[(tree.TaskId, NormalizePresetKey(tree.PresetKey))] =
-                        new VerifiedTreeRecord(tree.TreeHash, tree.CommitHash, tree.RunId, tree.VerifiedAtUtc, EnqueueSequence: 0);
-                }
-
-                foreach (PersistedQueuedTestRun persisted in queuedRuns)
-                {
-                    if (!CanRestorePersistedQueuedRun(persisted, taskById))
-                    {
-                        staleRunIdsToDelete.Add(persisted.RunId);
-                        _logger.LogInformation(
-                            "丢弃过期排队测试记录 {RunId}（工单 #{TaskId} 不存在、状态不可测试或工作区路径已变更）。",
-                            persisted.RunId,
-                            persisted.TaskId);
-                        continue;
-                    }
-
-                    try
-                    {
-                        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(
-                            persisted.VerifyPreset,
-                            persisted.Filter,
-                            persisted.TestTarget,
-                            persisted.WorkingDirectory);
-                        TestQueueEntry entry = new(
-                            persisted.RunId,
-                            persisted.TaskId,
-                            persisted.TaskTitle,
-                            kind,
-                            persisted.VerifyPreset,
-                            persisted.Filter,
-                            persisted.WorkingDirectory,
-                            persisted.Priority,
-                            steps,
-                            persisted.EnqueuedAtUtc,
-                            isExternalSlotLease: false,
-                            testTarget: persisted.TestTarget,
-                            stepLabelRules: _boardService.Config.StepLabelRules,
-                            expectedBranchName: taskById.TryGetValue(persisted.TaskId, out TaskItem? restoredTask) ? restoredTask.BranchName : null)
-                        {
-                            IsFullSuiteRun = kind == Enum_TestRunKind.Preset &&
-                                !steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)) &&
-                                TestCoverageDropGuard.IsImplicitFullSuitePreset(
-                                    persisted.VerifyPreset,
-                                    steps.Select(s => s.DisplayCommand ?? s.ShellCommand))
-                        };
-                        _allRuns[entry.RunId] = entry;
-                        _runEnqueueSequence[entry.RunId] = ++_nextEnqueueSequence;
-                        InsertQueuedSortedUnderLock(entry);
-                        EnqueueRecordSpanEnqueuedUnderLock(entry);
-                        restoredQueuedCount++;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "跳过无法恢复的排队测试 {RunId}（工单 #{TaskId}）", persisted.RunId, persisted.TaskId);
-                        staleRunIdsToDelete.Add(persisted.RunId);
-                    }
-                }
-
-                if (restoredQueuedCount > 0)
-                {
-                    PumpQueueUnderLock(hasExecutableMergeWork);
-                }
-            }
-
-            foreach (string staleRunId in staleRunIdsToDelete)
-            {
-                try
-                {
-                    _stateRepository.DeleteQueuedRun(staleRunId);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "清理启动恢复过期排队测试记录 {RunId} 失败", staleRunId);
-                }
-            }
-
-            if (trees.Count > 0 || restoredQueuedCount > 0)
-            {
-                _logger.LogInformation(
-                    "已从数据库恢复托管测试队列状态：排队测试 {QueuedCount} 条，已验证代码树缓存 {TreeCount} 条。",
-                    restoredQueuedCount,
-                    trees.Count);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "启动恢复托管测试队列持久化状态时发生异常");
-        }
+                _allRuns[entry.RunId] = entry;
+                _runEnqueueSequence[entry.RunId] = ++_nextEnqueueSequence;
+                InsertQueuedSortedUnderLock(entry);
+            },
+            hasExecutableMergeWork => PumpQueueUnderLock(hasExecutableMergeWork));
     }
 
-    private static bool CanRestorePersistedQueuedRun(
-        PersistedQueuedTestRun persisted,
-        IReadOnlyDictionary<long, TaskItem> taskById)
-    {
-        if (string.IsNullOrWhiteSpace(persisted.WorkingDirectory) || !Directory.Exists(persisted.WorkingDirectory))
-        {
-            return false;
-        }
+    public Task FlushPersistenceAsync(CancellationToken cancellationToken = default)
+        => _persistenceWorker.FlushAsync(cancellationToken);
 
-        if (!taskById.TryGetValue(persisted.TaskId, out TaskItem? task) || task.IsArchived)
-        {
-            return false;
-        }
-
-        if (task.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued or Enum_TaskStatus.Waiting))
-        {
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(task.WorktreePath))
-        {
-            return false;
-        }
-
-        return string.Equals(
-            NormalizeDirectoryPath(task.WorktreePath),
-            NormalizeDirectoryPath(persisted.WorkingDirectory),
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizeDirectoryPath(string path)
-    {
-        return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-    }
-
-    public async Task FlushPersistenceAsync(CancellationToken cancellationToken = default)
-    {
-        if (_persistenceChannel is null || _persistenceWorkerTask is null)
-        {
-            return;
-        }
-
-        TaskCompletionSource flushTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (_persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(PersistenceOpKind.Flush, 0, FlushTcs: flushTcs)))
-        {
-            await flushTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await _persistenceWorkerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-
-        if (_persistenceChannel is not null)
-        {
-            _persistenceChannel.Writer.TryComplete();
-        }
-
-        if (_persistenceWorkerTask is not null)
-        {
-            try
-            {
-                await _persistenceWorkerTask.ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "排空托管测试队列后台持久化 Channel 时发生异常");
-            }
-        }
-    }
-
-    private void EnqueuePersistQueuedRunUnderLock(TestQueueEntry entry, string? testTarget)
-    {
-        if (_stateRepository is null || _persistenceChannel is null)
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _latestQueuedRunPersistenceVersions[entry.RunId] = version;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.UpsertQueuedRun,
-            version,
-            RunId: entry.RunId,
-            QueuedRun: new PersistedQueuedTestRun
-            {
-                RunId = entry.RunId,
-                TaskId = entry.TaskId,
-                TaskTitle = entry.TaskTitle,
-                Kind = entry.Kind,
-                VerifyPreset = entry.VerifyPreset,
-                Filter = entry.Filter,
-                TestTarget = testTarget,
-                WorkingDirectory = entry.WorkingDirectory,
-                Priority = entry.Priority,
-                EnqueuedAtUtc = entry.EnqueuedAtUtc
-            }));
-    }
-
-    private void EnqueueDeleteQueuedRunUnderLock(string runId)
-    {
-        if (_stateRepository is null || _persistenceChannel is null || string.IsNullOrWhiteSpace(runId))
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _latestQueuedRunPersistenceVersions[runId] = version;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.DeleteQueuedRun,
-            version,
-            RunId: runId));
-    }
-
-    private void EnqueuePersistVerifiedTreeUnderLock(
-        long taskId,
-        string presetKey,
-        string treeHash,
-        string? commitHash,
-        string runId,
-        DateTimeOffset verifiedAtUtc)
-    {
-        if (_stateRepository is null || _persistenceChannel is null)
-        {
-            return;
-        }
-
-        long version = ++_persistenceVersion;
-        _latestVerifiedTreePersistenceVersions[(taskId, presetKey)] = version;
-        _persistenceChannel.Writer.TryWrite(new PersistenceWorkItem(
-            PersistenceOpKind.UpsertVerifiedTree,
-            version,
-            RunId: runId,
-            VerifiedTree: new PersistedVerifiedTree
-            {
-                TaskId = taskId,
-                PresetKey = presetKey,
-                TreeHash = treeHash,
-                CommitHash = commitHash,
-                RunId = runId,
-                VerifiedAtUtc = verifiedAtUtc
-            }));
-    }
-
-    private async Task ProcessPersistenceQueueAsync()
-    {
-        if (_persistenceChannel is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await foreach (PersistenceWorkItem item in _persistenceChannel.Reader.ReadAllAsync().ConfigureAwait(false))
-            {
-                ExecutePersistenceWorkItem(item);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "托管测试队列后台持久化循环异常退出");
-        }
-    }
-
-    private void ExecutePersistenceWorkItem(PersistenceWorkItem item)
-    {
-        switch (item.Kind)
-        {
-            case PersistenceOpKind.UpsertQueuedRun:
-                if (_stateRepository is null || item.QueuedRun is null)
-                {
-                    return;
-                }
-
-                if (_latestQueuedRunPersistenceVersions.TryGetValue(item.QueuedRun.RunId, out long latestUpsertVer) &&
-                    item.Version < latestUpsertVer)
-                {
-                    return;
-                }
-
-                try
-                {
-                    _stateRepository.UpsertQueuedRun(item.QueuedRun);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "持久化排队测试 {RunId} 失败", item.QueuedRun.RunId);
-                }
-                break;
-
-            case PersistenceOpKind.DeleteQueuedRun:
-                if (_stateRepository is null || string.IsNullOrWhiteSpace(item.RunId))
-                {
-                    return;
-                }
-
-                if (_latestQueuedRunPersistenceVersions.TryGetValue(item.RunId, out long latestDeleteVer) &&
-                    item.Version < latestDeleteVer)
-                {
-                    return;
-                }
-
-                try
-                {
-                    _stateRepository.DeleteQueuedRun(item.RunId);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "清理已出队测试记录 {RunId} 失败", item.RunId);
-                }
-                finally
-                {
-                    _latestQueuedRunPersistenceVersions.TryRemove(
-                        new KeyValuePair<string, long>(item.RunId, item.Version));
-                }
-                break;
-
-            case PersistenceOpKind.UpsertVerifiedTree:
-                if (_stateRepository is null || item.VerifiedTree is null)
-                {
-                    return;
-                }
-
-                (long TaskId, string PresetKey) treeKey = (item.VerifiedTree.TaskId, item.VerifiedTree.PresetKey);
-                if (_latestVerifiedTreePersistenceVersions.TryGetValue(treeKey, out long latestTreeVer) &&
-                    item.Version < latestTreeVer)
-                {
-                    return;
-                }
-
-                try
-                {
-                    _stateRepository.UpsertVerifiedTree(item.VerifiedTree);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "持久化已验证代码树缓存失败（工单 #{TaskId}）", item.VerifiedTree.TaskId);
-                }
-                break;
-
-            case PersistenceOpKind.RecordSpanEnqueued:
-                if (_timelineRepository is null || string.IsNullOrWhiteSpace(item.RunId))
-                {
-                    return;
-                }
-
-                try
-                {
-                    _timelineRepository.RecordTestRunEnqueued(
-                        item.RunId,
-                        item.TaskId,
-                        item.RunKind,
-                        item.VerifyPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT,
-                        item.TimestampUtc);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "记录测试排队开始失败：{RunId}", item.RunId);
-                }
-                break;
-
-            case PersistenceOpKind.RecordSpanStarted:
-                if (_timelineRepository is null || string.IsNullOrWhiteSpace(item.RunId))
-                {
-                    return;
-                }
-
-                try
-                {
-                    _timelineRepository.RecordTestRunStarted(
-                        item.RunId,
-                        item.TaskId,
-                        item.RunKind,
-                        item.VerifyPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT,
-                        item.TimestampUtc);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "记录测试时段开始失败：{RunId}", item.RunId);
-                }
-                break;
-
-            case PersistenceOpKind.RecordSpanCompleted:
-                if (_timelineRepository is null || string.IsNullOrWhiteSpace(item.RunId))
-                {
-                    return;
-                }
-
-                try
-                {
-                    _timelineRepository.RecordTestRunCompleted(item.RunId, item.RunStatus, item.TimestampUtc);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "记录测试时段结束失败：{RunId}", item.RunId);
-                }
-                break;
-
-            case PersistenceOpKind.Flush:
-                item.FlushTcs?.TrySetResult();
-                break;
-        }
-    }
-
-    private enum PersistenceOpKind
-    {
-        UpsertQueuedRun,
-        DeleteQueuedRun,
-        UpsertVerifiedTree,
-        RecordSpanEnqueued,
-        RecordSpanStarted,
-        RecordSpanCompleted,
-        Flush
-    }
-
-    private readonly record struct PersistenceWorkItem(
-        PersistenceOpKind Kind,
-        long Version,
-        string? RunId = null,
-        PersistedQueuedTestRun? QueuedRun = null,
-        PersistedVerifiedTree? VerifiedTree = null,
-        long TaskId = 0,
-        Enum_TestRunKind RunKind = Enum_TestRunKind.Preset,
-        string? VerifyPreset = null,
-        Enum_TestRunStatus RunStatus = Enum_TestRunStatus.Queued,
-        DateTimeOffset TimestampUtc = default,
-        TaskCompletionSource? FlushTcs = null);
-
-    private sealed record VerifiedTreeRecord(
-        string TreeHash,
-        string? CommitHash,
-        string RunId,
-        DateTimeOffset VerifiedAtUtc,
-        long EnqueueSequence = 0);
+    public ValueTask DisposeAsync()
+        => _persistenceWorker.DisposeAsync();
 }
-
-public sealed record DocsOnlyShortcutResult(
-    bool IsDocsOnly,
-    IReadOnlyList<string> ChangedPaths,
-    bool NeedsManualCommit = false);
