@@ -326,15 +326,18 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
 
         string paseoDetailPath = Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail-panel.tsx");
         string paseoDetail = File.ReadAllText(paseoDetailPath);
-        int memoIdx = paseoDetail.IndexOf("const stepProgressNodes = useMemo(", StringComparison.Ordinal);
-        int earlyReturnIdx = paseoDetail.IndexOf("if (detailQuery.isLoading && !task)", StringComparison.Ordinal);
-        Assert.True(memoIdx > 0 && earlyReturnIdx > 0 && memoIdx < earlyReturnIdx,
-            "TaskDetailPanel 中的 stepProgressNodes useMemo 必须位于所有条件早返回之前。");
+        string paseoWorkflowCard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail", "TaskWorkflowRunCard.tsx"));
+        int wfCardFnIdx = paseoWorkflowCard.IndexOf("export function TaskWorkflowRunCard(", StringComparison.Ordinal);
+        int memoIdx = paseoWorkflowCard.IndexOf("const stepProgressNodes = useMemo(", wfCardFnIdx >= 0 ? wfCardFnIdx : 0, StringComparison.Ordinal);
+        int firstReturnIdx = paseoWorkflowCard.IndexOf("return (", wfCardFnIdx >= 0 ? wfCardFnIdx : 0, StringComparison.Ordinal);
+        Assert.True(wfCardFnIdx > 0 && memoIdx > wfCardFnIdx && firstReturnIdx > memoIdx,
+            "TaskWorkflowRunCard 中的 stepProgressNodes useMemo 必须位于所有条件早返回与 JSX return 之前。");
         Assert.DoesNotContain("task.status === \"WaitingVerify\"", paseoDetail);
+        Assert.DoesNotContain("task.status === \"WaitingVerify\"", paseoWorkflowCard);
         Assert.Contains("wfRun?.run.status === \"WaitingVerify\"", paseoDetail);
         Assert.Contains("cascadePolicy: \"KeepDependentsBlocked\"", paseoDetail);
         Assert.Contains("waitKind={task.waitKind}", paseoDetail);
-        Assert.Contains("requireNoteOnReject", paseoDetail);
+        Assert.Contains("requireNoteOnReject", paseoWorkflowCard);
 
         string paseoBoard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "board-screen.tsx"));
         Assert.DoesNotContain("task.status === \"WaitingVerify\"", paseoBoard);
@@ -349,7 +352,13 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("tag.parentId", paseoCreate);
         Assert.DoesNotContain("默认按工作流默认值执行", paseoCreate);
 
-        string paseoPanels = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "management-panels.tsx"));
+        string paseoPanelsBarrel = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "management-panels.tsx"));
+        Assert.Contains("WorkflowLibraryPanel", paseoPanelsBarrel);
+        string paseoPanels = string.Join(
+            "\n",
+            Directory.GetFiles(Path.Combine(repoRoot, "paseo-agent-board", "client", "panels"), "*.tsx", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .Select(File.ReadAllText));
         Assert.Contains("editingOriginal", paseoPanels);
         Assert.Contains("defaultWorkflowInputs", paseoPanels);
         Assert.Contains("clearDefaultWorkflowInputs", paseoPanels);
@@ -357,14 +366,26 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("export function WorkflowLibraryPanel", paseoPanels);
         Assert.DoesNotContain("暂未持久化自定义 inputs", paseoPanels);
 
-        string paseoServer = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        string paseoServerBarrel = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        Assert.Contains("from \"./queries\"", paseoServerBarrel);
+        Assert.Contains("from \"./parsers\"", paseoServerBarrel);
+        string paseoServer = string.Join(
+            "\n",
+            Directory.GetFiles(Path.Combine(repoRoot, "paseo-agent-board", "server"), "*.ts", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .Select(File.ReadAllText));
         Assert.Contains("workflowRunStatusByTaskId", paseoServer);
         Assert.Contains("case \"workflow-preview\":", paseoServer);
         Assert.Contains("currentPrompt,", paseoServer);
         Assert.Contains("defaultWorkflowInputs:", paseoServer);
         Assert.Contains("workflowInputs:", paseoServer);
 
-        string mcpDetail = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer.ts"));
+        string mcpDetailDir = Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer");
+        string mcpDetail = string.Join(
+            "\n",
+            new[] { Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer.ts") }
+                .Concat(Directory.GetFiles(mcpDetailDir, "*.ts", SearchOption.TopDirectoryOnly).OrderBy(p => p, StringComparer.Ordinal))
+                .Select(File.ReadAllText));
         Assert.DoesNotContain("t.status === 'WaitingVerify'", mcpDetail);
         Assert.DoesNotContain("task.status === 'WaitingVerify'", mcpDetail);
         Assert.Contains("getWorkflowApprovalCacheKey", mcpDetail);
@@ -445,18 +466,23 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("\"hibernate\"", paseoShared);
         Assert.Contains("\"resume\"", paseoShared);
 
-        string paseoServer = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        string paseoServer = string.Join(
+            "\n",
+            Directory.GetFiles(Path.Combine(repoRoot, "paseo-agent-board", "server"), "*.ts", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .Select(File.ReadAllText));
         Assert.Contains("/api/system/hibernate-status", paseoServer);
         Assert.Contains("/api/system/hibernate", paseoServer);
         Assert.Contains("/api/system/resume", paseoServer);
         Assert.Contains("suspendActiveSessions:", paseoServer);
 
         string paseoBoard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "board-screen.tsx"));
+        string paseoTaskCard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "TaskCard.tsx"));
         Assert.Contains("action: \"hibernate\"", paseoBoard);
         Assert.Contains("action: \"resume\"", paseoBoard);
         Assert.Contains("休眠全部", paseoBoard);
         Assert.Contains("恢复全部", paseoBoard);
-        Assert.Contains("task.waitKind === \"UserPaused\"", paseoBoard);
+        Assert.Contains("task.waitKind === \"UserPaused\"", paseoTaskCard);
 
         string paseoPerf = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "performance-panel.tsx"));
         Assert.Contains("suspendActiveSessions:", paseoPerf);

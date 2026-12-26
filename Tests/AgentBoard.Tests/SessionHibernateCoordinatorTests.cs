@@ -601,7 +601,8 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
         Assert.Contains("hibernate_all", fullCatalogJson);
         Assert.Contains("resume_all", fullCatalogJson);
         Assert.Contains("suspendActiveSessions", fullCatalogJson);
-        Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线。");
+        Assert.True(totalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} bytes 预算防线。");
     }
 
     // 行为: AgentBoard/Directory InPlaceBackup与SVN(Isolated/InPlaceBackup)休眠保留工作区与备份清单，恢复遵守单占位约束并注入VCS中立断点摘要

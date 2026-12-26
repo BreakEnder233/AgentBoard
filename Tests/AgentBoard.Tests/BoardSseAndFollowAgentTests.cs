@@ -355,7 +355,12 @@ public sealed class BoardSseAndFollowAgentTests : IDisposable
         Assert.Contains("resync_required", transportTs);
         Assert.Contains("/api/events?since=", transportTs);
 
-        string detailTs = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer.ts"));
+        string detailDrawerDir = Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer");
+        string detailTs = string.Join(
+            "\n",
+            new[] { Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer.ts") }
+                .Concat(Directory.GetFiles(detailDrawerDir, "*.ts", SearchOption.TopDirectoryOnly).OrderBy(p => p, StringComparer.Ordinal))
+                .Select(File.ReadAllText));
         Assert.Contains("expectedRevision", detailTs);
         Assert.Contains("expectedTaskRevision", detailTs);
         Assert.Contains("handleStaleRevisionConflict", detailTs);
@@ -387,7 +392,14 @@ public sealed class BoardSseAndFollowAgentTests : IDisposable
         Assert.Contains("expectedRevision:", paseoShared);
         Assert.Contains("recent-events", paseoShared);
 
-        string paseoServer = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        string paseoServerBarrel = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        Assert.Contains("from \"./queries\"", paseoServerBarrel);
+        Assert.Contains("from \"./actions\"", paseoServerBarrel);
+        string paseoServer = string.Join(
+            "\n",
+            Directory.GetFiles(Path.Combine(repoRoot, "paseo-agent-board", "server"), "*.ts", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .Select(File.ReadAllText));
         Assert.Contains("/api/events/recent", paseoServer);
         Assert.Contains("expectedRevision", paseoServer);
         Assert.Contains("divergedFiles", paseoServer);
@@ -396,7 +408,12 @@ public sealed class BoardSseAndFollowAgentTests : IDisposable
         Assert.Contains("followAgentEnabled", paseoBoard);
         Assert.Contains("STALE_REVISION", paseoBoard);
 
-        string paseoDetail = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail-panel.tsx"));
+        string paseoDetailDir = Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail");
+        string paseoDetail = string.Join(
+            "\n",
+            new[] { Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail-panel.tsx") }
+                .Concat(Directory.GetFiles(paseoDetailDir, "*.tsx", SearchOption.TopDirectoryOnly).OrderBy(p => p, StringComparer.Ordinal))
+                .Select(File.ReadAllText));
         Assert.Contains("expectedTaskRevision: task.revision", paseoDetail);
         Assert.Contains("expectedRevision: task.revision", paseoDetail);
         Assert.Contains("WORKSPACE_DIVERGED", paseoDetail);

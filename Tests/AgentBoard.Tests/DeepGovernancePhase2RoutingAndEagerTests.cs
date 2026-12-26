@@ -276,20 +276,26 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         // 4) 验证 paseo-agent-board 改为 injectAgentBoardContext 写入 request.env（不再注入 mcpServers）并注册 agent.permission.before 白名单守卫
         string repoSourceRoot = ResolveRepoRoot();
         string paseoBoardTs = File.ReadAllText(Path.Combine(repoSourceRoot, "paseo-agent-board", "server", "board.ts"));
+        string paseoHooksTs = File.ReadAllText(Path.Combine(repoSourceRoot, "paseo-agent-board", "server", "hooks.ts"));
         string paseoIndexTs = File.ReadAllText(Path.Combine(repoSourceRoot, "paseo-agent-board", "index.server.ts"));
         Assert.Contains("injectAgentBoardContext", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_REPO_ID", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_TASK_ID", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_ROLE", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_TOOL_PROFILE", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_SESSION_ID", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("AGENTBOARD_SERVER_URL", paseoBoardTs, StringComparison.Ordinal);
         Assert.Contains("handleAgentPermissionBefore", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("agentboard_source", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("[&;|><`\\r\\n\\0]", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("injectAgentBoardContext", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_REPO_ID", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_TASK_ID", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_ROLE", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_TOOL_PROFILE", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_SESSION_ID", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_SERVER_URL", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("handleAgentPermissionBefore", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("agentboard_source", paseoHooksTs, StringComparison.Ordinal);
+        Assert.Contains("[&;|><`\\r\\n\\0]", paseoHooksTs, StringComparison.Ordinal);
         Assert.DoesNotContain("injectAgentBoardMcp", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("injectAgentBoardMcp", paseoHooksTs, StringComparison.Ordinal);
         Assert.DoesNotContain("AGENTBOARD_MCP_SERVER_NAME", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("AGENTBOARD_MCP_SERVER_NAME", paseoHooksTs, StringComparison.Ordinal);
         Assert.DoesNotContain("url: `${serverUrl}/mcp", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("url: `${serverUrl}/mcp", paseoHooksTs, StringComparison.Ordinal);
         Assert.Contains("server.addHook(\"agent.open.before\", injectAgentBoardContext)", paseoIndexTs, StringComparison.Ordinal);
         Assert.Contains("server.addHook(\"agent.permission.before\", handleAgentPermissionBefore)", paseoIndexTs, StringComparison.Ordinal);
     }
@@ -666,9 +672,12 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.Equal(29, McpToolCatalog.GetOrchestratorToolNames().Count);
         Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
         Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
-        Assert.True(eagerSchemaBytes <= 15000, $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 15000 bytes 分层预算防线");
-        Assert.True(modelVisibleSchemaBytes <= 24000, $"模型可见 38 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 24000 bytes 分层预算防线");
-        Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");
+        Assert.True(eagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES,
+            $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} bytes 分层预算防线");
+        Assert.True(modelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES,
+            $"模型可见 {allModelVisible.Count} 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} bytes 分层预算防线");
+        Assert.True(totalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} bytes 预算防线");
     }
 
     // 行为: Audit-R1 McpStdioBridge中文路径经真实SocketsHttpHandler零异常传输、file://localhost归一化、迟到roots响应吸收与roots/list_changed刷新

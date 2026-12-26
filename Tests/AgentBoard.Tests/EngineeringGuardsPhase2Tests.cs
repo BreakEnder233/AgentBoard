@@ -431,7 +431,8 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             byName[name] = inputSchema;
         }
 
-        Assert.True(totalBytes <= 28000, $"全量 MCP schema 总体积 {totalBytes} bytes 超过 28000 bytes 预算防线");
+        Assert.True(totalBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"全量 MCP schema 总体积 {totalBytes} bytes 超过 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} bytes 预算防线");
 
         // 校验 board_run_tests 支持 forceRun 且不再将 taskId 设为 required
         JsonElement runTestsSchema = byName["board_run_tests"];

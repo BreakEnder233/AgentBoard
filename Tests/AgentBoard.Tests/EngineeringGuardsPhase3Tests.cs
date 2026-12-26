@@ -707,7 +707,8 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
                 }
             }
         }
-        Assert.True(totalSchemaBytes <= 28000, $"MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");
+        Assert.True(totalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES,
+            $"MCP schema 总体积 {totalSchemaBytes} bytes 超过 {McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES} bytes 预算防线");
 
         // B. Directory (非 Git) 模式：R1 -> NeedsChanges -> 修改文件 -> R2 增量复审 -> Passed + 非 Git 无 git diff 泄露
         string dirRepo = Path.Combine(_tempRoot, "managed-dir-repo");

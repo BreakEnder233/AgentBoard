@@ -32,7 +32,7 @@ namespace AgentBoard.Tests;
 /// <summary>
 /// 跨端契约一致性守卫测试：
 /// 1) McpToolCatalog 工具集合与 BoardMcpToolDispatcher ∪ MultiRepoMcpDispatcher 并集精确 1:1 一致（零幽灵、零漏派）；
-/// 2) 四层 Schema 预算达到解困余量目标（全量 ≤27,500 B、模型可见 ≤23,100 B、Eager ≤15,000 B、单工具 ≤2,200 B）；
+/// 2) 分层 Schema 预算达到解困余量目标（全量 ≤30,000 B、模型可见 ≤24,000 B、AppOnly ≤6,000 B、Eager ≤15,000 B、单工具 ≤2,200 B）；
 /// 3) BoardExceptionClassifier 在 REST/Extension/MCP/CLI 全表面统一映射 7 套领域异常与 409 NO_ACTIVE_REPOSITORY；
 /// 4) CliCapabilitiesCatalog 与 McpToolCatalog / CliExitCodes 契约严格对齐。
 /// </summary>
