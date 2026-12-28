@@ -17,6 +17,8 @@ public sealed class TaskItem
     public string? WorkflowId { get; set; }
     public Dictionary<string, string>? WorkflowInputs { get; set; }
     public string? WorkflowRunId { get; set; }
+    public bool HasWorkflowRecipe { get; set; }
+    public string? CompiledRecipeSha256 { get; set; }
     public Enum_SessionDispatchMode DispatchMode { get; set; } = Enum_SessionDispatchMode.CreateNewSession;
     public Enum_TaskStatus Status { get; set; } = Enum_TaskStatus.Draft;
     public bool AutoMerge { get; set; } = true;

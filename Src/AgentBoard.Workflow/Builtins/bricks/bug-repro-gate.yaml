@@ -1,0 +1,120 @@
+schemaVersion: 1
+id: bricks/bug-repro-gate
+name: 缺陷复现门禁
+description: 在修改生产代码前先在未修复基线上编写最小失败复现测试并通过托管测试队列证伪（确认测试在基线上真实失败），避免未复现即盲改或写出永真伪测试。
+kind: subflow
+entry: write_repro
+maxTotalSteps: 25
+brick:
+  enabled: true
+  phase: pre_impl
+  tags:
+    - bugfix
+    - repro
+    - verify
+  capabilities:
+    - bug_repro
+  compatibleCarriers:
+    - task_bound
+  workspaceRequirement: isolated
+  defaultExitMap:
+    reproduced: $next
+    escalated: $escalate
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试预设（default / affected / fast）
+  testTarget:
+    type: string
+    required: false
+    default: ""
+    description: 可选复现测试目标项目或程序集
+  filter:
+    type: string
+    required: false
+    default: ""
+    description: 可选最小复现测试用例过滤表达式
+  reproModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选复现测试编写模型或档位（留空继承工单默认模型）
+exits:
+  - reproduced
+  - escalated
+steps:
+  - id: write_repro
+    title: 编写未修复基线失败复现测试
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.reproModel}}"
+    skills:
+      - builtin:bug-reproducer
+    evidenceKind: code
+    outputs:
+      - path: repro-report.md
+        required: true
+        role: repro
+        description: 最小复现测试路径、预期行为与当前基线失败现象记录
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 必须落盘复现记录 repro-report.md
+        - kind: workspace_clean
+          description: 编写最小复现测试后必须保持隔离工作区干净
+        - kind: has_changes
+          description: 必须新增或更新复现测试用例
+    prompt: |
+      你正在执行缺陷复现证伪门禁（第 {{step.globalAttempt}} 轮，子流程实例：`{{subflow.instanceId}}`）。
+      目标：仅在未修复的生产代码基线上编写最小失败复现测试，证明缺陷可稳定复现。
+
+      要求：
+      1. 严禁在本步骤提前修复生产代码逻辑；仅添加/补充针对缺陷的最小失败复现测试；
+      2. 测试断言必须具体且有意义（禁止空测试、Skip 或永真断言）；
+      3. 将复现测试位置、断言依据与触发条件写入 `repro-report.md`；
+      4. 提交复现测试并保持工作区干净，随后由托管测试队列在未修复基线上证伪（预期失败）。
+    next: verify_repro_fails
+
+  - id: verify_repro_fails
+    title: 托管队列基线证伪运行（预期失败）
+    kind: verify
+    mode: test_queue
+    verifyPreset: "{{inputs.verifyPreset}}"
+    testTarget: "{{inputs.testTarget}}"
+    filter: "{{inputs.filter}}"
+    requireCleanCandidate: true
+    onPass: repro_not_falsified
+    onFail: record_repro_evidence
+
+  - id: repro_not_falsified
+    title: 未证伪重试计数门控
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: expression
+        expression: "false"
+        description: 未修复基线上复现测试竟然通过，未能证伪复现缺陷，需回到 write_repro 强化复现用例
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: escalated
+    onFail: write_repro
+
+  - id: record_repro_evidence
+    title: 复现证据完整性核验
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: artifact_exists
+        artifactPath: repro-report.md
+        nonEmpty: true
+        description: 复现说明 repro-report.md 必须存在且非空
+      - kind: workspace_clean
+        description: 进入实现阶段前隔离工作区必须干净
+    onPass: reproduced
+    onFail: escalated

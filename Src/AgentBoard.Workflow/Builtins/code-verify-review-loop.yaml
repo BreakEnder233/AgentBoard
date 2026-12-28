@@ -5,6 +5,22 @@ description: 先通过托管测试队列验证干净候选版本，再由独立�
 kind: subflow
 entry: run_tests
 maxTotalSteps: 40
+brick:
+  enabled: true
+  phase: review
+  tags:
+    - code
+    - verify
+    - review
+  capabilities:
+    - code_verify
+    - independent_review
+  compatibleCarriers:
+    - task_bound
+  workspaceRequirement: isolated
+  defaultExitMap:
+    passed: $next
+    escalated: $escalate
 inputs:
   verifyPreset:
     type: string

@@ -62,6 +62,18 @@ public sealed partial class WorkflowCompiler
         }
 
         WorkflowDefinition rootDef = parseResult.Definition;
+        return CompileDefinition(rootDocument, rootDef, runValidator);
+    }
+
+    public WorkflowCompileResult CompileDefinition(
+        WorkflowSourceDocument rootDocument,
+        WorkflowDefinition rootDef,
+        bool runValidator = true)
+    {
+        ArgumentNullException.ThrowIfNull(rootDocument);
+        ArgumentNullException.ThrowIfNull(rootDef);
+
+        List<WorkflowDiagnostic> diagnostics = [];
         if (rootDef.SchemaVersion != 1)
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -136,6 +148,7 @@ public sealed partial class WorkflowCompiler
             SourceSha256 = compositeSha256,
             EntryStepId = resolvedEntry,
             MaxTotalSteps = maxTotalSteps,
+            Brick = CloneBrickMetadata(rootDef.Brick),
             Inputs = new Dictionary<string, WorkflowInputSpec>(rootDef.Inputs, StringComparer.Ordinal),
             Exits = [.. rootDef.Exits],
             ContextPrefix = compiledContextPrefix,
@@ -447,7 +460,8 @@ public sealed partial class WorkflowCompiler
                         EntryStepId = flattenedEntry,
                         StepIds = childStepIds,
                         InputBindings = pending.RewrittenWithBindings,
-                        ExitMappings = exitMap.ToDictionary(kv => kv.Key, kv => kv.Value.TargetStepId, StringComparer.Ordinal)
+                        ExitMappings = exitMap.ToDictionary(kv => kv.Key, kv => kv.Value.TargetStepId, StringComparer.Ordinal),
+                        Brick = CloneBrickMetadata(pending.Definition.Brick)
                     };
                 }
             }
@@ -617,6 +631,7 @@ public sealed partial class WorkflowCompiler
             SubflowStack = [.. subflowStack],
             MaxIterations = step.MaxIterations,
             OnMaxIterations = loopBounds.ResolvedOnMaxIterations,
+            IsSyntheticRetryGate = step.IsSyntheticRetryGate,
             Checkpoint = compiledCheckpoint,
             CheckpointLabel = rewrittenCheckpointLabel,
             IncludeDiff = compiledIncludeDiff,
@@ -1958,6 +1973,28 @@ public sealed partial class WorkflowCompiler
     {
         int colon = workflowRef.IndexOf(':');
         return colon >= 0 ? workflowRef[(colon + 1)..] : workflowRef;
+    }
+
+    public static WorkflowBrickMetadata? CloneBrickMetadata(WorkflowBrickMetadata? brick)
+    {
+        if (brick is null)
+        {
+            return null;
+        }
+
+        return new WorkflowBrickMetadata
+        {
+            Enabled = brick.Enabled,
+            Phase = string.IsNullOrWhiteSpace(brick.Phase) ? null : brick.Phase.Trim(),
+            Tags = brick.Tags?.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            Capabilities = brick.Capabilities?.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            CompatibleCarriers = brick.CompatibleCarriers?.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            WorkspaceRequirement = string.IsNullOrWhiteSpace(brick.WorkspaceRequirement) ? null : brick.WorkspaceRequirement.Trim(),
+            LockedInputs = brick.LockedInputs?.Where(i => !string.IsNullOrWhiteSpace(i)).Select(i => i.Trim()).Distinct(StringComparer.Ordinal).ToList() ?? [],
+            DefaultExitMap = brick.DefaultExitMap is null
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : new Dictionary<string, string>(brick.DefaultExitMap, StringComparer.Ordinal)
+        };
     }
 
     public static string ComputeSha256(string content)

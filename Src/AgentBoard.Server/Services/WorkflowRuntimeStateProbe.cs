@@ -33,6 +33,7 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
     private readonly IWorkflowRunRepository _workflowRepository;
     private readonly Func<WorkflowLibraryStore> _libraryStoreFactory;
     private readonly WorkflowResourceLockManager? _resourceLockManager;
+    private readonly IWorkflowGraphResolver? _graphResolver;
     private readonly ConcurrentDictionary<long, TaskWorkflowProbeSnapshot> _snapshots = new();
     private readonly ConcurrentDictionary<long, int> _serverTransitionDepth = new();
     private readonly ConcurrentDictionary<string, (DateTime? MtimeUtc, bool RequiresInPlace)> _entryInPlaceCache = new(StringComparer.Ordinal);
@@ -40,11 +41,13 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
     public WorkflowRuntimeStateProbe(
         IWorkflowRunRepository workflowRepository,
         Func<WorkflowLibraryStore> libraryStoreFactory,
-        WorkflowResourceLockManager? resourceLockManager = null)
+        WorkflowResourceLockManager? resourceLockManager = null,
+        IWorkflowGraphResolver? graphResolver = null)
     {
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
         _libraryStoreFactory = libraryStoreFactory ?? throw new ArgumentNullException(nameof(libraryStoreFactory));
         _resourceLockManager = resourceLockManager;
+        _graphResolver = graphResolver;
     }
 
     public void UpdateFromRun(long taskId, WorkflowRunRecord? run, CompiledWorkflowGraph? graph = null)
@@ -221,8 +224,20 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
                 snapshot.CurrentDeliverMode);
         }
 
-        // 尚未启动 WorkflowRun：只读编译检查入口步骤是否需要隔离工作区（实现 InPlaceBackup 懒隔离）。
-        if (string.IsNullOrWhiteSpace(task.WorkflowId))
+        // 尚未启动 WorkflowRun：优先通过统一解析器 IWorkflowGraphResolver 加载冻结图或缓存入口元数据（绝不拿伪 WorkflowId 调 LoadAndCompile）。
+        if (_graphResolver is not null)
+        {
+            try
+            {
+                return _graphResolver.ResolveEntryMetadata(task)?.RequiresInPlace ?? false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        if (task.HasWorkflowRecipe || string.IsNullOrWhiteSpace(task.WorkflowId))
         {
             return false;
         }
@@ -375,7 +390,24 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
 
         runId = null;
         executionId = null;
-        if (task.ExecutionMode != Enum_ExecutionMode.Workflow || string.IsNullOrWhiteSpace(task.WorkflowId))
+        if (task.ExecutionMode != Enum_ExecutionMode.Workflow)
+        {
+            return null;
+        }
+
+        if (_graphResolver is not null)
+        {
+            try
+            {
+                return _graphResolver.ResolveEntryMetadata(task)?.EntryResourceLock;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (task.HasWorkflowRecipe || string.IsNullOrWhiteSpace(task.WorkflowId))
         {
             return null;
         }

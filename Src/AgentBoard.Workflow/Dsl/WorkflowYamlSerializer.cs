@@ -275,6 +275,7 @@ public static class WorkflowYamlSerializer
         WorkflowDefaultsSpec? normalizedDefaults = NormalizeDefaults(source.Defaults);
         WorkflowContextPrefixSpec? normalizedContextPrefix = NormalizeContextPrefix(source.ContextPrefix);
         WorkflowBudgetsSpec? normalizedBudgets = NormalizeBudgets(source.Budgets);
+        WorkflowBrickMetadata? normalizedBrick = NormalizeBrick(source.Brick);
 
         List<WorkflowStepDefinition> steps = source.Steps?
             .Where(s => s is not null)
@@ -290,12 +291,33 @@ public static class WorkflowYamlSerializer
             Kind = source.Kind,
             Entry = source.Entry?.Trim() ?? string.Empty,
             MaxTotalSteps = source.MaxTotalSteps,
+            Brick = normalizedBrick,
             Inputs = inputs,
             Exits = exits,
             ContextPrefix = normalizedContextPrefix,
             Budgets = normalizedBudgets,
             Defaults = normalizedDefaults,
             Steps = steps
+        };
+    }
+
+    private static WorkflowBrickMetadata? NormalizeBrick(WorkflowBrickMetadata? brick)
+    {
+        if (brick is null)
+        {
+            return null;
+        }
+
+        return new WorkflowBrickMetadata
+        {
+            Enabled = brick.Enabled,
+            Phase = NullIfWhiteSpace(brick.Phase?.Trim()),
+            Tags = brick.Tags?.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            Capabilities = brick.Capabilities?.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            CompatibleCarriers = brick.CompatibleCarriers?.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+            WorkspaceRequirement = NullIfWhiteSpace(brick.WorkspaceRequirement?.Trim()),
+            LockedInputs = brick.LockedInputs?.Where(i => !string.IsNullOrWhiteSpace(i)).Select(i => i.Trim()).Distinct(StringComparer.Ordinal).ToList() ?? [],
+            DefaultExitMap = NormalizeStringDictionary(brick.DefaultExitMap)
         };
     }
 
@@ -444,6 +466,7 @@ public static class WorkflowYamlSerializer
             When = NullIfWhiteSpace(step.When),
             MaxIterations = step.MaxIterations,
             OnMaxIterations = NullIfWhiteSpace(step.OnMaxIterations),
+            IsSyntheticRetryGate = step.IsSyntheticRetryGate,
             Checkpoint = step.Checkpoint == WorkflowCheckpointMode.None ? null : step.Checkpoint,
             CheckpointLabel = NullIfWhiteSpace(step.CheckpointLabel),
             IncludeDiff = NormalizeIncludeDiff(step.IncludeDiff),
@@ -730,7 +753,12 @@ public static class WorkflowYamlSerializer
             [typeof(WorkflowDefinition)] =
             [
                 "schemaVersion", "id", "name", "description", "kind", "entry",
-                "maxTotalSteps", "inputs", "exits", "contextPrefix", "budgets", "defaults", "steps"
+                "maxTotalSteps", "brick", "inputs", "exits", "contextPrefix", "budgets", "defaults", "steps"
+            ],
+            [typeof(WorkflowBrickMetadata)] =
+            [
+                "enabled", "phase", "tags", "capabilities", "compatibleCarriers",
+                "workspaceRequirement", "lockedInputs", "defaultExitMap"
             ],
             [typeof(WorkflowContextPrefixSpec)] =
             [
@@ -934,7 +962,8 @@ public static class WorkflowYamlSerializer
                     && !boolVal
                     && (string.Equals(key.Name, "preserveProposedScopes", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key.Name, "requireNoteOnReject", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(key.Name, "startsNewRound", StringComparison.OrdinalIgnoreCase)))
+                        || string.Equals(key.Name, "startsNewRound", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key.Name, "isSyntheticRetryGate", StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
                 }

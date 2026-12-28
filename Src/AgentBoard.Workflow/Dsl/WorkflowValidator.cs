@@ -85,6 +85,7 @@ public static partial class WorkflowValidator
         }
 
         ValidateTopLevelConfigs(graph, stepMap, diagnostics);
+        ValidateBrickMetadata(graph, diagnostics);
         ValidateStepSemantics(graph, stepMap, validStepAndBranchIds, diagnostics);
         ValidateStepRoutingConfigs(graph, diagnostics);
         ValidateCompiledStepTemplateReferences(graph, validStepAndBranchIds, diagnostics);
@@ -1991,5 +1992,53 @@ public static partial class WorkflowValidator
         }
 
         return false;
+    }
+
+    private static void ValidateBrickMetadata(
+        CompiledWorkflowGraph graph,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        WorkflowBrickMetadata? brick = graph.Brick;
+        if (brick is null)
+        {
+            return;
+        }
+
+        if (brick.Enabled && graph.Kind != WorkflowKind.Subflow)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "BRICK_MUST_BE_SUBFLOW",
+                $"声明 brick 元数据的定义 '{graph.WorkflowId}' 必须是 kind: subflow。"));
+        }
+
+        foreach (string lockedInput in brick.LockedInputs)
+        {
+            if (string.IsNullOrWhiteSpace(lockedInput) || !graph.Inputs.ContainsKey(lockedInput))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BRICK_LOCKED_INPUT_UNKNOWN",
+                    $"Brick '{graph.WorkflowId}' 的 lockedInputs 引用了未声明参数 '{lockedInput}'。"));
+            }
+        }
+
+        HashSet<string> exitSet = new(graph.Exits, StringComparer.Ordinal);
+        foreach ((string exitName, string target) in brick.DefaultExitMap)
+        {
+            if (!exitSet.Contains(exitName))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BRICK_DEFAULT_EXIT_UNKNOWN",
+                    $"Brick '{graph.WorkflowId}' 的 defaultExitMap 引用了未声明出口 '{exitName}'。"));
+            }
+
+            if (string.IsNullOrWhiteSpace(target)
+                || (!string.Equals(target, "$next", StringComparison.Ordinal)
+                    && !WorkflowTargets.IsBuiltinTerminal(target)))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BRICK_DEFAULT_EXIT_TARGET_INVALID",
+                    $"Brick '{graph.WorkflowId}' 的 defaultExitMap['{exitName}'] 目标 '{target}' 无效（仅允许 $next / $escalate / $fail）。"));
+            }
+        }
     }
 }

@@ -16,6 +16,7 @@ public sealed class CompiledWorkflowGraph
     public string SourceSha256 { get; set; } = string.Empty;
     public string EntryStepId { get; set; } = string.Empty;
     public int MaxTotalSteps { get; set; } = WorkflowLimits.DefaultMaxTotalSteps;
+    public WorkflowBrickMetadata? Brick { get; set; }
     public Dictionary<string, WorkflowInputSpec> Inputs { get; set; } = new(StringComparer.Ordinal);
     public List<string> Exits { get; set; } = [];
     public CompiledWorkflowContextPrefix? ContextPrefix { get; set; }
@@ -528,6 +529,7 @@ public sealed class CompiledSubflowDomain
     public List<string> StepIds { get; set; } = [];
     public Dictionary<string, string> InputBindings { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> ExitMappings { get; set; } = new(StringComparer.Ordinal);
+    public WorkflowBrickMetadata? Brick { get; set; }
 }
 
 public sealed class CompiledWorkflowStep
@@ -547,6 +549,7 @@ public sealed class CompiledWorkflowStep
     // Loop bounds
     public int? MaxIterations { get; set; }
     public string? OnMaxIterations { get; set; }
+    public bool IsSyntheticRetryGate { get; set; }
 
     // Checkpoints, diff injection & host resource lock
     public WorkflowCheckpointMode Checkpoint { get; set; } = WorkflowCheckpointMode.None;

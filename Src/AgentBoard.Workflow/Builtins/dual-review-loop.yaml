@@ -5,6 +5,26 @@ description: 面向方案或代码改动的双独立并发客观评审闭环：�
 kind: subflow
 entry: dual_review
 maxTotalSteps: 40
+brick:
+  enabled: true
+  phase: review
+  tags:
+    - plan
+    - doc
+    - review
+    - dual-review
+  capabilities:
+    - plan_review
+  compatibleCarriers:
+    - task_bound
+    - delegated
+  workspaceRequirement: read_only
+  lockedInputs:
+    - requireCandidateMatchMode
+    - recordReviewOnPass
+  defaultExitMap:
+    consensus: $next
+    escalated: $escalate
 inputs:
   artifact:
     type: string

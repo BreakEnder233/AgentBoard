@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -8,6 +9,14 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Protocol;
 
 namespace AgentBoard.Core.Services;
+
+public sealed record CompiledTaskWorkflowRecipe(
+    string RecipeJson,
+    string CompiledGraphJson,
+    string CompiledSha256,
+    string? ResolvedWorkflowId = null);
+
+public delegate CompiledTaskWorkflowRecipe TaskWorkflowRecipeCompiler(string recipeJson, TaskItem? existingTask);
 
 public sealed class TaskBoardService
 {
@@ -24,6 +33,7 @@ public sealed class TaskBoardService
     private readonly TaskGovernanceService? _governanceService;
     private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
     private volatile RepoKnowledgeService? _knowledgeService;
+    private volatile TaskWorkflowRecipeCompiler? _workflowRecipeCompiler;
     private readonly ConcurrentDictionary<long, (string SessionId, bool IsReadOnly)> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
     private readonly List<TaskItem> _pendingHumanActionNotifications = [];
@@ -86,6 +96,16 @@ public sealed class TaskBoardService
     public void AttachKnowledgeService(RepoKnowledgeService? service)
     {
         _knowledgeService = service;
+    }
+
+    public void AttachWorkflowRecipeCompiler(TaskWorkflowRecipeCompiler? compiler)
+    {
+        _workflowRecipeCompiler = compiler;
+    }
+
+    public TaskWorkflowRecipeRecord? GetTaskWorkflowRecipe(long taskId)
+    {
+        return _repository.GetTaskWorkflowRecipe(taskId);
     }
 
     /// <summary>
@@ -530,6 +550,7 @@ public sealed class TaskBoardService
                             ExecutionMode = spec.ExecutionMode,
                             WorkflowId = spec.WorkflowId,
                             WorkflowInputs = spec.WorkflowInputs,
+                            WorkflowRecipe = spec.WorkflowRecipe,
                             AutoMerge = spec.AutoMerge,
                             RequireWalkthrough = spec.RequireWalkthrough,
                             AdapterName = spec.AdapterName,
@@ -681,12 +702,58 @@ public sealed class TaskBoardService
                 task.Priority = request.Priority.Value;
             }
 
-            if (request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null)
+            bool hasIncomingRecipe = TryExtractWorkflowRecipeJson(request.WorkflowRecipe, out string? incomingRecipeJson);
+            CompiledTaskWorkflowRecipe? compiledUpdatedRecipe = null;
+            bool shouldDeleteRecipe = false;
+
+            if (hasIncomingRecipe || request.ClearWorkflowRecipe)
             {
-                (Enum_ExecutionMode nextExecutionMode, string? nextWorkflowId) =
-                    ResolveUpdatedExecutionModeAndWorkflowId(task, request.ExecutionMode, request.WorkflowId, request.ClearWorkflowId);
-                task.ExecutionMode = nextExecutionMode;
-                task.WorkflowId = nextWorkflowId;
+                bool isPreExecutionForRecipe = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+                if (!isPreExecutionForRecipe || !string.IsNullOrWhiteSpace(task.WorkflowRunId))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 已启动执行或绑定 WorkflowRun，禁止修改 WorkflowRecipe。");
+                }
+            }
+
+            if (hasIncomingRecipe)
+            {
+                TaskWorkflowRecipeCompiler compiler = _workflowRecipeCompiler
+                    ?? throw new InvalidOperationException("工作流配方编译器未配置，无法编译 WorkflowRecipe。");
+                compiledUpdatedRecipe = compiler(incomingRecipeJson!, task);
+                task.ExecutionMode = Enum_ExecutionMode.Workflow;
+                task.HasWorkflowRecipe = true;
+                task.CompiledRecipeSha256 = compiledUpdatedRecipe.CompiledSha256;
+                task.WorkflowId = !string.IsNullOrWhiteSpace(request.WorkflowId)
+                    ? request.WorkflowId.Trim()
+                    : compiledUpdatedRecipe.ResolvedWorkflowId
+                        ?? $"recipe:{compiledUpdatedRecipe.CompiledSha256[..Math.Min(12, compiledUpdatedRecipe.CompiledSha256.Length)]}";
+            }
+            else if (request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null || request.ClearWorkflowRecipe)
+            {
+                if (request.ClearWorkflowRecipe && task.HasWorkflowRecipe)
+                {
+                    task.HasWorkflowRecipe = false;
+                    task.CompiledRecipeSha256 = null;
+                    shouldDeleteRecipe = true;
+                }
+
+                if (request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null)
+                {
+                    (Enum_ExecutionMode nextExecutionMode, string? nextWorkflowId) =
+                        ResolveUpdatedExecutionModeAndWorkflowId(task, request.ExecutionMode, request.WorkflowId, request.ClearWorkflowId);
+                    task.ExecutionMode = nextExecutionMode;
+                    task.WorkflowId = nextWorkflowId;
+
+                    if (nextExecutionMode != Enum_ExecutionMode.Workflow || request.WorkflowId is not null)
+                    {
+                        if (task.HasWorkflowRecipe)
+                        {
+                            task.HasWorkflowRecipe = false;
+                            task.CompiledRecipeSha256 = null;
+                            shouldDeleteRecipe = true;
+                        }
+                    }
+                }
             }
 
             if (request.ClearWorkflowInputs || request.WorkflowInputs is not null || task.ExecutionMode != Enum_ExecutionMode.Workflow)
@@ -858,6 +925,19 @@ public sealed class TaskBoardService
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
+                if (compiledUpdatedRecipe is not null)
+                {
+                    _repository.UpsertTaskWorkflowRecipe(new TaskWorkflowRecipeRecord(
+                        task.Id,
+                        compiledUpdatedRecipe.RecipeJson,
+                        compiledUpdatedRecipe.CompiledGraphJson,
+                        compiledUpdatedRecipe.CompiledSha256,
+                        now));
+                }
+                else if (shouldDeleteRecipe)
+                {
+                    _repository.DeleteTaskWorkflowRecipe(task.Id);
+                }
                 if (normalizedUpdatedAllowedScopes is not null && normalizedUpdatedAllowedScopes.Count > 0)
                 {
                     _governanceService?.RecordCreatorInitialScopeUnderTransaction(task, normalizedUpdatedAllowedScopes, "更新预执行工单修改范围");
@@ -4198,8 +4278,26 @@ public sealed class TaskBoardService
             _config.DefaultWorkflowInputs,
             inheritedWorkflowInputs);
 
-        (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
-            ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, effectiveInheritedWorkflowId);
+        bool hasWorkflowRecipe = TryExtractWorkflowRecipeJson(request.WorkflowRecipe, out string? rawRecipeJson);
+        CompiledTaskWorkflowRecipe? compiledRecipe = null;
+        Enum_ExecutionMode resolvedExecutionMode;
+        string? resolvedWorkflowId;
+        if (hasWorkflowRecipe)
+        {
+            TaskWorkflowRecipeCompiler compiler = _workflowRecipeCompiler
+                ?? throw new InvalidOperationException("工作流配方编译器未配置，无法编译 WorkflowRecipe。");
+            compiledRecipe = compiler(rawRecipeJson!, null);
+            resolvedExecutionMode = Enum_ExecutionMode.Workflow;
+            resolvedWorkflowId = !string.IsNullOrWhiteSpace(request.WorkflowId)
+                ? request.WorkflowId.Trim()
+                : compiledRecipe.ResolvedWorkflowId
+                    ?? $"recipe:{compiledRecipe.CompiledSha256[..Math.Min(12, compiledRecipe.CompiledSha256.Length)]}";
+        }
+        else
+        {
+            (resolvedExecutionMode, resolvedWorkflowId) =
+                ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, effectiveInheritedWorkflowId);
+        }
         Dictionary<string, string>? resolvedWorkflowInputs = resolvedExecutionMode == Enum_ExecutionMode.Workflow
             ? MergeWorkflowInputs(effectiveInheritedWorkflowInputs, request.WorkflowInputs)
             : null;
@@ -4265,6 +4363,8 @@ public sealed class TaskBoardService
             ExecutionMode = resolvedExecutionMode,
             WorkflowId = resolvedWorkflowId,
             WorkflowInputs = resolvedWorkflowInputs,
+            HasWorkflowRecipe = compiledRecipe is not null,
+            CompiledRecipeSha256 = compiledRecipe?.CompiledSha256,
             Status = initialStatus,
             WaitKind = initialWaitKind,
             WaitingSinceUtc = initialWaitKind == Enum_WaitKind.HumanAction ? now : null,
@@ -4289,6 +4389,15 @@ public sealed class TaskBoardService
         _repository.ExecuteInTransaction(() =>
         {
             _repository.InsertTask(item);
+            if (compiledRecipe is not null)
+            {
+                _repository.UpsertTaskWorkflowRecipe(new TaskWorkflowRecipeRecord(
+                    item.Id,
+                    compiledRecipe.RecipeJson,
+                    compiledRecipe.CompiledGraphJson,
+                    compiledRecipe.CompiledSha256,
+                    now));
+            }
             if (validatedAllowedScopes.Count > 0)
             {
                 _governanceService?.RecordCreatorInitialScopeUnderTransaction(item, validatedAllowedScopes, updateTaskRow: false);
@@ -4716,6 +4825,41 @@ public sealed class TaskBoardService
         }
 
         return nextInputs;
+    }
+
+    private static bool TryExtractWorkflowRecipeJson(JsonElement? recipe, out string? recipeJson)
+    {
+        recipeJson = null;
+        if (!recipe.HasValue)
+        {
+            return false;
+        }
+
+        JsonElement value = recipe.Value;
+        if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return false;
+        }
+
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            string? text = value.GetString()?.Trim();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            recipeJson = text;
+            return true;
+        }
+
+        if (value.ValueKind == JsonValueKind.Object)
+        {
+            recipeJson = value.GetRawText();
+            return true;
+        }
+
+        throw new ArgumentException("WorkflowRecipe 必须为 JSON 对象或非空 JSON 字符串。");
     }
 
     public static (Enum_ExecutionMode ExecutionMode, string? WorkflowId) ResolveExecutionModeAndWorkflowId(

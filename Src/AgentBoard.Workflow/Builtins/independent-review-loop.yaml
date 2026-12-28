@@ -5,6 +5,22 @@ description: 面向方案、文档或产物的多轮独立客观审查循环：�
 kind: subflow
 entry: review
 maxTotalSteps: 30
+brick:
+  enabled: true
+  phase: review
+  tags:
+    - plan
+    - doc
+    - review
+  capabilities:
+    - plan_review
+  compatibleCarriers:
+    - task_bound
+    - delegated
+  workspaceRequirement: read_only
+  defaultExitMap:
+    consensus: $next
+    escalated: $escalate
 inputs:
   artifact:
     type: string

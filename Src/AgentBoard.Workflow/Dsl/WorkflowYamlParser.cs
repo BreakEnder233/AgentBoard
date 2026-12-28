@@ -81,6 +81,14 @@ public static class WorkflowYamlParser
             definition.Inputs ??= new Dictionary<string, WorkflowInputSpec>(StringComparer.Ordinal);
             definition.Exits ??= [];
             definition.Steps ??= [];
+            if (definition.Brick is not null)
+            {
+                definition.Brick.Tags ??= [];
+                definition.Brick.Capabilities ??= [];
+                definition.Brick.CompatibleCarriers ??= [];
+                definition.Brick.LockedInputs ??= [];
+                definition.Brick.DefaultExitMap ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            }
             if (definition.ContextPrefix is not null)
             {
                 definition.ContextPrefix.Files ??= [];

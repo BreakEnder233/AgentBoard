@@ -81,6 +81,22 @@ public sealed record WorkflowReworkBreakdown(
     double? AverageReworkDurationSeconds,
     IReadOnlyList<WorkflowReworkCauseSummary> ByCause);
 
+public sealed record WorkflowBrickAnalytics(
+    string BrickRef,
+    int RunCount,
+    int InvocationCount,
+    int PassedCount,
+    int EscalatedCount,
+    int FailedCount,
+    double PassRate,
+    double EscalationRate,
+    double TechnicalReworkRate,
+    double? AverageDurationSeconds,
+    long TotalInputTokens,
+    long TotalOutputTokens,
+    long TotalCachedTokens,
+    decimal TotalEstimatedCostUsd);
+
 public sealed record WorkflowAnalyticsResult(
     string? WorkflowIdFilter,
     int TotalRuns,
@@ -100,7 +116,8 @@ public sealed record WorkflowAnalyticsResult(
     IReadOnlyList<WorkflowModelUsageSummary> ModelUsage,
     IReadOnlyList<WorkflowRoundAnalytics>? Rounds = null,
     WorkflowReworkBreakdown? ReworkBreakdown = null,
-    RepoLessonLifecycleReport? LessonLifecycle = null);
+    RepoLessonLifecycleReport? LessonLifecycle = null,
+    IReadOnlyList<WorkflowBrickAnalytics>? Bricks = null);
 
 /// <summary>
 /// 多运行聚合分析器（analytics）：
@@ -156,11 +173,20 @@ public static class WorkflowAnalyticsAggregator
         long totalOutputTokens = 0;
         long totalCachedTokens = 0;
         decimal totalCostUsd = 0m;
+        List<WorkflowStepExecutionRecord> nonSyntheticExecutions = [];
 
         foreach (WorkflowRunAnalyticsInput item in filtered)
         {
+            CompiledWorkflowGraph? graph = TryDeserializeGraph(item.Run);
             foreach (WorkflowStepExecutionRecord exec in item.Executions)
             {
+                if (IsSyntheticRetryGateExecution(exec, graph))
+                {
+                    continue;
+                }
+
+                nonSyntheticExecutions.Add(exec);
+
                 if (!stepAccMap.TryGetValue(exec.StepId, out StepAccumulator? acc))
                 {
                     acc = new StepAccumulator(exec.StepId, exec.StepKind);
@@ -305,10 +331,8 @@ public static class WorkflowAnalyticsAggregator
             ? AggregateRounds(filtered)
             : null;
 
-        List<WorkflowStepExecutionRecord> allExecutions = filtered
-            .SelectMany(f => f.Executions)
-            .ToList();
-        WorkflowReworkBreakdown reworkBreakdown = ComputeReworkBreakdown(allExecutions);
+        WorkflowReworkBreakdown reworkBreakdown = ComputeReworkBreakdown(nonSyntheticExecutions);
+        IReadOnlyList<WorkflowBrickAnalytics> brickAnalytics = AggregateBricks(filtered);
 
         return new WorkflowAnalyticsResult(
             normalizedFilter,
@@ -328,7 +352,188 @@ public static class WorkflowAnalyticsAggregator
             stepAnalytics,
             modelUsage,
             rounds,
-            reworkBreakdown);
+            reworkBreakdown,
+            Bricks: brickAnalytics);
+    }
+
+    public static IReadOnlyList<WorkflowBrickAnalytics> AggregateBricks(
+        IReadOnlyList<WorkflowRunAnalyticsInput> runs,
+        string? brickRefFilter = null)
+    {
+        ArgumentNullException.ThrowIfNull(runs);
+
+        string? normalizedBrickFilter = string.IsNullOrWhiteSpace(brickRefFilter) ? null : brickRefFilter.Trim();
+        Dictionary<string, BrickAccumulator> brickAccMap = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (WorkflowRunAnalyticsInput item in runs)
+        {
+            CompiledWorkflowGraph? graph = TryDeserializeGraph(item.Run);
+            if (graph is null)
+            {
+                continue;
+            }
+
+            List<(string BrickRef, HashSet<string> StepIdSet)> invocations = [];
+            if (graph.SubflowDomains.Count > 0)
+            {
+                foreach (CompiledSubflowDomain domain in graph.SubflowDomains.Values)
+                {
+                    if (string.IsNullOrWhiteSpace(domain.SubflowRef))
+                    {
+                        continue;
+                    }
+
+                    HashSet<string> stepSet = new(domain.StepIds, StringComparer.Ordinal);
+                    invocations.Add((domain.SubflowRef.Trim(), stepSet));
+                }
+            }
+            else if (graph.Kind == WorkflowKind.Subflow && graph.Brick is not null && !string.IsNullOrWhiteSpace(graph.WorkflowId))
+            {
+                HashSet<string> stepSet = graph.Steps.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+                invocations.Add((graph.WorkflowId.Trim(), stepSet));
+            }
+
+            foreach ((string brickRef, HashSet<string> stepSet) in invocations)
+            {
+                if (normalizedBrickFilter is not null && !MatchesWorkflowFilter(brickRef, normalizedBrickFilter))
+                {
+                    continue;
+                }
+
+                List<WorkflowStepExecutionRecord> domainExecs = item.Executions
+                    .Where(e => stepSet.Contains(e.StepId) && !IsSyntheticRetryGateExecution(e, graph))
+                    .OrderBy(e => e.Sequence)
+                    .ToList();
+                if (domainExecs.Count == 0)
+                {
+                    continue;
+                }
+
+                if (!brickAccMap.TryGetValue(brickRef, out BrickAccumulator? acc))
+                {
+                    acc = new BrickAccumulator(brickRef);
+                    brickAccMap[brickRef] = acc;
+                }
+
+                acc.RunIds.Add(item.Run.RunId);
+                acc.InvocationCount++;
+
+                double invDuration = 0d;
+                bool hasDur = false;
+                foreach (WorkflowStepExecutionRecord exec in domainExecs)
+                {
+                    acc.TotalInputTokens += Math.Max(0L, exec.InputTokens);
+                    acc.TotalOutputTokens += Math.Max(0L, exec.OutputTokens);
+                    acc.TotalCachedTokens += Math.Max(0L, exec.CachedTokens);
+                    acc.TotalEstimatedCostUsd += Math.Max(0m, exec.EstimatedCostUsd);
+                    acc.NonSyntheticStepCount++;
+
+                    if (exec.EndedAtUtc.HasValue)
+                    {
+                        invDuration += Math.Max(0d, (exec.EndedAtUtc.Value - exec.StartedAtUtc).TotalSeconds);
+                        hasDur = true;
+                    }
+
+                    if (TryResolveEffectiveReworkCause(exec, out Enum_ReworkCauseKind causeKind, out _)
+                        && causeKind != Enum_ReworkCauseKind.HumanIntentOrAestheticChange
+                        && causeKind != Enum_ReworkCauseKind.Unknown)
+                    {
+                        acc.TechnicalReworkCount++;
+                    }
+                }
+
+                if (hasDur)
+                {
+                    acc.DurationsSeconds.Add(invDuration);
+                }
+
+                WorkflowStepExecutionRecord lastExec = domainExecs[^1];
+                bool escalated = string.Equals(lastExec.NextStepId, WorkflowTargets.Escalate, StringComparison.Ordinal)
+                    || string.Equals(lastExec.TransitionEdgeKind, WorkflowEdgeKind.OnMaxIterations.ToString(), StringComparison.OrdinalIgnoreCase)
+                    || (item.Run.Status == WorkflowRunStatus.Escalated
+                        && string.Equals(item.Executions.LastOrDefault()?.ExecutionId, lastExec.ExecutionId, StringComparison.Ordinal));
+                bool failed = !escalated && (lastExec.Status == WorkflowStepExecutionStatus.Failed
+                    || string.Equals(lastExec.NextStepId, WorkflowTargets.Fail, StringComparison.Ordinal)
+                    || (item.Run.Status == WorkflowRunStatus.Failed
+                        && string.Equals(item.Executions.LastOrDefault()?.ExecutionId, lastExec.ExecutionId, StringComparison.Ordinal)));
+
+                if (escalated)
+                {
+                    acc.EscalatedCount++;
+                }
+                else if (failed)
+                {
+                    acc.FailedCount++;
+                }
+                else if (lastExec.Status == WorkflowStepExecutionStatus.Completed && IsPassingExecution(lastExec))
+                {
+                    acc.PassedCount++;
+                }
+            }
+        }
+
+        return brickAccMap.Values
+            .OrderByDescending(a => a.InvocationCount)
+            .ThenBy(a => a.BrickRef, StringComparer.OrdinalIgnoreCase)
+            .Select(a =>
+            {
+                int terminal = a.PassedCount + a.EscalatedCount + a.FailedCount;
+                double passRate = terminal > 0 ? Math.Round((double)a.PassedCount / terminal, 4) : 0d;
+                double escRate = terminal > 0 ? Math.Round((double)a.EscalatedCount / terminal, 4) : 0d;
+                double techReworkRate = a.NonSyntheticStepCount > 0
+                    ? Math.Round((double)a.TechnicalReworkCount / a.NonSyntheticStepCount, 4)
+                    : 0d;
+                double? avgDur = a.DurationsSeconds.Count > 0 ? Math.Round(a.DurationsSeconds.Average(), 2) : null;
+
+                return new WorkflowBrickAnalytics(
+                    a.BrickRef,
+                    a.RunIds.Count,
+                    a.InvocationCount,
+                    a.PassedCount,
+                    a.EscalatedCount,
+                    a.FailedCount,
+                    passRate,
+                    escRate,
+                    techReworkRate,
+                    avgDur,
+                    a.TotalInputTokens,
+                    a.TotalOutputTokens,
+                    a.TotalCachedTokens,
+                    Math.Round(a.TotalEstimatedCostUsd, 6));
+            })
+            .ToList();
+    }
+
+    public static bool IsSyntheticRetryGateExecution(
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph? graph = null)
+    {
+        ArgumentNullException.ThrowIfNull(exec);
+
+        if (graph?.FindStep(exec.StepId)?.IsSyntheticRetryGate == true)
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(exec.StepId)
+            && exec.StepId.EndsWith("__retry_gate", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static CompiledWorkflowGraph? TryDeserializeGraph(WorkflowRunRecord run)
+    {
+        if (string.IsNullOrWhiteSpace(run.CompiledGraphJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            return WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static WorkflowReworkBreakdown ComputeReworkBreakdown(
@@ -766,6 +971,23 @@ public static class WorkflowAnalyticsAggregator
         public long CachedTokens { get; set; }
         public decimal EstimatedCostUsd { get; set; }
         public List<double> DurationsSeconds { get; } = [];
+    }
+
+    private sealed class BrickAccumulator(string brickRef)
+    {
+        public string BrickRef { get; } = brickRef;
+        public HashSet<string> RunIds { get; } = new(StringComparer.Ordinal);
+        public int InvocationCount { get; set; }
+        public int PassedCount { get; set; }
+        public int EscalatedCount { get; set; }
+        public int FailedCount { get; set; }
+        public int NonSyntheticStepCount { get; set; }
+        public int TechnicalReworkCount { get; set; }
+        public List<double> DurationsSeconds { get; } = [];
+        public long TotalInputTokens { get; set; }
+        public long TotalOutputTokens { get; set; }
+        public long TotalCachedTokens { get; set; }
+        public decimal TotalEstimatedCostUsd { get; set; }
     }
 
     private sealed class ModelKeyComparer : IEqualityComparer<(string Adapter, string Model)>

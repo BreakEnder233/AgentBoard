@@ -322,6 +322,18 @@ public sealed class WorkflowBudgetsSpec
     public string? OnBudgetExceeded { get; set; }
 }
 
+public sealed class WorkflowBrickMetadata
+{
+    public bool Enabled { get; set; } = true;
+    public string? Phase { get; set; }
+    public List<string> Tags { get; set; } = [];
+    public List<string> Capabilities { get; set; } = [];
+    public List<string> CompatibleCarriers { get; set; } = [];
+    public string? WorkspaceRequirement { get; set; }
+    public List<string> LockedInputs { get; set; } = [];
+    public Dictionary<string, string> DefaultExitMap { get; set; } = new(StringComparer.Ordinal);
+}
+
 public sealed class WorkflowDefinition
 {
     public int SchemaVersion { get; set; } = 1;
@@ -331,6 +343,7 @@ public sealed class WorkflowDefinition
     public WorkflowKind Kind { get; set; } = WorkflowKind.Workflow;
     public string Entry { get; set; } = string.Empty;
     public int? MaxTotalSteps { get; set; }
+    public WorkflowBrickMetadata? Brick { get; set; }
     public Dictionary<string, WorkflowInputSpec> Inputs { get; set; } = new(StringComparer.Ordinal);
     public List<string> Exits { get; set; } = [];
     public WorkflowContextPrefixSpec? ContextPrefix { get; set; }
@@ -489,6 +502,7 @@ public sealed class WorkflowStepDefinition
     // Loop bounds
     public int? MaxIterations { get; set; }
     public string? OnMaxIterations { get; set; }
+    public bool IsSyntheticRetryGate { get; set; }
 
     // Checkpoints, diff injection & host resource lock
     public WorkflowCheckpointMode? Checkpoint { get; set; }

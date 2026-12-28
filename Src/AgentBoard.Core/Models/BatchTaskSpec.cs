@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 
@@ -14,6 +15,7 @@ public sealed class BatchTaskSpec
     public Enum_ExecutionMode? ExecutionMode { get; set; }
     public string? WorkflowId { get; set; }
     public Dictionary<string, string>? WorkflowInputs { get; set; }
+    public JsonElement? WorkflowRecipe { get; set; }
     public bool? AutoMerge { get; set; }
     public bool? RequireWalkthrough { get; set; }
     public string? AdapterName { get; set; }

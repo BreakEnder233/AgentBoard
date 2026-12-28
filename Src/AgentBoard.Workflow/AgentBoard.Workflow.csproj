@@ -14,7 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Builtins\*.yaml" />
+    <EmbeddedResource Include="Builtins\**\*.yaml" />
     <EmbeddedResource Include="Builtins\Skills\plan-architect\SKILL.md" LogicalName="AgentBoard.Workflow.Builtins.Skills.plan-architect.SKILL.md" />
     <EmbeddedResource Include="Builtins\Skills\code-review\SKILL.md" LogicalName="AgentBoard.Workflow.Builtins.Skills.code-review.SKILL.md" />
     <EmbeddedResource Include="Builtins\Skills\bug-reproducer\SKILL.md" LogicalName="AgentBoard.Workflow.Builtins.Skills.bug-reproducer.SKILL.md" />

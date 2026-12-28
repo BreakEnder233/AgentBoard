@@ -20,7 +20,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision
+        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256
         """;
 
     private readonly string _connectionString;
@@ -422,6 +422,15 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS TaskWorkflowRecipes (
+                    TaskId INTEGER PRIMARY KEY,
+                    RecipeJson TEXT NOT NULL,
+                    CompiledGraphJson TEXT NOT NULL,
+                    CompiledSha256 TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskPlanVersions_TaskId ON TaskPlanVersions(TaskId, Version DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScopeRevisions_TaskId ON TaskScopeRevisions(TaskId, Revision DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskReviews_TaskId ON TaskReviews(TaskId, Id DESC);
@@ -515,6 +524,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "BaseBranchOverride", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionLaunchedReadOnly", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "Revision", "INTEGER NOT NULL DEFAULT 1");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "HasWorkflowRecipe", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CompiledRecipeSha256", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
@@ -688,7 +699,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision
+                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -700,7 +711,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
-                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision
+                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision, $hasWorkflowRecipe, $compiledRecipeSha256
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -785,6 +796,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         WorkflowInputsJson = $workflowInputsJson,
                         BaseBranchOverride = $baseBranchOverride,
                         SessionLaunchedReadOnly = $sessionLaunchedReadOnly,
+                        HasWorkflowRecipe = $hasWorkflowRecipe,
+                        CompiledRecipeSha256 = $compiledRecipeSha256,
                         Revision = Revision + 1
                     WHERE Id = $id;
                     """);
@@ -986,6 +999,78 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             WithConnection(connection =>
             {
                 RecordStageTransitionInternal(connection, taskId, newStatus, atUtc, note);
+                return 0;
+            });
+        }
+    }
+
+    public TaskWorkflowRecipeRecord? GetTaskWorkflowRecipe(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return WithConnection(connection =>
+            {
+                using SqliteCommand command = CreateCommand(connection, """
+                    SELECT TaskId, RecipeJson, CompiledGraphJson, CompiledSha256, UpdatedAtUtc
+                    FROM TaskWorkflowRecipes
+                    WHERE TaskId = $taskId;
+                    """);
+                command.Parameters.AddWithValue("$taskId", taskId);
+                using SqliteDataReader reader = command.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return null;
+                }
+
+                return new TaskWorkflowRecipeRecord(
+                    TaskId: reader.GetInt64(0),
+                    RecipeJson: reader.GetString(1),
+                    CompiledGraphJson: reader.GetString(2),
+                    CompiledSha256: reader.GetString(3),
+                    UpdatedAtUtc: DateTimeOffset.Parse(reader.GetString(4)));
+            });
+        }
+    }
+
+    public void UpsertTaskWorkflowRecipe(TaskWorkflowRecipeRecord recipe)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        lock (_syncRoot)
+        {
+            WithConnection(connection =>
+            {
+                using SqliteCommand command = CreateCommand(connection, """
+                    INSERT INTO TaskWorkflowRecipes (TaskId, RecipeJson, CompiledGraphJson, CompiledSha256, UpdatedAtUtc)
+                    VALUES ($taskId, $recipeJson, $compiledGraphJson, $compiledSha256, $updatedAtUtc)
+                    ON CONFLICT(TaskId) DO UPDATE SET
+                        RecipeJson = excluded.RecipeJson,
+                        CompiledGraphJson = excluded.CompiledGraphJson,
+                        CompiledSha256 = excluded.CompiledSha256,
+                        UpdatedAtUtc = excluded.UpdatedAtUtc;
+                    """);
+                command.Parameters.AddWithValue("$taskId", recipe.TaskId);
+                command.Parameters.AddWithValue("$recipeJson", recipe.RecipeJson);
+                command.Parameters.AddWithValue("$compiledGraphJson", recipe.CompiledGraphJson);
+                command.Parameters.AddWithValue("$compiledSha256", recipe.CompiledSha256);
+                command.Parameters.AddWithValue("$updatedAtUtc", recipe.UpdatedAtUtc.ToString("O"));
+                command.ExecuteNonQuery();
+                return 0;
+            });
+        }
+    }
+
+    public void DeleteTaskWorkflowRecipe(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            WithConnection(connection =>
+            {
+                using SqliteCommand command = CreateCommand(connection, """
+                    DELETE FROM TaskWorkflowRecipes
+                    WHERE TaskId = $taskId;
+                    """);
+                command.Parameters.AddWithValue("$taskId", taskId);
+                command.ExecuteNonQuery();
                 return 0;
             });
         }
@@ -1311,6 +1396,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$workflowInputsJson", (object?)workflowInputsJson ?? DBNull.Value);
         command.Parameters.AddWithValue("$baseBranchOverride", (object?)item.BaseBranchOverride ?? DBNull.Value);
         command.Parameters.AddWithValue("$sessionLaunchedReadOnly", item.SessionLaunchedReadOnly ? 1 : 0);
+        command.Parameters.AddWithValue("$hasWorkflowRecipe", item.HasWorkflowRecipe ? 1 : 0);
+        command.Parameters.AddWithValue("$compiledRecipeSha256", (object?)item.CompiledRecipeSha256 ?? DBNull.Value);
     }
 
     private TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1432,7 +1519,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             WorkflowInputs = ReadStringDictionaryJson(reader, 57, taskId, _logger),
             BaseBranchOverride = reader.IsDBNull(58) ? null : reader.GetString(58),
             SessionLaunchedReadOnly = !reader.IsDBNull(59) && reader.GetInt32(59) != 0,
-            Revision = reader.IsDBNull(60) ? 1L : Math.Max(1L, reader.GetInt64(60))
+            Revision = reader.IsDBNull(60) ? 1L : Math.Max(1L, reader.GetInt64(60)),
+            HasWorkflowRecipe = !reader.IsDBNull(61) && reader.GetInt32(61) != 0,
+            CompiledRecipeSha256 = reader.IsDBNull(62) ? null : reader.GetString(62)
         };
     }
 

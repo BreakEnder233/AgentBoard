@@ -17,6 +17,22 @@ public sealed record WorkflowLibrarySummary(
     string? ShadowedBy = null,
     string? FilePath = null);
 
+public sealed record WorkflowBrickSummary(
+    string CanonicalRef,
+    string BareId,
+    WorkflowSourceLayer Layer,
+    string TrustLevel,
+    string Name,
+    string Description,
+    bool IsReadOnly,
+    string SourceSha256,
+    bool HasCommandVerify,
+    WorkflowBrickMetadata Brick,
+    IReadOnlyDictionary<string, WorkflowInputSpec> Inputs,
+    IReadOnlyList<string> Exits,
+    string? ShadowedBy = null,
+    string? FilePath = null);
+
 public sealed class WorkflowSaveOptions
 {
     public bool RejectCommandVerify { get; init; } = true;
@@ -327,6 +343,136 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
                     doc.IsReadOnly,
                     doc.SourceSha256,
                     hasCommandVerify,
+                    shadowedBy,
+                    doc.FilePath));
+            }
+        }
+
+        Collect(WorkflowSourceLayer.Repo, repoDocs);
+        Collect(WorkflowSourceLayer.Global, globalDocs);
+        Collect(WorkflowSourceLayer.Builtin, _builtins);
+
+        return results;
+    }
+
+    /// <summary>
+    /// 统一三层工作流库上的 Brick 目录投影视图（不建平行目录，兼容 builtin:*、global:bricks/&lt;id&gt; 与 repo:bricks/&lt;id&gt;）。
+    /// </summary>
+    public IReadOnlyList<WorkflowBrickSummary> ListBricks(
+        string? tagFilter = null,
+        string? phaseFilter = null,
+        string? capabilityFilter = null,
+        string? carrierFilter = null,
+        WorkflowSourceLayer? layerFilter = null,
+        bool includeDisabled = false,
+        bool includeShadowed = false)
+    {
+        Dictionary<string, WorkflowSourceDocument> repoDocs = LoadAllFromDiskLayer(WorkflowSourceLayer.Repo, RepoWorkflowsRoot);
+        Dictionary<string, WorkflowSourceDocument> globalDocs = LoadAllFromDiskLayer(WorkflowSourceLayer.Global, _globalRoot);
+
+        string? normalizedTag = string.IsNullOrWhiteSpace(tagFilter) ? null : tagFilter.Trim();
+        string? normalizedPhase = string.IsNullOrWhiteSpace(phaseFilter) ? null : phaseFilter.Trim();
+        string? normalizedCapability = string.IsNullOrWhiteSpace(capabilityFilter) ? null : capabilityFilter.Trim();
+        string? normalizedCarrier = string.IsNullOrWhiteSpace(carrierFilter) ? null : carrierFilter.Trim();
+
+        List<WorkflowBrickSummary> results = [];
+        WorkflowCompiler compiler = new(this, _skillStore);
+
+        void Collect(WorkflowSourceLayer layer, IReadOnlyDictionary<string, WorkflowSourceDocument> docs)
+        {
+            if (layerFilter.HasValue && layerFilter.Value != layer)
+            {
+                return;
+            }
+
+            foreach ((string bareId, WorkflowSourceDocument doc) in docs.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            {
+                string? shadowedBy = null;
+                if (layer == WorkflowSourceLayer.Global && repoDocs.ContainsKey(bareId))
+                {
+                    shadowedBy = $"repo:{bareId}";
+                }
+                else if (layer == WorkflowSourceLayer.Builtin)
+                {
+                    if (repoDocs.ContainsKey(bareId))
+                    {
+                        shadowedBy = $"repo:{bareId}";
+                    }
+                    else if (globalDocs.ContainsKey(bareId))
+                    {
+                        shadowedBy = $"global:{bareId}";
+                    }
+                }
+
+                if (!includeShadowed && shadowedBy is not null && !layerFilter.HasValue)
+                {
+                    continue;
+                }
+
+                WorkflowParseResult parsed = WorkflowYamlParser.Parse(doc.YamlContent);
+                if (!parsed.Succeeded || parsed.Definition is null)
+                {
+                    continue;
+                }
+
+                WorkflowDefinition def = parsed.Definition;
+                if (def.Kind != WorkflowKind.Subflow || def.Brick is null)
+                {
+                    continue;
+                }
+
+                if (!includeDisabled && !def.Brick.Enabled)
+                {
+                    continue;
+                }
+
+                WorkflowBrickMetadata brick = WorkflowCompiler.CloneBrickMetadata(def.Brick)!;
+                if (normalizedPhase is not null
+                    && !string.Equals(brick.Phase, normalizedPhase, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (normalizedTag is not null
+                    && !brick.Tags.Any(t => string.Equals(t, normalizedTag, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (normalizedCapability is not null
+                    && !brick.Capabilities.Any(c => string.Equals(c, normalizedCapability, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (normalizedCarrier is not null
+                    && !brick.CompatibleCarriers.Any(c => string.Equals(c, normalizedCarrier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                WorkflowCompileResult compiled = compiler.Compile(doc, runValidator: false);
+                bool hasCommandVerify = compiled.Graph?.HasCommandVerify
+                    ?? def.Steps.Any(s =>
+                        s.Kind == WorkflowStepKind.Verify
+                        && (s.VerifyMode == WorkflowVerifyMode.Command
+                            || string.Equals(s.Mode, "command", StringComparison.OrdinalIgnoreCase)));
+
+                string trustLevel = layer == WorkflowSourceLayer.Builtin ? "builtin" : "verified";
+
+                results.Add(new WorkflowBrickSummary(
+                    doc.CanonicalRef,
+                    doc.BareId,
+                    doc.Layer,
+                    trustLevel,
+                    string.IsNullOrWhiteSpace(def.Name) ? doc.BareId : def.Name,
+                    def.Description ?? string.Empty,
+                    doc.IsReadOnly,
+                    doc.SourceSha256,
+                    hasCommandVerify,
+                    brick,
+                    new Dictionary<string, WorkflowInputSpec>(def.Inputs, StringComparer.Ordinal),
+                    [.. def.Exits],
                     shadowedBy,
                     doc.FilePath));
             }
@@ -744,7 +890,7 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
 
             if (remainder.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase))
             {
-                string bareId = remainder[..^".yaml".Length];
+                string bareId = remainder[..^".yaml".Length].Replace('.', '/');
                 _builtins[bareId] = new WorkflowSourceDocument(
                     CanonicalRef: $"builtin:{bareId}",
                     BareId: bareId,

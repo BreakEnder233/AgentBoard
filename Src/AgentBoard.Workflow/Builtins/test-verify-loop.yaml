@@ -5,6 +5,21 @@ description: 通过 AgentBoard 托管测试队列执行构建与测试，失败�
 kind: subflow
 entry: run_tests
 maxTotalSteps: 30
+brick:
+  enabled: true
+  phase: verify
+  tags:
+    - test
+    - verify
+    - build
+  capabilities:
+    - code_verify
+  compatibleCarriers:
+    - task_bound
+  workspaceRequirement: isolated
+  defaultExitMap:
+    passed: $next
+    escalated: $escalate
 inputs:
   verifyPreset:
     type: string

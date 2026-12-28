@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Core.Enums;
 
 namespace AgentBoard.Core.Models;
@@ -14,6 +15,8 @@ public sealed class UpdateTaskRequest
     public bool ClearWorkflowId { get; set; }
     public Dictionary<string, string>? WorkflowInputs { get; set; }
     public bool ClearWorkflowInputs { get; set; }
+    public JsonElement? WorkflowRecipe { get; set; }
+    public bool ClearWorkflowRecipe { get; set; }
     public bool? AutoMerge { get; set; }
     public bool? RequireWalkthrough { get; set; }
     public string? WalkthroughDocPath { get; set; }

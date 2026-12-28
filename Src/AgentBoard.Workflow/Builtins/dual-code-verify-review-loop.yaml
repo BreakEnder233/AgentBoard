@@ -1,0 +1,285 @@
+schemaVersion: 1
+id: dual-code-verify-review-loop
+name: 代码双审验证闭环
+description: 面向代码交付的双独立并发评审闭环：先经托管测试队列验证干净候选版本，再并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/边界，Reviewer B 审并发/状态一致性/副作用重入），由 verdict_gate 统一检验双报告裁决、零阻塞发现、工作区干净与双评审独立性；任意修订改码后强制回流经 verify(test_queue) 重验再进下一轮双审，严格满足验证后交付不变量。
+kind: subflow
+entry: run_tests
+maxTotalSteps: 50
+brick:
+  enabled: true
+  phase: review
+  tags:
+    - code
+    - verify
+    - review
+    - dual-review
+  capabilities:
+    - code_verify
+    - independent_review
+  compatibleCarriers:
+    - task_bound
+  workspaceRequirement: isolated
+  lockedInputs:
+    - requireCandidateMatchMode
+    - recordReviewOnPass
+  defaultExitMap:
+    passed: $next
+    escalated: $escalate
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试预设（default / affected / fast）
+  artifact:
+    type: string
+    required: false
+    default: diff
+    description: 待评审的代码改动主题或对比说明
+  criteria:
+    type: string
+    required: false
+    default: 正确性/并发/边界/范围合规
+    description: 代码双独立评审的重点检查准则
+  fixPrompt:
+    type: string
+    required: false
+    default: 修复双审阻塞项并重测
+    description: 双审未通过时的合并修订指引
+  reviewerAModel:
+    type: string
+    required: false
+    default: flash
+    description: 评审员 A 模型或档位（默认 flash，侧重规范/类型/契约/范围边界）
+  reviewerBModel:
+    type: string
+    required: false
+    default: pro
+    description: 评审员 B 模型或档位（默认 pro，侧重并发/状态一致性/副作用重入）
+  fixModel:
+    type: string
+    required: false
+    default: ""
+    description: 测试修复步骤模型或档位（留空继承工单默认模型）
+  reviseModel:
+    type: string
+    required: false
+    default: pro
+    description: 双审后合并修订步骤模型或档位（默认 pro）
+  domainSkills:
+    type: string
+    required: false
+    default: ""
+    description: 可选逗号分隔领域技能引用列表
+  includeDiff:
+    type: string
+    required: false
+    default: round
+    description: 增量 Diff 审查模式（none / round / cumulative）
+  recordReviewOnPass:
+    type: boolean
+    required: false
+    default: "true"
+    description: 锁定开启：双审汇聚完成时桥接 record_review（禁止 Recipe/Splice 弱化关闭）
+  requireCandidateMatchMode:
+    type: string
+    required: false
+    default: "true"
+    description: 锁定开启：双评审独立性门禁强制要求候选指纹匹配（禁止 Recipe/Splice 弱化）
+exits:
+  - passed
+  - escalated
+steps:
+  - id: run_tests
+    title: 托管构建与测试验证
+    kind: verify
+    mode: test_queue
+    verifyPreset: "{{inputs.verifyPreset}}"
+    requireCleanCandidate: true
+    maxIterations: 4
+    onMaxIterations: escalated
+    onPass: dual_review
+    onFail: fix_tests
+
+  - id: fix_tests
+    title: 修复测试或构建失败
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.fixModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复完成后必须保持隔离工作区干净
+    prompt: |
+      第 {{steps.run_tests.globalAttempt}} 次托管构建/测试未通过：
+      {{steps.run_tests.summary}}
+
+      请在隔离工作区内修复根因并提交保持工作区干净，完成后重新进入托管测试队列验证。
+    next: run_tests
+
+  - id: dual_review
+    title: 代码候选双视角并发独立评审
+    kind: parallel
+    joinMode: all
+    parallelBranches:
+      - id: reviewer_a
+        title: 独立评审 A（规范/类型/契约/范围边界）
+        workspace: read_only
+        session: fresh
+        sessionLocalFallback: subagent
+        model: "{{inputs.reviewerAModel}}"
+        skills:
+          - "{{inputs.domainSkills}}"
+        evidenceKind: review
+        governanceBridge: record_review
+        governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
+        includeDiff: "{{inputs.includeDiff}}"
+        prompt: |
+          你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`）。
+          {{harness.auditSubagentGuidance}}
+
+          待评审目标：`{{inputs.artifact}}`
+          评审准则：{{inputs.criteria}}
+
+          评审 A 专项维度：
+          1. 规范一致性、类型/接口契约、边界条件与向后兼容性；
+          2. 修改范围合规（AllowedScopes / ExcludedScopes）、测试覆盖缺口与断言完整性；
+          3. 全 VCS / 多 Harness 契约一致性。
+
+          强制执行约束：
+          - 严格只读模式，严禁修改任何仓库文件；
+          - 将报告写入 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md`，包含：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
+            `blockingFindings: 0`（或实际阻塞项整数个数）
+        outputs:
+          - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md
+            required: true
+            role: review
+            description: "评审员 A 代码评审报告（须含 Verdict 与 blockingFindings）"
+        exitConditions:
+          maxRejections: 3
+          checks:
+            - kind: required_outputs
+              description: 评审员 A 报告必须已落盘且非空
+
+      - id: reviewer_b
+        title: 独立评审 B（并发/状态一致性/副作用重入）
+        workspace: read_only
+        session: fresh
+        sessionLocalFallback: subagent
+        model: "{{inputs.reviewerBModel}}"
+        skills:
+          - "{{inputs.domainSkills}}"
+        evidenceKind: review
+        governanceBridge: record_review
+        governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
+        includeDiff: "{{inputs.includeDiff}}"
+        prompt: |
+          你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【评审员 B】深度审查（子流程实例：`{{subflow.instanceId}}`）。
+          {{harness.auditSubagentGuidance}}
+
+          待评审目标：`{{inputs.artifact}}`
+          评审准则：{{inputs.criteria}}
+
+          评审 B 专项维度：
+          1. 并发可见性、锁序与死锁风险、状态持久化原子性；
+          2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
+          3. 性能退化隐患与隐藏逻辑回归。
+
+          强制执行约束：
+          - 严格只读模式，严禁修改任何仓库文件；
+          - 将报告写入 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md`，包含：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
+            `blockingFindings: 0`（或实际阻塞项整数个数）
+        outputs:
+          - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md
+            required: true
+            role: review
+            description: "评审员 B 代码评审报告（须含 Verdict 与 blockingFindings）"
+        exitConditions:
+          maxRejections: 3
+          checks:
+            - kind: required_outputs
+              description: 评审员 B 报告必须已落盘且非空
+    next: verdict_gate
+
+  - id: verdict_gate
+    title: 代码双审裁决与指纹一致性门禁
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: verdict
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+        maxBlockingFindings: 0
+        description: 评审员 A 裁决须为 PASS 且 blockingFindings <= 0
+      - kind: verdict
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+        maxBlockingFindings: 0
+        description: 评审员 B 裁决须为 PASS 且 blockingFindings <= 0
+      - kind: workspace_clean
+        description: 双审后隔离工作区必须保持干净
+      - kind: reviewer_independent
+        stepIds:
+          - dual_review/reviewer_a
+          - dual_review/reviewer_b
+        requireDistinctReviewers: true
+        requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
+        description: 两位评审员须彼此独立且独立于实现会话，并与已验证候选指纹一致
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: passed
+    onFail: revise
+
+  - id: revise
+    title: 合并修订双审发现并强制重测
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.reviseModel}}"
+    skills:
+      - "{{inputs.domainSkills}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修订代码后必须保持隔离工作区干净
+    prompt: |
+      代码双独立评审未达成一致通过（裁决摘要：{{steps.verdict_gate.summary}}）。
+      请同时阅读两份独立评审报告并一次性合并修复：
+      - 评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
+      - 评审员 B 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+
+      修订目标：`{{inputs.artifact}}`
+      修订指引：{{inputs.fixPrompt}}
+
+      要求：
+      1. 完整修复 A/B 两份报告中的全部阻塞项与高危缺陷并保持工作区干净；
+      2. 修订完成后流程将强制回流托管测试队列 `run_tests` 重新验证后再进入下一轮双独立评审。
+    next: run_tests
