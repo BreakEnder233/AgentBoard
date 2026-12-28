@@ -45,6 +45,17 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         }
     }
 
+    private void ClaimAndComplete(long taskId, string hash, string summary = "done")
+    {
+        TaskItem current = _service.GetTaskDetail(taskId)!.Task;
+        if (current.Status == Enum_TaskStatus.Queued)
+        {
+            _service.ClaimSpecificQueuedTask(taskId);
+        }
+
+        _service.MarkCompletedManually(taskId, hash, summary, autoDetected: false, skipParentAuditValidation: true);
+    }
+
     // 行为: PlanOnly/Workflow/AutoImplement/Manual 全类型父单均自动隐式依赖未归档直接子单并随子单终结自动解锁
     [Theory]
     [InlineData(Enum_ExecutionMode.PlanOnly, null, Enum_TaskStatus.Queued, Enum_WaitKind.None)]
@@ -87,7 +98,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => _service.ClaimSpecificQueuedTask(parent.Id));
 
         // 第一个子单完成后仍应保持 Blocked
-        _service.MarkCompletedManually(child1.Id, "hash-c1", "c1 done");
+        ClaimAndComplete(child1.Id, "hash-c1", "c1 done");
         Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(parent.Id)!.Task.Status);
 
         // 第二个子单撤销（终态 Cancelled）后，全部未归档直接子单均终结 -> 父单自动解锁
@@ -103,7 +114,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
     public void UpdateTask_And_BatchUpdateTasks_RespectImplicitChildPrerequisites_WhenEditingExplicitDependencies()
     {
         TaskItem external = _service.CreateTask(new CreateTaskRequest { Title = "外部已完结单", PublishImmediately = true });
-        _service.MarkCompletedManually(external.Id, "ext-hash", "done");
+        ClaimAndComplete(external.Id, "ext-hash", "done");
 
         TaskItem parentA = _service.CreateTask(new CreateTaskRequest
         {
@@ -139,7 +150,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Empty(batchRes.UpdatedTasks[0].DependencyIds);
 
         // 子单完成后自动解锁
-        _service.MarkCompletedManually(childA.Id, "a1-hash", "done");
+        ClaimAndComplete(childA.Id, "a1-hash", "done");
         Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(parentA.Id)!.Task.Status);
     }
 
@@ -183,19 +194,26 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Equal(Enum_WaitKind.None, manualParentBlocked.WaitKind);
         Assert.Empty(manualParentBlocked.DependencyIds);
 
-        _service.MarkCompletedManually(manualChild.Id, "mc-hash", "done");
+        ClaimAndComplete(manualChild.Id, "mc-hash", "done");
         TaskItem manualParentReady = _service.GetTaskDetail(manualParent.Id)!.Task;
         Assert.Equal(Enum_TaskStatus.Waiting, manualParentReady.Status);
         Assert.Equal(Enum_WaitKind.HumanAction, manualParentReady.WaitKind);
         Assert.Contains(manualParent.Id, humanNotifications);
 
-        // 4. Running 父单：动态派发子单不强制打断 Running
+        // 4. Running 与 Waiting(Collaboration) 父单：动态派发子单不强制打断
         TaskItem runningParent = _service.CreateTask(new CreateTaskRequest { Title = "Running父单", PublishImmediately = true });
         TaskItem? claimedRunning = _service.TryClaimNextQueuedTask(t => t.Id == runningParent.Id);
         Assert.NotNull(claimedRunning);
         Assert.Equal(Enum_TaskStatus.Running, claimedRunning.Status);
-        _service.CreateTask(new CreateTaskRequest { Title = "Running动态子单", ParentTaskId = runningParent.Id, PublishImmediately = true });
+        TaskItem runningSub = _service.CreateTask(new CreateTaskRequest { Title = "Running动态子单", ParentTaskId = runningParent.Id, PublishImmediately = true });
         Assert.Equal(Enum_TaskStatus.Running, _service.GetTaskDetail(runningParent.Id)!.Task.Status);
+
+        _service.EnterCollaborationWait(runningParent.Id, [runningSub.Id], Enum_WaitMode.All, timeoutSeconds: 120, reason: "等待动态子单");
+        Assert.Equal(Enum_TaskStatus.Waiting, _service.GetTaskDetail(runningParent.Id)!.Task.Status);
+        Assert.Equal(Enum_WaitKind.Collaboration, _service.GetTaskDetail(runningParent.Id)!.Task.WaitKind);
+        _service.CreateTask(new CreateTaskRequest { Title = "Waiting协作期间再追加子单", ParentTaskId = runningParent.Id, PublishImmediately = true });
+        Assert.Equal(Enum_TaskStatus.Waiting, _service.GetTaskDetail(runningParent.Id)!.Task.Status);
+        Assert.Equal(Enum_WaitKind.Collaboration, _service.GetTaskDetail(runningParent.Id)!.Task.WaitKind);
 
         // 5. Done（未归档）父单：追加新子单自动重开至 Blocked（清空 CompletedAtUtc、记事件、零改 DependencyIds），新子单完成后再次解锁
         TaskItem doneParent = _service.CreateTask(new CreateTaskRequest
@@ -204,7 +222,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             ExecutionMode = Enum_ExecutionMode.PlanOnly,
             PublishImmediately = true
         });
-        _service.MarkCompletedManually(doneParent.Id, "done-v1", "v1 完成");
+        ClaimAndComplete(doneParent.Id, "done-v1", "v1 完成");
         TaskItem doneSnapshot = _service.GetTaskDetail(doneParent.Id)!.Task;
         Assert.Equal(Enum_TaskStatus.Done, doneSnapshot.Status);
         Assert.NotNull(doneSnapshot.CompletedAtUtc);
@@ -224,18 +242,18 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             ev.Message.Contains($"#{appendedChild.Id}") &&
             ev.Message.Contains("自动重开"));
 
-        _service.MarkCompletedManually(appendedChild.Id, "done-v2-child", "扩范围完成");
+        ClaimAndComplete(appendedChild.Id, "done-v2-child", "扩范围完成");
         Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(doneParent.Id)!.Task.Status);
 
         // 6. Done（已归档）父单：不自动重开
         TaskItem archivedDoneParent = _service.CreateTask(new CreateTaskRequest { Title = "已归档完结父单", PublishImmediately = true });
-        _service.MarkCompletedManually(archivedDoneParent.Id, "arch-done", "done");
+        ClaimAndComplete(archivedDoneParent.Id, "arch-done", "done");
         _service.ArchiveTask(archivedDoneParent.Id, archived: true);
         _service.CreateTask(new CreateTaskRequest { Title = "已归档父单下新单", ParentTaskId = archivedDoneParent.Id, PublishImmediately = true });
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(archivedDoneParent.Id)!.Task.Status);
 
         // 清理 queuedChild 顺便验证解锁
-        _service.MarkCompletedManually(queuedChild.Id, "qc-hash", "done");
+        ClaimAndComplete(queuedChild.Id, "qc-hash", "done");
         Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(queuedParent.Id)!.Task.Status);
     }
 
@@ -296,7 +314,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(newParent.Id)!.Task.Status);
 
         // 3. BatchUpdateTasks 重新挂回 Done 的 oldParent：oldParent 自动重开至 Blocked
-        _service.MarkCompletedManually(oldParent.Id, "old-done", "done");
+        ClaimAndComplete(oldParent.Id, "old-done", "done");
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(oldParent.Id)!.Task.Status);
 
         BatchUpdateTasksResult batchAttach = _service.BatchUpdateTasks(new BatchUpdateTasksRequest
@@ -326,7 +344,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         TaskItem parent = _service.CreateTask(new CreateTaskRequest { Title = "父单", PublishImmediately = false });
         TaskItem activeChild = _service.CreateTask(new CreateTaskRequest { Title = "活跃子单", ParentTaskId = parent.Id, PublishImmediately = true });
         TaskItem doneChild = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单", ParentTaskId = parent.Id, PublishImmediately = true });
-        _service.MarkCompletedManually(doneChild.Id, "dc-hash", "done");
+        ClaimAndComplete(doneChild.Id, "dc-hash", "done");
         _service.PublishTask(parent.Id);
         Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(parent.Id)!.Task.Status);
 
@@ -340,7 +358,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
 
         // 归档活跃子单使父单解锁并标记父单 Done，再取消归档已完成子单 -> 父单保持 Done
         _service.ArchiveTask(activeChild.Id, archived: true);
-        _service.MarkCompletedManually(parent.Id, "p-done", "done");
+        ClaimAndComplete(parent.Id, "p-done", "done");
         _service.ArchiveTask(doneChild.Id, archived: true);
         _service.ArchiveTask(doneChild.Id, archived: false);
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(parent.Id)!.Task.Status);
@@ -373,7 +391,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
 
         // 再次撤销子单 -> 父单解锁 -> 父单标记 Done -> 再次重试子单 -> Done 父单自动重开至 Blocked
         _service.CancelTask(child.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "二次取消");
-        _service.MarkCompletedManually(parent.Id, "p-done", "done");
+        ClaimAndComplete(parent.Id, "p-done", "done");
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(parent.Id)!.Task.Status);
 
         _service.RetryTask(child.Id);
@@ -381,6 +399,17 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Equal(Enum_TaskStatus.Blocked, reopenedParent.Status);
         Assert.Null(reopenedParent.CompletedAtUtc);
         Assert.Empty(reopenedParent.DependencyIds);
+
+        // Failed 子单重试（含父单控重 requireFailedOnly=true）：父单维持 Blocked 且不改显式依赖
+        _service.ClaimSpecificQueuedTask(child.Id);
+        _service.MarkTaskFailed(child.Id, "模拟瞬时失败");
+        Assert.Equal(Enum_TaskStatus.Failed, _service.GetTaskDetail(child.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(parent.Id)!.Task.Status);
+
+        _service.RetryTask(child.Id, requireFailedOnly: true);
+        Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(child.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(parent.Id)!.Task.Status);
+        Assert.Empty(_service.GetTaskDetail(parent.Id)!.Task.DependencyIds);
     }
 
     // 行为: 嵌套三层父子关系中，向已完结中间父单追加孙单时向上级联重开未归档的祖父单
@@ -389,8 +418,8 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
     {
         TaskItem grandParent = _service.CreateTask(new CreateTaskRequest { Title = "祖父单", PublishImmediately = true });
         TaskItem parent = _service.CreateTask(new CreateTaskRequest { Title = "父单", ParentTaskId = grandParent.Id, PublishImmediately = true });
-        _service.MarkCompletedManually(parent.Id, "p-hash", "done");
-        _service.MarkCompletedManually(grandParent.Id, "gp-hash", "done");
+        ClaimAndComplete(parent.Id, "p-hash", "done");
+        ClaimAndComplete(grandParent.Id, "gp-hash", "done");
 
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(parent.Id)!.Task.Status);
         Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(grandParent.Id)!.Task.Status);
