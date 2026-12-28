@@ -590,9 +590,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     private async Task<object> HandleRetryTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
-        Enum_WorkflowRetryMode retryMode = McpJsonArgReader.ParseOptionalEnum<Enum_WorkflowRetryMode>(
-            McpJsonArgReader.GetString(args, "retryMode"),
-            "retryMode") ?? Enum_WorkflowRetryMode.ResumeFailedStep;
+        string? rawRetryMode = McpJsonArgReader.GetString(args, "retryMode")
+            ?? McpJsonArgReader.GetString(args, "workflowRetryMode");
+        Enum_WorkflowRetryMode retryMode = WorkflowRetryModeParser.ParseOrDefault(rawRetryMode, "retryMode");
         TaskItem updated = await _coordinator.RetryTaskAsync(taskId, retryMode, cancellationToken).ConfigureAwait(false);
         return new
         {

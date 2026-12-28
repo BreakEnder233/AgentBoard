@@ -450,9 +450,9 @@ internal sealed class BoardMcpGovernanceHandler
                 string? instruction = McpJsonArgReader.GetString(args, "instruction")
                     ?? McpJsonArgReader.GetString(args, "summary")
                     ?? McpJsonArgReader.GetString(args, "approvalText");
-                Enum_WorkflowRetryMode retryMode = McpJsonArgReader.ParseOptionalEnum<Enum_WorkflowRetryMode>(
-                    McpJsonArgReader.GetString(args, "retryMode"),
-                    "retryMode") ?? Enum_WorkflowRetryMode.ResumeFailedStep;
+                string? rawRetryMode = McpJsonArgReader.GetString(args, "retryMode")
+                    ?? McpJsonArgReader.GetString(args, "workflowRetryMode");
+                Enum_WorkflowRetryMode retryMode = WorkflowRetryModeParser.ParseOrDefault(rawRetryMode, "retryMode");
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);

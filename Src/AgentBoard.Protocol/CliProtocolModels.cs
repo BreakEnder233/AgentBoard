@@ -21,6 +21,7 @@ public sealed class CliRetryTaskRequest
     public string? Instruction { get; set; }
     public string? RepoId { get; set; }
     public string? RetryMode { get; set; }
+    public string? WorkflowRetryMode { get; set; }
     public long? IfRevision { get; set; }
 }
 

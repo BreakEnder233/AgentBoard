@@ -681,6 +681,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "approvalText", args.GetText("approval-text"));
         ParsedCommandArgs.SetIfNotNull(payload, "allowExcludedOverride", args.GetBool("allow-excluded-override"));
         ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id", "from-task"));
+        ParsedCommandArgs.SetIfNotNull(payload, "retryMode", args.GetRawString("retry-mode", "workflow-retry-mode"));
         ParsedCommandArgs.SetIfNotNull(payload, "planVersion", args.GetInt("plan-version"));
         ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
         ParsedCommandArgs.SetIfNotNull(payload, "auditorId", args.GetRawString("auditor-id", "auditor"));
@@ -1817,8 +1818,9 @@ internal static class CommandRouter
                     ?? (payload["fromTaskId"] is JsonValue fv && fv.TryGetValue(out long fId) ? fId : null);
                 string? reason = args.GetText("reason", "message")
                     ?? (payload["reason"] is JsonValue rv && rv.TryGetValue(out string? rStr) ? rStr : null);
-                string? retryMode = args.GetRawString("retry-mode")
-                    ?? (payload["retryMode"] is JsonValue mv && mv.TryGetValue(out string? mStr) ? mStr : null);
+                string? retryMode = args.GetRawString("retry-mode", "workflow-retry-mode")
+                    ?? (payload["retryMode"] is JsonValue mv && mv.TryGetValue(out string? mStr) ? mStr : null)
+                    ?? (payload["workflowRetryMode"] is JsonValue wmv && wmv.TryGetValue(out string? wmStr) ? wmStr : null);
                 CliInvokeCallResult res = await client.RetryChildTaskAsync(
                     taskId,
                     fromTaskId ?? 0,

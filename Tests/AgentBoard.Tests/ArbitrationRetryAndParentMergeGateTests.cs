@@ -712,7 +712,15 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
             Assert.Contains("\"escalateToHuman\":true", body, StringComparison.Ordinal);
         }
 
-        // 7) Workflow 失败子单同样受控重试成功
+        // 7) Workflow 失败子单受控重试：覆盖 HTTP workflowRetryMode=restart_workflow、CLI --workflow-retry-mode restart_workflow 与 gov retry-child --workflow-retry-mode
+        Assert.True(WorkflowRetryModeParser.TryParse("restart_workflow", out Enum_WorkflowRetryMode parsedRestart));
+        Assert.Equal(Enum_WorkflowRetryMode.RestartWorkflow, parsedRestart);
+        Assert.True(WorkflowRetryModeParser.TryParse("resume_failed_step", out Enum_WorkflowRetryMode parsedResume));
+        Assert.Equal(Enum_WorkflowRetryMode.ResumeFailedStep, parsedResume);
+        Assert.True(WorkflowRetryModeParser.TryParse("restart-workflow", out Enum_WorkflowRetryMode parsedKebab));
+        Assert.Equal(Enum_WorkflowRetryMode.RestartWorkflow, parsedKebab);
+        Assert.False(WorkflowRetryModeParser.TryParse("unknown_mode", out _));
+
         TaskItem wfChild = ctx.BoardService.CreateTask(new CreateTaskRequest
         {
             Title = "工作流失败子单",
@@ -725,15 +733,38 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         using (HttpResponseMessage wfResp = await PostJsonAsync(
             host.Client,
             $"{ProtocolConsts.ROUTE_CLI_TASKS_PREFIX}/{wfChild.Id}/retry",
-            new { fromTaskId = parent.Id, reason = "恢复工作流", repoId = repo.Id }))
+            new { fromTaskId = parent.Id, reason = "从头重启工作流", workflowRetryMode = "restart_workflow", repoId = repo.Id }))
         {
             Assert.Equal(HttpStatusCode.OK, wfResp.StatusCode);
+            string wfRespText = await wfResp.Content.ReadAsStringAsync();
+            Assert.Contains("\"retryMode\":\"RestartWorkflow\"", wfRespText, StringComparison.Ordinal);
             Assert.Equal(Enum_TaskStatus.Queued, ctx.BoardService.GetTaskDetail(wfChild.Id)!.Task.Status);
         }
 
+        ctx.BoardService.MarkBlockedOrFailed(wfChild.Id, "wf failed 2", isBlockedReport: false);
+        (int cliWfRestartExit, string cliWfRestartOut, string cliWfRestartErr) = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "--repo", repo.Id, "--role", "orchestrator",
+                "task", "retry", wfChild.Id.ToString(), "--from-task-id", parent.Id.ToString(),
+                "--workflow-retry-mode", "restart_workflow", "--reason", "CLI重跑工作流"],
+            host.BaseUrl,
+            userHome);
+        Assert.True(cliWfRestartExit == CliExitCodes.Success, $"exit={cliWfRestartExit}, out={cliWfRestartOut}, err={cliWfRestartErr}");
+        Assert.Contains("\"retryMode\":\"RestartWorkflow\"", cliWfRestartOut, StringComparison.Ordinal);
+
+        ctx.BoardService.MarkBlockedOrFailed(wfChild.Id, "wf failed 3", isBlockedReport: false);
+        (int cliGovRetryExit, string cliGovRetryOut, string cliGovRetryErr) = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "--repo", repo.Id, "--role", "orchestrator",
+                "gov", "retry-child", wfChild.Id.ToString(), "--from-task-id", parent.Id.ToString(),
+                "--workflow-retry-mode", "restart_workflow", "--reason", "gov重跑工作流"],
+            host.BaseUrl,
+            userHome);
+        Assert.True(cliGovRetryExit == CliExitCodes.Success, $"exit={cliGovRetryExit}, out={cliGovRetryOut}, err={cliGovRetryErr}");
+        Assert.Contains("\"retryMode\":\"RestartWorkflow\"", cliGovRetryOut, StringComparison.Ordinal);
+
         // 8) CliCapabilitiesCatalog 包含 task retry、submit --auto-merge 与 session --adapter
         CliCapabilitiesSchemaResponse taskSchema = CliCapabilitiesCatalog.BuildSchema("task", role: "orchestrator", includeExamples: true);
-        Assert.Contains(taskSchema.Commands, c => c.Command.Contains("task retry", StringComparison.Ordinal));
+        var retryCmdSchema = Assert.Single(taskSchema.Commands, c => c.Command.Contains("task retry", StringComparison.Ordinal));
+        Assert.Contains("--workflow-retry-mode", retryCmdSchema.Parameters.Properties["retryMode"].Flag, StringComparison.Ordinal);
         CliCapabilitiesSchemaResponse submitSchema = CliCapabilitiesCatalog.BuildSchema("submit", role: "worker", includeExamples: true);
         Assert.True(submitSchema.Commands.Single().Parameters.Properties.ContainsKey("autoMerge"));
         CliCapabilitiesSchemaResponse sessionSchema = CliCapabilitiesCatalog.BuildSchema("session", role: "orchestrator", includeExamples: true);

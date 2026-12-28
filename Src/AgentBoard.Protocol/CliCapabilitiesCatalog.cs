@@ -607,7 +607,7 @@ public static class CliCapabilitiesCatalog
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
                 ["fromTaskId"] = Prop("integer", "--from-task-id"),
                 ["reason"] = Prop("string", "--reason|-r"),
-                ["retryMode"] = Prop("string", "--retry-mode", enumVals: ["ResumeFailedStep", "RestartWorkflow"], defaultVal: "ResumeFailedStep"),
+                ["retryMode"] = Prop("string", "--retry-mode|--workflow-retry-mode", enumVals: ["ResumeFailedStep", "RestartWorkflow"], defaultVal: "ResumeFailedStep"),
                 ["ifRevision"] = Prop("integer", "--if-revision")
             }),
             "agentboard task retry 70 --from-task-id 68 --reason \"Transient launch failure\""),
@@ -739,6 +739,7 @@ public static class CliCapabilitiesCatalog
                 ["findings"] = Prop("array", "--findings"),
                 ["summary"] = Prop("string", "--summary|-m"),
                 ["reason"] = Prop("string", "--reason|-r"),
+                ["retryMode"] = Prop("string", "--retry-mode|--workflow-retry-mode", enumVals: ["ResumeFailedStep", "RestartWorkflow"], defaultVal: "ResumeFailedStep"),
                 ["maxAddedTestMethods"] = Prop("integer", "--max-added-test-methods"),
                 ["maxAddedTestLines"] = Prop("integer", "--max-added-test-lines"),
                 ["maxTotalAddedTestFiles"] = Prop("integer", "--max-total-added-test-files"),

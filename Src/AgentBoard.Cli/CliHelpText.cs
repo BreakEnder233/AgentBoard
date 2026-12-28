@@ -119,7 +119,7 @@ internal static class CliHelpText
             case "task":
                 Console.WriteLine("用法:");
                 Console.WriteLine("  agentboard task list|get|progress|create|create-batch|update|publish|cancel|archive|commits ...");
-                Console.WriteLine("  agentboard task retry <childTaskId> --from-task-id <parentId> --reason <r|@file> [--retry-mode ResumeFailedStep|RestartWorkflow]");
+                Console.WriteLine("  agentboard task retry <childTaskId> --from-task-id <parentId> --reason <r|@file> [--retry-mode|--workflow-retry-mode ResumeFailedStep|RestartWorkflow]");
                 break;
 
             case "session":
@@ -142,7 +142,7 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard gov record-parent-audit [taskId] --verdict Passed|NeedsChanges|Blocked --auditor-id A [--findings ...] (别名: audit record)");
                 Console.WriteLine("  agentboard gov export-report [taskId] [--output-path P] [--write-walkthrough-skeleton]");
                 Console.WriteLine("  agentboard gov grant-scale-waiver [taskId] [--reason R] [--max-added-test-methods N] [--max-added-test-lines N] [--allow-unbounded]");
-                Console.WriteLine("  agentboard gov retry-child <childTaskId> --from-task-id <parentId> --reason <r|@file> [-m|--summary <instruction|@file>]");
+                Console.WriteLine("  agentboard gov retry-child <childTaskId> --from-task-id <parentId> --reason <r|@file> [-m|--summary <instruction|@file>] [--retry-mode|--workflow-retry-mode ResumeFailedStep|RestartWorkflow]");
                 break;
 
             case "checkpoint":

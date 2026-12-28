@@ -383,15 +383,18 @@ public static class CliApiEndpoints
                     message: "受控重试必须提供非空 reason 说明故障根因或重试理由。");
             }
 
+            string? rawRetryMode = !string.IsNullOrWhiteSpace(request.RetryMode)
+                ? request.RetryMode
+                : request.WorkflowRetryMode;
             Enum_WorkflowRetryMode retryMode = Enum_WorkflowRetryMode.ResumeFailedStep;
-            if (!string.IsNullOrWhiteSpace(request.RetryMode) &&
-                !Enum.TryParse(request.RetryMode.Trim(), ignoreCase: true, out retryMode))
+            if (!string.IsNullOrWhiteSpace(rawRetryMode) &&
+                !WorkflowRetryModeParser.TryParse(rawRetryMode, out retryMode))
             {
                 return BuildErrorResult(
                     StatusCodes.Status400BadRequest,
                     tool: toolLabel,
                     code: CliErrorCodes.INVALID_ARGUMENTS,
-                    message: $"不支持的 retryMode '{request.RetryMode}'（支持 ResumeFailedStep / RestartWorkflow）。");
+                    message: $"不支持的 retryMode '{rawRetryMode}'（支持 ResumeFailedStep / resume_failed_step / RestartWorkflow / restart_workflow）。");
             }
 
             (long? effectiveIfRevision, string? ifRevErr) = ResolveIfRevision(httpContext, request.IfRevision);
