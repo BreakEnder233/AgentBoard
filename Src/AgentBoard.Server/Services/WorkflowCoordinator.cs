@@ -4933,6 +4933,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     Enum_EventKind.Retried,
                     resumedMsg,
                     eventDetail);
+                if (task.ParentTaskId.HasValue)
+                {
+                    _boardService.ReconcileParentPrerequisiteStatesInTransaction(
+                        [task.ParentTaskId.Value],
+                        allTasks,
+                        taskById,
+                        now,
+                        triggerChildTaskId: task.Id,
+                        triggerAction: "恢复工作流步骤");
+                }
                 return (task, run, compiledGraph);
             }, $"task_retried:{taskId}");
 
@@ -5055,6 +5065,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 task.Id,
                 Enum_EventKind.Retried,
                 $"已按 restart_workflow 释放旧工作区并清空旧运行上下文，工单进入状态：{task.Status}。");
+            if (task.ParentTaskId.HasValue)
+            {
+                _boardService.ReconcileParentPrerequisiteStatesInTransaction(
+                    [task.ParentTaskId.Value],
+                    allTasks,
+                    taskById,
+                    now,
+                    triggerChildTaskId: task.Id,
+                    triggerAction: "重启工作流");
+            }
             return (task, oldRun?.RunId);
         }, $"task_retried:{taskId}");
 

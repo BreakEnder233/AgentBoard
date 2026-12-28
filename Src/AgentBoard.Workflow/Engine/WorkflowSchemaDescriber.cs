@@ -118,7 +118,7 @@ public static class WorkflowSchemaDescriber
 
         Dictionary<string, string> exitPrimitives = new(StringComparer.Ordinal)
         {
-            ["artifact_exists"] = "artifactPath, pathScope?(storage|workspace|auto), nonEmpty?, minBytes?, maxBytes?, containsRegex?, notContainsRegex?",
+            ["artifact_exists"] = "artifactPath, pathScope?(storage|workspace|auto), nonEmpty?, minBytes?, maxBytes?, containsRegex?, notContainsRegex?, requiredJsonKeys[]?, requiredJsonArrayKeys[]?",
             ["required_outputs"] = "检查本步全部 outputs[].required=true 产物存在且非空",
             ["verdict"] = "artifactPath?, verdictField?(默认verdict), passValues[], failValues[], maxBlockingFindings?",
             ["reviewer_independent"] = "againstStepId?, stepIds[]?, requireDistinctReviewers?(默认true), requireCandidateMatchMode?(true|false|auto)",

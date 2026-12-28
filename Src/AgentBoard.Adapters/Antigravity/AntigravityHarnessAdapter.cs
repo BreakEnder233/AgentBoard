@@ -1045,8 +1045,14 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
 
         if (string.IsNullOrWhiteSpace(targetWorkingDir))
         {
-            if (string.IsNullOrWhiteSpace(repoId) ||
-                string.Equals(projectId, repoId, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(repoId))
+            {
+                mismatchReason =
+                    $"目标委派未提供 WorkingDirectory 与 RepoId，无法校验与 Antigravity 语言服务器 ProjectId='{projectId}' 的一致性（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}）。严禁盲启。";
+                return false;
+            }
+
+            if (string.Equals(projectId, repoId, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

@@ -47,6 +47,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
     private readonly CliIdempotencyStore _globalIdempotencyStore;
     private PerformancePlanService? _performancePlanService;
     private volatile SessionLocalWorkflowService? _sessionLocalWorkflowService;
+    private volatile DelegatedWorkflowService? _delegatedWorkflowService;
     private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
     private bool _hostStarted;
     private bool _disposed;
@@ -157,11 +158,29 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         }
     }
 
+    public DelegatedWorkflowService? DelegatedWorkflowService => _delegatedWorkflowService;
+
     public void AttachSessionLocalWorkflowService(SessionLocalWorkflowService sessionLocalWorkflowService)
     {
         lock (_syncRoot)
         {
             _sessionLocalWorkflowService = sessionLocalWorkflowService;
+        }
+    }
+
+    public void AttachDelegatedWorkflowService(DelegatedWorkflowService delegatedWorkflowService)
+    {
+        ArgumentNullException.ThrowIfNull(delegatedWorkflowService);
+        List<BoardRepositoryContext> loaded;
+        lock (_syncRoot)
+        {
+            _delegatedWorkflowService = delegatedWorkflowService;
+            loaded = _contexts.Values.ToList();
+        }
+
+        foreach (BoardRepositoryContext ctx in loaded)
+        {
+            ctx.WorkflowStartupRecoveryService.AttachDelegatedWorkflowService(delegatedWorkflowService);
         }
     }
 
@@ -1787,7 +1806,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 _loggerFactory,
                 Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"),
                 _resourceLockManager,
-                _userConfigStore.UserHomeDirectory);
+                _userConfigStore.UserHomeDirectory,
+                _delegatedWorkflowService);
             context.BoardService.HumanActionReady += task => HandleHumanActionTaskReady(context.Registration.Name, task);
 
             BoardRepositoryContext? winner = null;

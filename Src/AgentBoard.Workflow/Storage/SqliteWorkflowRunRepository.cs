@@ -943,6 +943,13 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                 FROM WorkflowRuns
                 WHERE CarrierKind = $carrierKind
                   AND Status IN (4, 5, 6, 7)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM WorkflowRuns active
+                      WHERE active.CarrierKind = $carrierKind
+                        AND active.Status NOT IN (4, 5, 6, 7)
+                        AND COALESCE(NULLIF(active.RootRunId, ''), active.RunId) = COALESCE(NULLIF(WorkflowRuns.RootRunId, ''), WorkflowRuns.RunId)
+                  )
                 ORDER BY COALESCE(CompletedAtUtc, UpdatedAtUtc) DESC, RunId DESC;
                 """))
             {

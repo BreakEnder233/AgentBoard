@@ -204,6 +204,8 @@ export function createBrickCatalogAndDraftModal(
   // Splice promotion candidates state
   let candidates: WorkflowSplicePromotionCandidateItem[] = [];
   let promotionsError: string | null = null;
+  let loadEpoch = 0;
+  let badgeEpoch = 0;
 
   const updateTabUi = () => {
     tabBricksBtn.classList.toggle('active', activeTab === 'bricks');
@@ -223,8 +225,10 @@ export function createBrickCatalogAndDraftModal(
     if (brickDetailCache.has(brickRef)) {
       return brickDetailCache.get(brickRef)!;
     }
+    const epoch = loadEpoch;
     try {
       const detail = await transport.getBrick(brickRef);
+      if (epoch !== loadEpoch) return null;
       brickDetailCache.set(brickRef, detail);
       return detail;
     } catch {
@@ -380,103 +384,131 @@ export function createBrickCatalogAndDraftModal(
       `;
     }
 
-    bodyEl.innerHTML = `
-      <div class="l4-filter-bar">
-        <input type="text" id="brickSearchInput" value="${esc(brickSearch)}" placeholder="搜索 Brick 名称 / 标签 / 能力 / 阶段..." style="flex:1;min-width:180px;" />
-        <select id="brickLayerSel" class="inline-select">
-          <option value="">全部层级</option>
-          <option value="Builtin" ${brickLayerFilter === 'Builtin' ? 'selected' : ''}>Builtin 内置</option>
-          <option value="Global" ${brickLayerFilter === 'Global' ? 'selected' : ''}>Global 用户</option>
-          <option value="Repo" ${brickLayerFilter === 'Repo' ? 'selected' : ''}>Repo 仓库</option>
-        </select>
-        <select id="brickPhaseSel" class="inline-select">
-          <option value="">全部阶段</option>
-          ${phases.map(p => `<option value="${esc(p)}" ${brickPhaseFilter === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
-        </select>
-        <label class="checkbox-inline" style="font-size:11.5px;">
-          <input type="checkbox" id="brickShadowedCb" ${brickIncludeShadowed ? 'checked' : ''} />
-          <span>含被遮蔽</span>
-        </label>
-        <label class="checkbox-inline" style="font-size:11.5px;">
-          <input type="checkbox" id="brickDisabledCb" ${brickIncludeDisabled ? 'checked' : ''} />
-          <span>含已禁用</span>
-        </label>
-      </div>
-      <div class="wf-lib-split">
-        <div class="wf-lib-sidebar">
-          <div class="wf-lib-list">${listHtml}</div>
+    let listContainer = bodyEl.querySelector<HTMLElement>('#brickCatalogList');
+    let inspectorContainer = bodyEl.querySelector<HTMLElement>('#brickCatalogInspector');
+    const existingFilterBar = bodyEl.querySelector<HTMLElement>('#brickCatalogFilterBar');
+
+    if (!existingFilterBar || !listContainer || !inspectorContainer) {
+      bodyEl.innerHTML = `
+        <div class="l4-filter-bar" id="brickCatalogFilterBar">
+          <input type="text" id="brickSearchInput" value="${esc(brickSearch)}" placeholder="搜索 Brick 名称 / 标签 / 能力 / 阶段..." style="flex:1;min-width:180px;" />
+          <select id="brickLayerSel" class="inline-select">
+            <option value="">全部层级</option>
+            <option value="Builtin" ${brickLayerFilter === 'Builtin' ? 'selected' : ''}>Builtin 内置</option>
+            <option value="Global" ${brickLayerFilter === 'Global' ? 'selected' : ''}>Global 用户</option>
+            <option value="Repo" ${brickLayerFilter === 'Repo' ? 'selected' : ''}>Repo 仓库</option>
+          </select>
+          <select id="brickPhaseSel" class="inline-select">
+            <option value="">全部阶段</option>
+            ${phases.map(p => `<option value="${esc(p)}" ${brickPhaseFilter === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+          </select>
+          <label class="checkbox-inline" style="font-size:11.5px;">
+            <input type="checkbox" id="brickShadowedCb" ${brickIncludeShadowed ? 'checked' : ''} />
+            <span>含被遮蔽</span>
+          </label>
+          <label class="checkbox-inline" style="font-size:11.5px;">
+            <input type="checkbox" id="brickDisabledCb" ${brickIncludeDisabled ? 'checked' : ''} />
+            <span>含已禁用</span>
+          </label>
         </div>
-        <div class="wf-lib-inspector">${detailHtml}</div>
-      </div>
-    `;
+        <div class="wf-lib-split">
+          <div class="wf-lib-sidebar">
+            <div class="wf-lib-list" id="brickCatalogList"></div>
+          </div>
+          <div class="wf-lib-inspector" id="brickCatalogInspector"></div>
+        </div>
+      `;
 
-    const searchInput = bodyEl.querySelector<HTMLInputElement>('#brickSearchInput');
-    if (searchInput) {
-      searchInput.oninput = () => {
-        brickSearch = searchInput.value;
-        renderBricksTab();
-      };
-    }
-    const layerSel = bodyEl.querySelector<HTMLSelectElement>('#brickLayerSel');
-    if (layerSel) {
-      layerSel.onchange = () => {
-        brickLayerFilter = layerSel.value;
-        renderBricksTab();
-      };
-    }
-    const phaseSel = bodyEl.querySelector<HTMLSelectElement>('#brickPhaseSel');
-    if (phaseSel) {
-      phaseSel.onchange = () => {
-        brickPhaseFilter = phaseSel.value;
-        renderBricksTab();
-      };
-    }
-    const shadowCb = bodyEl.querySelector<HTMLInputElement>('#brickShadowedCb');
-    if (shadowCb) {
-      shadowCb.onchange = () => {
-        brickIncludeShadowed = shadowCb.checked;
-        void loadAllData();
-      };
-    }
-    const disabledCb = bodyEl.querySelector<HTMLInputElement>('#brickDisabledCb');
-    if (disabledCb) {
-      disabledCb.onchange = () => {
-        brickIncludeDisabled = disabledCb.checked;
-        void loadAllData();
-      };
+      const searchInput = bodyEl.querySelector<HTMLInputElement>('#brickSearchInput');
+      if (searchInput) {
+        searchInput.oninput = () => {
+          brickSearch = searchInput.value;
+          renderBricksTab();
+        };
+      }
+      const layerSel = bodyEl.querySelector<HTMLSelectElement>('#brickLayerSel');
+      if (layerSel) {
+        layerSel.onchange = () => {
+          brickLayerFilter = layerSel.value;
+          renderBricksTab();
+        };
+      }
+      const phaseSel = bodyEl.querySelector<HTMLSelectElement>('#brickPhaseSel');
+      if (phaseSel) {
+        phaseSel.onchange = () => {
+          brickPhaseFilter = phaseSel.value;
+          renderBricksTab();
+        };
+      }
+      const shadowCb = bodyEl.querySelector<HTMLInputElement>('#brickShadowedCb');
+      if (shadowCb) {
+        shadowCb.onchange = () => {
+          brickIncludeShadowed = shadowCb.checked;
+          void loadAllData();
+        };
+      }
+      const disabledCb = bodyEl.querySelector<HTMLInputElement>('#brickDisabledCb');
+      if (disabledCb) {
+        disabledCb.onchange = () => {
+          brickIncludeDisabled = disabledCb.checked;
+          void loadAllData();
+        };
+      }
+
+      listContainer = bodyEl.querySelector<HTMLElement>('#brickCatalogList')!;
+      inspectorContainer = bodyEl.querySelector<HTMLElement>('#brickCatalogInspector')!;
+    } else {
+      // 保留搜索框与下拉焦点不重建 DOM，仅同步阶段候选列表
+      const phaseSel = bodyEl.querySelector<HTMLSelectElement>('#brickPhaseSel');
+      if (phaseSel) {
+        const expectedValues = ['', ...phases];
+        const currentValues = Array.from(phaseSel.options).map(o => o.value);
+        if (expectedValues.length !== currentValues.length || expectedValues.some((v, idx) => v !== currentValues[idx])) {
+          phaseSel.innerHTML = `<option value="">全部阶段</option>${phases.map(p => `<option value="${esc(p)}" ${brickPhaseFilter === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}`;
+        }
+        phaseSel.value = brickPhaseFilter;
+      }
     }
 
-    bodyEl.querySelectorAll<HTMLButtonElement>('[data-brick-ref]').forEach(btn => {
+    listContainer.innerHTML = listHtml;
+    inspectorContainer.innerHTML = detailHtml;
+
+    listContainer.querySelectorAll<HTMLButtonElement>('[data-brick-ref]').forEach(btn => {
       btn.onclick = () => {
         const ref = btn.dataset.brickRef || '';
         if (!ref) return;
         selectedBrickRef = ref;
         renderBricksTab();
         if (!brickDetailCache.has(ref)) {
-          void ensureBrickDetail(ref).then(() => {
-            if (activeTab === 'bricks' && selectedBrickRef === ref) renderBricksTab();
+          const epoch = loadEpoch;
+          void ensureBrickDetail(ref).then((loaded) => {
+            if (loaded && epoch === loadEpoch && activeTab === 'bricks' && selectedBrickRef === ref) {
+              renderBricksTab();
+            }
           });
         }
       };
     });
 
     if (selectedSummary && !selectedDetail) {
-      void ensureBrickDetail(selectedSummary.canonicalRef).then(() => {
-        if (activeTab === 'bricks' && selectedBrickRef === selectedSummary.canonicalRef) {
+      const targetRef = selectedSummary.canonicalRef;
+      const epoch = loadEpoch;
+      void ensureBrickDetail(targetRef).then((loaded) => {
+        if (loaded && epoch === loadEpoch && activeTab === 'bricks' && selectedBrickRef === targetRef) {
           renderBricksTab();
         }
       });
     }
 
-    bodyEl.querySelector('#brickCopyRefBtn')?.addEventListener('click', () => {
+    inspectorContainer.querySelector('#brickCopyRefBtn')?.addEventListener('click', () => {
       if (selectedSummary) copyTextWithToast(selectedSummary.canonicalRef, '已复制 Brick 引用');
     });
-    bodyEl.querySelector('#brickOpenStudioBtn')?.addEventListener('click', () => {
+    inspectorContainer.querySelector('#brickOpenStudioBtn')?.addEventListener('click', () => {
       if (!selectedSummary) return;
       close();
       callbacks.onOpenWorkflowStudio?.(selectedSummary.canonicalRef);
     });
-    bodyEl.querySelector('#brickCopyYamlBtn')?.addEventListener('click', () => {
+    inspectorContainer.querySelector('#brickCopyYamlBtn')?.addEventListener('click', () => {
       if (selectedDetail?.yamlContent) copyTextWithToast(selectedDetail.yamlContent, '已复制 Brick YAML');
     });
   };
@@ -679,6 +711,7 @@ export function createBrickCatalogAndDraftModal(
     });
 
     const runDraftAction = async (label: string, fn: () => Promise<unknown>) => {
+      if (draftActionBusy) return;
       draftActionBusy = true;
       renderDraftsTab();
       try {
@@ -789,6 +822,7 @@ export function createBrickCatalogAndDraftModal(
   };
 
   const loadAllData = async () => {
+    const epoch = ++loadEpoch;
     const [bricksRes, draftsRes, analyticsRes] = await Promise.allSettled([
       transport.listBricks({
         includeShadowed: brickIncludeShadowed,
@@ -797,6 +831,8 @@ export function createBrickCatalogAndDraftModal(
       transport.listDrafts({ limit: 100 }),
       transport.getWorkflowAnalytics({ carrier: 'all', limit: 100 })
     ]);
+
+    if (epoch !== loadEpoch) return;
 
     if (bricksRes.status === 'fulfilled') {
       bricks = Array.isArray(bricksRes.value?.bricks) ? bricksRes.value.bricks : [];
@@ -859,22 +895,34 @@ export function createBrickCatalogAndDraftModal(
       }
     },
     async refreshBadge() {
+      const epoch = ++badgeEpoch;
       try {
         const res = await transport.listDrafts({ status: 'Pending', limit: 50 });
+        if (epoch !== badgeEpoch) return;
         const pendingCount = Array.isArray(res?.drafts) ? res.drafts.length : 0;
         callbacks.onPendingCountChanged?.(pendingCount);
       } catch {
+        if (epoch !== badgeEpoch) return;
         callbacks.onPendingCountChanged?.(0);
       }
     },
     async refreshIfOpen() {
       if (!modal.classList.contains('hidden')) {
+        // 避免在用户审批提交或正在输入搜索词期间被后台 SSE 强行重建视图
+        if (draftActionBusy) return;
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && activeEl.id === 'brickSearchInput') {
+          await this.refreshBadge();
+          return;
+        }
         await loadAllData();
       } else {
         await this.refreshBadge();
       }
     },
     resetCaches() {
+      loadEpoch++;
+      badgeEpoch++;
       bricks = [];
       drafts = [];
       candidates = [];

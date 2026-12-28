@@ -277,17 +277,24 @@ builder.Services.AddSingleton(sp =>
     return service;
 });
 builder.Services.AddSingleton<DelegatedWorkflowWaitHub>();
-builder.Services.AddSingleton(sp => new DelegatedWorkflowService(
-    sp.GetRequiredService<UserBoardConfigStore>(),
-    sp.GetRequiredService<DelegatedWorkflowWaitHub>(),
-    sp.GetRequiredService<IProcessRunner>(),
-    sp.GetRequiredService<BoardRepositoryManager>(),
-    sp.GetRequiredService<HarnessAdapterRegistry>(),
-    sp.GetRequiredService<BoardChangeNotifier>(),
-    sp.GetRequiredService<ILogger<DelegatedWorkflowService>>()));
+builder.Services.AddSingleton(sp =>
+{
+    BoardRepositoryManager repoManager = sp.GetRequiredService<BoardRepositoryManager>();
+    DelegatedWorkflowService service = new(
+        sp.GetRequiredService<UserBoardConfigStore>(),
+        sp.GetRequiredService<DelegatedWorkflowWaitHub>(),
+        sp.GetRequiredService<IProcessRunner>(),
+        repoManager,
+        sp.GetRequiredService<HarnessAdapterRegistry>(),
+        sp.GetRequiredService<BoardChangeNotifier>(),
+        sp.GetRequiredService<ILogger<DelegatedWorkflowService>>());
+    repoManager.AttachDelegatedWorkflowService(service);
+    return service;
+});
 builder.Services.AddSingleton<WorkflowApplicationService>(sp => new WorkflowApplicationService(
     sp.GetRequiredService<BoardRepositoryManager>(),
-    sp.GetRequiredService<SessionLocalWorkflowService>()));
+    sp.GetRequiredService<SessionLocalWorkflowService>(),
+    sp.GetRequiredService<DelegatedWorkflowService>()));
 builder.Services.AddSingleton<BoardMcpWorkflowHandler>(sp => new BoardMcpWorkflowHandler(
     sp.GetRequiredService<WorkflowApplicationService>(),
     logger: sp.GetRequiredService<ILogger<BoardMcpWorkflowHandler>>()));
@@ -303,18 +310,20 @@ builder.Services.AddSingleton(sp => new MultiRepoMcpDispatcher(
     sessionStore: null,
     hibernateCoordinator: sp.GetRequiredService<ISessionHibernateCoordinator>(),
     defaultMcpMode: defaultServerMcpMode,
-    adapterManagementService: sp.GetRequiredService<AdapterManagementService>()));
+    adapterManagementService: sp.GetRequiredService<AdapterManagementService>(),
+    workflowHandler: sp.GetRequiredService<BoardMcpWorkflowHandler>()));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
 builder.Services.AddHostedService<DelegatedWorkflowMonitorBackgroundService>();
 
 WebApplication app = builder.Build();
 
-// 先激活性能计划与 session_local 工作流服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
+// 先激活性能计划、session_local 与 delegated 工作流服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
 _ = app.Services.GetRequiredService<PerformancePlanService>();
 _ = app.Services.GetRequiredService<SessionLocalWorkflowService>();
 DelegatedWorkflowService delegatedWorkflowService = app.Services.GetRequiredService<DelegatedWorkflowService>();
 BoardRepositoryManager repositoryManager = app.Services.GetRequiredService<BoardRepositoryManager>();
+repositoryManager.AttachDelegatedWorkflowService(delegatedWorkflowService);
 repositoryManager.InitializeFromStartup(explicitRepoArg, explicitConfigPath);
 foreach (BoardRepositoryContext loadedContext in repositoryManager.GetAllLoadedContexts())
 {

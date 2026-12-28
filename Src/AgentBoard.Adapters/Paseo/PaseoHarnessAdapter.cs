@@ -19,6 +19,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private readonly PaseoPromptFileStore _promptFileStore;
     private readonly string _fallbackWorkingDir;
     private readonly object _probeLock = new();
+    private readonly SemaphoreSlim _workspaceArchiveGate = new(1, 1);
     private DaemonProbeSnapshot? _cachedProbe;
     private bool _probeInFlight;
 
@@ -460,20 +461,32 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             return false;
         }
 
-        (string? workspaceId, bool hasOtherActiveAgents) = await _workspaceCoordinator
-            .TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken)
-            .ConfigureAwait(false);
-
+        // 先归档当前会话，再在串行门控内复核同工作区是否仍存在其他活跃会话，
+        // 避免同一 [WFD-ROOT:*] 共享工作区下多个兄弟会话并发归档时互相观测为活跃而导致工作区永久泄漏。
         PaseoCliResult result = await _cliRunner
             .RunAsync(["archive", sessionId, "--force", "--json"], workingDirectory: null, cancellationToken)
             .ConfigureAwait(false);
 
         bool archivedOrAlreadyArchived = result.IsSuccess || IsAlreadyArchivedError(result);
-        if (archivedOrAlreadyArchived && !hasOtherActiveAgents)
+        if (archivedOrAlreadyArchived)
         {
-            await _workspaceCoordinator
-                .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
-                .ConfigureAwait(false);
+            await _workspaceArchiveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                (string? workspaceId, bool hasOtherActiveAgents) = await _workspaceCoordinator
+                    .TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(workspaceId) && !hasOtherActiveAgents)
+                {
+                    await _workspaceCoordinator
+                        .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _workspaceArchiveGate.Release();
+            }
         }
 
         return archivedOrAlreadyArchived;

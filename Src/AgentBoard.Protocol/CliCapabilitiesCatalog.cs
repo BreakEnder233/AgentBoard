@@ -457,6 +457,13 @@ public static class CliCapabilitiesCatalog
             ExitCode = CliExitCodes.ConflictOrGovernanceGate,
             Retryable = false,
             Description = "Delegation token or cost slice exceeds remaining root delegation budget."
+        },
+        [CliErrorCodes.DELEGATED_ADAPTER_UNAVAILABLE] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = true,
+            Description = "No managed harness adapter is available to host this delegated run and caller-driven fallback is disabled."
         }
     };
 

@@ -749,6 +749,8 @@ public sealed class CompiledWorkflowCheckItem
     public long? MaxBytes { get; set; }
     public string? ContainsRegex { get; set; }
     public string? NotContainsRegex { get; set; }
+    public List<string> RequiredJsonKeys { get; set; } = [];
+    public List<string> RequiredJsonArrayKeys { get; set; } = [];
     public string? VerdictField { get; set; }
     public List<string> PassValues { get; set; } = [];
     public List<string> FailValues { get; set; } = [];

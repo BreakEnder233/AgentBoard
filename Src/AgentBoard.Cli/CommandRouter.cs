@@ -298,7 +298,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard wait <test|collab|merge|task|wf-step> ...");
+            throw new CliUsageException("用法：agentboard wait <test|collab|merge|task|wf-step|wf-run> ...");
         }
 
         string kind = args.Positionals[1].Trim().ToLowerInvariant();
@@ -1304,7 +1304,9 @@ internal static class CommandRouter
             if (string.IsNullOrWhiteSpace(wfRunId) && string.IsNullOrWhiteSpace(wfId) && args.Positionals.Count > 2)
             {
                 string pos2 = args.Positionals[2].Trim();
-                if (pos2.StartsWith("wft_", StringComparison.Ordinal) || pos2.StartsWith("wfl_", StringComparison.Ordinal))
+                if (pos2.StartsWith("wft_", StringComparison.Ordinal)
+                    || pos2.StartsWith("wfl_", StringComparison.Ordinal)
+                    || pos2.StartsWith("wfd_", StringComparison.Ordinal))
                 {
                     wfRunId = pos2;
                 }

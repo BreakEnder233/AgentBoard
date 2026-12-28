@@ -675,6 +675,8 @@ public static class WorkflowYamlSerializer
                 MaxBytes = i.MaxBytes,
                 ContainsRegex = NullIfWhiteSpace(i.ContainsRegex),
                 NotContainsRegex = NullIfWhiteSpace(i.NotContainsRegex),
+                RequiredJsonKeys = i.RequiredJsonKeys?.Where(k => !string.IsNullOrWhiteSpace(k)).Select(k => k.Trim()).ToList() ?? [],
+                RequiredJsonArrayKeys = i.RequiredJsonArrayKeys?.Where(k => !string.IsNullOrWhiteSpace(k)).Select(k => k.Trim()).ToList() ?? [],
                 VerdictField = NullIfWhiteSpace(i.VerdictField),
                 PassValues = i.PassValues?.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v.Trim()).ToList() ?? [],
                 FailValues = i.FailValues?.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v.Trim()).ToList() ?? [],
@@ -797,7 +799,7 @@ public static class WorkflowYamlSerializer
             [typeof(WorkflowCheckItemSpec)] =
             [
                 "kind", "description", "artifactPath", "pathScope", "nonEmpty", "minBytes", "maxBytes",
-                "containsRegex", "notContainsRegex", "verdictField", "passValues", "failValues",
+                "containsRegex", "notContainsRegex", "requiredJsonKeys", "requiredJsonArrayKeys", "verdictField", "passValues", "failValues",
                 "maxBlockingFindings", "againstStepId", "stepIds", "requireDistinctReviewers",
                 "requireCandidateMatch", "requireCandidateMatchMode", "verifyPreset", "expression"
             ],

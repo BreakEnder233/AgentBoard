@@ -91,26 +91,19 @@ steps:
           description: 必须落盘非空的 decision-brief.json 与 decision-brief.md
         - kind: artifact_exists
           artifactPath: decision-brief.json
+          pathScope: storage
           nonEmpty: true
-          containsRegex: '"consensusSummary"\s*:'
-          description: decision-brief.json 必须包含 consensusSummary 字段
-        - kind: artifact_exists
-          artifactPath: decision-brief.json
-          nonEmpty: true
-          containsRegex: '"openDecisions"\s*:'
-          description: decision-brief.json 必须包含 openDecisions 字段
-        - kind: artifact_exists
-          artifactPath: decision-brief.json
-          nonEmpty: true
-          containsRegex: '"testStrategy"\s*:'
-          description: decision-brief.json 必须包含 testStrategy 字段
-        - kind: artifact_exists
-          artifactPath: decision-brief.json
-          nonEmpty: true
-          containsRegex: '"proposedBatchFile"\s*:'
-          description: decision-brief.json 必须包含 proposedBatchFile 字段
+          requiredJsonKeys:
+            - consensusSummary
+            - openDecisions
+            - testStrategy
+            - proposedBatchFile
+          requiredJsonArrayKeys:
+            - openDecisions
+          description: decision-brief.json 必须为合法 JSON 对象且包含非空 consensusSummary / openDecisions(数组) / testStrategy / proposedBatchFile
         - kind: artifact_exists
           artifactPath: decision-brief.md
+          pathScope: storage
           nonEmpty: true
           maxBytes: 4096
           description: decision-brief.md 必须存在、非空且严格 <= 4096 字节（4 KB）
@@ -124,7 +117,7 @@ steps:
       2. **代码探索与详设**：逐文件核验与需求相关的真实代码符号、并发锁序、6-VCS / 多 Harness 边界及既有测试契约，将完整详细设计写入产物目录中的 `detailed-design.md`，并按需起草批量拆单草案文件（如 `batch-draft.json`）。
       3. **Depth 2 异构对抗评审**：
          - 调用 CLI 拉起 Depth 2 只读对抗评审员（最多 {{inputs.maxAdversarialRounds}} 轮，直到阻塞项清零）：
-           `agentboard wf delegate --workflow {{inputs.criticWorkflow}} --parent-run <当前AGENTBOARD_WORKFLOW_RUN_ID> --with designPath=<detailed-design.md路径> --with round=1 --model {{inputs.criticModel}} --wait`
+           `agentboard wf delegate --workflow {{inputs.criticWorkflow}} --parent-run <当前AGENTBOARD_WORKFLOW_RUN_ID> --with designPath=<detailed-design.md路径> --with round=1 --with criticModel={{inputs.criticModel}} --model {{inputs.criticModel}} --wait`
            （如传入了 `criticBudgetTokens={{inputs.criticBudgetTokens}}`，同步附加 `--budget-tokens` 切片参数）。
          - 逐条吸收 Depth 2 对抗评审员给出的 `[P0]`/`[P1]` 架构边界、并发安全、性能开销与测试盲区发现，修订 `detailed-design.md` 并记录无法自动裁决、需要人类拍板的分歧点。
       4. **收敛输出 Decision Brief（退出门禁强校验）**：
@@ -144,26 +137,19 @@ steps:
     checks:
       - kind: artifact_exists
         artifactPath: decision-brief.json
+        pathScope: storage
         nonEmpty: true
-        containsRegex: '"consensusSummary"\s*:'
-        description: decision-brief.json 必须存在且包含 consensusSummary
-      - kind: artifact_exists
-        artifactPath: decision-brief.json
-        nonEmpty: true
-        containsRegex: '"openDecisions"\s*:'
-        description: decision-brief.json 必须存在且包含 openDecisions
-      - kind: artifact_exists
-        artifactPath: decision-brief.json
-        nonEmpty: true
-        containsRegex: '"testStrategy"\s*:'
-        description: decision-brief.json 必须存在且包含 testStrategy
-      - kind: artifact_exists
-        artifactPath: decision-brief.json
-        nonEmpty: true
-        containsRegex: '"proposedBatchFile"\s*:'
-        description: decision-brief.json 必须存在且包含 proposedBatchFile
+        requiredJsonKeys:
+          - consensusSummary
+          - openDecisions
+          - testStrategy
+          - proposedBatchFile
+        requiredJsonArrayKeys:
+          - openDecisions
+        description: decision-brief.json 必须为合法 JSON 对象且包含非空 consensusSummary / openDecisions(数组) / testStrategy / proposedBatchFile
       - kind: artifact_exists
         artifactPath: decision-brief.md
+        pathScope: storage
         nonEmpty: true
         maxBytes: 4096
         description: decision-brief.md 必须存在、非空且严格 <= 4096 字节

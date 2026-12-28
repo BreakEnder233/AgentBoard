@@ -717,6 +717,71 @@ public static partial class WorkflowGuardEvaluator
                 resolvedPath);
         }
 
+        if (item.RequiredJsonKeys.Count > 0 || item.RequiredJsonArrayKeys.Count > 0)
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(content);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ArtifactExists,
+                        false,
+                        $"产物文件 '{renderedRelPath}' 顶层必须为 JSON Object（当前为 {doc.RootElement.ValueKind}）。",
+                        "ARTIFACT_INVALID_JSON",
+                        resolvedPath);
+                }
+
+                foreach (string reqKey in item.RequiredJsonKeys)
+                {
+                    if (!doc.RootElement.TryGetProperty(reqKey, out JsonElement prop))
+                    {
+                        return new WorkflowCheckItemOutcome(
+                            WorkflowCheckKind.ArtifactExists,
+                            false,
+                            $"JSON 产物 '{renderedRelPath}' 缺少必填顶层键 '{reqKey}'。",
+                            "ARTIFACT_JSON_KEY_MISSING_OR_EMPTY",
+                            resolvedPath);
+                    }
+
+                    if (prop.ValueKind == JsonValueKind.Null
+                        || prop.ValueKind == JsonValueKind.Undefined
+                        || (prop.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(prop.GetString())))
+                    {
+                        return new WorkflowCheckItemOutcome(
+                            WorkflowCheckKind.ArtifactExists,
+                            false,
+                            $"JSON 产物 '{renderedRelPath}' 的必填键 '{reqKey}' 不能为空或 null。",
+                            "ARTIFACT_JSON_KEY_MISSING_OR_EMPTY",
+                            resolvedPath);
+                    }
+                }
+
+                foreach (string arrayKey in item.RequiredJsonArrayKeys)
+                {
+                    if (!doc.RootElement.TryGetProperty(arrayKey, out JsonElement arrayProp)
+                        || arrayProp.ValueKind != JsonValueKind.Array)
+                    {
+                        return new WorkflowCheckItemOutcome(
+                            WorkflowCheckKind.ArtifactExists,
+                            false,
+                            $"JSON 产物 '{renderedRelPath}' 的键 '{arrayKey}' 必须为 JSON Array。",
+                            "ARTIFACT_JSON_KEY_INVALID_TYPE",
+                            resolvedPath);
+                    }
+                }
+            }
+            catch (JsonException ex)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ArtifactExists,
+                    false,
+                    $"产物文件 '{renderedRelPath}' 不是合法 JSON：{ex.Message}",
+                    "ARTIFACT_INVALID_JSON",
+                    resolvedPath);
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(item.ContainsRegex))
         {
             try

@@ -145,7 +145,8 @@ public sealed class MultiRepoMcpDispatcher
         McpSessionStore? sessionStore = null,
         ISessionHibernateCoordinator? hibernateCoordinator = null,
         McpExposureMode defaultMcpMode = McpExposureMode.Full,
-        AdapterManagementService? adapterManagementService = null)
+        AdapterManagementService? adapterManagementService = null,
+        BoardMcpWorkflowHandler? workflowHandler = null)
     {
         _repoManager = repoManager;
         _logger = logger;
@@ -163,9 +164,11 @@ public sealed class MultiRepoMcpDispatcher
         _globalPerformanceHandler = new BoardMcpPerformanceHandler(
             performancePlanService: repoManager.PerformancePlanService,
             coordinator: null);
-        _workflowHandler = new BoardMcpWorkflowHandler(
-            repoManager,
-            sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
+        _workflowHandler = workflowHandler ?? new BoardMcpWorkflowHandler(
+            new WorkflowApplicationService(
+                repoManager,
+                sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
+                repoManager.DelegatedWorkflowService),
             logger);
         _extensionHandler = new BoardMcpExtensionHandler(repoManager);
     }

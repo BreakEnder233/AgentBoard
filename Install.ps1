@@ -658,10 +658,11 @@ function Sync-ManagedSkillSubdirectories {
         [void]$expectedNames.Add($src.Name)
     }
 
-    # 清理目标父目录中已过期的受管白名单子目录（仅限 agent-board-* / desk-*，绝不触碰用户自有技能）
+    # 清理目标父目录中已过期的受管白名单子目录（仅限目录/重解析点且命中 agent-board-* / desk-*，绝不触碰用户自有文件与技能）
     foreach ($existingChild in @(Get-ChildItem -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue))
     {
-        if ((Test-IsManagedSkillName -SkillName $existingChild.Name) -and (-not $expectedNames.Contains($existingChild.Name)))
+        $isDirOrLink = $existingChild.PSIsContainer -or [bool]($existingChild.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if ($isDirOrLink -and (Test-IsManagedSkillName -SkillName $existingChild.Name) -and (-not $expectedNames.Contains($existingChild.Name)))
         {
             Remove-PathSafely -TargetPath $existingChild.FullName
         }
@@ -703,7 +704,8 @@ function Remove-ManagedSkillSubdirectories {
     $removedNames = @()
     foreach ($child in @(Get-ChildItem -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue))
     {
-        if (Test-IsManagedSkillName -SkillName $child.Name)
+        $isDirOrLink = $child.PSIsContainer -or [bool]($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if ($isDirOrLink -and (Test-IsManagedSkillName -SkillName $child.Name))
         {
             Remove-PathSafely -TargetPath $child.FullName
             $removedNames += $child.Name
@@ -718,7 +720,13 @@ function Remove-ManagedSkillSubdirectories {
     return $removedNames
 }
 
-$effectiveDshSkillsDir = if (-not [string]::IsNullOrWhiteSpace($DshSkillsDir)) { $DshSkillsDir } else { Join-Path $DshProfileDir 'skills' }
+$effectiveDshSkillsDir = if (-not [string]::IsNullOrWhiteSpace($DshSkillsDir)) {
+    $DshSkillsDir
+} elseif (-not [string]::IsNullOrWhiteSpace($DshProfileDir)) {
+    Join-Path $DshProfileDir 'skills'
+} else {
+    ''
+}
 
 # --- 卸载模式 ---
 if ($Uninstall)

@@ -425,6 +425,8 @@ public sealed class WorkflowCheckItemSpec
     public long? MaxBytes { get; set; }
     public string? ContainsRegex { get; set; }
     public string? NotContainsRegex { get; set; }
+    public List<string> RequiredJsonKeys { get; set; } = [];
+    public List<string> RequiredJsonArrayKeys { get; set; } = [];
 
     // verdict
     public string? VerdictField { get; set; }

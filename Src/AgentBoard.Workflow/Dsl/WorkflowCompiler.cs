@@ -1440,6 +1440,16 @@ public sealed partial class WorkflowCompiler
                 MaxBytes = raw.MaxBytes,
                 ContainsRegex = raw.ContainsRegex,
                 NotContainsRegex = raw.NotContainsRegex,
+                RequiredJsonKeys = (raw.RequiredJsonKeys ?? [])
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Select(k => k.Trim())
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList(),
+                RequiredJsonArrayKeys = (raw.RequiredJsonArrayKeys ?? [])
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Select(k => k.Trim())
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList(),
                 VerdictField = string.IsNullOrWhiteSpace(raw.VerdictField) ? null : raw.VerdictField.Trim(),
                 PassValues = [.. (raw.PassValues ?? [])],
                 FailValues = [.. (raw.FailValues ?? [])],

@@ -508,16 +508,16 @@ public sealed class DelegatedWorkflowService
             // 工作区所有权已移交 _runtimeStates，避免后续异常在 catch 中二次释放
             acquiredWorkspace = null;
 
-            CleanupPrunedDelegationDirectories(prunedRunIds);
-
             if (run.IsTerminal)
             {
                 await ReleaseRunResourcesAsync(run.RunId, cancellationToken).ConfigureAwait(false);
+                await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
                 _waitHub.NotifyRunChanged(run.RunId, effectiveRootRunId);
                 _notifier?.NotifyChanged($"delegated_run_completed:{run.RunId}");
             }
             else if (!useCallerDriven)
             {
+                await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
                 try
                 {
                     ManagedStepLaunchOutcome launchOutcome = await TryLaunchCurrentManagedStepAsync(
@@ -742,8 +742,6 @@ public sealed class DelegatedWorkflowService
             });
         }
 
-        CleanupPrunedDelegationDirectories(prunedRunIds);
-
         // 若本次推进带入了 Token/Cost 增量，复查自身切片与根树预算，触发超支则广播级联取消
         IReadOnlyList<string> cascadeCancelled = [];
         if (result.Succeeded && (request.InputTokensDelta > 0 || request.OutputTokensDelta > 0 || request.EstimatedCostUsdDelta > 0m))
@@ -778,20 +776,35 @@ public sealed class DelegatedWorkflowService
 
             await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, cancellationToken).ConfigureAwait(false);
             await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
+            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_terminal:{runId}");
         }
         else if (result.Succeeded && result.Run is not null && result.Graph is not null)
         {
+            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
             if (string.Equals(result.Run.EffectiveDispatchMode, DispatchModeManaged, StringComparison.Ordinal)
                 && runtimeState is not null)
             {
-                ManagedStepLaunchOutcome launchOutcome = await TryLaunchCurrentManagedStepAsync(
-                    result.Run,
-                    result.Graph,
-                    runtimeState,
-                    adapterOverride: null,
-                    cancellationToken).ConfigureAwait(false);
+                ManagedStepLaunchOutcome launchOutcome;
+                try
+                {
+                    launchOutcome = await TryLaunchCurrentManagedStepAsync(
+                        result.Run,
+                        result.Graph,
+                        runtimeState,
+                        adapterOverride: null,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    await MarkRunFailedAndCascadeAsync(
+                        runId,
+                        $"推进至后续受管步骤失败，已确定性收口并释放资源：{ex.Message}",
+                        CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
+
                 if (launchOutcome.Diagnostics.Count > 0 || launchOutcome.DegradedToCallerDriven)
                 {
                     List<WorkflowDiagnostic> mergedDiags = [.. result.Diagnostics, .. launchOutcome.Diagnostics];
@@ -807,6 +820,10 @@ public sealed class DelegatedWorkflowService
 
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_advanced:{runId}");
+        }
+        else
+        {
+            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
         }
 
         return result;
@@ -1054,7 +1071,7 @@ public sealed class DelegatedWorkflowService
             $"父委派运行 '{runId}' 异常终止（{errorReason}），自动级联取消活跃后代委派。",
             cancellationToken).ConfigureAwait(false);
         await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
-        CleanupPrunedDelegationDirectories(prunedRunIds);
+        await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
         _waitHub.NotifyRunChanged(runId, rootRunId);
         _notifier?.NotifyChanged($"delegated_run_failed:{runId}");
         return true;
@@ -1187,6 +1204,12 @@ public sealed class DelegatedWorkflowService
                 continue;
             }
 
+            // 本进程内存已跟踪的存活运行不得被重复恢复误杀（如多仓库并行恢复或监控服务并发启动）
+            if (_runtimeStates.ContainsKey(latest.RunId))
+            {
+                continue;
+            }
+
             // 父运行已终结的孤儿子委派直接级联取消
             if (!string.IsNullOrWhiteSpace(latest.ParentRunId))
             {
@@ -1286,6 +1309,12 @@ public sealed class DelegatedWorkflowService
 
             WorkflowRunRecord? latest = GetRun(run.RunId);
             if (latest is null || latest.IsTerminal)
+            {
+                continue;
+            }
+
+            // 本进程内存已跟踪的存活运行不得被重复恢复误杀（如多仓库并行恢复或监控服务并发启动）
+            if (_runtimeStates.ContainsKey(latest.RunId))
             {
                 continue;
             }
@@ -1695,29 +1724,22 @@ public sealed class DelegatedWorkflowService
         BoardProjectConfig? config,
         CancellationToken cancellationToken)
     {
-        SharedRoWorktreeEntry? entryToRemove = null;
         await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_sharedRoWorktrees.TryGetValue(rootRunId, out SharedRoWorktreeEntry? entry))
+            if (_sharedRoWorktrees.TryGetValue(rootRunId, out SharedRoWorktreeEntry? entry)
+                && entry.RemoveRef(runId)
+                && entry.RefCount == 0)
             {
-                if (entry.RemoveRef(runId) && entry.RefCount == 0)
-                {
-                    _sharedRoWorktrees.TryRemove(rootRunId, out _);
-                    entryToRemove = entry;
-                }
+                _sharedRoWorktrees.TryRemove(rootRunId, out _);
+                string effectiveRepoRoot = !string.IsNullOrWhiteSpace(repoRoot) ? repoRoot : entry.RepoRoot;
+                await ForceRemoveAndPruneGitWorktreeAsync(effectiveRepoRoot, entry.WorktreePath, config, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         finally
         {
             _roWorktreeGate.Release();
-        }
-
-        if (entryToRemove is not null)
-        {
-            string effectiveRepoRoot = !string.IsNullOrWhiteSpace(repoRoot) ? repoRoot : entryToRemove.RepoRoot;
-            await ForceRemoveAndPruneGitWorktreeAsync(effectiveRepoRoot, entryToRemove.WorktreePath, config, cancellationToken)
-                .ConfigureAwait(false);
         }
     }
 
@@ -2171,6 +2193,42 @@ public sealed class DelegatedWorkflowService
         else
         {
             List<IHarnessAdapter> candidates = BuildCandidateAdapters(adapterOverride, effectiveAdapterName);
+            if (candidates.Count == 0)
+            {
+                if (!runtimeState.CallerDrivenFallback)
+                {
+                    throw new GovernanceGateException(
+                        "DELEGATED_ADAPTER_UNAVAILABLE",
+                        0,
+                        $"当前无可用受管适配器承载委派运行 '{run.RunId}'（步骤 '{step.Id}'），且未启用 caller_driven 降级。");
+                }
+
+                lock (_syncRoot)
+                {
+                    _repository.ExecuteInTransaction(() =>
+                    {
+                        WorkflowRunRecord? latestRun = _repository.GetRun(run.RunId);
+                        if (latestRun is not null && !latestRun.IsTerminal)
+                        {
+                            latestRun.EffectiveDispatchMode = DispatchModeCallerDrivenDegraded;
+                            latestRun.IsolationGuarantee = IsolationBestEffort;
+                            latestRun.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                            _repository.UpdateRun(latestRun);
+                        }
+
+                        return 0;
+                    });
+                }
+
+                run.EffectiveDispatchMode = DispatchModeCallerDrivenDegraded;
+                run.IsolationGuarantee = IsolationBestEffort;
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_CALLER_DRIVEN_DEGRADED",
+                    $"推进步骤 '{step.Id}' 时无可用受管适配器，已诚实降级为 caller_driven_degraded（isolationGuarantee=best_effort），绝不豁免 TaskBound Policy。",
+                    IsWarning: true));
+                return new ManagedStepLaunchOutcome(DegradedToCallerDriven: true, Diagnostics: diagnostics);
+            }
+
             if (candidates.Count > 0)
             {
                 string effectiveRootRunId = string.IsNullOrWhiteSpace(run.RootRunId) ? run.RunId : run.RootRunId;
@@ -2371,7 +2429,7 @@ public sealed class DelegatedWorkflowService
             await ReleaseRunResourcesAsync(id, cancellationToken).ConfigureAwait(false);
         }
 
-        CleanupPrunedDelegationDirectories(prunedRunIds);
+        await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
 
         if (cancelledTargets.Count > 0)
         {
@@ -2786,7 +2844,9 @@ public sealed class DelegatedWorkflowService
             now).ToList();
     }
 
-    private void CleanupPrunedDelegationDirectories(IReadOnlyList<string> prunedRunIds)
+    private async Task CleanupPrunedDelegationDirectoriesAsync(
+        IReadOnlyList<string> prunedRunIds,
+        CancellationToken cancellationToken)
     {
         foreach (string runId in prunedRunIds)
         {
@@ -2798,6 +2858,25 @@ public sealed class DelegatedWorkflowService
             try
             {
                 string dir = ResolveDelegationDirectory(runId);
+                string roPath = Path.Combine(dir, "ro-worktree");
+                if (Directory.Exists(roPath))
+                {
+                    await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        if (!_sharedRoWorktrees.ContainsKey(runId) && Directory.Exists(roPath))
+                        {
+                            string? repoRoot = TryResolveGitRepoRootFromWorktreePointer(roPath);
+                            await ForceRemoveAndPruneGitWorktreeAsync(repoRoot ?? string.Empty, roPath, config: null, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        _roWorktreeGate.Release();
+                    }
+                }
+
                 TryDeleteDirectoryRecursive(dir);
             }
             catch

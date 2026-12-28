@@ -72,11 +72,13 @@ steps:
           description: 必须落盘非空的对抗评审报告 critic-report-r{{inputs.round}}.md
         - kind: artifact_exists
           artifactPath: critic-report-r{{inputs.round}}.md
+          pathScope: storage
           nonEmpty: true
           containsRegex: '(?i)verdict\s*[:=]\s*(pass|passed|consensus|approved|fail|failed|needs_changes|rejected)'
           description: 对抗评审报告必须包含明确的 Verdict 字段
         - kind: artifact_exists
           artifactPath: critic-report-r{{inputs.round}}.md
+          pathScope: storage
           nonEmpty: true
           containsRegex: '(?i)blockingFindings\s*[:=]\s*\d+'
           description: 对抗评审报告必须包含整数形式的 blockingFindings 计数
@@ -108,10 +110,12 @@ steps:
     checks:
       - kind: artifact_exists
         artifactPath: critic-report-r{{inputs.round}}.md
+        pathScope: storage
         nonEmpty: true
         description: 对抗评审报告必须存在且非空
       - kind: verdict
         artifactPath: critic-report-r{{inputs.round}}.md
+        pathScope: storage
         verdictField: verdict
         passValues:
           - pass

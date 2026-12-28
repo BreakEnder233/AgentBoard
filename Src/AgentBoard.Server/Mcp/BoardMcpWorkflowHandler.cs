@@ -294,7 +294,36 @@ public sealed class BoardMcpWorkflowHandler
                     return await RouteTaskBoundAsync(action, runId, args, repoSelector, cancellationToken).ConfigureAwait(false);
                 }
 
-                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+                if (runId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    string stepToken = McpJsonArgReader.GetString(args, "stepToken") ?? string.Empty;
+                    return await _workflowApp.AdvanceDelegationAsync(
+                        runId,
+                        new DelegatedWorkflowAdvanceRequest
+                        {
+                            StepToken = stepToken,
+                            ExpectedStepId = McpJsonArgReader.GetString(args, "stepId"),
+                            Succeeded = McpJsonArgReader.GetBool(args, "succeeded") ?? true,
+                            BranchName = McpJsonArgReader.GetString(args, "branchName"),
+                            Verdict = McpJsonArgReader.GetString(args, "verdict"),
+                            Summary = McpJsonArgReader.GetString(args, "summary"),
+                            Output = McpJsonArgReader.GetString(args, "output"),
+                            ArtifactPath = McpJsonArgReader.GetString(args, "artifactPath"),
+                            Artifacts = ReadStringDictionary(args, "artifacts"),
+                            Fields = ReadStringDictionary(args, "fields"),
+                            Error = McpJsonArgReader.GetString(args, "error"),
+                            SessionId = McpJsonArgReader.GetString(args, "sessionId"),
+                            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+                            Model = McpJsonArgReader.GetString(args, "model"),
+                            InputTokensDelta = McpJsonArgReader.GetLong(args, "inputTokensDelta") ?? 0,
+                            OutputTokensDelta = McpJsonArgReader.GetLong(args, "outputTokensDelta") ?? 0,
+                            CachedTokensDelta = McpJsonArgReader.GetLong(args, "cachedTokensDelta") ?? 0,
+                            EstimatedCostUsdDelta = ReadDecimalOptional(args, "estimatedCostUsdDelta") ?? 0m
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}'、'{TaskBoundRunIdPrefix}' 或 '{DelegatedWorkflowService.DelegatedRunIdPrefix}' 开头。");
             }
 
             case "cancel":
@@ -764,6 +793,31 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         return dict;
+    }
+
+    private static decimal? ReadDecimalOptional(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(propertyName, out JsonElement prop))
+        {
+            return null;
+        }
+
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDecimal(out decimal numberValue))
+        {
+            return numberValue;
+        }
+
+        if (prop.ValueKind == JsonValueKind.String
+            && decimal.TryParse(
+                prop.GetString(),
+                System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out decimal parsedValue))
+        {
+            return parsedValue;
+        }
+
+        return null;
     }
 
     private static WorkflowDraftRef? ReadDraftRef(JsonElement element, string propertyName)

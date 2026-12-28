@@ -2867,6 +2867,22 @@ public sealed class TaskBoardService
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能切换到开发状态。");
             }
 
+            if (_runtimeController.UsesInPlaceWorkspace)
+            {
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                if (HasActiveInPlaceWorkspaceHolder(allTasks, taskId, out long holderTaskId))
+                {
+                    throw new InvalidOperationException(
+                        $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                }
+
+                if (_inPlaceReadLeaseRegistry?.HasActiveReaders == true)
+                {
+                    throw new InvalidOperationException(
+                        $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约（{_inPlaceReadLeaseRegistry.ActiveReaderCount} 个），请待只读委派结束后再启动工单 #{taskId}。");
+                }
+            }
+
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.Status = Enum_TaskStatus.Running;
             task.BranchName = branchName;
@@ -4800,6 +4816,27 @@ public sealed class TaskBoardService
             isHumanReady
                 ? "所有前置工单已完成，已自动进入待人工处理状态。"
                 : "所有前置工单已完成，自动解锁并进入排队就绪状态。");
+    }
+
+    /// <summary>
+    /// 供工作流事务回调（已在 <see cref="ExecuteWorkflowTaskTransaction"/> 持有 <c>_mutationLock</c> 与数据库事务内）
+    /// 同步重算受影响父单的隐式子单前置状态。
+    /// </summary>
+    public void ReconcileParentPrerequisiteStatesInTransaction(
+        IEnumerable<long> affectedParentIds,
+        IReadOnlyList<TaskItem> allTasks,
+        Dictionary<long, TaskItem> taskById,
+        DateTimeOffset now,
+        long? triggerChildTaskId = null,
+        string? triggerAction = null)
+    {
+        ReconcileParentPrerequisiteStatesUnderLock(
+            affectedParentIds,
+            allTasks,
+            taskById,
+            now,
+            triggerChildTaskId,
+            triggerAction);
     }
 
     private void ReconcileParentPrerequisiteStatesUnderLock(

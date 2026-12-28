@@ -922,6 +922,8 @@ public static class WorkflowPromptComposer
         if (check.MaxBytes.HasValue) parts.Add($"<= {check.MaxBytes.Value} 字节");
         if (!string.IsNullOrWhiteSpace(check.ContainsRegex)) parts.Add($"匹配 `{check.ContainsRegex}`");
         if (!string.IsNullOrWhiteSpace(check.NotContainsRegex)) parts.Add($"不包含 `{check.NotContainsRegex}`");
+        if (check.RequiredJsonKeys.Count > 0) parts.Add($"合法 JSON 顶层含非空键 [{string.Join(", ", check.RequiredJsonKeys)}]");
+        if (check.RequiredJsonArrayKeys.Count > 0) parts.Add($"数组键 [{string.Join(", ", check.RequiredJsonArrayKeys)}]");
         return string.Join("、", parts);
     }
 

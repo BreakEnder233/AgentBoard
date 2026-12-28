@@ -1150,20 +1150,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 expectedPlanSha256);
         }
 
-        SyncIsolationStateToRuntime();
-        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
-            _boardService.HasActiveInPlaceContention(taskId, out long holderTaskId, out bool blockedByReadLease))
-        {
-            if (blockedByReadLease)
-            {
-                throw new InvalidOperationException(
-                    $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约，请待只读委派结束后再启动工单 #{taskId}。");
-            }
-
-            throw new InvalidOperationException(
-                $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
-        }
-
         // 防只读沙箱死锁：若原 PlanOnly 会话以原生只读模式启动且无法原地切写，自动升级为新开可写 [Dev] 会话。
         bool effectiveLaunchNewSession = launchNewSession || detail.Task.SessionLaunchedReadOnly;
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
@@ -1174,18 +1160,84 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         try
         {
-            VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
-            SyncIsolationStateToRuntime();
-            TaskItem updated = _boardService.MarkImplementationStarted(
-                taskId,
-                lease.BranchName,
-                lease.WorkspacePath,
-                lease.BaselineId,
-                planVersionId,
-                resolvedScopes,
-                approvalText,
-                approvedBy,
-                approvalSource);
+            VcsWorkspaceLease lease;
+            TaskItem updated;
+            bool usesInPlaceWorkspace = _vcsProvider.Capabilities.UsesInPlaceWorkspace;
+            if (usesInPlaceWorkspace)
+            {
+                // 严格遵循全局单向锁序：_inPlaceAcquireGate → _mutationLock → InPlaceReadLeaseRegistry._sync，
+                // 避免 PlanOnly → Running 与只读委派租约在原地工作区发生 TOCTOU 并发抢占。
+                await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    SyncIsolationStateToRuntime();
+                    if (_boardService.HasActiveInPlaceContention(taskId, out long holderTaskId, out bool blockedByReadLease))
+                    {
+                        if (blockedByReadLease)
+                        {
+                            throw new InvalidOperationException(
+                                $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约，请待只读委派结束后再启动工单 #{taskId}。");
+                        }
+
+                        throw new InvalidOperationException(
+                            $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                    }
+
+                    lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
+                    SyncIsolationStateToRuntime();
+                    try
+                    {
+                        updated = _boardService.MarkImplementationStarted(
+                            taskId,
+                            lease.BranchName,
+                            lease.WorkspacePath,
+                            lease.BaselineId,
+                            planVersionId,
+                            resolvedScopes,
+                            approvalText,
+                            approvedBy,
+                            approvalSource);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            TaskItem rollbackTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
+                            rollbackTask.WorktreePath = lease.WorkspacePath;
+                            rollbackTask.BranchName = lease.BranchName;
+                            rollbackTask.BaselineCommitHash = lease.BaselineId;
+                            await _vcsProvider.ReleaseIsolationAsync(rollbackTask, deleteBranch: false, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // 回滚失败不掩盖原始状态转换异常。
+                        }
+
+                        throw;
+                    }
+                }
+                finally
+                {
+                    _inPlaceAcquireGate.Release();
+                }
+            }
+            else
+            {
+                SyncIsolationStateToRuntime();
+                lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
+                SyncIsolationStateToRuntime();
+                updated = _boardService.MarkImplementationStarted(
+                    taskId,
+                    lease.BranchName,
+                    lease.WorkspacePath,
+                    lease.BaselineId,
+                    planVersionId,
+                    resolvedScopes,
+                    approvalText,
+                    approvedBy,
+                    approvalSource);
+            }
 
             if (effectiveLaunchNewSession)
             {

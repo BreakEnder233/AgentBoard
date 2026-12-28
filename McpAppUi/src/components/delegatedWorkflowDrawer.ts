@@ -198,6 +198,9 @@ export function createDelegatedWorkflowDrawer(
   let selectedRunId: string | null = null;
   let selectedDetail: DelegatedRunDetailPayload | null = null;
   let briefMode: 'md' | 'json' = 'md';
+  let loadEpoch = 0;
+  let detailEpoch = 0;
+  let badgeEpoch = 0;
   let cancelBusy = false;
 
   const notifyCounts = (list: WorkflowRunSummary[]) => {
@@ -433,22 +436,26 @@ export function createDelegatedWorkflowDrawer(
 
   const selectRun = async (runId: string) => {
     selectedRunId = runId;
+    const myLoadEpoch = loadEpoch;
+    const myDetailEpoch = ++detailEpoch;
     renderTreeList();
     try {
       const detail = await transport.getDelegation(runId);
-      if (selectedRunId !== runId) return;
+      if (myLoadEpoch !== loadEpoch || myDetailEpoch !== detailEpoch || selectedRunId !== runId) return;
       selectedDetail = detail;
       renderDetail();
     } catch (err) {
-      if (selectedRunId === runId) {
+      if (myLoadEpoch === loadEpoch && myDetailEpoch === detailEpoch && selectedRunId === runId) {
         detailHostEl.innerHTML = `<div class="banner banner-err">加载只读委派详情失败：${esc((err as Error).message)}</div>`;
       }
     }
   };
 
   const loadRuns = async (preferredRunId?: string) => {
+    const epoch = ++loadEpoch;
     try {
       const res = await transport.listDelegations({ limit: 100 });
+      if (epoch !== loadEpoch) return;
       runs = Array.isArray(res?.runs) ? res.runs : [];
       notifyCounts(runs);
       renderTreeList();
@@ -467,6 +474,7 @@ export function createDelegatedWorkflowDrawer(
         renderDetail();
       }
     } catch (err) {
+      if (epoch !== loadEpoch) return;
       treeListEl.innerHTML = `<div class="banner banner-err">${esc((err as Error).message)}</div>`;
     }
   };
@@ -486,8 +494,10 @@ export function createDelegatedWorkflowDrawer(
       await loadRuns(preferredRunId);
     },
     async refreshBadge() {
+      const epoch = ++badgeEpoch;
       try {
         const res = await transport.listDelegations({ activeOnly: true, limit: 50 });
+        if (epoch !== badgeEpoch) return;
         notifyCounts(Array.isArray(res?.runs) ? res.runs : []);
       } catch {
         // ignore transient badge polling error
@@ -495,12 +505,16 @@ export function createDelegatedWorkflowDrawer(
     },
     async refreshIfOpen() {
       if (!modal.classList.contains('hidden')) {
+        if (cancelBusy) return;
         await loadRuns();
       } else {
         await this.refreshBadge();
       }
     },
     resetCaches() {
+      loadEpoch++;
+      detailEpoch++;
+      badgeEpoch++;
       runs = [];
       selectedRunId = null;
       selectedDetail = null;

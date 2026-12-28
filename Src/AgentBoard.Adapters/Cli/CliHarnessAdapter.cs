@@ -769,7 +769,8 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             return false;
         }
 
-        if (_processTracker.IsTrackedSessionRunning(key))
+        if (_processTracker.IsTrackedSessionRunning(key)
+            || (entry?.Pid is > 0 && entry.ProcessStartTimeUtc.HasValue))
         {
             await CancelSessionAsync(key, cancellationToken).ConfigureAwait(false);
             return true;
