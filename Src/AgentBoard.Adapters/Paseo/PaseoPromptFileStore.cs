@@ -19,6 +19,27 @@ internal sealed class PaseoPromptFileStore
         long taskId,
         string promptContent,
         string? promptTempDirectory,
+        CancellationToken cancellationToken) =>
+        await WriteSingleTurnPromptFileCoreAsync(taskId.ToString(System.Globalization.CultureInfo.InvariantCulture), promptContent, promptTempDirectory, cancellationToken)
+            .ConfigureAwait(false);
+
+    public static async Task<string> WriteSingleTurnPromptFileForDelegationAsync(
+        string runId,
+        string promptContent,
+        string? promptTempDirectory,
+        CancellationToken cancellationToken)
+    {
+        string safeOwner = string.IsNullOrWhiteSpace(runId)
+            ? "delegation"
+            : runId.Trim().Replace('/', '_').Replace('\\', '_');
+        return await WriteSingleTurnPromptFileCoreAsync(safeOwner, promptContent, promptTempDirectory, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<string> WriteSingleTurnPromptFileCoreAsync(
+        string ownerTag,
+        string promptContent,
+        string? promptTempDirectory,
         CancellationToken cancellationToken)
     {
         string targetDir;
@@ -41,7 +62,7 @@ internal sealed class PaseoPromptFileStore
 
         string filePath = Path.Combine(
             targetDir,
-            $"dispatch-prompt-{taskId}-{Guid.NewGuid().ToString("N")[..8]}.md");
+            $"dispatch-prompt-{ownerTag}-{Guid.NewGuid().ToString("N")[..8]}.md");
         await File.WriteAllTextAsync(
             filePath,
             promptContent,
@@ -55,6 +76,12 @@ internal sealed class PaseoPromptFileStore
         // 保持单行，避免 Windows .cmd 封装层截断多行参数；仅需一轮直接读取文件并开始执行。
         string safeTitle = sessionTitle.Replace('\r', ' ').Replace('\n', ' ');
         return $"工单 #{taskId}（{safeTitle}）完整任务指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
+    }
+
+    public static string BuildSingleTurnPromptInstructionForDelegation(string runId, string sessionTitle, string writtenPromptFile)
+    {
+        string safeTitle = sessionTitle.Replace('\r', ' ').Replace('\n', ' ');
+        return $"只读委派 {runId}（{safeTitle}）完整指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按只读指令直接开始执行，无需等待后续消息或回复就绪确认。";
     }
 
     public static void TryDeleteFileQuietly(string? filePath)

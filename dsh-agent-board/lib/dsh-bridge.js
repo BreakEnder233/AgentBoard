@@ -369,7 +369,9 @@ export function createDshBridge(ctx, options = {}) {
   const stateFilePath = resolveStateFilePath(options);
   /** @type {Map<string, Set<string>>} */
   const taskSessions = new Map();
-  /** @type {Map<string, { taskId?: string, title?: string, sourceUpdatedAt: string | null, lastSeenAt: string, readOnlyMode?: boolean, readOnlyModeKind?: string, archived?: boolean, cancelling?: boolean }>} */
+  /** @type {Map<string, Set<string>>} */
+  const delegationSessions = new Map();
+  /** @type {Map<string, { ownerKind?: 'Task' | 'Delegation', taskId?: string, delegationRunId?: string, rootRunId?: string, parentRunId?: string, delegationDepth?: number, title?: string, sourceUpdatedAt: string | null, lastSeenAt: string, readOnlyMode?: boolean, readOnlyModeKind?: string, archived?: boolean, cancelling?: boolean }>} */
   const sessionMeta = new Map();
 
   function addTaskSessionLink(taskKey, sessionId) {
@@ -378,6 +380,16 @@ export function createDshBridge(ctx, options = {}) {
     if (!bucket) {
       bucket = new Set();
       taskSessions.set(taskKey, bucket);
+    }
+    bucket.add(sessionId);
+  }
+
+  function addDelegationSessionLink(delegationRunId, sessionId) {
+    if (!delegationRunId || !sessionId) return;
+    let bucket = delegationSessions.get(delegationRunId);
+    if (!bucket) {
+      bucket = new Set();
+      delegationSessions.set(delegationRunId, bucket);
     }
     bucket.add(sessionId);
   }
@@ -405,15 +417,45 @@ export function createDshBridge(ctx, options = {}) {
         }
       }
 
+      if (parsed.delegationSessions && typeof parsed.delegationSessions === 'object' && !Array.isArray(parsed.delegationSessions)) {
+        for (const [runKey, sids] of Object.entries(parsed.delegationSessions)) {
+          const normalizedRunKey = String(runKey || '').trim();
+          if (!normalizedRunKey || !Array.isArray(sids)) continue;
+          for (const rawSid of sids) {
+            if (typeof rawSid !== 'string' || !rawSid.trim()) continue;
+            addDelegationSessionLink(normalizedRunKey, rawSid.trim());
+          }
+        }
+      }
+
       if (parsed.sessionMeta && typeof parsed.sessionMeta === 'object' && !Array.isArray(parsed.sessionMeta)) {
         for (const [sid, meta] of Object.entries(parsed.sessionMeta)) {
           const normalizedSid = String(sid || '').trim();
           if (!normalizedSid || !meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
-          const taskKey = meta.taskId !== undefined && meta.taskId !== null && String(meta.taskId).trim() !== ''
+          const delegationRunKey = typeof meta.delegationRunId === 'string' && meta.delegationRunId.trim()
+            ? meta.delegationRunId.trim()
+            : undefined;
+          const rootRunKey = typeof meta.rootRunId === 'string' && meta.rootRunId.trim()
+            ? meta.rootRunId.trim()
+            : delegationRunKey;
+          const parentRunKey = typeof meta.parentRunId === 'string' && meta.parentRunId.trim()
+            ? meta.parentRunId.trim()
+            : undefined;
+          const delegationDepth = Number.isInteger(meta.delegationDepth) && meta.delegationDepth > 0
+            ? meta.delegationDepth
+            : (delegationRunKey ? 1 : undefined);
+          const taskKey = !delegationRunKey && meta.taskId !== undefined && meta.taskId !== null && String(meta.taskId).trim() !== ''
             ? String(meta.taskId).trim()
             : undefined;
           const normalizedMeta = {
+            ownerKind: delegationRunKey ? 'Delegation' : (meta.ownerKind === 'Delegation' ? 'Delegation' : 'Task'),
             taskId: taskKey,
+            ...(delegationRunKey ? {
+              delegationRunId: delegationRunKey,
+              rootRunId: rootRunKey,
+              ...(parentRunKey ? { parentRunId: parentRunKey } : {}),
+              delegationDepth,
+            } : {}),
             title: typeof meta.title === 'string' ? meta.title : '',
             sourceUpdatedAt: normalizeTimestamp(meta.sourceUpdatedAt) || null,
             lastSeenAt: normalizeTimestamp(meta.lastSeenAt) || normalizeTimestamp(meta.updatedAt) || new Date().toISOString(),
@@ -425,13 +467,16 @@ export function createDshBridge(ctx, options = {}) {
             cancelling: Boolean(meta.cancelling),
           };
           sessionMeta.set(normalizedSid, normalizedMeta);
-          if (taskKey) {
+          if (delegationRunKey) {
+            addDelegationSessionLink(delegationRunKey, normalizedSid);
+          } else if (taskKey) {
             addTaskSessionLink(taskKey, normalizedSid);
           }
         }
       }
     } catch (err) {
       taskSessions.clear();
+      delegationSessions.clear();
       sessionMeta.clear();
       logMessage(ctx, 'warn', `[dsh-agent-board] 读取持久化会话状态失败，已降级为空映射：${err?.message || err}`);
     }
@@ -464,12 +509,29 @@ export function createDshBridge(ctx, options = {}) {
             taskSessions.delete(taskKey);
           }
         }
+        for (const [runKey, bucket] of Array.from(delegationSessions.entries())) {
+          for (const sid of Array.from(bucket)) {
+            if (!keepIds.has(sid)) {
+              bucket.delete(sid);
+            }
+          }
+          if (bucket.size === 0) {
+            delegationSessions.delete(runKey);
+          }
+        }
       }
 
       const serializedTaskSessions = {};
       for (const [taskKey, bucket] of taskSessions.entries()) {
         if (bucket.size > 0) {
           serializedTaskSessions[taskKey] = Array.from(bucket);
+        }
+      }
+
+      const serializedDelegationSessions = {};
+      for (const [runKey, bucket] of delegationSessions.entries()) {
+        if (bucket.size > 0) {
+          serializedDelegationSessions[runKey] = Array.from(bucket);
         }
       }
 
@@ -485,6 +547,7 @@ export function createDshBridge(ctx, options = {}) {
           version: 1,
           updatedAt: new Date().toISOString(),
           taskSessions: serializedTaskSessions,
+          delegationSessions: serializedDelegationSessions,
           sessionMeta: serializedSessionMeta,
         },
         null,
@@ -523,13 +586,27 @@ export function createDshBridge(ctx, options = {}) {
   function recordTaskSession(taskId, sessionId, title, extraMeta = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return;
-    const key = taskId !== undefined && taskId !== null && String(taskId).trim() !== ''
-      ? String(taskId).trim()
-      : null;
-    if (key) {
-      addTaskSessionLink(key, sid);
-    }
     const prev = sessionMeta.get(sid);
+    const rawDelegationRunId = Object.prototype.hasOwnProperty.call(extraMeta, 'delegationRunId')
+      ? extraMeta.delegationRunId
+      : prev?.delegationRunId;
+    const delegationRunKey = typeof rawDelegationRunId === 'string' && rawDelegationRunId.trim()
+      ? rawDelegationRunId.trim()
+      : null;
+
+    let key = null;
+    if (delegationRunKey) {
+      // Delegation 会话严格归入独立 delegationSessions 桶，与 taskSessions 彻底隔离。
+      addDelegationSessionLink(delegationRunKey, sid);
+    } else {
+      key = taskId !== undefined && taskId !== null && String(taskId).trim() !== ''
+        ? String(taskId).trim()
+        : null;
+      if (key) {
+        addTaskSessionLink(key, sid);
+      }
+    }
+
     const hasExplicitSourceUpdatedAt = Object.prototype.hasOwnProperty.call(extraMeta, 'sourceUpdatedAt');
     const nextSourceUpdatedAt = hasExplicitSourceUpdatedAt
       ? (normalizeTimestamp(extraMeta.sourceUpdatedAt) || null)
@@ -540,11 +617,27 @@ export function createDshBridge(ctx, options = {}) {
     const nextMeta = {
       ...prev,
       ...extraMeta,
-      taskId: key ?? prev?.taskId,
+      ownerKind: delegationRunKey ? 'Delegation' : (extraMeta.ownerKind || prev?.ownerKind || 'Task'),
+      taskId: delegationRunKey ? undefined : (key ?? prev?.taskId),
+      ...(delegationRunKey ? {
+        delegationRunId: delegationRunKey,
+        rootRunId: (typeof extraMeta.rootRunId === 'string' && extraMeta.rootRunId.trim())
+          ? extraMeta.rootRunId.trim()
+          : (prev?.rootRunId || delegationRunKey),
+        ...(typeof extraMeta.parentRunId === 'string' && extraMeta.parentRunId.trim()
+          ? { parentRunId: extraMeta.parentRunId.trim() }
+          : (prev?.parentRunId ? { parentRunId: prev.parentRunId } : {})),
+        delegationDepth: Number.isInteger(extraMeta.delegationDepth) && extraMeta.delegationDepth > 0
+          ? extraMeta.delegationDepth
+          : (prev?.delegationDepth || 1),
+      } : {}),
       title: title || prev?.title || '',
       sourceUpdatedAt: nextSourceUpdatedAt,
       lastSeenAt: nextLastSeenAt,
     };
+    if (delegationRunKey) {
+      delete nextMeta.taskId;
+    }
     delete nextMeta.updatedAt;
     sessionMeta.delete(sid);
     sessionMeta.set(sid, nextMeta);
@@ -616,7 +709,12 @@ export function createDshBridge(ctx, options = {}) {
   async function createSession(payload = {}) {
     const controller = requireSessionController();
     const {
+      ownerKind,
       taskId,
+      delegationRunId,
+      rootRunId,
+      parentRunId,
+      delegationDepth,
       sessionTitle,
       prompt,
       model,
@@ -624,6 +722,20 @@ export function createDshBridge(ctx, options = {}) {
       readOnlyMode,
       readOnlyModeKind,
     } = payload;
+    const normalizedDelegationRunId = typeof delegationRunId === 'string' && delegationRunId.trim()
+      ? delegationRunId.trim()
+      : '';
+    const isDelegation = String(ownerKind || '').trim().toLowerCase() === 'delegation'
+      || normalizedDelegationRunId !== '';
+    const normalizedRootRunId = typeof rootRunId === 'string' && rootRunId.trim()
+      ? rootRunId.trim()
+      : normalizedDelegationRunId;
+    const normalizedParentRunId = typeof parentRunId === 'string' && parentRunId.trim()
+      ? parentRunId.trim()
+      : undefined;
+    const normalizedDelegationDepth = Number.isInteger(Number(delegationDepth)) && Number(delegationDepth) > 0
+      ? Number(delegationDepth)
+      : 1;
     const normalizedReadOnlyKind = typeof readOnlyModeKind === 'string' && readOnlyModeKind.trim()
       ? readOnlyModeKind.trim()
       : (readOnlyMode ? 'StrictNoNetwork' : 'None');
@@ -643,12 +755,27 @@ export function createDshBridge(ctx, options = {}) {
     }
 
     const finalTitle = typeof sessionTitle === 'string' ? sessionTitle.trim() : '';
-    recordTaskSession(taskId, sessionId, finalTitle, {
-      readOnlyMode: isReadOnly,
-      readOnlyModeKind: normalizedReadOnlyKind,
-      archived: false,
-      cancelling: false,
-    });
+    if (isDelegation) {
+      recordTaskSession(null, sessionId, finalTitle, {
+        ownerKind: 'Delegation',
+        delegationRunId: normalizedDelegationRunId || sessionId,
+        rootRunId: normalizedRootRunId || normalizedDelegationRunId || sessionId,
+        ...(normalizedParentRunId ? { parentRunId: normalizedParentRunId } : {}),
+        delegationDepth: normalizedDelegationDepth,
+        readOnlyMode: isReadOnly,
+        readOnlyModeKind: normalizedReadOnlyKind,
+        archived: false,
+        cancelling: false,
+      });
+    } else {
+      recordTaskSession(taskId, sessionId, finalTitle, {
+        ownerKind: 'Task',
+        readOnlyMode: isReadOnly,
+        readOnlyModeKind: normalizedReadOnlyKind,
+        archived: false,
+        cancelling: false,
+      });
+    }
 
     await trySelectSessionModel(controller, sessionId, model);
 
@@ -671,12 +798,19 @@ export function createDshBridge(ctx, options = {}) {
       }, createBridgeSignal());
     }
 
-    return {
+    const response = {
       sessionId,
       sessionTitle: finalTitle || sessionId,
       readOnlyMode: isReadOnly,
       openHint: buildOpenHint(sessionId, openHintTemplate),
     };
+    if (isDelegation) {
+      response.ownerKind = 'Delegation';
+      response.delegationRunId = normalizedDelegationRunId || sessionId;
+      response.rootRunId = normalizedRootRunId || normalizedDelegationRunId || sessionId;
+      response.delegationDepth = normalizedDelegationDepth;
+    }
+    return response;
   }
 
   /**
@@ -823,6 +957,42 @@ export function createDshBridge(ctx, options = {}) {
         }
       } catch (err) {
         logMessage(ctx, 'warn', `[dsh-agent-board] 列举会话失败：${err?.message || err}`);
+      }
+    }
+
+    return { sessionIds: Array.from(resultSet) };
+  }
+
+  /**
+   * 根据委派运行 ID（wfd_*）反查全部关联会话 ID（独立 delegationSessions 桶 + 标题匹配，严禁与 taskSessions 混淆）。
+   * @param {string} delegationRunId
+   */
+  async function listDelegationSessions(delegationRunId) {
+    const key = String(delegationRunId ?? '').trim();
+    const resultSet = new Set();
+
+    if (key && delegationSessions.has(key)) {
+      for (const sid of delegationSessions.get(key)) {
+        resultSet.add(sid);
+      }
+    }
+
+    const controller = getService(ctx, 'sessionController');
+    if (key && controller && typeof controller.list === 'function') {
+      try {
+        const listed = await controller.list({}, createBridgeSignal());
+        const items = extractSessionListItems(listed);
+        const needle = `[WFD:${key}]`;
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const sid = String(item.sessionId || item.id || '').trim();
+          const title = String(item.projections?.values?.title || item.title || '');
+          if (sid && title.includes(needle)) {
+            resultSet.add(sid);
+          }
+        }
+      } catch (err) {
+        logMessage(ctx, 'warn', `[dsh-agent-board] 列举委派会话失败：${err?.message || err}`);
       }
     }
 
@@ -1069,6 +1239,7 @@ export function createDshBridge(ctx, options = {}) {
     cancelSession,
     archiveSession,
     listTaskSessions,
+    listDelegationSessions,
     markSessionMerged,
   };
 }

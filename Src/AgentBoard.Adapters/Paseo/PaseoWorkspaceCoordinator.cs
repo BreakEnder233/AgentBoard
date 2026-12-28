@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBoard.Adapters.Constants;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -41,6 +42,38 @@ internal sealed class PaseoWorkspaceCoordinator
             : workspaceTitle;
 
         string? createdWorkspaceId = await CreateTaskWorkspaceAsync(repoWorkingDir, effectiveWorkspaceTitle, cancellationToken)
+            .ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(createdWorkspaceId)
+            ? (null, false)
+            : (createdWorkspaceId, true);
+    }
+
+    public async Task<(string? WorkspaceId, bool NewlyCreated)> FindOrCreateDelegationWorkspaceAsync(
+        string rootRunId,
+        string workingDir,
+        string workspaceTitle,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(rootRunId) || string.IsNullOrWhiteSpace(workingDir))
+        {
+            return (null, false);
+        }
+
+        string trimmedRootRunId = rootRunId.Trim();
+        string? existingWorkspaceId = await TryFindExistingDelegationWorkspaceAsync(trimmedRootRunId, workingDir, cancellationToken)
+            .ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(existingWorkspaceId))
+        {
+            return (existingWorkspaceId, false);
+        }
+
+        string marker = BuildDelegationWorkspaceMarker(trimmedRootRunId);
+        string effectiveWorkspaceTitle = !string.IsNullOrWhiteSpace(workspaceTitle) &&
+                                         workspaceTitle.Contains(marker, StringComparison.Ordinal)
+            ? workspaceTitle.Trim()
+            : (string.IsNullOrWhiteSpace(workspaceTitle) ? marker : $"{marker} {workspaceTitle.Trim()}");
+
+        string? createdWorkspaceId = await CreateTaskWorkspaceAsync(workingDir, effectiveWorkspaceTitle, cancellationToken)
             .ConfigureAwait(false);
         return string.IsNullOrWhiteSpace(createdWorkspaceId)
             ? (null, false)
@@ -219,6 +252,29 @@ internal sealed class PaseoWorkspaceCoordinator
         }
     }
 
+    private async Task<string?> TryFindExistingDelegationWorkspaceAsync(
+        string rootRunId,
+        string workingDir,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            PaseoCliResult listResult = await _cliRunner
+                .RunAsync(["workspace", "ls", "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!listResult.IsSuccess || string.IsNullOrWhiteSpace(listResult.StdOut))
+            {
+                return null;
+            }
+
+            return TryFindActiveDelegationWorkspaceId(listResult.StdOut, rootRunId, workingDir);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task<string?> TryResolveProjectIdAsync(string repoWorkingDir, CancellationToken cancellationToken)
     {
         try
@@ -252,7 +308,7 @@ internal sealed class PaseoWorkspaceCoordinator
             }
 
             string? workspaceName = TryFindWorkspaceName(list.StdOut, workspaceId);
-            return IsTaskWorkspaceTitle(workspaceName);
+            return IsManagedWorkspaceTitle(workspaceName);
         }
         catch
         {
@@ -396,10 +452,24 @@ internal sealed class PaseoWorkspaceCoordinator
             return null;
         }
 
-        string taskMarker = $"[#{taskId}]";
-        string? normalizedTargetPath = string.IsNullOrWhiteSpace(repoWorkingDir)
+        return TryFindActiveMarkedWorkspaceId(json, $"[#{taskId}]", repoWorkingDir);
+    }
+
+    internal static string? TryFindActiveDelegationWorkspaceId(string json, string rootRunId, string? workingDir)
+    {
+        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(rootRunId))
+        {
+            return null;
+        }
+
+        return TryFindActiveMarkedWorkspaceId(json, BuildDelegationWorkspaceMarker(rootRunId.Trim()), workingDir);
+    }
+
+    private static string? TryFindActiveMarkedWorkspaceId(string json, string marker, string? targetWorkingDir)
+    {
+        string? normalizedTargetPath = string.IsNullOrWhiteSpace(targetWorkingDir)
             ? null
-            : NormalizePathForCompare(repoWorkingDir);
+            : NormalizePathForCompare(targetWorkingDir);
         StringComparison pathComparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
@@ -434,7 +504,7 @@ internal sealed class PaseoWorkspaceCoordinator
                     continue;
                 }
 
-                if (!wsName.Contains(taskMarker, StringComparison.Ordinal))
+                if (!wsName.Contains(marker, StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -563,6 +633,22 @@ internal sealed class PaseoWorkspaceCoordinator
         }
 
         return null;
+    }
+
+    internal static string BuildDelegationWorkspaceMarker(string rootRunId) =>
+        $"{AdapterConsts.PASEO_DELEGATION_WORKSPACE_MARKER_PREFIX}{rootRunId}]";
+
+    internal static bool IsManagedWorkspaceTitle(string? name) =>
+        IsTaskWorkspaceTitle(name) || IsDelegationWorkspaceTitle(name);
+
+    internal static bool IsDelegationWorkspaceTitle(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        return name.Contains(AdapterConsts.PASEO_DELEGATION_WORKSPACE_MARKER_PREFIX, StringComparison.Ordinal);
     }
 
     internal static bool IsTaskWorkspaceTitle(string? name)

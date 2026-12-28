@@ -78,8 +78,17 @@ export function createBridgeRouteHandler(options) {
         return;
       }
 
-      // 3. GET /sessions?taskId=<id>
+      // 3. GET /sessions?taskId=<id> 或 GET /sessions?delegationRunId=<wfdId>
       if (method === 'GET' && subPath === '/sessions') {
+        const delegationRunId = (url.searchParams.get('delegationRunId') || '').trim();
+        if (delegationRunId) {
+          const result = typeof bridge.listDelegationSessions === 'function'
+            ? await bridge.listDelegationSessions(delegationRunId)
+            : { sessionIds: [] };
+          sendJson(res, 200, result);
+          return;
+        }
+
         const taskId = url.searchParams.get('taskId') || '';
         const result = await bridge.listTaskSessions(taskId);
         sendJson(res, 200, result);

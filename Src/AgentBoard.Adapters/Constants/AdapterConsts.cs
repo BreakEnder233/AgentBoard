@@ -27,12 +27,23 @@ public static class AdapterConsts
     public const string PASEO_PROFILE_LABEL_KEY = "agentboard_profile";
     public const string PASEO_READ_ONLY_LABEL_KEY = "read_only";
     public const string PASEO_READ_ONLY_KIND_LABEL_KEY = "read_only_kind";
+    public const string PASEO_DELEGATION_RUN_LABEL_KEY = "agentboard_wfd_run";
+    public const string PASEO_DELEGATION_ROOT_LABEL_KEY = "agentboard_wfd_root";
+    public const string PASEO_DELEGATION_DEPTH_LABEL_KEY = "agentboard_wfd_depth";
+    public const string PASEO_DELEGATION_WORKSPACE_MARKER_PREFIX = "[WFD-ROOT:";
+
     public const string ENV_AGENTBOARD_REPO_ID = ProtocolConsts.ENV_REPO_ID;
     public const string ENV_AGENTBOARD_TASK_ID = ProtocolConsts.ENV_TASK_ID;
     public const string ENV_AGENTBOARD_SESSION_ID = ProtocolConsts.ENV_SESSION_ID;
     public const string ENV_AGENTBOARD_ROLE = ProtocolConsts.ENV_ROLE;
     public const string ENV_AGENTBOARD_TOOL_PROFILE = ProtocolConsts.ENV_TOOL_PROFILE;
     public const string ENV_AGENTBOARD_SERVER_URL = ProtocolConsts.ENV_SERVER_URL;
+    public const string ENV_AGENTBOARD_WORKFLOW_RUN_ID = "AGENTBOARD_WORKFLOW_RUN_ID";
+    public const string ENV_AGENTBOARD_ROOT_RUN_ID = "AGENTBOARD_ROOT_RUN_ID";
+    public const string ENV_AGENTBOARD_PARENT_RUN_ID = "AGENTBOARD_PARENT_RUN_ID";
+    public const string ENV_AGENTBOARD_DELEGATION_DEPTH = "AGENTBOARD_DELEGATION_DEPTH";
+
+    public const string ERROR_ANTIGRAVITY_REPO_MISMATCH = "ANTIGRAVITY_REPO_MISMATCH";
     public const string TOOL_PROFILE_WORKER = ProtocolConsts.ROLE_WORKER;
     public const string ENV_ANTIGRAVITY_CONVERSATION_ID = ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID;
     public const string ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID = ProtocolConsts.ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID;

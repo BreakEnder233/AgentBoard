@@ -1539,5 +1539,147 @@ test('dsh-bridge: 缺失 updatedAt 时 updateTimeUtc 返回 null（不假在线�
   }
 });
 
+test('dsh-bridge & bridge-routes: Delegation 会话使用独立 delegationRunId 桶与 taskId 桶隔离并支持跨重载持久化恢复', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-wfd-'));
+  const token = 'wfd-secret-token';
+  try {
+    const { ctx, calls } = createMockDshContext();
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+    const handler = createBridgeRouteHandler({
+      bridge,
+      authToken: token,
+      getOrigin: () => 'http://127.0.0.1:3080',
+    });
+
+    const server = await startServer(handler);
+    try {
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      };
+
+      // 1) 创建常规 Task 会话（归入 taskSessions 桶）
+      const taskResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          ownerKind: 'Task',
+          taskId: 42,
+          sessionTitle: '[#42][Dev] 常规工单会话',
+          prompt: '执行工单 #42',
+          worktreePath: 'D:\\Worktree\\t42',
+        }),
+      });
+      assert.equal(taskResp.status, 200);
+      const taskCreated = await taskResp.json();
+      assert.equal(taskCreated.sessionId, 'sess-1');
+
+      // 2) 创建 Depth 1 & Depth 2 Delegation 只读委派会话（归入独立 delegationSessions 桶）
+      const d1Resp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          ownerKind: 'Delegation',
+          delegationRunId: 'wfd_root_001',
+          rootRunId: 'wfd_root_001',
+          delegationDepth: 1,
+          sessionTitle: '[WFD:wfd_root_001] explore',
+          prompt: '只读探索代码架构',
+          worktreePath: 'D:\\Workspace\\AgentBoard',
+          readOnlyMode: true,
+          readOnlyModeKind: 'InteractiveCli',
+        }),
+      });
+      assert.equal(d1Resp.status, 200);
+      const d1Created = await d1Resp.json();
+      assert.equal(d1Created.sessionId, 'sess-2');
+      assert.equal(d1Created.ownerKind, 'Delegation');
+      assert.equal(d1Created.delegationRunId, 'wfd_root_001');
+      assert.equal(d1Created.rootRunId, 'wfd_root_001');
+      assert.equal(d1Created.delegationDepth, 1);
+      assert.equal(d1Created.readOnlyMode, true);
+      assert.match(calls.prompt[1].content[0].text, /\[READ-ONLY MODE\].*InteractiveCli/);
+
+      const d2Resp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          ownerKind: 'Delegation',
+          delegationRunId: 'wfd_child_002',
+          rootRunId: 'wfd_root_001',
+          parentRunId: 'wfd_root_001',
+          delegationDepth: 2,
+          sessionTitle: '[WFD:wfd_child_002] critic',
+          prompt: '异构模型对抗评审',
+          worktreePath: 'D:\\Workspace\\AgentBoard',
+          readOnlyMode: true,
+          readOnlyModeKind: 'InteractiveCli',
+        }),
+      });
+      assert.equal(d2Resp.status, 200);
+      const d2Created = await d2Resp.json();
+      assert.equal(d2Created.sessionId, 'sess-3');
+      assert.equal(d2Created.delegationDepth, 2);
+
+      // 3) 桶严格隔离：delegationRunId 与 taskId 查询互不串桶
+      const listTask42 = await (await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions?taskId=42`, {
+        headers: { authorization: `Bearer ${token}` },
+      })).json();
+      assert.deepEqual(listTask42.sessionIds, ['sess-1']);
+
+      const listTask0 = await (await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions?taskId=0`, {
+        headers: { authorization: `Bearer ${token}` },
+      })).json();
+      assert.deepEqual(listTask0.sessionIds, []);
+
+      const listD1 = await (await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions?delegationRunId=wfd_root_001`, {
+        headers: { authorization: `Bearer ${token}` },
+      })).json();
+      assert.deepEqual(listD1.sessionIds, ['sess-2']);
+
+      const listD2 = await (await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions?delegationRunId=wfd_child_002`, {
+        headers: { authorization: `Bearer ${token}` },
+      })).json();
+      assert.deepEqual(listD2.sessionIds, ['sess-3']);
+
+      // 4) 取消并归档 Delegation 会话后，保留 delegationRunId 元数据且不污染 taskSessions
+      const cancelResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-3/cancel`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      assert.equal(cancelResp.status, 200);
+      const archiveResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-3/archive`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ archived: true }),
+      });
+      assert.equal(archiveResp.status, 200);
+
+      // 5) 核验持久化 JSON 结构与跨重载恢复
+      const stateFile = path.join(tempDir, 'session-state.json');
+      const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      assert.deepEqual(persisted.taskSessions, { '42': ['sess-1'] });
+      assert.deepEqual(persisted.delegationSessions, {
+        wfd_root_001: ['sess-2'],
+        wfd_child_002: ['sess-3'],
+      });
+      assert.equal('taskId' in persisted.sessionMeta['sess-2'], false);
+      assert.equal(persisted.sessionMeta['sess-2'].delegationRunId, 'wfd_root_001');
+      assert.equal(persisted.sessionMeta['sess-3'].parentRunId, 'wfd_root_001');
+      assert.equal(persisted.sessionMeta['sess-3'].archived, true);
+
+      const reloadedBridge = createDshBridge(ctx, { stateDir: tempDir });
+      assert.deepEqual((await reloadedBridge.listTaskSessions(42)).sessionIds, ['sess-1']);
+      assert.deepEqual((await reloadedBridge.listTaskSessions(0)).sessionIds, []);
+      assert.deepEqual((await reloadedBridge.listDelegationSessions('wfd_root_001')).sessionIds, ['sess-2']);
+      assert.deepEqual((await reloadedBridge.listDelegationSessions('wfd_child_002')).sessionIds, ['sess-3']);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 
 

@@ -22,6 +22,8 @@ public interface IHarnessAdapter
     Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);
     Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<string>>([]);
+    Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<string>>([]);
     Task<AdapterSubagentActivity?> GetSubagentActivityAsync(string parentSessionId, CancellationToken cancellationToken) =>
         Task.FromResult<AdapterSubagentActivity?>(null);
     Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken) =>

@@ -128,14 +128,41 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir)
                 ? _fallbackWorkingDir
                 : (request.WorktreePath ?? Directory.GetCurrentDirectory()));
-        // 全量会话（含只读审查/审计/工作流只读步骤）统一复用或创建带 [#taskId] 标题的工单工作区，
-        // 避免仅传 --cwd 时被 Paseo 隐式归入无标题的 "main" 工作区并导致归档泄漏。
-        string effectiveWorkingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
-            ? request.WorktreePath
-            : repoWorkingDir;
-        (string? taskWorkspaceId, bool workspaceNewlyCreated) = await _workspaceCoordinator
-            .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
-            .ConfigureAwait(false);
+
+        bool isDelegation = request.IsDelegation;
+        DelegationLaunchContext? delegation = isDelegation ? request.RequireDelegationContext() : null;
+        TaskItem? task = isDelegation ? null : request.RequireTask();
+
+        string effectiveWorkingDir;
+        if (isDelegation)
+        {
+            string? candidateDir = !string.IsNullOrWhiteSpace(delegation!.WorkingDirectory)
+                ? delegation.WorkingDirectory.Trim()
+                : request.WorktreePath;
+            effectiveWorkingDir = !string.IsNullOrWhiteSpace(candidateDir) && Directory.Exists(candidateDir)
+                ? candidateDir
+                : (!string.IsNullOrWhiteSpace(candidateDir) ? candidateDir : repoWorkingDir);
+        }
+        else
+        {
+            effectiveWorkingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
+                ? request.WorktreePath
+                : repoWorkingDir;
+        }
+
+        string? effectiveRootRunId = isDelegation
+            ? (!string.IsNullOrWhiteSpace(delegation!.RootRunId) ? delegation.RootRunId.Trim() : delegation.RunId.Trim())
+            : null;
+
+        // Task 模式按 [#taskId] 复用工单工作区；Delegation 模式按 [WFD-ROOT:<rootRunId>] 复用可自动归档的临时只读工作区，
+        // 彻底杜绝 taskId<=0 导致的永久工作区泄漏。
+        (string? taskWorkspaceId, bool workspaceNewlyCreated) = isDelegation
+            ? await _workspaceCoordinator
+                .FindOrCreateDelegationWorkspaceAsync(effectiveRootRunId!, effectiveWorkingDir, request.SessionTitle, cancellationToken)
+                .ConfigureAwait(false)
+            : await _workspaceCoordinator
+                .FindOrCreateTaskWorkspaceAsync(task!.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
+                .ConfigureAwait(false);
 
         string? createdAgentId = null;
         string? writtenPromptFile = null;
@@ -166,35 +193,37 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             else
             {
                 args.Add("--cwd");
-                args.Add(request.ReadOnlyMode ? effectiveWorkingDir : repoWorkingDir);
+                args.Add(isDelegation || request.ReadOnlyMode ? effectiveWorkingDir : repoWorkingDir);
             }
 
-            args.Add("--env");
-            args.Add($"{AdapterConsts.ENV_AGENTBOARD_TASK_ID}={request.Task.Id}");
-            if (!string.IsNullOrWhiteSpace(request.RepositoryId))
+            foreach ((string envKey, string envValue) in HarnessEnvironmentHelper.BuildLaunchEnvironmentEntries(request))
             {
                 args.Add("--env");
-                args.Add($"{AdapterConsts.ENV_AGENTBOARD_REPO_ID}={request.RepositoryId.Trim()}");
+                args.Add($"{envKey}={envValue}");
             }
-            if (!string.IsNullOrWhiteSpace(request.ToolProfile))
-            {
-                string normalizedRole = request.ToolProfile.Trim();
-                args.Add("--env");
-                args.Add($"{AdapterConsts.ENV_AGENTBOARD_ROLE}={normalizedRole}");
-                args.Add("--env");
-                args.Add($"{AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE}={normalizedRole}");
-            }
-            args.Add("--env");
-            args.Add($"{AdapterConsts.ENV_AGENTBOARD_SERVER_URL}={HarnessEnvironmentHelper.ResolveAgentBoardServerUrl(request.ServerUrl)}");
 
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
-            args.Add("--label");
-            args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={request.Task.Id}");
-            if (!string.IsNullOrWhiteSpace(request.RepositoryId))
+            if (isDelegation)
             {
                 args.Add("--label");
-                args.Add($"{AdapterConsts.PASEO_REPO_LABEL_KEY}={request.RepositoryId.Trim()}");
+                args.Add($"{AdapterConsts.PASEO_DELEGATION_RUN_LABEL_KEY}={delegation!.RunId.Trim()}");
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_DELEGATION_ROOT_LABEL_KEY}={effectiveRootRunId}");
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_DELEGATION_DEPTH_LABEL_KEY}={delegation.DelegationDepth.ToString(CultureInfo.InvariantCulture)}");
+            }
+            else
+            {
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={task!.Id}");
+            }
+
+            string? effectiveRepoId = request.EffectiveRepositoryId;
+            if (!string.IsNullOrWhiteSpace(effectiveRepoId))
+            {
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_REPO_LABEL_KEY}={effectiveRepoId}");
             }
             if (!string.IsNullOrWhiteSpace(request.ToolProfile))
             {
@@ -225,13 +254,27 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             string initialPrompt;
             if (usePromptFile)
             {
-                writtenPromptFile = await PaseoPromptFileStore
-                    .WriteSingleTurnPromptFileAsync(request.Task.Id, effectivePrompt, request.PromptTempDirectory, cancellationToken)
-                    .ConfigureAwait(false);
-                initialPrompt = PaseoPromptFileStore.BuildSingleTurnPromptInstruction(
-                    request.Task.Id,
-                    request.SessionTitle,
-                    writtenPromptFile);
+                if (isDelegation)
+                {
+                    string runId = delegation!.RunId.Trim();
+                    writtenPromptFile = await PaseoPromptFileStore
+                        .WriteSingleTurnPromptFileForDelegationAsync(runId, effectivePrompt, request.PromptTempDirectory, cancellationToken)
+                        .ConfigureAwait(false);
+                    initialPrompt = PaseoPromptFileStore.BuildSingleTurnPromptInstructionForDelegation(
+                        runId,
+                        request.SessionTitle,
+                        writtenPromptFile);
+                }
+                else
+                {
+                    writtenPromptFile = await PaseoPromptFileStore
+                        .WriteSingleTurnPromptFileAsync(task!.Id, effectivePrompt, request.PromptTempDirectory, cancellationToken)
+                        .ConfigureAwait(false);
+                    initialPrompt = PaseoPromptFileStore.BuildSingleTurnPromptInstruction(
+                        task.Id,
+                        request.SessionTitle,
+                        writtenPromptFile);
+                }
             }
             else
             {
@@ -240,7 +283,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
             args.Add(initialPrompt);
 
-            PaseoCliResult runResult = await _cliRunner.RunAsync(args, repoWorkingDir, cancellationToken).ConfigureAwait(false);
+            string runCwd = isDelegation ? effectiveWorkingDir : repoWorkingDir;
+            PaseoCliResult runResult = await _cliRunner.RunAsync(args, runCwd, cancellationToken).ConfigureAwait(false);
             if (!runResult.IsSuccess)
             {
                 string errDetail = ExtractCliErrorMessage(runResult);
@@ -445,6 +489,28 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         PaseoCliResult result = await _cliRunner
             .RunAsync(
                 ["ls", "--global", "--all", "--label", $"{AdapterConsts.PASEO_TASK_LABEL_KEY}={taskId}", "--json"],
+                workingDirectory: null,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StdOut))
+        {
+            return [];
+        }
+
+        return ParseAgentIdList(result.StdOut);
+    }
+
+    public async Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken)
+    {
+        if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(delegationRunId))
+        {
+            return [];
+        }
+
+        PaseoCliResult result = await _cliRunner
+            .RunAsync(
+                ["ls", "--global", "--all", "--label", $"{AdapterConsts.PASEO_DELEGATION_RUN_LABEL_KEY}={delegationRunId.Trim()}", "--json"],
                 workingDirectory: null,
                 cancellationToken)
             .ConfigureAwait(false);

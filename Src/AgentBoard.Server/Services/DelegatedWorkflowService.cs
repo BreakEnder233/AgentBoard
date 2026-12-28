@@ -502,8 +502,11 @@ public sealed class DelegatedWorkflowService
                 HoldsInPlaceReadLease: acquiredWorkspace.HoldsInPlaceReadLease,
                 UsesSharedRoWorktree: acquiredWorkspace.UsesSharedRoWorktree,
                 ReadOnlyGuard: acquiredWorkspace.ReadOnlyGuard,
-                HardTimeout: request.HardTimeout ?? HardTimeout);
+                HardTimeout: request.HardTimeout ?? HardTimeout,
+                CallerDrivenFallback: request.CallerDrivenFallback);
             _runtimeStates[run.RunId] = runtimeState;
+            // 工作区所有权已移交 _runtimeStates，避免后续异常在 catch 中二次释放
+            acquiredWorkspace = null;
 
             CleanupPrunedDelegationDirectories(prunedRunIds);
 
@@ -515,9 +518,29 @@ public sealed class DelegatedWorkflowService
             }
             else if (!useCallerDriven)
             {
-                await TryLaunchCurrentManagedStepAsync(run, effectiveGraph, runtimeState, resolvedAdapter, cancellationToken)
-                    .ConfigureAwait(false);
-                allExecutions = _repository.GetStepExecutions(run.RunId);
+                try
+                {
+                    ManagedStepLaunchOutcome launchOutcome = await TryLaunchCurrentManagedStepAsync(
+                        run,
+                        effectiveGraph,
+                        runtimeState,
+                        resolvedAdapter,
+                        cancellationToken).ConfigureAwait(false);
+                    if (launchOutcome.Diagnostics.Count > 0)
+                    {
+                        resultDiagnostics.AddRange(launchOutcome.Diagnostics);
+                    }
+
+                    allExecutions = _repository.GetStepExecutions(run.RunId);
+                }
+                catch (Exception ex)
+                {
+                    await MarkRunFailedAndCascadeAsync(
+                        run.RunId,
+                        $"启动受管委派会话失败：{ex.Message}",
+                        CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
             }
 
             ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, effectiveGraph, runtimeState);
@@ -753,6 +776,7 @@ public sealed class DelegatedWorkflowService
                 result = result with { CascadeCancelledRunIds = cascadeCancelled };
             }
 
+            await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, cancellationToken).ConfigureAwait(false);
             await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_terminal:{runId}");
@@ -762,8 +786,23 @@ public sealed class DelegatedWorkflowService
             if (string.Equals(result.Run.EffectiveDispatchMode, DispatchModeManaged, StringComparison.Ordinal)
                 && runtimeState is not null)
             {
-                await TryLaunchCurrentManagedStepAsync(result.Run, result.Graph, runtimeState, adapterOverride: null, cancellationToken)
-                    .ConfigureAwait(false);
+                ManagedStepLaunchOutcome launchOutcome = await TryLaunchCurrentManagedStepAsync(
+                    result.Run,
+                    result.Graph,
+                    runtimeState,
+                    adapterOverride: null,
+                    cancellationToken).ConfigureAwait(false);
+                if (launchOutcome.Diagnostics.Count > 0 || launchOutcome.DegradedToCallerDriven)
+                {
+                    List<WorkflowDiagnostic> mergedDiags = [.. result.Diagnostics, .. launchOutcome.Diagnostics];
+                    result = result with
+                    {
+                        Diagnostics = mergedDiags,
+                        EffectiveDispatchMode = result.Run.EffectiveDispatchMode,
+                        IsolationGuarantee = result.Run.IsolationGuarantee,
+                        Executions = _repository.GetStepExecutions(runId)
+                    };
+                }
             }
 
             _waitHub.NotifyRunChanged(runId, rootRunId);
@@ -882,8 +921,7 @@ public sealed class DelegatedWorkflowService
                         continue;
                     }
 
-                    string? liveSession = ResolveActiveSessionIdInTransaction(item);
-                    string? liveAdapter = item.AdapterName;
+                    (string? liveAdapter, string? liveSession) = ResolveActiveAdapterAndSessionInTransaction(item);
                     CancelSingleRunInTransaction(item, effectiveReason, now);
                     cancelledTargets.Add((item.RunId, rootId, liveAdapter, liveSession));
                 }
@@ -940,8 +978,7 @@ public sealed class DelegatedWorkflowService
                         continue;
                     }
 
-                    string? liveSession = ResolveActiveSessionIdInTransaction(child);
-                    string? liveAdapter = child.AdapterName;
+                    (string? liveAdapter, string? liveSession) = ResolveActiveAdapterAndSessionInTransaction(child);
                     CancelSingleRunInTransaction(child, reason, now);
                     cancelledTargets.Add((child.RunId, rootId, liveAdapter, liveSession));
                 }
@@ -988,8 +1025,7 @@ public sealed class DelegatedWorkflowService
                 }
 
                 rootRunId = string.IsNullOrWhiteSpace(run.RootRunId) ? run.RunId : run.RootRunId;
-                liveSession = ResolveActiveSessionIdInTransaction(run);
-                liveAdapter = run.AdapterName;
+                (liveAdapter, liveSession) = ResolveActiveAdapterAndSessionInTransaction(run);
 
                 WorkflowStepExecutionRecord? currentExec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
                     ? _repository.GetStepExecution(run.CurrentExecutionId)
@@ -2084,7 +2120,7 @@ public sealed class DelegatedWorkflowService
         return _adapterRegistry.GetAll().FirstOrDefault(a => a.IsAvailable);
     }
 
-    private async Task TryLaunchCurrentManagedStepAsync(
+    private async Task<ManagedStepLaunchOutcome> TryLaunchCurrentManagedStepAsync(
         WorkflowRunRecord run,
         CompiledWorkflowGraph graph,
         DelegatedRunRuntimeState runtimeState,
@@ -2093,19 +2129,19 @@ public sealed class DelegatedWorkflowService
     {
         if (run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
         {
-            return;
+            return ManagedStepLaunchOutcome.Empty;
         }
 
         CompiledWorkflowStep? step = graph.FindStep(run.CurrentStepId);
         if (step is null || step.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Decision))
         {
-            return;
+            return ManagedStepLaunchOutcome.Empty;
         }
 
         WorkflowStepExecutionRecord? exec = _repository.GetStepExecution(run.CurrentExecutionId);
         if (exec is null)
         {
-            return;
+            return ManagedStepLaunchOutcome.Empty;
         }
 
         ComposedWorkflowStepPrompt prompt = WorkflowPromptComposer.Compose(
@@ -2116,6 +2152,7 @@ public sealed class DelegatedWorkflowService
 
         AdapterLaunchResult? launched = null;
         string? effectiveAdapterName = adapterOverride?.Name ?? exec.AdapterName ?? run.AdapterName;
+        List<WorkflowDiagnostic> diagnostics = [];
 
         if (_customStepLauncher is not null)
         {
@@ -2133,25 +2170,25 @@ public sealed class DelegatedWorkflowService
         }
         else
         {
-            IHarnessAdapter? adapter = adapterOverride ?? ResolveAvailableAdapter(effectiveAdapterName);
-            if (adapter is not null)
+            List<IHarnessAdapter> candidates = BuildCandidateAdapters(adapterOverride, effectiveAdapterName);
+            if (candidates.Count > 0)
             {
-                effectiveAdapterName = adapter.Name;
-                TaskItem syntheticCarrier = new()
+                string effectiveRootRunId = string.IsNullOrWhiteSpace(run.RootRunId) ? run.RunId : run.RootRunId;
+                DelegationLaunchContext delegationCtx = new()
                 {
-                    Id = 0,
-                    Title = $"[Delegated:{run.RunId}] {step.Title ?? step.Id}",
-                    Description = $"只读委派工作流运行 {run.RunId}（Depth={run.DelegationDepth}, Root={run.RootRunId}）",
-                    AdapterName = adapter.Name,
-                    Model = exec.Model ?? run.Model ?? "flash",
-                    ExecutionMode = Enum_ExecutionMode.PlanOnly,
-                    WorkflowId = run.WorkflowId,
-                    WorkflowRunId = run.RunId
+                    RunId = run.RunId,
+                    RootRunId = effectiveRootRunId,
+                    ParentRunId = run.ParentRunId,
+                    DelegationDepth = run.DelegationDepth,
+                    RepoId = runtimeState.RepoId,
+                    WorkingDirectory = runtimeState.WorkspacePath
                 };
 
                 AdapterLaunchRequest launchReq = new()
                 {
-                    Task = syntheticCarrier,
+                    OwnerKind = LaunchOwnerKind.Delegation,
+                    Task = null,
+                    Delegation = delegationCtx,
                     SessionTitle = $"[WFD:{run.RunId}] {step.Id}",
                     Prompt = prompt.FullPrompt,
                     ExecutionMode = Enum_ExecutionMode.PlanOnly,
@@ -2161,10 +2198,75 @@ public sealed class DelegatedWorkflowService
                     ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
                     PromptTempDirectory = run.StorageDirPath,
                     RepositoryId = runtimeState.RepoId,
-                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"wfd-{run.RunId}", $"wfd-root-{run.RootRunId ?? run.RunId}"]
+                    Tags =
+                    [
+                        AdapterConsts.TAG_AGENT_BOARD,
+                        $"wfd-{run.RunId}",
+                        $"wfd-root-{effectiveRootRunId}",
+                        $"wfd-depth-{run.DelegationDepth}"
+                    ]
                 };
 
-                launched = await adapter.LaunchSessionAsync(launchReq, cancellationToken).ConfigureAwait(false);
+                AdapterLaunchDegradedException? lastDegradedEx = null;
+                foreach (IHarnessAdapter candidate in candidates)
+                {
+                    try
+                    {
+                        launched = await candidate.LaunchSessionAsync(launchReq, cancellationToken).ConfigureAwait(false);
+                        effectiveAdapterName = candidate.Name;
+                        break;
+                    }
+                    catch (AdapterLaunchDegradedException ex)
+                    {
+                        lastDegradedEx = ex;
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            ex.ErrorCode,
+                            $"适配器 '{candidate.Name}' 无法承载委派 '{run.RunId}'（{ex.ErrorCode}）：{ex.Message}",
+                            IsWarning: true));
+                        _logger?.LogWarning(
+                            "委派运行 {RunId} 尝试适配器 {Adapter} 触发结构化降级 {ErrorCode}，将继续路由其他可用适配器或诚实降级：{Message}",
+                            run.RunId,
+                            candidate.Name,
+                            ex.ErrorCode,
+                            ex.Message);
+                    }
+                }
+
+                if (launched is null && lastDegradedEx is not null)
+                {
+                    if (!runtimeState.CallerDrivenFallback)
+                    {
+                        throw new GovernanceGateException(
+                            lastDegradedEx.ErrorCode,
+                            0,
+                            $"{lastDegradedEx.Message}（无其他可用受管适配器且未启用 caller_driven 降级）");
+                    }
+
+                    lock (_syncRoot)
+                    {
+                        _repository.ExecuteInTransaction(() =>
+                        {
+                            WorkflowRunRecord? latestRun = _repository.GetRun(run.RunId);
+                            if (latestRun is not null && !latestRun.IsTerminal)
+                            {
+                                latestRun.EffectiveDispatchMode = DispatchModeCallerDrivenDegraded;
+                                latestRun.IsolationGuarantee = IsolationBestEffort;
+                                latestRun.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                                _repository.UpdateRun(latestRun);
+                            }
+
+                            return 0;
+                        });
+                    }
+
+                    run.EffectiveDispatchMode = DispatchModeCallerDrivenDegraded;
+                    run.IsolationGuarantee = IsolationBestEffort;
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DELEGATED_CALLER_DRIVEN_DEGRADED",
+                        $"因 {lastDegradedEx.ErrorCode} 且无其他可用受管适配器，已诚实降级为 caller_driven_degraded（isolationGuarantee=best_effort），绝不豁免 TaskBound Policy。",
+                        IsWarning: true));
+                    return new ManagedStepLaunchOutcome(DegradedToCallerDriven: true, Diagnostics: diagnostics);
+                }
             }
         }
 
@@ -2197,6 +2299,38 @@ public sealed class DelegatedWorkflowService
                 });
             }
         }
+
+        return new ManagedStepLaunchOutcome(DegradedToCallerDriven: false, Diagnostics: diagnostics);
+    }
+
+    private List<IHarnessAdapter> BuildCandidateAdapters(IHarnessAdapter? adapterOverride, string? preferredAdapterName)
+    {
+        List<IHarnessAdapter> candidates = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        if (adapterOverride is not null && adapterOverride.IsAvailable && seen.Add(adapterOverride.Name))
+        {
+            candidates.Add(adapterOverride);
+        }
+
+        IHarnessAdapter? preferred = ResolveAvailableAdapter(preferredAdapterName);
+        if (preferred is not null && seen.Add(preferred.Name))
+        {
+            candidates.Add(preferred);
+        }
+
+        if (_adapterRegistry is not null)
+        {
+            foreach (IHarnessAdapter fallback in _adapterRegistry.GetAll())
+            {
+                if (fallback.IsAvailable && seen.Add(fallback.Name))
+                {
+                    candidates.Add(fallback);
+                }
+            }
+        }
+
+        return candidates;
     }
 
     private async Task<bool> IsManagedSessionStillAliveAsync(WorkflowRunRecord run, CancellationToken cancellationToken)
@@ -2268,6 +2402,62 @@ public sealed class DelegatedWorkflowService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger?.LogWarning(ex, "取消委派会话 {SessionId}（{Adapter}）失败。", sessionId, adapterName);
+        }
+
+        if (adapter.Capabilities.SupportsInterruptWithoutArchive)
+        {
+            await TryArchiveAdapterSessionAsync(adapter, sessionId, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ArchiveRunAdapterSessionsAsync(
+        WorkflowRunRecord? run,
+        IReadOnlyList<WorkflowStepExecutionRecord> executions,
+        CancellationToken cancellationToken)
+    {
+        if (_adapterRegistry is null)
+        {
+            return;
+        }
+
+        HashSet<(string Adapter, string SessionId)> targets = [];
+        if (run is not null &&
+            !string.IsNullOrWhiteSpace(run.AdapterName) &&
+            !string.IsNullOrWhiteSpace(run.SessionId))
+        {
+            targets.Add((run.AdapterName.Trim(), run.SessionId.Trim()));
+        }
+
+        foreach (WorkflowStepExecutionRecord exec in executions)
+        {
+            string? adapterName = !string.IsNullOrWhiteSpace(exec.AdapterName) ? exec.AdapterName : run?.AdapterName;
+            if (!string.IsNullOrWhiteSpace(adapterName) && !string.IsNullOrWhiteSpace(exec.SessionId))
+            {
+                targets.Add((adapterName.Trim(), exec.SessionId.Trim()));
+            }
+        }
+
+        foreach ((string adapterName, string sessionId) in targets)
+        {
+            if (_adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) && adapter is not null && adapter.IsAvailable)
+            {
+                await TryArchiveAdapterSessionAsync(adapter, sessionId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task TryArchiveAdapterSessionAsync(
+        IHarnessAdapter adapter,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await adapter.ArchiveSessionAsync(sessionId, archived: true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogWarning(ex, "归档清理委派会话 {SessionId}（{Adapter}）失败。", sessionId, adapter.Name);
         }
     }
 
@@ -2520,18 +2710,19 @@ public sealed class DelegatedWorkflowService
         _repository.UpdateRun(run);
     }
 
-    private string? ResolveActiveSessionIdInTransaction(WorkflowRunRecord run)
+    private (string? AdapterName, string? SessionId) ResolveActiveAdapterAndSessionInTransaction(WorkflowRunRecord run)
     {
         if (!string.IsNullOrWhiteSpace(run.CurrentExecutionId))
         {
             WorkflowStepExecutionRecord? exec = _repository.GetStepExecution(run.CurrentExecutionId);
             if (!string.IsNullOrWhiteSpace(exec?.SessionId))
             {
-                return exec.SessionId;
+                string? adapterName = !string.IsNullOrWhiteSpace(exec.AdapterName) ? exec.AdapterName : run.AdapterName;
+                return (adapterName, exec.SessionId);
             }
         }
 
-        return run.SessionId;
+        return (run.AdapterName, run.SessionId);
     }
 
     private static List<WorkflowRunRecord> CollectRunAndActiveDescendants(
@@ -2772,7 +2963,15 @@ public sealed class DelegatedWorkflowService
         bool HoldsInPlaceReadLease,
         bool UsesSharedRoWorktree,
         ReadOnlyWorkspaceGuardService? ReadOnlyGuard,
-        TimeSpan HardTimeout);
+        TimeSpan HardTimeout,
+        bool CallerDrivenFallback = true);
+
+    private sealed record ManagedStepLaunchOutcome(
+        bool DegradedToCallerDriven,
+        IReadOnlyList<WorkflowDiagnostic> Diagnostics)
+    {
+        public static readonly ManagedStepLaunchOutcome Empty = new(false, []);
+    }
 
     private sealed class SharedRoWorktreeEntry
     {

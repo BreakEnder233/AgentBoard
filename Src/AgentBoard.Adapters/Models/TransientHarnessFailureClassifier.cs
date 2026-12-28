@@ -157,9 +157,10 @@ public static partial class TransientHarnessFailureClassifier
     {
         ArgumentNullException.ThrowIfNull(ex);
 
-        // 统一排除清单：停机/取消、治理门禁、参数/索引/权限/不支持等确定性异常一律不重试。
+        // 统一排除清单：停机/取消、治理门禁、结构化可降级异常、参数/索引/权限/不支持等确定性异常一律不重试。
         if (ex is OperationCanceledException
             or GovernanceGateException
+            or AdapterLaunchDegradedException
             or KeyNotFoundException
             or ArgumentException
             or UnauthorizedAccessException

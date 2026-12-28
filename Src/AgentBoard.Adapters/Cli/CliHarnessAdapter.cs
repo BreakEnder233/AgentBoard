@@ -195,14 +195,45 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             throw new InvalidOperationException($"运行环境 {_profile.Name} 未安装或不在 PATH 中（缺少 {_profile.Executable}）。");
         }
 
-        string sessionId = _profile.UseGuidSessionId
-            ? Guid.NewGuid().ToString("D")
-            : $"{_profile.Name}-{request.Task.Id}-{Guid.NewGuid():N}"[..Math.Min(36, _profile.Name.Length + 20)];
-        string workingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
-            ? request.WorktreePath
-            : (!string.IsNullOrWhiteSpace(request.RepositoryRoot) && Directory.Exists(request.RepositoryRoot)
-                ? request.RepositoryRoot
-                : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
+        bool isDelegation = request.IsDelegation;
+        DelegationLaunchContext? delegation = isDelegation ? request.RequireDelegationContext() : null;
+        TaskItem? task = isDelegation ? null : request.RequireTask();
+
+        string sessionId;
+        string cliArgumentSessionId;
+        if (isDelegation)
+        {
+            string runId = delegation!.RunId.Trim();
+            if (_profile.UseGuidSessionId)
+            {
+                // Claude Code --session-id 要求合法 UUID，外部追踪键统一使用 wfd- 前缀并映射至原生 UUID。
+                cliArgumentSessionId = Guid.NewGuid().ToString("D");
+                sessionId = $"wfd-{runId}-{cliArgumentSessionId[..8]}";
+            }
+            else
+            {
+                sessionId = $"wfd-{runId}-{Guid.NewGuid().ToString("N")[..8]}";
+                cliArgumentSessionId = sessionId;
+            }
+        }
+        else
+        {
+            sessionId = _profile.UseGuidSessionId
+                ? Guid.NewGuid().ToString("D")
+                : $"{_profile.Name}-{task!.Id}-{Guid.NewGuid():N}"[..Math.Min(36, _profile.Name.Length + 20)];
+            cliArgumentSessionId = sessionId;
+        }
+
+        string? preferredDelegationDir = isDelegation && !string.IsNullOrWhiteSpace(delegation!.WorkingDirectory)
+            ? delegation.WorkingDirectory.Trim()
+            : null;
+        string workingDir = !string.IsNullOrWhiteSpace(preferredDelegationDir) && Directory.Exists(preferredDelegationDir)
+            ? preferredDelegationDir
+            : (!string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
+                ? request.WorktreePath
+                : (!string.IsNullOrWhiteSpace(request.RepositoryRoot) && Directory.Exists(request.RepositoryRoot)
+                    ? request.RepositoryRoot
+                    : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory())));
 
         string? resolvedModel = ResolveLaunchModel(request.EffectiveModel);
         Enum_ReadOnlyModeKind readOnlyModeKind = request.ReadOnlyModeKind;
@@ -223,7 +254,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             resolvedExe,
             resolvedModel,
             workingDir,
-            sessionId);
+            cliArgumentSessionId);
         IReadOnlyList<string> templates = useStdin ? effectiveStdinTemplates : effectiveDirectTemplates;
 
         ProcessStartInfo startInfo = new()
@@ -236,17 +267,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        HarnessEnvironmentHelper.ApplyAgentBoardEnvironment(
-            startInfo,
-            request.Task.Id,
-            request.RepositoryId,
-            request.ToolProfile,
-            sessionId,
-            request.ServerUrl);
+        HarnessEnvironmentHelper.ApplyAgentBoardEnvironment(startInfo, request, sessionId);
 
         foreach (string template in templates)
         {
-            startInfo.ArgumentList.Add(ExpandTemplate(template, effectivePrompt, resolvedModel, workingDir, sessionId));
+            startInfo.ArgumentList.Add(ExpandTemplate(template, effectivePrompt, resolvedModel, workingDir, cliArgumentSessionId));
         }
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = false };
@@ -254,21 +279,41 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         (int? startedPid, DateTimeOffset? processStartTimeUtc) = CliProcessTracker.TryCaptureProcessIdentity(process);
         _processTracker.RegisterLaunchedProcess(sessionId, process);
         _sessionStore.SetTrackedWorkingDirectory(sessionId, workingDir);
+        string? effectiveRepoId = request.EffectiveRepositoryId;
         _sessionStore.SetTrackedMcpBinding(
             sessionId,
-            new CliNativeSessionStore.SessionMcpBinding(request.Task.Id, request.RepositoryId, request.ToolProfile, request.ServerUrl));
+            new CliNativeSessionStore.SessionMcpBinding(
+                isDelegation ? null : task!.Id,
+                effectiveRepoId,
+                request.ToolProfile,
+                request.ServerUrl,
+                delegation));
         _sessionStore.RecordSessionLaunchMetadata(
             sessionId,
-            nativeSessionId: _profile.CaptureNativeSessionIdFromOutput ? null : sessionId,
+            nativeSessionId: _profile.CaptureNativeSessionIdFromOutput ? null : cliArgumentSessionId,
             workingDir,
             resolvedModel,
             readOnlyModeKind,
-            request.Task.Id,
-            request.RepositoryId,
+            isDelegation ? null : task!.Id,
+            effectiveRepoId,
             request.ToolProfile,
             request.ServerUrl,
             startedPid,
-            processStartTimeUtc);
+            processStartTimeUtc,
+            delegation);
+
+        if (isDelegation)
+        {
+            _logger.LogInformation(
+                "CLI 适配器 {Adapter} 启动只读委派会话 {SessionId}（runId={RunId}, rootRunId={RootRunId}, depth={Depth}, pid={Pid}, cwd={WorkingDir}）。",
+                _profile.Name,
+                sessionId,
+                delegation!.RunId,
+                delegation.RootRunId,
+                delegation.DelegationDepth,
+                startedPid,
+                workingDir);
+        }
 
         CliProcessTracker.AttachExitHandler(process, () => HandleTrackedProcessExited(sessionId, process, startedPid));
         TrackStdoutDrain(sessionId, process, startedPid);
@@ -348,6 +393,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
                 effectiveResumeSessionId = resolvedNativeId;
             }
+            else if (_sessionStore.TryGetNativeSessionId(trimmedId, out string? mappedNativeId) &&
+                     !string.IsNullOrWhiteSpace(mappedNativeId))
+            {
+                effectiveResumeSessionId = mappedNativeId;
+            }
 
             _sessionStore.TryFindSessionEntry(trimmedId, effectiveResumeSessionId, out entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? persistedEntry);
             if (persistedEntry?.Pid is int livePid && livePid > 0 &&
@@ -399,13 +449,43 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             if (_sessionStore.TryGetTrackedMcpBinding(bindingSessionId, out CliNativeSessionStore.SessionMcpBinding binding) ||
                 _sessionStore.TryGetTrackedMcpBinding(trimmedId, out binding))
             {
-                HarnessEnvironmentHelper.ApplyAgentBoardEnvironment(
+                if (binding.Delegation is not null)
+                {
+                    HarnessEnvironmentHelper.ApplyDelegationEnvironment(
+                        startInfo,
+                        binding.Delegation,
+                        binding.RepositoryId,
+                        binding.ToolProfile,
+                        bindingSessionId,
+                        binding.ServerUrl);
+                }
+                else if (binding.TaskId is long trackedTaskId)
+                {
+                    HarnessEnvironmentHelper.ApplyAgentBoardEnvironment(
+                        startInfo,
+                        trackedTaskId,
+                        binding.RepositoryId,
+                        binding.ToolProfile,
+                        bindingSessionId,
+                        binding.ServerUrl);
+                }
+            }
+            else if (persistedEntry?.ToDelegationContext() is DelegationLaunchContext persistedDelegation)
+            {
+                CliNativeSessionStore.SessionMcpBinding restoredBinding = new(
+                    null,
+                    persistedEntry.RepositoryId,
+                    persistedEntry.ToolProfile,
+                    persistedEntry.ServerUrl,
+                    persistedDelegation);
+                _sessionStore.SetTrackedMcpBinding(bindingSessionId, restoredBinding);
+                HarnessEnvironmentHelper.ApplyDelegationEnvironment(
                     startInfo,
-                    binding.TaskId,
-                    binding.RepositoryId,
-                    binding.ToolProfile,
+                    persistedDelegation,
+                    persistedEntry.RepositoryId,
+                    persistedEntry.ToolProfile,
                     bindingSessionId,
-                    binding.ServerUrl);
+                    persistedEntry.ServerUrl);
             }
             else if (persistedEntry?.TaskId is long persistedTaskId)
             {
@@ -431,6 +511,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_ROLE);
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE);
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_SESSION_ID);
+                HarnessEnvironmentHelper.RemoveDelegationEnvironmentVariables(startInfo);
                 HarnessEnvironmentHelper.PrependAgentBoardBinToPath(startInfo);
             }
 
@@ -593,9 +674,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         if (_processTracker.TryRemoveByKey(key, out Process? process) && process is not null)
         {
             int? pid = CliProcessTracker.TryReadPidSafe(process);
-            string persistedEntryKey = _sessionStore.TryFindSessionEntry(key, null, out string resolvedEntryKey, out _)
-                ? resolvedEntryKey
-                : key;
+            bool foundEntry = _sessionStore.TryFindSessionEntry(key, null, out string resolvedEntryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? entry);
+            string persistedEntryKey = foundEntry ? resolvedEntryKey : key;
+            bool isDelegationSession = IsDelegationSessionKey(key, entry);
 
             try
             {
@@ -603,27 +684,116 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 {
                     process.Kill(entireProcessTree: true);
                 }
-                _sessionStore.ClearPersistedProcessInfo(persistedEntryKey, pid);
+
+                if (isDelegationSession)
+                {
+                    _logger.LogInformation(
+                        "CLI 适配器 {Adapter} 已取消并清理委派会话 {SessionId}（pid={Pid}）。",
+                        _profile.Name,
+                        key,
+                        pid);
+                    _sessionStore.RemoveSessionState(persistedEntryKey);
+                    _sessionStore.RemoveTrackedInMemoryState(key);
+                }
+                else
+                {
+                    _sessionStore.ClearPersistedProcessInfo(persistedEntryKey, pid);
+                }
+
                 return Task.FromResult(true);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "取消 CLI 会话 {SessionId} 时终止进程失败。", key);
-                _sessionStore.ClearPersistedProcessInfo(persistedEntryKey, pid);
+                if (isDelegationSession)
+                {
+                    _sessionStore.RemoveSessionState(persistedEntryKey);
+                    _sessionStore.RemoveTrackedInMemoryState(key);
+                }
+                else
+                {
+                    _sessionStore.ClearPersistedProcessInfo(persistedEntryKey, pid);
+                }
                 return Task.FromResult(false);
             }
         }
 
-        if (_sessionStore.TryFindSessionEntry(key, null, out string entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? persisted) &&
-            persisted?.Pid is int persistedPid && persistedPid > 0 &&
-            persisted.ProcessStartTimeUtc is DateTimeOffset expectedStartUtc)
+        if (_sessionStore.TryFindSessionEntry(key, null, out string entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? persisted))
         {
-            bool killed = CliProcessTracker.TryKillPersistedProcess(persistedPid, expectedStartUtc);
-            _sessionStore.ClearPersistedProcessInfo(entryKey, persistedPid);
-            return Task.FromResult(killed);
+            bool isDelegationSession = IsDelegationSessionKey(key, persisted);
+            bool killed = false;
+            if (persisted?.Pid is int persistedPid && persistedPid > 0 &&
+                persisted.ProcessStartTimeUtc is DateTimeOffset expectedStartUtc)
+            {
+                killed = CliProcessTracker.TryKillPersistedProcess(persistedPid, expectedStartUtc);
+                _sessionStore.ClearPersistedProcessInfo(entryKey, persistedPid);
+            }
+
+            if (isDelegationSession)
+            {
+                _logger.LogInformation(
+                    "CLI 适配器 {Adapter} 清理已停止或持久化委派会话 {SessionId}（killed={Killed}）。",
+                    _profile.Name,
+                    key,
+                    killed);
+                bool removed = _sessionStore.RemoveSessionState(entryKey);
+                _sessionStore.RemoveTrackedInMemoryState(key);
+                return Task.FromResult(killed || removed);
+            }
+
+            if (persisted?.Pid is > 0 && persisted.ProcessStartTimeUtc.HasValue)
+            {
+                return Task.FromResult(killed);
+            }
+        }
+        else if (IsDelegationSessionKey(key, null) && _sessionStore.HasTrackedSessionState(key))
+        {
+            _sessionStore.RemoveTrackedInMemoryState(key);
+            return Task.FromResult(true);
         }
 
         return Task.FromResult(false);
+    }
+
+    public async Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
+    {
+        if (!archived || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        string key = sessionId.Trim();
+        _sessionStore.TryFindSessionEntry(key, null, out string entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? entry);
+        if (!IsDelegationSessionKey(key, entry))
+        {
+            return false;
+        }
+
+        if (_processTracker.IsTrackedSessionRunning(key))
+        {
+            await CancelSessionAsync(key, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        bool removed = _sessionStore.RemoveSessionState(string.IsNullOrWhiteSpace(entryKey) ? key : entryKey);
+        _sessionStore.RemoveTrackedInMemoryState(key);
+        if (removed)
+        {
+            _logger.LogInformation("CLI 适配器 {Adapter} 已归档并清理委派会话状态 {SessionId}。", _profile.Name, key);
+        }
+
+        return removed;
+    }
+
+    public Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(_sessionStore.ListDelegationSessionIds(delegationRunId));
+    }
+
+    private static bool IsDelegationSessionKey(string sessionId, CliNativeSessionStore.PersistedNativeSessionEntry? entry)
+    {
+        return (entry?.IsDelegation ?? false)
+            || sessionId.StartsWith("wfd-", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
@@ -749,8 +919,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     private void HandleTrackedProcessExited(string sessionId, Process process, int? startedPid, string? entryKey = null)
     {
-        _processTracker.TryRemoveExact(sessionId, process);
+        bool removed = _processTracker.TryRemoveExact(sessionId, process);
         _sessionStore.ClearPersistedProcessInfo(entryKey ?? sessionId, startedPid);
+        if (removed && sessionId.StartsWith("wfd-", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogInformation(
+                "CLI 适配器 {Adapter} 只读委派会话 {SessionId} 子进程已退出（pid={Pid}）。",
+                _profile.Name,
+                sessionId,
+                startedPid);
+        }
     }
 
     private void TrackStdoutDrain(string sessionId, Process process, int? startedPid, string? entryKey = null)

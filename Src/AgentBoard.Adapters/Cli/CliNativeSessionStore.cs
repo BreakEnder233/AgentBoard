@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using Microsoft.Extensions.Logging;
 
@@ -36,7 +37,12 @@ internal sealed class CliNativeSessionStore
     private readonly Lock _sessionStateTrimLock = new();
     private long _sessionStateAccessSeq;
 
-    internal readonly record struct SessionMcpBinding(long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl);
+    internal readonly record struct SessionMcpBinding(
+        long? TaskId,
+        string? RepositoryId,
+        string? ToolProfile,
+        string? ServerUrl,
+        DelegationLaunchContext? Delegation = null);
 
     internal sealed class PersistedNativeSessionEntry
     {
@@ -46,6 +52,10 @@ internal sealed class CliNativeSessionStore
         public bool ReadOnlyMode { get; set; }
         public Enum_ReadOnlyModeKind? ReadOnlyModeKind { get; set; }
         public long? TaskId { get; set; }
+        public string? DelegationRunId { get; set; }
+        public string? RootRunId { get; set; }
+        public string? ParentRunId { get; set; }
+        public int? DelegationDepth { get; set; }
         public string? RepositoryId { get; set; }
         public string? ToolProfile { get; set; }
         public string? ServerUrl { get; set; }
@@ -54,8 +64,30 @@ internal sealed class CliNativeSessionStore
         public DateTimeOffset UpdatedAtUtc { get; set; }
 
         [JsonIgnore]
+        public bool IsDelegation => !string.IsNullOrWhiteSpace(DelegationRunId);
+
+        [JsonIgnore]
         public Enum_ReadOnlyModeKind EffectiveReadOnlyModeKind =>
             ReadOnlyModeKind ?? (ReadOnlyMode ? Enum_ReadOnlyModeKind.StrictNoNetwork : Enum_ReadOnlyModeKind.None);
+
+        public DelegationLaunchContext? ToDelegationContext()
+        {
+            if (string.IsNullOrWhiteSpace(DelegationRunId))
+            {
+                return null;
+            }
+
+            string runId = DelegationRunId.Trim();
+            return new DelegationLaunchContext
+            {
+                RunId = runId,
+                RootRunId = !string.IsNullOrWhiteSpace(RootRunId) ? RootRunId.Trim() : runId,
+                ParentRunId = string.IsNullOrWhiteSpace(ParentRunId) ? null : ParentRunId.Trim(),
+                DelegationDepth = DelegationDepth ?? 1,
+                RepoId = RepositoryId,
+                WorkingDirectory = WorkingDirectory
+            };
+        }
     }
 
     private sealed class PersistedNativeSessionStore
@@ -94,6 +126,59 @@ internal sealed class CliNativeSessionStore
     {
         _sessionWorkingDirs.TryRemove(sessionId, out _);
         _sessionMcpBindings.TryRemove(sessionId, out _);
+    }
+
+    public bool RemoveSessionState(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        string trimmed = sessionId.Trim();
+        bool removedMemory = _sessionWorkingDirs.TryRemove(trimmed, out _)
+            | _sessionMcpBindings.TryRemove(trimmed, out _);
+
+        bool removedPersisted = false;
+        lock (_sessionStoreLock)
+        {
+            if (_nativeSessionEntries.TryRemove(trimmed, out _))
+            {
+                removedPersisted = true;
+                PersistCore();
+            }
+        }
+
+        return removedMemory || removedPersisted;
+    }
+
+    public IReadOnlyList<string> ListDelegationSessionIds(string delegationRunId)
+    {
+        if (string.IsNullOrWhiteSpace(delegationRunId))
+        {
+            return [];
+        }
+
+        string targetRunId = delegationRunId.Trim();
+        HashSet<string> ids = new(StringComparer.Ordinal);
+        foreach ((string key, PersistedNativeSessionEntry entry) in _nativeSessionEntries)
+        {
+            if (string.Equals(entry.DelegationRunId, targetRunId, StringComparison.Ordinal))
+            {
+                ids.Add(key);
+            }
+        }
+
+        foreach ((string key, (SessionMcpBinding binding, _)) in _sessionMcpBindings)
+        {
+            if (binding.Delegation is not null &&
+                string.Equals(binding.Delegation.RunId, targetRunId, StringComparison.Ordinal))
+            {
+                ids.Add(key);
+            }
+        }
+
+        return ids.ToList();
     }
 
     public void RememberSessionWorkingDirectory(string sessionId, string? workingDirectory)
@@ -293,12 +378,13 @@ internal sealed class CliNativeSessionStore
         string workingDir,
         string? resolvedModel,
         Enum_ReadOnlyModeKind readOnlyModeKind,
-        long taskId,
+        long? taskId,
         string? repositoryId,
         string? toolProfile,
         string? serverUrl,
         int? pid,
-        DateTimeOffset? processStartTimeUtc)
+        DateTimeOffset? processStartTimeUtc,
+        DelegationLaunchContext? delegation = null)
     {
         string trimmedKey = sessionId.Trim();
         lock (_sessionStoreLock)
@@ -321,7 +407,24 @@ internal sealed class CliNativeSessionStore
             entry.ResolvedModel = NormalizeOptionalString(resolvedModel);
             entry.ReadOnlyMode = readOnlyModeKind != Enum_ReadOnlyModeKind.None;
             entry.ReadOnlyModeKind = readOnlyModeKind;
-            entry.TaskId = taskId;
+            if (delegation is not null)
+            {
+                string runId = delegation.RunId.Trim();
+                entry.TaskId = null;
+                entry.DelegationRunId = runId;
+                entry.RootRunId = !string.IsNullOrWhiteSpace(delegation.RootRunId) ? delegation.RootRunId.Trim() : runId;
+                entry.ParentRunId = NormalizeOptionalString(delegation.ParentRunId);
+                entry.DelegationDepth = delegation.DelegationDepth;
+            }
+            else
+            {
+                entry.TaskId = taskId;
+                entry.DelegationRunId = null;
+                entry.RootRunId = null;
+                entry.ParentRunId = null;
+                entry.DelegationDepth = null;
+            }
+
             entry.RepositoryId = NormalizeOptionalString(repositoryId);
             entry.ToolProfile = NormalizeOptionalString(toolProfile);
             entry.ServerUrl = NormalizeOptionalString(serverUrl);
@@ -550,6 +653,9 @@ internal sealed class CliNativeSessionStore
                     string? normalizedRepoId = NormalizeOptionalString(entry.RepositoryId);
                     string? normalizedToolProfile = NormalizeOptionalString(entry.ToolProfile);
                     string? normalizedServerUrl = NormalizeOptionalString(entry.ServerUrl);
+                    string? normalizedDelegationRunId = NormalizeOptionalString(entry.DelegationRunId);
+                    string? normalizedRootRunId = NormalizeOptionalString(entry.RootRunId);
+                    string? normalizedParentRunId = NormalizeOptionalString(entry.ParentRunId);
                     int? normalizedPid = entry.Pid is > 0 ? entry.Pid : null;
                     Enum_ReadOnlyModeKind effectiveReadOnlyKind = entry.EffectiveReadOnlyModeKind;
 
@@ -558,20 +664,25 @@ internal sealed class CliNativeSessionStore
                         normalizedModel is null &&
                         effectiveReadOnlyKind == Enum_ReadOnlyModeKind.None &&
                         !entry.TaskId.HasValue &&
+                        normalizedDelegationRunId is null &&
                         normalizedPid is null)
                     {
                         continue;
                     }
 
                     string normalizedKey = key.Trim();
-                    _nativeSessionEntries[normalizedKey] = new PersistedNativeSessionEntry
+                    PersistedNativeSessionEntry loadedEntry = new()
                     {
                         NativeSessionId = normalizedNative,
                         WorkingDirectory = normalizedWorkingDir,
                         ResolvedModel = normalizedModel,
                         ReadOnlyMode = effectiveReadOnlyKind != Enum_ReadOnlyModeKind.None,
                         ReadOnlyModeKind = effectiveReadOnlyKind,
-                        TaskId = entry.TaskId,
+                        TaskId = normalizedDelegationRunId is not null ? null : entry.TaskId,
+                        DelegationRunId = normalizedDelegationRunId,
+                        RootRunId = normalizedDelegationRunId is not null ? (normalizedRootRunId ?? normalizedDelegationRunId) : null,
+                        ParentRunId = normalizedDelegationRunId is not null ? normalizedParentRunId : null,
+                        DelegationDepth = normalizedDelegationRunId is not null ? (entry.DelegationDepth ?? 1) : null,
                         RepositoryId = normalizedRepoId,
                         ToolProfile = normalizedToolProfile,
                         ServerUrl = normalizedServerUrl,
@@ -579,11 +690,18 @@ internal sealed class CliNativeSessionStore
                         ProcessStartTimeUtc = normalizedPid.HasValue ? entry.ProcessStartTimeUtc : null,
                         UpdatedAtUtc = entry.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : entry.UpdatedAtUtc
                     };
+                    _nativeSessionEntries[normalizedKey] = loadedEntry;
                     if (!string.IsNullOrWhiteSpace(normalizedWorkingDir))
                     {
                         SetTrackedWorkingDirectory(normalizedKey, normalizedWorkingDir);
                     }
-                    if (entry.TaskId is long persistedTaskId)
+                    if (loadedEntry.ToDelegationContext() is DelegationLaunchContext restoredDelegation)
+                    {
+                        SetTrackedMcpBinding(
+                            normalizedKey,
+                            new SessionMcpBinding(null, normalizedRepoId, normalizedToolProfile, normalizedServerUrl, restoredDelegation));
+                    }
+                    else if (entry.TaskId is long persistedTaskId)
                     {
                         SetTrackedMcpBinding(normalizedKey, new SessionMcpBinding(persistedTaskId, normalizedRepoId, normalizedToolProfile, normalizedServerUrl));
                     }
@@ -689,6 +807,10 @@ internal sealed class CliNativeSessionStore
         ReadOnlyMode = source.ReadOnlyMode,
         ReadOnlyModeKind = source.ReadOnlyModeKind,
         TaskId = source.TaskId,
+        DelegationRunId = source.DelegationRunId,
+        RootRunId = source.RootRunId,
+        ParentRunId = source.ParentRunId,
+        DelegationDepth = source.DelegationDepth,
         RepositoryId = source.RepositoryId,
         ToolProfile = source.ToolProfile,
         ServerUrl = source.ServerUrl,

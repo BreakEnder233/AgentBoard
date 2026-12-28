@@ -376,8 +376,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
         Dictionary<string, object?> payload = new()
         {
-            ["taskId"] = request.Task.Id,
-            ["repositoryId"] = request.RepositoryId,
+            ["ownerKind"] = request.OwnerKind.ToString(),
+            ["repositoryId"] = request.EffectiveRepositoryId,
             ["toolProfile"] = request.ToolProfile,
             ["role"] = request.ToolProfile,
             ["serverUrl"] = HarnessEnvironmentHelper.ResolveAgentBoardServerUrl(request.ServerUrl),
@@ -386,11 +386,29 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             ["prompt"] = request.Prompt,
             ["model"] = request.EffectiveModel,
             ["executionMode"] = request.ExecutionMode.ToString(),
-            ["worktreePath"] = request.WorktreePath,
+            ["worktreePath"] = request.EffectiveWorkingDirectory,
             ["readOnlyMode"] = request.ReadOnlyMode,
             ["readOnlyModeKind"] = request.ReadOnlyModeKind.ToString(),
             ["tags"] = request.Tags
         };
+
+        if (request.IsDelegation)
+        {
+            DelegationLaunchContext delegation = request.RequireDelegationContext();
+            string runId = delegation.RunId.Trim();
+            string rootRunId = !string.IsNullOrWhiteSpace(delegation.RootRunId) ? delegation.RootRunId.Trim() : runId;
+            payload["delegationRunId"] = runId;
+            payload["rootRunId"] = rootRunId;
+            if (!string.IsNullOrWhiteSpace(delegation.ParentRunId))
+            {
+                payload["parentRunId"] = delegation.ParentRunId.Trim();
+            }
+            payload["delegationDepth"] = delegation.DelegationDepth;
+        }
+        else
+        {
+            payload["taskId"] = request.RequireTask().Id;
+        }
 
         using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS, payload);
         using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
@@ -689,6 +707,40 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         catch (Exception ex)
         {
             _logger?.LogWarning(ex, "查询远程插件 {AdapterName} 工单 #{TaskId} 会话列表异常。", Name, taskId);
+            return [];
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(delegationRunId))
+        {
+            return [];
+        }
+
+        string trimmedRunId = delegationRunId.Trim();
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}?delegationRunId={Uri.EscapeDataString(trimmedRunId)}";
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Get, snapshot, path);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger?.LogWarning("查询远程插件 {AdapterName} 委派 {RunId} 会话列表失败（HTTP {StatusCode}）。", Name, trimmedRunId, (int)response.StatusCode);
+                return [];
+            }
+
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return ParseSessionIdList(body);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "查询远程插件 {AdapterName} 委派 {RunId} 会话列表异常。", Name, trimmedRunId);
             return [];
         }
     }

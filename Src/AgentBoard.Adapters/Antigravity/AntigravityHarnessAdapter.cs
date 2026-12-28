@@ -199,6 +199,43 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             throw new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。");
         }
 
+        List<string> effectiveTags = request.Tags
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (request.IsDelegation)
+        {
+            DelegationLaunchContext delegation = request.RequireDelegationContext();
+            if (!TryValidateDelegationProjectMatch(info, request, out string mismatchReason))
+            {
+                _logger.LogWarning(
+                    "Antigravity Delegation 启动前跨仓一致性校验未通过（{ErrorCode}）：{Reason}",
+                    AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH,
+                    mismatchReason);
+                throw new AdapterLaunchDegradedException(
+                    AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH,
+                    Name,
+                    mismatchReason,
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["lsProjectId"] = info.ProjectId ?? string.Empty,
+                        ["targetWorkingDirectory"] = request.EffectiveWorkingDirectory ?? string.Empty,
+                        ["repoId"] = request.EffectiveRepositoryId ?? string.Empty,
+                        ["delegationRunId"] = delegation.RunId
+                    });
+            }
+
+            string effectiveRootRunId = !string.IsNullOrWhiteSpace(delegation.RootRunId)
+                ? delegation.RootRunId.Trim()
+                : delegation.RunId.Trim();
+            AddTagIfMissing(effectiveTags, AdapterConsts.TAG_AGENT_BOARD);
+            AddTagIfMissing(effectiveTags, $"wfd-{delegation.RunId.Trim()}");
+            AddTagIfMissing(effectiveTags, $"wfd-root-{effectiveRootRunId}");
+            AddTagIfMissing(effectiveTags, $"wfd-depth-{delegation.DelegationDepth.ToString(CultureInfo.InvariantCulture)}");
+        }
+
         // Safe downgrade: Antigravity Language Server CreateConversation RPC 暂不提供进程级只读沙箱参数，
         // 只读模式附加显式只读约束（幂等防重），并由服务端在审查结束/提交前强校验工作区树指纹。
         string effectivePrompt = ReadOnlyPromptPrefixHelper.ApplyIfNeeded(request.Prompt, request.ReadOnlyModeKind);
@@ -207,7 +244,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         {
             ["title"] = request.SessionTitle,
             ["model"] = NormalizeAntigravityModelForLaunch(request.EffectiveModel),
-            ["tags"] = request.Tags,
+            ["tags"] = effectiveTags,
             ["prompt"] = new[]
             {
                 new Dictionary<string, string> { ["text"] = effectivePrompt }
@@ -470,8 +507,38 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
 
     public async Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
     {
+        if (taskId <= 0)
+        {
+            return [];
+        }
+
+        return await ListSessionsByTagsAsync(
+            [AdapterConsts.TAG_AGENT_BOARD, $"task-{taskId}"],
+            $"工单 #{taskId}",
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(delegationRunId))
+        {
+            return [];
+        }
+
+        string trimmed = delegationRunId.Trim();
+        return await ListSessionsByTagsAsync(
+            [AdapterConsts.TAG_AGENT_BOARD, $"wfd-{trimmed}"],
+            $"委派 {trimmed}",
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<string>> ListSessionsByTagsAsync(
+        string[] tags,
+        string scopeLabel,
+        CancellationToken cancellationToken)
+    {
         AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
-        if (!info.IsConfigured || taskId <= 0)
+        if (!info.IsConfigured)
         {
             return [];
         }
@@ -487,7 +554,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 Dictionary<string, object?> payload = new()
                 {
                     ["pageSize"] = AdapterConsts.LIST_CONVERSATIONS_PAGE_SIZE,
-                    ["tags"] = new[] { AdapterConsts.TAG_AGENT_BOARD, $"task-{taskId}" },
+                    ["tags"] = tags,
                     ["includeArchived"] = true
                 };
 
@@ -533,7 +600,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "枚举工单 #{TaskId} 的 Antigravity 会话列表中断，已返回部分结果（{Count} 条）。", taskId, results.Count);
+            _logger.LogWarning(ex, "枚举 {ScopeLabel} 的 Antigravity 会话列表中断，已返回部分结果（{Count} 条）。", scopeLabel, results.Count);
             return results;
         }
 
@@ -956,5 +1023,193 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             "RUN_STATE_CANCELLING" => Enum_SessionRunState.Cancelling,
             _ => Enum_SessionRunState.Unknown
         };
+    }
+
+    internal static bool TryValidateDelegationProjectMatch(
+        AntigravityConnectionInfo info,
+        AdapterLaunchRequest request,
+        out string mismatchReason)
+    {
+        mismatchReason = string.Empty;
+        string projectId = info.ProjectId?.Trim() ?? string.Empty;
+        string? targetWorkingDir = request.EffectiveWorkingDirectory;
+        string? repoRoot = !string.IsNullOrWhiteSpace(request.RepositoryRoot) ? request.RepositoryRoot.Trim() : null;
+        string? repoId = request.EffectiveRepositoryId;
+
+        if (string.IsNullOrWhiteSpace(projectId))
+        {
+            mismatchReason =
+                $"Antigravity 活跃语言服务器未上报 ProjectId，无法确认与目标只读委派工作目录 '{targetWorkingDir ?? "(unknown)"}' 属于同一仓库（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}）。严禁在未知或跨仓上下文盲启。";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetWorkingDir))
+        {
+            if (string.IsNullOrWhiteSpace(repoId) ||
+                string.Equals(projectId, repoId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            mismatchReason =
+                $"Antigravity 活跃语言服务器 ProjectId='{projectId}' 与目标委派仓库 RepoId='{repoId}' 不一致（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}）。";
+            return false;
+        }
+
+        string normalizedTarget = NormalizePathForCompare(targetWorkingDir);
+
+        // 1) ProjectId 本身为文件系统路径或 file:// URI：严格比对规范化路径（相等或为其子目录）
+        if (TryResolveProjectIdAsPath(projectId, out string? projectPath) && !string.IsNullOrWhiteSpace(projectPath))
+        {
+            if (IsSameOrSubPath(normalizedTarget, projectPath))
+            {
+                return true;
+            }
+
+            mismatchReason =
+                $"Antigravity 活跃语言服务器绑定的项目路径 '{projectPath}' 与目标委派工作目录 '{normalizedTarget}' 不一致（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}），严禁在错仓盲启。";
+            return false;
+        }
+
+        // 2) 目标目录位于 repoRoot 之外（例如 InPlaceBackup 写忙创建的共享 detached ro-worktree）：
+        // Antigravity CreateConversation RPC 不支持切换 cwd 到仓外目录，无法与当前绑定项目保持隔离一致。
+        if (!string.IsNullOrWhiteSpace(repoRoot))
+        {
+            string normalizedRepoRoot = NormalizePathForCompare(repoRoot);
+            if (!IsSameOrSubPath(normalizedTarget, normalizedRepoRoot))
+            {
+                mismatchReason =
+                    $"目标委派工作目录 '{normalizedTarget}' 位于主仓 '{normalizedRepoRoot}' 之外（如共享只读 ro-worktree），而 Antigravity 语言服务器固定绑定于项目 '{projectId}'，无法切换工作目录（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}）。";
+                return false;
+            }
+        }
+
+        // 3) 非路径型 ProjectId：支持与编码路径 slug、RepoId 或目标目录名匹配
+        if (MatchesEncodedPathSlug(projectId, normalizedTarget))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(repoId) &&
+            string.Equals(projectId, repoId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string targetLeafName = Path.GetFileName(normalizedTarget);
+        if (!string.IsNullOrWhiteSpace(targetLeafName) &&
+            string.Equals(projectId, targetLeafName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        mismatchReason =
+            $"Antigravity 活跃语言服务器 ProjectId='{projectId}' 与目标委派工作目录 '{normalizedTarget}'（RepoId='{repoId ?? "-"}'）不匹配（{AdapterConsts.ERROR_ANTIGRAVITY_REPO_MISMATCH}），严禁跨仓盲启。";
+        return false;
+    }
+
+    private static bool TryResolveProjectIdAsPath(string projectId, out string? normalizedPath)
+    {
+        normalizedPath = null;
+        if (string.IsNullOrWhiteSpace(projectId))
+        {
+            return false;
+        }
+
+        if (projectId.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
+            Uri.TryCreate(projectId, UriKind.Absolute, out Uri? uri) &&
+            uri.IsFile &&
+            !string.IsNullOrWhiteSpace(uri.LocalPath))
+        {
+            normalizedPath = NormalizePathForCompare(uri.LocalPath);
+            return true;
+        }
+
+        if (Path.IsPathRooted(projectId) ||
+            projectId.Contains('\\', StringComparison.Ordinal) ||
+            projectId.Contains('/', StringComparison.Ordinal))
+        {
+            normalizedPath = NormalizePathForCompare(projectId);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesEncodedPathSlug(string projectId, string normalizedTargetPath)
+    {
+        string normalizedSlug = NormalizePathSlug(projectId);
+        string targetSlug = NormalizePathSlug(normalizedTargetPath);
+        if (string.IsNullOrEmpty(normalizedSlug) || string.IsNullOrEmpty(targetSlug))
+        {
+            return false;
+        }
+
+        return string.Equals(normalizedSlug, targetSlug, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizePathSlug(string raw)
+    {
+        string cleaned = raw.Trim();
+        if (cleaned.StartsWith("file_", StringComparison.OrdinalIgnoreCase))
+        {
+            cleaned = cleaned["file_".Length..];
+        }
+
+        cleaned = cleaned.Replace("_3a_", "_", StringComparison.OrdinalIgnoreCase);
+        StringBuilder sb = new(cleaned.Length);
+        bool prevSep = false;
+        foreach (char ch in cleaned)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+                prevSep = false;
+            }
+            else if (!prevSep && sb.Length > 0)
+            {
+                sb.Append('_');
+                prevSep = true;
+            }
+        }
+
+        return sb.ToString().Trim('_');
+    }
+
+    private static bool IsSameOrSubPath(string candidatePath, string basePath)
+    {
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (string.Equals(candidatePath, basePath, cmp))
+        {
+            return true;
+        }
+
+        string prefix = basePath.EndsWith(Path.DirectorySeparatorChar)
+            ? basePath
+            : basePath + Path.DirectorySeparatorChar;
+        return candidatePath.StartsWith(prefix, cmp);
+    }
+
+    private static string NormalizePathForCompare(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+    }
+
+    private static void AddTagIfMissing(List<string> tags, string tag)
+    {
+        if (!string.IsNullOrWhiteSpace(tag) &&
+            !tags.Any(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase)))
+        {
+            tags.Add(tag);
+        }
     }
 }
