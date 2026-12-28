@@ -7,6 +7,8 @@ import {
 } from './app/refreshController';
 import { renderBatchActionBar } from './components/batchActionBar';
 import { createBatchEditModal } from './components/batchEditModal';
+import { createBrickCatalogAndDraftModal } from './components/brickCatalogAndDraftModal';
+import { createDelegatedWorkflowDrawer } from './components/delegatedWorkflowDrawer';
 import {
   clearDetailDrawerCaches,
   hasUnsavedDetailChanges,
@@ -94,6 +96,10 @@ export function mountBoardApp(transport: BoardTransport): void {
   const archiveBoxBtn = document.getElementById('archiveBoxBtn')!;
   const sessionLocalBtn = document.getElementById('sessionLocalBtn')!;
   const sessionLocalBadge = document.getElementById('sessionLocalBadge')!;
+  const delegatedBtn = document.getElementById('delegatedBtn')!;
+  const delegatedBadge = document.getElementById('delegatedBadge')!;
+  const brickDraftBtn = document.getElementById('brickDraftBtn')!;
+  const brickDraftBadge = document.getElementById('brickDraftBadge')!;
 
   startLiveClock();
 
@@ -133,6 +139,8 @@ export function mountBoardApp(transport: BoardTransport): void {
     testProfilerModal.reset();
     extensionPanelModal.reset();
     sessionLocalDrawer.resetCaches();
+    brickCatalogAndDraftModal.resetCaches();
+    delegatedWorkflowDrawer.resetCaches();
     archivedSectionExpanded = false;
     collapsedTaskIds.clear();
     selectedTaskIds.clear();
@@ -306,6 +314,50 @@ export function mountBoardApp(transport: BoardTransport): void {
     },
     onOpenLibrary: (wfId) => {
       openWorkflowStudio(wfId);
+    }
+  });
+
+  const brickCatalogAndDraftModal = createBrickCatalogAndDraftModal(transport, {
+    onPendingCountChanged: (pendingCount) => {
+      const metaEl = document.getElementById('menuBrickDraftMeta');
+      if (metaEl) {
+        metaEl.textContent = pendingCount > 0 ? `⚠ ${pendingCount} 待审` : '';
+      }
+      if (pendingCount > 0) {
+        brickDraftBadge.textContent = String(pendingCount);
+        brickDraftBadge.classList.remove('hidden');
+        brickDraftBtn.classList.add('btn-warn');
+      } else {
+        brickDraftBadge.classList.add('hidden');
+        brickDraftBtn.classList.remove('btn-warn');
+      }
+    },
+    onOpenWorkflowStudio: (wfRef) => {
+      openWorkflowStudio(wfRef);
+    },
+    onOpenTaskDetail: (taskId) => {
+      void openDetail(taskId, false);
+    },
+    onLibraryChanged: async () => {
+      await refreshController.refreshAll(true, false);
+    }
+  });
+
+  const delegatedWorkflowDrawer = createDelegatedWorkflowDrawer(transport, {
+    onCountsChanged: (activeCount) => {
+      const metaEl = document.getElementById('menuDelegationsMeta');
+      if (metaEl) {
+        metaEl.textContent = activeCount > 0 ? `${activeCount} 活跃` : '';
+      }
+      if (activeCount > 0) {
+        delegatedBadge.textContent = String(activeCount);
+        delegatedBadge.classList.remove('hidden');
+      } else {
+        delegatedBadge.classList.add('hidden');
+      }
+    },
+    onOpenWorkflowStudio: (wfRef) => {
+      openWorkflowStudio(wfRef);
     }
   });
 
@@ -532,7 +584,11 @@ export function mountBoardApp(transport: BoardTransport): void {
     onSyncHibernateStatus: (silent) => { void hibernatePanel.syncStatus(silent); },
     onOpenDetailSilent: (taskId) => openDetail(taskId, true),
     onRefreshWorkflowCatalog: () => { void workflowStudio.refreshCatalogOnly(); },
-    onRefreshSessionLocalIfOpen: () => { void sessionLocalDrawer.refreshIfOpen(); },
+    onRefreshSessionLocalIfOpen: () => {
+      void sessionLocalDrawer.refreshIfOpen();
+      void delegatedWorkflowDrawer.refreshIfOpen();
+      void brickCatalogAndDraftModal.refreshIfOpen();
+    },
     onRenderErrorState: (title, detail) => renderErrorState(title, detail),
     onInitialConnected: () => {
       // 仅调用一次本地只读状态接口，用于展示当前版本号、上次热更新结果与休眠状态（零外网请求）
@@ -1071,8 +1127,12 @@ export function mountBoardApp(transport: BoardTransport): void {
   refreshBtn.onclick = () => { void refreshController.refreshAll(false, true); };
   createBtn.onclick = () => { headerToolbar.closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
   sessionLocalBtn.onclick = () => { headerToolbar.closeAllPopovers(); void sessionLocalDrawer.open(); };
+  delegatedBtn.onclick = () => { headerToolbar.closeAllPopovers(); void delegatedWorkflowDrawer.open(); };
+  brickDraftBtn.onclick = () => { headerToolbar.closeAllPopovers(); void brickCatalogAndDraftModal.open(); };
   archiveBoxBtn.onclick = () => { headerToolbar.closeAllPopovers(); void jumpToArchivedSection(); };
   document.getElementById('menuWorkflowLibraryBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); openWorkflowStudio(); };
+  document.getElementById('menuBrickDraftBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); void brickCatalogAndDraftModal.open(); };
+  document.getElementById('menuDelegationsBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); void delegatedWorkflowDrawer.open(); };
   document.getElementById('menuSessionWorkflowsBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); void sessionLocalDrawer.open(); };
   document.getElementById('menuRepoMgrBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { headerToolbar.closeAllPopovers(); void openPerformancePlanModal(); };

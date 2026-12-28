@@ -2000,14 +2000,46 @@ export interface WorkflowActiveParallelBranch {
   endedAtUtc?: string | null;
 }
 
+export interface WorkflowSpliceHistoryEntry {
+  spliceId: string;
+  graphVersionBefore: number;
+  graphVersionAfter: number;
+  operation: string;
+  anchorStepId: string;
+  anchorExit?: string | null;
+  anchorBranch?: string | null;
+  anchorIsSubflowDomain?: boolean;
+  brickRef: string;
+  draftId?: string | null;
+  insertedDomainId: string;
+  insertedEntryStepId: string;
+  insertedStepIds: string[];
+  reason?: string | null;
+  idempotencyKey?: string | null;
+  actor?: string | null;
+  createdAtUtc: string;
+}
+
 export interface WorkflowRunSummary {
   runId: string;
   carrierKind: string;
   taskId?: number | null;
   repoId?: string | null;
+  parentRunId?: string | null;
+  rootRunId?: string | null;
+  delegationDepth?: number;
+  allocatedMaxTokens?: number | null;
+  allocatedMaxCostUsd?: number | null;
+  effectiveDispatchMode?: string | null;
+  isolationGuarantee?: string | null;
+  adapterName?: string | null;
+  model?: string | null;
   workflowId: string;
   workflowName: string;
   workflowSourceSha256: string;
+  graphVersion?: number;
+  spliceCount?: number;
+  spliceHistory?: WorkflowSpliceHistoryEntry[] | null;
   status: string;
   isTerminal: boolean;
   waitingApproval: boolean;
@@ -2114,6 +2146,7 @@ export interface WorkflowRunDetailPayload {
   repoId?: string | null;
   run: WorkflowRunSummary;
   maxTotalSteps: number;
+  graphPreview?: WorkflowGraphPreview | null;
   currentPrompt?: WorkflowCurrentPromptPayload | null;
   pendingApproval?: WorkflowPendingApprovalPayload | null;
   executions: WorkflowStepExecutionSummary[];
@@ -2177,6 +2210,187 @@ export interface WorkflowRoundAnalyticsItem {
   endCheckpointId?: string | null;
 }
 
+export interface WorkflowBrickMetadata {
+  enabled: boolean;
+  phase?: string | null;
+  tags: string[];
+  capabilities: string[];
+  compatibleCarriers: string[];
+  workspaceRequirement?: string | null;
+  lockedInputs?: string[];
+  defaultExitMap?: Record<string, string>;
+}
+
+export interface WorkflowBrickAnalyticsItem {
+  brickRef: string;
+  runCount: number;
+  invocationCount: number;
+  passedCount: number;
+  escalatedCount: number;
+  failedCount: number;
+  passRate: number;
+  escalationRate: number;
+  technicalReworkRate: number;
+  averageDurationSeconds?: number | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalEstimatedCostUsd: number;
+}
+
+export interface WorkflowBrickSummaryItem {
+  canonicalRef: string;
+  bareId: string;
+  layer: WorkflowSourceLayer;
+  trustLevel: string;
+  name: string;
+  description: string;
+  isReadOnly: boolean;
+  sourceSha256: string;
+  hasCommandVerify: boolean;
+  brick: WorkflowBrickMetadata;
+  inputs?: Record<string, WorkflowInputSpec>;
+  exits?: string[];
+  shadowedBy?: string | null;
+  filePath?: string | null;
+  analytics?: WorkflowBrickAnalyticsItem | null;
+}
+
+export interface WorkflowBrickListPayload {
+  repoId?: string | null;
+  hasRepoLibrary: boolean;
+  count: number;
+  bricks: WorkflowBrickSummaryItem[];
+}
+
+export interface WorkflowBrickDetailPayload {
+  canonicalRef: string;
+  bareId: string;
+  layer: WorkflowSourceLayer;
+  trustLevel: string;
+  name: string;
+  description: string;
+  isReadOnly: boolean;
+  sourceSha256: string;
+  filePath?: string | null;
+  brick?: WorkflowBrickMetadata | null;
+  inputs?: Record<string, WorkflowInputSpec>;
+  exits?: string[];
+  yamlContent: string;
+  valid: boolean;
+  hasCommandVerify: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+  preview?: WorkflowGraphPreview | null;
+  analytics?: WorkflowBrickAnalyticsItem | null;
+}
+
+export interface WorkflowSplicePromotionCandidateItem {
+  brickRef: string;
+  operation: string;
+  anchorStepId: string;
+  anchorExit?: string | null;
+  spliceCount: number;
+  distinctRunCount: number;
+  distinctTaskCount: number;
+  postSpliceCompletedRunCount: number;
+  postSpliceCompletionRate: number;
+  workflowIds: string[];
+  sampleReasons: string[];
+  recommendation: string;
+}
+
+export type WorkflowDraftAssetKind = 'Brick' | 'CheckPresetProposal' | string;
+export type WorkflowDraftApprovalStatus = 'Pending' | 'TrialApproved' | 'Promoted' | 'Rejected' | string;
+
+export interface WorkflowDraftAssetRecord {
+  draftId: string;
+  repoId?: string | null;
+  assetKind: WorkflowDraftAssetKind;
+  bareId: string;
+  sourceTaskId?: number | null;
+  sourceRunId?: string | null;
+  contentText: string;
+  contentSha256: string;
+  approvalStatus: WorkflowDraftApprovalStatus;
+  approvedBy?: string | null;
+  approvedAtUtc?: string | null;
+  promotedTargetRef?: string | null;
+  createdAtUtc: string;
+}
+
+export interface WorkflowDraftListPayload {
+  repoId?: string | null;
+  count: number;
+  drafts: WorkflowDraftAssetRecord[];
+}
+
+export interface WorkflowDraftDetailPayload {
+  repoId?: string | null;
+  draft: WorkflowDraftAssetRecord;
+}
+
+export interface WorkflowDraftActionResult {
+  repoId?: string | null;
+  approved?: boolean;
+  promoted?: boolean;
+  rejected?: boolean;
+  promotedTargetRef?: string | null;
+  savedFilePath?: string | null;
+  draft: WorkflowDraftAssetRecord;
+}
+
+export interface DelegatedDecisionBriefPreview {
+  hasMarkdown: boolean;
+  hasJson: boolean;
+  markdownPath?: string | null;
+  jsonPath?: string | null;
+  markdownPreview?: string | null;
+  markdownBytes?: number | null;
+  markdownTruncated?: boolean;
+  jsonPreview?: string | null;
+  jsonBytes?: number | null;
+  jsonTruncated?: boolean;
+  parsedJson?: Record<string, unknown> | null;
+}
+
+export interface DelegatedRunListPayload {
+  carrierKind: string;
+  activeOnly: boolean;
+  rootRunId?: string | null;
+  count: number;
+  runs: WorkflowRunSummary[];
+}
+
+export interface DelegatedRunDetailPayload {
+  runId: string;
+  rootRunId?: string | null;
+  parentRunId?: string | null;
+  delegationDepth: number;
+  repoId?: string | null;
+  workspacePath?: string | null;
+  storageDirPath?: string | null;
+  artifactsDirectory?: string | null;
+  dirtyWorkspaceWarning?: boolean;
+  effectiveDispatchMode?: string | null;
+  isolationGuarantee?: string | null;
+  run: WorkflowRunSummary;
+  maxTotalSteps: number;
+  graphPreview?: WorkflowGraphPreview | null;
+  decisionBrief?: DelegatedDecisionBriefPreview | null;
+  currentPrompt?: WorkflowCurrentPromptPayload | null;
+  executions: WorkflowStepExecutionSummary[];
+  descendants: WorkflowRunSummary[];
+}
+
+export interface DelegatedCancelResult {
+  succeeded: boolean;
+  runId: string;
+  cancelledRunIds: string[];
+  cancelledCount: number;
+  run?: WorkflowRunSummary | null;
+  descendants?: WorkflowRunSummary[];
+}
+
 export interface WorkflowAnalyticsPayload {
   workflowIdFilter?: string | null;
   totalRuns: number;
@@ -2195,6 +2409,8 @@ export interface WorkflowAnalyticsPayload {
   steps: WorkflowStepAnalyticsItem[];
   modelUsage: WorkflowModelUsageSummaryItem[];
   rounds?: WorkflowRoundAnalyticsItem[] | null;
+  bricks?: WorkflowBrickAnalyticsItem[] | null;
+  splicePromotionCandidates?: WorkflowSplicePromotionCandidateItem[] | null;
 }
 
 export interface ExtensionJsonSchema {

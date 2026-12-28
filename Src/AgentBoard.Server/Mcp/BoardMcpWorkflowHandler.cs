@@ -204,6 +204,16 @@ public sealed class BoardMcpWorkflowHandler
                     bool activeOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false;
                     int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
                     string? carrier = McpJsonArgReader.GetString(args, "carrier")?.Trim().ToLowerInvariant();
+                    if (carrier is "delegated" or "wfd")
+                    {
+                        return _workflowApp.ListDelegations(
+                            McpJsonArgReader.GetString(args, "status"),
+                            activeOnly,
+                            McpJsonArgReader.GetString(args, "rootRunId"),
+                            limit,
+                            McpJsonArgReader.GetInt(args, "offset") ?? 0);
+                    }
+
                     if (carrier is "task_bound" or "taskbound")
                     {
                         BoardRepositoryContext targetCtx = _repoManager.ResolveRequiredContext(repoSelector);
@@ -241,7 +251,12 @@ public sealed class BoardMcpWorkflowHandler
                     return await RouteTaskBoundAsync(action, runId, args, repoSelector, cancellationToken).ConfigureAwait(false);
                 }
 
-                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+                if (runId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    return _workflowApp.GetDelegationSnapshot(runId);
+                }
+
+                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}'、'{TaskBoundRunIdPrefix}' 或 '{DelegatedWorkflowService.DelegatedRunIdPrefix}' 开头。");
             }
 
             case "current_prompt":
@@ -258,7 +273,12 @@ public sealed class BoardMcpWorkflowHandler
                     return await RouteTaskBoundAsync(action, runId, args, repoSelector, cancellationToken).ConfigureAwait(false);
                 }
 
-                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+                if (runId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    return _workflowApp.GetDelegationCurrentPrompt(runId);
+                }
+
+                throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}'、'{TaskBoundRunIdPrefix}' 或 '{DelegatedWorkflowService.DelegatedRunIdPrefix}' 开头。");
             }
 
             case "advance":
@@ -286,9 +306,17 @@ public sealed class BoardMcpWorkflowHandler
                         "[SESSION_LOCAL_ONLY] `agentboard wf cancel` 仅限 session_local（wfl_*）运行；取消工单工作流请使用 `agentboard task cancel`。");
                 }
 
+                if (runId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    string? cancelReason = McpJsonArgReader.GetString(args, "reason");
+                    return await _workflowApp
+                        .CancelDelegationAsync(runId, cancelReason, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 if (!runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
                 {
-                    throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 开头。");
+                    throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{DelegatedWorkflowService.DelegatedRunIdPrefix}' 开头。");
                 }
 
                 string? reason = McpJsonArgReader.GetString(args, "reason");

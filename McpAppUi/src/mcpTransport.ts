@@ -14,6 +14,9 @@ import type {
   BoardLogsQueryResult,
   BoardPayload,
   BoardRepositorySummary,
+  DelegatedCancelResult,
+  DelegatedRunDetailPayload,
+  DelegatedRunListPayload,
   ExtensionJobListPayload,
   ExtensionJobRecord,
   ExtensionListPayload,
@@ -62,8 +65,13 @@ import type {
   VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
   WorkflowAnalyticsQueryParams,
+  WorkflowBrickDetailPayload,
+  WorkflowBrickListPayload,
   WorkflowDefinition,
   WorkflowDeletePayload,
+  WorkflowDraftActionResult,
+  WorkflowDraftDetailPayload,
+  WorkflowDraftListPayload,
   WorkflowItemPayload,
   WorkflowListPayload,
   WorkflowParsePayload,
@@ -597,7 +605,89 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
+  listBricks(params: { layer?: string; tag?: string; phase?: string; capability?: string; carrier?: string; includeShadowed?: boolean; includeDisabled?: boolean } = {}): Promise<WorkflowBrickListPayload> {
+    return this.callTool<WorkflowBrickListPayload>('board_manage_workflows', {
+      action: 'list_bricks',
+      ...params
+    });
+  }
+
+  getBrick(brickRef: string): Promise<WorkflowBrickDetailPayload> {
+    return this.callTool<WorkflowBrickDetailPayload>('board_manage_workflows', {
+      action: 'get_brick',
+      brickRef
+    });
+  }
+
+  listDrafts(params: { assetKind?: string; status?: string; sourceTaskId?: number; sourceRunId?: string; limit?: number; offset?: number } = {}): Promise<WorkflowDraftListPayload> {
+    return this.callTool<WorkflowDraftListPayload>('board_manage_workflows', {
+      action: 'list_drafts',
+      ...params
+    });
+  }
+
+  getDraft(draftId: string): Promise<WorkflowDraftDetailPayload> {
+    return this.callTool<WorkflowDraftDetailPayload>('board_manage_workflows', {
+      action: 'get_draft',
+      draftId
+    });
+  }
+
+  approveDraftForTrial(draftId: string, payload: { expectedContentSha256: string; approvedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return this.callTool<WorkflowDraftActionResult>('board_workflow_approval', {
+      action: 'approve_draft_trial',
+      draftId,
+      expectedContentSha256: payload.expectedContentSha256,
+      approvedBy: payload.approvedBy ?? 'user'
+    });
+  }
+
+  promoteDraft(draftId: string, payload: { expectedContentSha256: string; targetLayer?: 'repo' | 'global'; approvedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return this.callTool<WorkflowDraftActionResult>('board_workflow_approval', {
+      action: 'promote_draft',
+      draftId,
+      expectedContentSha256: payload.expectedContentSha256,
+      targetLayer: payload.targetLayer ?? 'repo',
+      approvedBy: payload.approvedBy ?? 'user'
+    });
+  }
+
+  rejectDraft(draftId: string, payload?: { rejectedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return this.callTool<WorkflowDraftActionResult>('board_workflow_approval', {
+      action: 'reject_draft',
+      draftId,
+      rejectedBy: payload?.rejectedBy ?? 'user'
+    });
+  }
+
+  listDelegations(params: { status?: string; activeOnly?: boolean; rootRunId?: string; limit?: number; offset?: number } = {}): Promise<DelegatedRunListPayload> {
+    return this.callTool<DelegatedRunListPayload>('board_workflow_run', {
+      action: 'status',
+      carrier: 'delegated',
+      ...(params.status ? { status: params.status } : {}),
+      ...(params.activeOnly !== undefined ? { activeOnly: params.activeOnly } : {}),
+      ...(params.rootRunId ? { rootRunId: params.rootRunId } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params.offset !== undefined ? { offset: params.offset } : {})
+    }, { omitRepoId: true });
+  }
+
+  getDelegation(runId: string): Promise<DelegatedRunDetailPayload> {
+    return this.callTool<DelegatedRunDetailPayload>('board_workflow_run', {
+      action: 'status',
+      runId
+    }, { omitRepoId: true });
+  }
+
+  cancelDelegation(runId: string, reason?: string): Promise<DelegatedCancelResult> {
+    return this.callTool<DelegatedCancelResult>('board_workflow_run', {
+      action: 'cancel',
+      runId,
+      ...(reason ? { reason } : {})
+    }, { omitRepoId: true });
+  }
+
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound' | 'delegated'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
     return this.callTool<WorkflowRunListPayload>('board_workflow_run', {
       action: 'status',
       carrier: params.carrier ?? 'session_local',

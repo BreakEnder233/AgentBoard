@@ -40,6 +40,14 @@
         <span>轻量流程</span>
         <span id="sessionLocalBadge" class="icon-dot-badge hidden">0</span>
       </button>
+      <button id="delegatedBtn" class="btn btn-sm" title="独立只读观测多级对抗委派树 (wfd_*) 与 Decision Brief">
+        <span>只读委派</span>
+        <span id="delegatedBadge" class="icon-dot-badge hidden">0</span>
+      </button>
+      <button id="brickDraftBtn" class="btn btn-sm" title="浏览三层 Brick 目录、Splice 沉淀建议与轻量草稿审批">
+        <span>Brick/审批</span>
+        <span id="brickDraftBadge" class="icon-dot-badge hidden">0</span>
+      </button>
       <span class="topbar-divider" aria-hidden="true"></span>
       <button id="hibernateBtn" class="btn btn-sm" title="一键休眠全部仓库与运行中会话（保留工作区，支持关机续跑）">休眠</button>
       <button id="pauseDispatchBtn" class="btn btn-ghost btn-sm" title="仅暂停或恢复自动派发新任务（不中断正在运行的会话）">仅停派发</button>
@@ -101,6 +109,8 @@
     <div class="menu-sep"></div>
     <div class="menu-group-label">调度与管理</div>
     <button type="button" id="menuWorkflowLibraryBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="git-merge">流程库管理</span><span id="menuWorkflowLibMeta" class="text-muted">YAML / 图</span></button>
+    <button type="button" id="menuBrickDraftBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="layers">Brick 目录与草稿审批</span><span id="menuBrickDraftMeta" class="text-muted"></span></button>
+    <button type="button" id="menuDelegationsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="eye">只读委派观测 (wfd_*)</span><span id="menuDelegationsMeta" class="text-muted"></span></button>
     <button type="button" id="menuSessionWorkflowsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="zap">轻量流程 (session_local)</span><span id="menuSessionLocalMeta" class="text-muted"></span></button>
     <button type="button" id="menuScheduleBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="clock">定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuPerfPlanBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="sliders">性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
@@ -1089,6 +1099,61 @@
             <div id="wfLocalRunList" class="wf-lib-list"></div>
           </div>
           <div id="wfLocalDetailHost" class="wf-lib-inspector"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Brick 目录、Splice 沉淀建议与 Draft 轻量独立审批弹窗 -->
+  <div id="brickDraftModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide wf-lib-modal-card">
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:15px;">🧱 Brick 目录与轻量草稿审批</h2>
+          <div class="view-switch">
+            <button type="button" id="brickTabCatalogBtn" class="view-btn active">Brick 目录</button>
+            <button type="button" id="brickTabDraftsBtn" class="view-btn">
+              <span>待审草稿</span>
+              <span id="brickDraftTabBadge" class="icon-dot-badge hidden">0</span>
+            </button>
+            <button type="button" id="brickTabPromotionsBtn" class="view-btn">
+              <span>Splice 沉淀建议</span>
+              <span id="brickPromoTabBadge" class="icon-dot-badge hidden">0</span>
+            </button>
+          </div>
+        </div>
+        <div class="action-bar" style="gap:6px;">
+          <button type="button" id="brickDraftRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeBrickDraftModalBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div id="brickDraftModalBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <!-- 只读委派（wfd_*）轻量独立观测抽屉（不混入代码工单主看板列，无聊天输入框） -->
+  <div id="delegatedWorkflowModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide wf-lib-modal-card">
+      <div class="panel-header">
+        <div>
+          <h2 style="margin:0;font-size:15px;">🧭 只读委派观测（Delegated · wfd_*）</h2>
+          <div class="text-muted" style="font-size:11px;margin-top:2px;">独立只读多级委派树：追踪 Depth 0→2 血缘、调度/隔离担保、Token 预算与 Decision Brief 预览</div>
+        </div>
+        <div class="action-bar" style="gap:6px;">
+          <label class="checkbox-inline" style="font-size:11.5px;">
+            <input id="wfdActiveOnlyCb" type="checkbox" />
+            <span>仅看活跃</span>
+          </label>
+          <button type="button" id="wfdRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeDelegatedModalBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="wf-lib-split">
+          <div class="wf-lib-sidebar">
+            <div id="wfdTreeList" class="wf-lib-list"></div>
+          </div>
+          <div id="wfdDetailHost" class="wf-lib-inspector"></div>
         </div>
       </div>
     </div>

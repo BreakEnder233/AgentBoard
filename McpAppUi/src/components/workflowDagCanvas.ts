@@ -1,6 +1,7 @@
 import type {
   WorkflowCurrentPromptPayload,
   WorkflowRunSummary,
+  WorkflowSpliceHistoryEntry,
   WorkflowStepExecutionSummary
 } from '../types';
 import { copyTextWithToast, esc, formatDuration, formatTime } from '../utils';
@@ -110,6 +111,32 @@ function formatTokensShort(n: number): string {
   if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+function buildSpliceLookup(
+  spliceHistory?: WorkflowSpliceHistoryEntry[] | null
+): {
+  byStepId: Map<string, WorkflowSpliceHistoryEntry>;
+  byDomainId: Map<string, WorkflowSpliceHistoryEntry>;
+} {
+  const byStepId = new Map<string, WorkflowSpliceHistoryEntry>();
+  const byDomainId = new Map<string, WorkflowSpliceHistoryEntry>();
+  if (!Array.isArray(spliceHistory)) return { byStepId, byDomainId };
+  for (const entry of spliceHistory) {
+    if (!entry) continue;
+    if (entry.insertedDomainId) {
+      byDomainId.set(entry.insertedDomainId, entry);
+    }
+    if (entry.insertedEntryStepId) {
+      byStepId.set(entry.insertedEntryStepId, entry);
+    }
+    if (Array.isArray(entry.insertedStepIds)) {
+      for (const sid of entry.insertedStepIds) {
+        if (sid) byStepId.set(sid, entry);
+      }
+    }
+  }
+  return { byStepId, byDomainId };
 }
 
 interface RuntimeParallelBranchState {
@@ -494,6 +521,26 @@ export function createWorkflowDagCanvas(
     );
     const isActivePrompt = runtimeOverlay.currentPrompt?.stepId === stepId && !runtimeOverlay.run?.isTerminal;
     const km = KIND_META[node.kind] || KIND_META.agent;
+    const spliceLookup = buildSpliceLookup(runtimeOverlay.run?.spliceHistory);
+    const spliceOrigin = spliceLookup.byStepId.get(stepId) || (node.subflowDomainId ? spliceLookup.byDomainId.get(node.subflowDomainId) : undefined);
+
+    const spliceOriginHtml = spliceOrigin
+      ? `
+        <div class="wf-rt-splice-origin">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <span class="tag tag-splice">⚡ 运行期热插桩 v${spliceOrigin.graphVersionBefore}→v${spliceOrigin.graphVersionAfter}</span>
+            <span class="tag mono">${esc(spliceOrigin.operation)}</span>
+            <span class="tag mono">锚点: ${esc(spliceOrigin.anchorStepId)}${spliceOrigin.anchorExit ? `:${esc(spliceOrigin.anchorExit)}` : ''}${spliceOrigin.anchorBranch ? `@${esc(spliceOrigin.anchorBranch)}` : ''}</span>
+            <span class="tag mono">${esc(spliceOrigin.brickRef)}</span>
+            ${spliceOrigin.draftId ? `<span class="tag tag-warn mono">draft:${esc(spliceOrigin.draftId)}</span>` : ''}
+          </div>
+          ${spliceOrigin.reason ? `<div class="wf-rt-note" style="margin-top:3px;">原因: ${esc(spliceOrigin.reason)}</div>` : ''}
+          <div class="text-faint" style="font-size:10.5px;margin-top:2px;">
+            ${spliceOrigin.actor ? `操作者: ${esc(spliceOrigin.actor)} · ` : ''}${esc(formatTime(spliceOrigin.createdAtUtc))}
+          </div>
+        </div>
+      `
+      : '';
 
     const attemptsHtml = execs.length > 0
       ? execs.map(ex => {
@@ -548,9 +595,11 @@ export function createWorkflowDagCanvas(
           <strong>${esc(node.label)}</strong>
           <code class="text-muted">${esc(node.id)}</code>
           <span class="tag">${esc(km.label)}</span>
+          ${spliceOrigin ? `<span class="tag tag-splice">⚡ Splice v${spliceOrigin.graphVersionAfter}</span>` : ''}
         </div>
         <button type="button" class="btn btn-ghost btn-xs" id="${uid}_closeRtDetail">收起</button>
       </div>
+      ${spliceOriginHtml}
       <div class="wf-rt-attempts">${attemptsHtml}</div>
       ${promptHtml}
     `;
@@ -584,13 +633,19 @@ export function createWorkflowDagCanvas(
     // 1. 底层 SVG：箭头、子流程虚线框、连线与 14px 热区
     const activeStepId = runtimeOverlay?.run && !runtimeOverlay.run.isTerminal ? runtimeOverlay.run.currentStepId : null;
     const latestExec = runtimeOverlay?.executions[runtimeOverlay.executions.length - 1];
+    const spliceLookup = buildSpliceLookup(runtimeOverlay?.run?.spliceHistory);
 
-    const subflowSvg = layout.subflowBoxes.map(box => `
-      <g class="wf-subflow-group">
+    const subflowSvg = layout.subflowBoxes.map(box => {
+      const splicedEntry = spliceLookup.byDomainId.get(box.domainId);
+      const splicedCls = splicedEntry ? ' is-spliced-subflow' : '';
+      const splicedPrefix = splicedEntry ? `⚡[v${splicedEntry.graphVersionAfter} Splice] ` : '';
+      return `
+      <g class="wf-subflow-group${splicedCls}">
         <rect class="wf-subflow-box" x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="10" ry="10"></rect>
-        <text class="wf-subflow-label" x="${box.x + 10}" y="${box.y + 16}">⧉ ${esc(box.domainId)} (${esc(box.subflowRef)})</text>
+        <text class="wf-subflow-label" x="${box.x + 10}" y="${box.y + 16}">${splicedPrefix}⧉ ${esc(box.domainId)} (${esc(box.subflowRef)})</text>
       </g>
-    `).join('');
+    `;
+    }).join('');
 
     const edgesSvg = layout.edges.map(edge => {
       const isSelected = edge.id === selectedEdgeId;
@@ -661,8 +716,14 @@ export function createWorkflowDagCanvas(
       const km = KIND_META[node.kind] || KIND_META.agent;
       const isSelected = selectedStepIds.has(node.id);
       const rt = runtimeOverlay ? computeRuntimeNodeMeta(node, runtimeOverlay) : null;
+      const spliceEntry = spliceLookup.byStepId.get(node.id)
+        || (node.subflowDomainId ? spliceLookup.byDomainId.get(node.subflowDomainId) : undefined);
 
       const metaChips: string[] = [];
+      if (spliceEntry) {
+        const tip = `运行期热插桩 v${spliceEntry.graphVersionBefore}→v${spliceEntry.graphVersionAfter} · ${spliceEntry.operation} @ ${spliceEntry.anchorStepId}${spliceEntry.reason ? ` · ${spliceEntry.reason}` : ''}`;
+        metaChips.push(`<span class="wf-chip wf-chip-splice" title="${esc(tip)}">⚡ Splice v${spliceEntry.graphVersionAfter}</span>`);
+      }
       if (node.kind === 'agent' && node.model) metaChips.push(formatModelBadgeHtml(node.model));
       if (node.skills && node.skills.length > 0) {
         const shown = node.skills.slice(0, 2).map(s => s.replace(/^(repo|global|user|builtin):/i, ''));
@@ -740,6 +801,7 @@ export function createWorkflowDagCanvas(
         isSelected ? 'is-selected' : '',
         node.isEntry ? 'is-entry' : '',
         node.errorCount > 0 ? 'has-error' : '',
+        spliceEntry ? 'is-spliced-node' : '',
         rt ? rt.statusCls : '',
         rt?.isCurrent ? 'is-current-step' : ''
       ].filter(Boolean).join(' ');

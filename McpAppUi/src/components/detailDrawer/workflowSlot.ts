@@ -2,11 +2,12 @@ import type { BoardTransport } from '../../transport';
 import type {
   TaskDetailPayload,
   TaskItem,
+  WorkflowGraphPreview,
   WorkflowRunDetailPayload,
-  WorkflowStepExecutionSummary,
-  WorkflowValidatePayload
+  WorkflowSpliceHistoryEntry,
+  WorkflowStepExecutionSummary
 } from '../../types';
-import { esc, formatDuration, showToast } from '../../utils';
+import { esc, formatDuration, formatTime, showToast } from '../../utils';
 import { handleStaleRevisionConflict } from '../../utils/conflictGuard';
 import { buildDagFromPreview } from '../../utils/dagLayout';
 import {
@@ -23,13 +24,70 @@ import {
   type DetailDrawerContext
 } from './state';
 
+function buildSplicedStepSet(wfRun: WorkflowRunDetailPayload | undefined): Map<string, WorkflowSpliceHistoryEntry> {
+  const map = new Map<string, WorkflowSpliceHistoryEntry>();
+  const history = wfRun?.run?.spliceHistory;
+  if (!Array.isArray(history)) return map;
+  for (const entry of history) {
+    if (!entry) continue;
+    if (entry.insertedEntryStepId) map.set(entry.insertedEntryStepId, entry);
+    if (Array.isArray(entry.insertedStepIds)) {
+      for (const sid of entry.insertedStepIds) {
+        if (sid) map.set(sid, entry);
+      }
+    }
+  }
+  return map;
+}
+
+function renderWorkflowSpliceHistoryHtml(wfRun: WorkflowRunDetailPayload | undefined): string {
+  const run = wfRun?.run;
+  if (!run) return '';
+  const history = Array.isArray(run.spliceHistory) ? run.spliceHistory : [];
+  const graphVersion = Math.max(1, run.graphVersion ?? 1);
+  if (history.length === 0 && graphVersion <= 1) {
+    return '';
+  }
+
+  const rowsHtml = history.slice().reverse().map(entry => {
+    const anchorLabel = `${entry.anchorStepId}${entry.anchorExit ? `:${entry.anchorExit}` : ''}${entry.anchorBranch ? `@${entry.anchorBranch}` : ''}`;
+    const stepBtns = (entry.insertedStepIds || []).map(sid =>
+      `<button type="button" class="btn btn-ghost btn-xs mono" data-focus-splice-step="${esc(sid)}" title="在拓扑图中定位此热插桩节点">${esc(sid)}</button>`
+    ).join('');
+    return `
+      <div class="wf-splice-row">
+        <div class="wf-splice-row-head">
+          <span class="tag tag-splice mono">⚡ v${entry.graphVersionBefore}→v${entry.graphVersionAfter}</span>
+          <span class="tag tag-wf mono">${esc(entry.operation)}</span>
+          <span class="tag mono" title="插桩锚点">锚点: ${esc(anchorLabel)}</span>
+          <span class="tag mono" title="插入的 Brick">${esc(entry.brickRef)}</span>
+          ${entry.draftId ? `<span class="tag tag-warn mono">draft:${esc(entry.draftId)}</span>` : ''}
+          <span class="text-faint" style="margin-left:auto;font-size:10.5px;">${entry.actor ? `${esc(entry.actor)} · ` : ''}${esc(formatTime(entry.createdAtUtc))}</span>
+        </div>
+        ${entry.reason ? `<div class="wf-splice-reason">${esc(entry.reason)}</div>` : ''}
+        ${stepBtns ? `<div class="wf-splice-steps"><span class="text-faint" style="font-size:10.5px;">插入节点:</span>${stepBtns}</div>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="wf-splice-box">
+      <div class="wf-loop-head">
+        <strong>⚡ 运行期热插桩历史（GraphVersion v${graphVersion} · ${history.length} 次）</strong>
+        <span class="text-faint" style="font-size:11px;">高亮节点为运行期单调热插桩注入，点击节点 ID 可定位</span>
+      </div>
+      <div class="wf-splice-list">${rowsHtml || '<div class="text-faint" style="font-size:11px;">暂无插桩明细</div>'}</div>
+    </div>
+  `;
+}
+
 function renderWorkflowStepProgressHtml(
   task: TaskItem,
   wfRun: WorkflowRunDetailPayload | undefined,
-  previewPayload: WorkflowValidatePayload | undefined
+  preview: WorkflowGraphPreview | null | undefined
 ): string {
-  const preview = previewPayload?.preview;
   const executions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
+  const splicedMap = buildSplicedStepSet(wfRun);
   const latestExecByStep = new Map<string, WorkflowStepExecutionSummary>();
   for (const ex of executions) {
     latestExecByStep.set(ex.stepId, ex);
@@ -113,12 +171,17 @@ function renderWorkflowStepProgressHtml(
         parallelBadge = `<span class="wf-step-iter">⑂${doneCount}/${branchIds.length}</span>`;
       }
     }
+    const spliceEntry = splicedMap.get(node.id);
+    const spliceBadge = spliceEntry
+      ? `<span class="wf-step-iter wf-step-splice-badge" title="${esc(`运行期热插桩 v${spliceEntry.graphVersionAfter} · ${spliceEntry.operation}`)}">⚡v${spliceEntry.graphVersionAfter}</span>`
+      : '';
     return `
       ${idx > 0 ? '<span class="wf-step-arrow" aria-hidden="true">→</span>' : ''}
-      <div class="wf-step-pill ${meta.cls}${isCurrent ? ' is-current' : ''}" title="${esc(`${node.id} (${node.kind}) · ${meta.label}`)}">
+      <div class="wf-step-pill ${meta.cls}${isCurrent ? ' is-current' : ''}${spliceEntry ? ' is-spliced-step' : ''}" title="${esc(`${node.id} (${node.kind}) · ${meta.label}${spliceEntry ? ` · Splice v${spliceEntry.graphVersionAfter}` : ''}`)}">
         <span class="wf-step-icon">${meta.icon}</span>
         <span class="wf-step-name">${esc(node.label)}</span>
         <span class="wf-step-kind">${esc(node.kind)}</span>
+        ${spliceBadge}
         ${parallelBadge}
         ${iterText}
       </div>
@@ -162,11 +225,11 @@ function renderActiveParallelBranchesHtml(wfRun: WorkflowRunDetailPayload | unde
 
 function renderWorkflowLoopRecordsHtml(
   wfRun: WorkflowRunDetailPayload | undefined,
-  previewPayload: WorkflowValidatePayload | undefined
+  preview: WorkflowGraphPreview | null | undefined
 ): string {
   if (!wfRun?.run) return '';
   const loopEntries = Object.entries(wfRun.run.loopDomainIterations || {});
-  const boundaries = Array.isArray(previewPayload?.preview?.loopBoundaries) ? previewPayload!.preview!.loopBoundaries : [];
+  const boundaries = Array.isArray(preview?.loopBoundaries) ? preview!.loopBoundaries : [];
   const executions = Array.isArray(wfRun.executions) ? wfRun.executions : [];
 
   const domainBadges = loopEntries.map(([domainId, count]) => {
@@ -237,13 +300,16 @@ export function renderWorkflowDetailSlot(
   const wfAnalytics = runId ? detailDrawerState.workflowAnalyticsCache.get(runId) : undefined;
   const wfAnalyticsErr = runId ? detailDrawerState.workflowAnalyticsError.get(runId) : undefined;
   const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
-  const preview = task.workflowId ? detailDrawerState.workflowPreviewCache.get(task.workflowId) : undefined;
+  const previewPayload = task.workflowId ? detailDrawerState.workflowPreviewCache.get(task.workflowId) : undefined;
+  const effectivePreview = wfRun?.graphPreview || previewPayload?.preview || null;
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
   const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
   const cachedApproval = approvalCacheKey ? detailDrawerState.workflowApprovalCache.get(approvalCacheKey) : undefined;
   const pendingApproval = cachedApproval || wfRun?.pendingApproval || null;
   const approvalErr = approvalCacheKey ? detailDrawerState.workflowApprovalError.get(approvalCacheKey) : undefined;
-  const maxSteps = wfRun?.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
+  const maxSteps = wfRun?.maxTotalSteps || effectivePreview?.maxTotalSteps || 50;
+  const graphVersion = Math.max(1, wfRun?.run?.graphVersion ?? 1);
+  const spliceCount = wfRun?.run?.spliceCount ?? (wfRun?.run?.spliceHistory?.length ?? 0);
 
   const sig = JSON.stringify({
     taskId: task.id,
@@ -256,6 +322,8 @@ export function renderWorkflowDetailSlot(
     currentStepId: wfRun?.run?.currentStepId,
     currentExecutionId: wfRun?.run?.currentExecutionId,
     currentRound: wfRun?.run?.currentRound,
+    graphVersion,
+    spliceCount,
     budgetExceeded: wfRun?.run?.budgetExceededTriggered,
     activeBranches: wfRun?.run?.activeParallelBranches?.map(b => `${b.branchId}:${b.status}:${b.sessionId || ''}`),
     totalSteps: wfRun?.run?.totalStepsExecuted,
@@ -263,7 +331,8 @@ export function renderWorkflowDetailSlot(
     execLen: wfExecutions.length,
     lastExec: wfExecutions[wfExecutions.length - 1]?.status,
     lastExecUpdated: wfExecutions[wfExecutions.length - 1]?.endedAtUtc,
-    hasPreview: Boolean(preview?.preview?.nodes?.length),
+    previewNodeCount: effectivePreview?.nodes?.length ?? 0,
+    hasLivePreview: Boolean(wfRun?.graphPreview?.nodes?.length),
     approvalStep: pendingApproval?.stepId,
     approvalNonce: pendingApproval?.approvalNonce || '',
     requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
@@ -323,8 +392,13 @@ export function renderWorkflowDetailSlot(
   const totalExecuted = wfRun?.run?.totalStepsExecuted ?? 0;
   const runStatusText = wfRun?.run?.status || (task.workflowRunId ? '加载中…' : '待启动');
   const currentRound = wfRun?.run?.currentRound ?? (wfAnalytics?.rounds?.length || 0);
-  const canRenderGraph = Boolean(preview?.preview?.nodes?.length);
+  const canRenderGraph = Boolean(effectivePreview?.nodes?.length);
   const useGraphView = canRenderGraph && detailDrawerState.detailWfViewMode === 'graph';
+  const graphVersionBadgeHtml = wfRun?.run
+    ? (spliceCount > 0
+        ? `<span class="tag tag-splice mono" title="运行期已发生 ${spliceCount} 次热插桩">⚡ v${graphVersion} · ${spliceCount} Splice</span>`
+        : `<span class="tag mono" title="编译图版本">v${graphVersion}</span>`)
+    : '';
   const analyticsHtml = runId
     ? renderWorkflowRoundAnalyticsHtml(wfAnalytics, {
         loading: !wfAnalytics && !wfAnalyticsErr,
@@ -342,6 +416,7 @@ export function renderWorkflowDetailSlot(
         <div class="action-bar" style="gap:6px;">
           <span class="text-muted" style="font-size:11.5px;">
             <code>${esc(task.workflowId || 'Workflow')}</code>
+            ${graphVersionBadgeHtml}
             · 状态 <strong>${esc(runStatusText)}</strong>
             · 步数 ${totalExecuted}/${maxSteps}
             ${currentRound > 0 ? ` · 轮次 <strong>R${currentRound}</strong>` : ''}
@@ -350,9 +425,10 @@ export function renderWorkflowDetailSlot(
           ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
         </div>
       </div>
-      ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, preview)}
+      ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, effectivePreview)}
       ${renderActiveParallelBranchesHtml(wfRun)}
-      ${renderWorkflowLoopRecordsHtml(wfRun, preview)}
+      ${renderWorkflowSpliceHistoryHtml(wfRun)}
+      ${renderWorkflowLoopRecordsHtml(wfRun, effectivePreview)}
       ${analyticsHtml}
     </div>
   `;
@@ -385,7 +461,7 @@ export function renderWorkflowDetailSlot(
       });
   });
 
-  if (useGraphView && preview?.preview) {
+  if (useGraphView && effectivePreview) {
     const graphHost = document.getElementById('detailWfGraphHost');
     if (graphHost) {
       detailDrawerState.detailRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
@@ -393,7 +469,7 @@ export function renderWorkflowDetailSlot(
         direction: 'LR',
         readOnly: true
       });
-      detailDrawerState.detailRuntimeCanvas.render(buildDagFromPreview(preview.preview), {
+      detailDrawerState.detailRuntimeCanvas.render(buildDagFromPreview(effectivePreview), {
         direction: 'LR',
         readOnly: true,
         fitIfFirst: true,
@@ -414,6 +490,19 @@ export function renderWorkflowDetailSlot(
       });
     }
   }
+
+  host.querySelectorAll<HTMLButtonElement>('[data-focus-splice-step]').forEach(btn => {
+    btn.onclick = () => {
+      const sid = btn.dataset.focusSpliceStep;
+      if (!sid) return;
+      if (detailDrawerState.detailWfViewMode !== 'graph' && canRenderGraph) {
+        detailDrawerState.detailWfViewMode = 'graph';
+        delete host.dataset.wfSig;
+        renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+      }
+      detailDrawerState.detailRuntimeCanvas?.centerOnNodes([sid]);
+    };
+  });
 
   if (isApprovalWait && runId) {
     const noteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;

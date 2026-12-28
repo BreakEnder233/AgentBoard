@@ -1844,6 +1844,7 @@ public sealed class WorkflowApplicationService
             repoId = repoId ?? snapshot.Run.RepoId,
             run = BuildSanitizedRunSummary(snapshot.Run),
             maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            graphPreview = snapshot.Graph.BuildPreview(),
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
         };
@@ -1860,6 +1861,7 @@ public sealed class WorkflowApplicationService
             repoId = repoId ?? snapshot.Run.RepoId,
             run = BuildSanitizedRunSummary(snapshot.Run),
             maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            graphPreview = snapshot.Graph.BuildPreview(),
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
             pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, repoId ?? snapshot.Run.RepoId, auditSource),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
@@ -1991,6 +1993,119 @@ public sealed class WorkflowApplicationService
         };
     }
 
+    public const int DECISION_BRIEF_MAX_PREVIEW_BYTES = 16 * 1024;
+
+    public static object? BuildBoundedDecisionBriefPreview(
+        string? storageDirPath,
+        int maxPreviewBytes = DECISION_BRIEF_MAX_PREVIEW_BYTES)
+    {
+        if (string.IsNullOrWhiteSpace(storageDirPath) || !Directory.Exists(storageDirPath))
+        {
+            return null;
+        }
+
+        int boundedLimit = Math.Clamp(maxPreviewBytes, 256, 64 * 1024);
+        (bool hasMd, string? mdPreview, long? mdBytes, bool mdTruncated) = TryReadBoundedArtifactText(
+            storageDirPath,
+            "decision-brief.md",
+            boundedLimit);
+        (bool hasJson, string? jsonPreview, long? jsonBytes, bool jsonTruncated) = TryReadBoundedArtifactText(
+            storageDirPath,
+            "decision-brief.json",
+            boundedLimit);
+
+        if (!hasMd && !hasJson)
+        {
+            return null;
+        }
+
+        JsonElement? parsedJson = null;
+        if (hasJson && !jsonTruncated && !string.IsNullOrWhiteSpace(jsonPreview))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(jsonPreview);
+                parsedJson = doc.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                parsedJson = null;
+            }
+        }
+
+        return new
+        {
+            hasMarkdown = hasMd,
+            hasJson,
+            markdownPath = hasMd ? "decision-brief.md" : null,
+            jsonPath = hasJson ? "decision-brief.json" : null,
+            markdownPreview = mdPreview,
+            markdownBytes = mdBytes,
+            markdownTruncated = mdTruncated,
+            jsonPreview,
+            jsonBytes,
+            jsonTruncated,
+            parsedJson
+        };
+    }
+
+    private static (bool Exists, string? Preview, long? TotalBytes, bool Truncated) TryReadBoundedArtifactText(
+        string storageDirPath,
+        string relativeFileName,
+        int maxBytes)
+    {
+        try
+        {
+            if (!WorkflowLibraryStore.TryResolveSandboxedPath(storageDirPath, relativeFileName, out string? resolvedPath, out _)
+                || string.IsNullOrWhiteSpace(resolvedPath))
+            {
+                return (false, null, null, false);
+            }
+
+            if (!File.Exists(resolvedPath))
+            {
+                return (false, null, null, false);
+            }
+
+            if (!WorkflowLibraryStore.EnsureNoSymlinkEscape(storageDirPath, resolvedPath, out _))
+            {
+                return (false, null, null, false);
+            }
+
+            FileInfo info = new(resolvedPath);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return (false, null, null, false);
+            }
+
+            long totalBytes = info.Length;
+            int toRead = (int)Math.Min(totalBytes, maxBytes);
+            byte[] buffer = new byte[toRead];
+            int totalRead = 0;
+            using (FileStream fs = new(resolvedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                while (totalRead < toRead)
+                {
+                    int read = fs.Read(buffer, totalRead, toRead - totalRead);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += read;
+                }
+            }
+
+            bool truncated = totalBytes > maxBytes;
+            string text = System.Text.Encoding.UTF8.GetString(buffer, 0, totalRead);
+            return (true, text, totalBytes, truncated);
+        }
+        catch
+        {
+            return (false, null, null, false);
+        }
+    }
+
     public static object BuildSanitizedDelegatedRunSnapshotPayload(DelegatedWorkflowRunSnapshot snapshot)
     {
         return new
@@ -2008,6 +2123,8 @@ public sealed class WorkflowApplicationService
             isolationGuarantee = snapshot.Run.IsolationGuarantee,
             run = BuildSanitizedRunSummary(snapshot.Run),
             maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            graphPreview = snapshot.Graph.BuildPreview(),
+            decisionBrief = BuildBoundedDecisionBriefPreview(snapshot.Run.StorageDirPath),
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedDelegatedCurrentPromptPayload(snapshot),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
             descendants = snapshot.Descendants.Select(BuildSanitizedRunSummary).ToList()

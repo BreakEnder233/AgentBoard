@@ -12,6 +12,9 @@ import type {
   BoardLogsQueryResult,
   BoardPayload,
   BoardRepositorySummary,
+  DelegatedCancelResult,
+  DelegatedRunDetailPayload,
+  DelegatedRunListPayload,
   ExtensionJobListPayload,
   ExtensionJobRecord,
   ExtensionListPayload,
@@ -59,8 +62,13 @@ import type {
   VcsCheckpointInfo,
   WorkflowAnalyticsPayload,
   WorkflowAnalyticsQueryParams,
+  WorkflowBrickDetailPayload,
+  WorkflowBrickListPayload,
   WorkflowDefinition,
   WorkflowDeletePayload,
+  WorkflowDraftActionResult,
+  WorkflowDraftDetailPayload,
+  WorkflowDraftListPayload,
   WorkflowItemPayload,
   WorkflowListPayload,
   WorkflowParsePayload,
@@ -159,7 +167,17 @@ export interface BoardTransport {
   listSkills(params?: { layer?: string; includeShadowed?: boolean; tag?: string }): Promise<WorkflowSkillListPayload>;
   getWorkflowSchema(): Promise<WorkflowSchemaDescription>;
   getWorkflowAnalytics(params?: WorkflowAnalyticsQueryParams): Promise<WorkflowAnalyticsPayload>;
-  listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number }): Promise<WorkflowRunListPayload>;
+  listBricks(params?: { layer?: string; tag?: string; phase?: string; capability?: string; carrier?: string; includeShadowed?: boolean; includeDisabled?: boolean }): Promise<WorkflowBrickListPayload>;
+  getBrick(brickRef: string): Promise<WorkflowBrickDetailPayload>;
+  listDrafts(params?: { assetKind?: string; status?: string; sourceTaskId?: number; sourceRunId?: string; limit?: number; offset?: number }): Promise<WorkflowDraftListPayload>;
+  getDraft(draftId: string): Promise<WorkflowDraftDetailPayload>;
+  approveDraftForTrial(draftId: string, payload: { expectedContentSha256: string; approvedBy?: string }): Promise<WorkflowDraftActionResult>;
+  promoteDraft(draftId: string, payload: { expectedContentSha256: string; targetLayer?: 'repo' | 'global'; approvedBy?: string }): Promise<WorkflowDraftActionResult>;
+  rejectDraft(draftId: string, payload?: { rejectedBy?: string }): Promise<WorkflowDraftActionResult>;
+  listDelegations(params?: { status?: string; activeOnly?: boolean; rootRunId?: string; limit?: number; offset?: number }): Promise<DelegatedRunListPayload>;
+  getDelegation(runId: string): Promise<DelegatedRunDetailPayload>;
+  cancelDelegation(runId: string, reason?: string): Promise<DelegatedCancelResult>;
+  listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound' | 'delegated'; activeOnly?: boolean; limit?: number }): Promise<WorkflowRunListPayload>;
   startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }>;
   cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown>;
   getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload>;
@@ -692,7 +710,71 @@ export class WebBoardTransport implements BoardTransport {
     })}`);
   }
 
-  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
+  listBricks(params: { layer?: string; tag?: string; phase?: string; capability?: string; carrier?: string; includeShadowed?: boolean; includeDisabled?: boolean } = {}): Promise<WorkflowBrickListPayload> {
+    return apiJson<WorkflowBrickListPayload>(`/api/workflows/bricks${toQueryString(params)}`);
+  }
+
+  getBrick(brickRef: string): Promise<WorkflowBrickDetailPayload> {
+    return apiJson<WorkflowBrickDetailPayload>(`/api/workflows/bricks/item${toQueryString({ ref: brickRef })}`);
+  }
+
+  listDrafts(params: { assetKind?: string; status?: string; sourceTaskId?: number; sourceRunId?: string; limit?: number; offset?: number } = {}): Promise<WorkflowDraftListPayload> {
+    return apiJson<WorkflowDraftListPayload>(`/api/workflows/drafts${toQueryString(params)}`);
+  }
+
+  getDraft(draftId: string): Promise<WorkflowDraftDetailPayload> {
+    return apiJson<WorkflowDraftDetailPayload>(`/api/workflows/drafts/${encodeURIComponent(draftId)}`);
+  }
+
+  approveDraftForTrial(draftId: string, payload: { expectedContentSha256: string; approvedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return apiJson<WorkflowDraftActionResult>(`/api/workflows/drafts/${encodeURIComponent(draftId)}/approve-trial`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expectedContentSha256: payload.expectedContentSha256,
+        approvedBy: payload.approvedBy ?? 'user',
+        approvalSource: 'user:http_api'
+      })
+    });
+  }
+
+  promoteDraft(draftId: string, payload: { expectedContentSha256: string; targetLayer?: 'repo' | 'global'; approvedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return apiJson<WorkflowDraftActionResult>(`/api/workflows/drafts/${encodeURIComponent(draftId)}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expectedContentSha256: payload.expectedContentSha256,
+        targetLayer: payload.targetLayer ?? 'repo',
+        approvedBy: payload.approvedBy ?? 'user',
+        approvalSource: 'user:http_api'
+      })
+    });
+  }
+
+  rejectDraft(draftId: string, payload?: { rejectedBy?: string }): Promise<WorkflowDraftActionResult> {
+    return apiJson<WorkflowDraftActionResult>(`/api/workflows/drafts/${encodeURIComponent(draftId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({
+        rejectedBy: payload?.rejectedBy ?? 'user',
+        approvalSource: 'user:http_api'
+      })
+    });
+  }
+
+  listDelegations(params: { status?: string; activeOnly?: boolean; rootRunId?: string; limit?: number; offset?: number } = {}): Promise<DelegatedRunListPayload> {
+    return apiJson<DelegatedRunListPayload>(`/api/workflows/delegations${toQueryString(params)}`);
+  }
+
+  getDelegation(runId: string): Promise<DelegatedRunDetailPayload> {
+    return apiJson<DelegatedRunDetailPayload>(`/api/workflows/delegations/${encodeURIComponent(runId)}`);
+  }
+
+  cancelDelegation(runId: string, reason?: string): Promise<DelegatedCancelResult> {
+    return apiJson<DelegatedCancelResult>(`/api/workflows/delegations/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {})
+    });
+  }
+
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound' | 'delegated'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
     return apiJson<WorkflowRunListPayload>(`/api/workflows/runs${toQueryString({
       carrier: params.carrier ?? 'session_local',
       activeOnly: params.activeOnly,
