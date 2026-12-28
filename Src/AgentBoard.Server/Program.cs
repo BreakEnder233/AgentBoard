@@ -276,6 +276,15 @@ builder.Services.AddSingleton(sp =>
     repoManager.AttachSessionLocalWorkflowService(service);
     return service;
 });
+builder.Services.AddSingleton<DelegatedWorkflowWaitHub>();
+builder.Services.AddSingleton(sp => new DelegatedWorkflowService(
+    sp.GetRequiredService<UserBoardConfigStore>(),
+    sp.GetRequiredService<DelegatedWorkflowWaitHub>(),
+    sp.GetRequiredService<IProcessRunner>(),
+    sp.GetRequiredService<BoardRepositoryManager>(),
+    sp.GetRequiredService<HarnessAdapterRegistry>(),
+    sp.GetRequiredService<BoardChangeNotifier>(),
+    sp.GetRequiredService<ILogger<DelegatedWorkflowService>>()));
 builder.Services.AddSingleton<WorkflowApplicationService>(sp => new WorkflowApplicationService(
     sp.GetRequiredService<BoardRepositoryManager>(),
     sp.GetRequiredService<SessionLocalWorkflowService>()));
@@ -297,14 +306,20 @@ builder.Services.AddSingleton(sp => new MultiRepoMcpDispatcher(
     adapterManagementService: sp.GetRequiredService<AdapterManagementService>()));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
+builder.Services.AddHostedService<DelegatedWorkflowMonitorBackgroundService>();
 
 WebApplication app = builder.Build();
 
 // 先激活性能计划与 session_local 工作流服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
 _ = app.Services.GetRequiredService<PerformancePlanService>();
 _ = app.Services.GetRequiredService<SessionLocalWorkflowService>();
+DelegatedWorkflowService delegatedWorkflowService = app.Services.GetRequiredService<DelegatedWorkflowService>();
 BoardRepositoryManager repositoryManager = app.Services.GetRequiredService<BoardRepositoryManager>();
 repositoryManager.InitializeFromStartup(explicitRepoArg, explicitConfigPath);
+foreach (BoardRepositoryContext loadedContext in repositoryManager.GetAllLoadedContexts())
+{
+    loadedContext.WorkflowStartupRecoveryService.AttachDelegatedWorkflowService(delegatedWorkflowService);
+}
 
 app.UseMiddleware<BoardRequestAuditMiddleware>();
 app.UseDefaultFiles();

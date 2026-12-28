@@ -6,7 +6,8 @@ namespace AgentBoard.Workflow.Storage;
 public enum WorkflowCarrierKind
 {
     SessionLocal = 0,
-    TaskBound = 1
+    TaskBound = 1,
+    Delegated = 2
 }
 
 public enum WorkflowRunStatus
@@ -93,6 +94,13 @@ public sealed class WorkflowRunRecord
     public string? Model { get; set; }
     public string? LastError { get; set; }
     public string? OutcomeSummary { get; set; }
+    public string? ParentRunId { get; set; }
+    public string? RootRunId { get; set; }
+    public int DelegationDepth { get; set; }
+    public long? AllocatedMaxTokens { get; set; }
+    public decimal? AllocatedMaxCostUsd { get; set; }
+    public string? EffectiveDispatchMode { get; set; }
+    public string? IsolationGuarantee { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
     public DateTimeOffset? CompletedAtUtc { get; set; }

@@ -45,6 +45,7 @@ public sealed class TaskBoardService
     private volatile RepoKnowledgeService? _knowledgeService;
     private volatile TaskWorkflowRecipeCompiler? _workflowRecipeCompiler;
     private volatile TaskPolicyValidator? _taskPolicyValidator;
+    private volatile InPlaceReadLeaseRegistry? _inPlaceReadLeaseRegistry;
     private readonly ConcurrentDictionary<long, (string SessionId, bool IsReadOnly)> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
     private readonly List<TaskItem> _pendingHumanActionNotifications = [];
@@ -63,7 +64,8 @@ public sealed class TaskBoardService
         TaskAttachmentService? attachmentService = null,
         TaskStorageService? storageService = null,
         TaskGovernanceService? governanceService = null,
-        IWorkflowRuntimeStateProbe? workflowStateProbe = null)
+        IWorkflowRuntimeStateProbe? workflowStateProbe = null,
+        InPlaceReadLeaseRegistry? inPlaceReadLeaseRegistry = null)
     {
         _repository = repository;
         _config = config;
@@ -76,6 +78,7 @@ public sealed class TaskBoardService
         _storageService = storageService ?? new TaskStorageService(repository, config, notifier, attachmentService);
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
         _workflowStateProbe = workflowStateProbe;
+        _inPlaceReadLeaseRegistry = inPlaceReadLeaseRegistry;
         if (governanceService is not null)
         {
             _governanceService = governanceService;
@@ -99,6 +102,12 @@ public sealed class TaskBoardService
     public TaskStorageService Storage => _storageService;
     public TaskGovernanceService? Governance => _governanceService;
     public IWorkflowRuntimeStateProbe? WorkflowStateProbe => _workflowStateProbe;
+    public InPlaceReadLeaseRegistry? InPlaceReadLeaseRegistry => _inPlaceReadLeaseRegistry;
+
+    public void AttachInPlaceReadLeaseRegistry(InPlaceReadLeaseRegistry? registry)
+    {
+        _inPlaceReadLeaseRegistry = registry;
+    }
 
     public void AttachWorkflowRuntimeStateProbe(IWorkflowRuntimeStateProbe? probe)
     {
@@ -1937,6 +1946,61 @@ public sealed class TaskBoardService
         }
     }
 
+    /// <summary>
+    /// 在 <c>_mutationLock → InPlaceReadLeaseRegistry._sync</c> 单向锁序下统一检查是否存在原地写持有者或活跃只读委派租约。
+    /// </summary>
+    public bool HasActiveInPlaceContention(long? excludeTaskId, out long holderTaskId, out bool blockedByReadLease)
+    {
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            if (HasActiveInPlaceWorkspaceHolder(allTasks, excludeTaskId, out holderTaskId))
+            {
+                blockedByReadLease = false;
+                return true;
+            }
+
+            if (_inPlaceReadLeaseRegistry?.HasActiveReaders == true)
+            {
+                holderTaskId = 0;
+                blockedByReadLease = true;
+                return true;
+            }
+
+            holderTaskId = 0;
+            blockedByReadLease = false;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 在 <c>_mutationLock → InPlaceReadLeaseRegistry._sync</c> 单向锁序下原子校验并登记只读委派租约：
+    /// 若存在活跃原地写工单则拒绝登记并返回写工单 ID。
+    /// </summary>
+    public bool TryAcquireInPlaceReadLease(string runId, out long activeWriteHolderTaskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        InPlaceReadLeaseRegistry? registry = _inPlaceReadLeaseRegistry;
+        if (registry is null)
+        {
+            activeWriteHolderTaskId = 0;
+            return false;
+        }
+
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            if (HasActiveInPlaceWorkspaceHolder(allTasks, excludeTaskId: null, out activeWriteHolderTaskId))
+            {
+                return false;
+            }
+
+            registry.Register(runId);
+            activeWriteHolderTaskId = 0;
+            return true;
+        }
+    }
+
     private bool HasActiveInPlaceWorkspaceHolder(
         IReadOnlyList<TaskItem> allTasks,
         long? excludeTaskId,
@@ -2014,7 +2078,8 @@ public sealed class TaskBoardService
             bool CanDispatchWithInPlaceGate(TaskItem task) =>
                 (!usesInPlaceWorkspace ||
                  !RequiresInPlaceWorkspace(task) ||
-                 !HasActiveInPlaceWorkspaceHolder(allTasks, task.Id, out _)) &&
+                 (!HasActiveInPlaceWorkspaceHolder(allTasks, task.Id, out _) &&
+                  _inPlaceReadLeaseRegistry?.HasActiveReaders != true)) &&
                 (canDispatchTask is null || canDispatchTask(task));
 
             // 统筹父单收尾（已绑定原会话唤醒或有子单的 PlanOnly 收尾总单）不新开重型 Worktree/编译进程，
@@ -2126,12 +2191,19 @@ public sealed class TaskBoardService
                     $"当前执行槽位已满（{activeCount}/{_runtimeController.EffectiveMaxConcurrency}），请等待空闲或调高运行槽上限后再试。");
             }
 
-            if (_runtimeController.UsesInPlaceWorkspace &&
-                RequiresInPlaceWorkspace(candidate) &&
-                HasActiveInPlaceWorkspaceHolder(allTasks, candidate.Id, out long holderId))
+            if (_runtimeController.UsesInPlaceWorkspace && RequiresInPlaceWorkspace(candidate))
             {
-                throw new InvalidOperationException(
-                    $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                if (HasActiveInPlaceWorkspaceHolder(allTasks, candidate.Id, out long holderId))
+                {
+                    throw new InvalidOperationException(
+                        $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                }
+
+                if (_inPlaceReadLeaseRegistry?.HasActiveReaders == true)
+                {
+                    throw new InvalidOperationException(
+                        $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约（{_inPlaceReadLeaseRegistry.ActiveReaderCount} 个），请待只读委派结束后再启动写工单 #{taskId}。");
+                }
             }
 
             if (canDispatchTask is not null && !canDispatchTask(candidate))

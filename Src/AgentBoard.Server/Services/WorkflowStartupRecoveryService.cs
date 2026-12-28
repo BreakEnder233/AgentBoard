@@ -13,7 +13,9 @@ public sealed record WorkflowStartupRecoveryReport(
     int ResumedServerSteps,
     int RequeuedInterruptedAgentRuns,
     int RepairedApprovalRuns,
-    int ReconciledTerminalRuns);
+    int ReconciledTerminalRuns,
+    int RecoveredDelegatedRuns = 0,
+    int CleanedDelegatedWorktrees = 0);
 
 /// <summary>
 /// task_bound 工作流启动期确定性恢复服务：
@@ -29,19 +31,27 @@ public sealed class WorkflowStartupRecoveryService
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly WorkflowRuntimeEngine _engine = new();
     private readonly ILogger<WorkflowStartupRecoveryService> _logger;
+    private volatile DelegatedWorkflowService? _delegatedWorkflowService;
 
     public WorkflowStartupRecoveryService(
         TaskBoardService boardService,
         IWorkflowRunRepository workflowRepository,
         WorkflowCoordinator workflowCoordinator,
         ILogger<WorkflowStartupRecoveryService> logger,
-        TestExecutionQueueService? testQueueService = null)
+        TestExecutionQueueService? testQueueService = null,
+        DelegatedWorkflowService? delegatedWorkflowService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
         _workflowCoordinator = workflowCoordinator ?? throw new ArgumentNullException(nameof(workflowCoordinator));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _testQueueService = testQueueService;
+        _delegatedWorkflowService = delegatedWorkflowService;
+    }
+
+    public void AttachDelegatedWorkflowService(DelegatedWorkflowService? delegatedWorkflowService)
+    {
+        _delegatedWorkflowService = delegatedWorkflowService;
     }
 
     public async Task<WorkflowStartupRecoveryReport> RecoverBeforeWorkersStartAsync(CancellationToken cancellationToken)
@@ -210,24 +220,40 @@ public sealed class WorkflowStartupRecoveryService
             }
         }
 
+        int recoveredDelegated = 0;
+        int cleanedDelegatedWorktrees = 0;
+        DelegatedWorkflowService? delegatedService = _delegatedWorkflowService;
+        if (delegatedService is not null && !cancellationToken.IsCancellationRequested)
+        {
+            DelegatedStartupRecoveryReport delegatedReport = await delegatedService
+                .RecoverInterruptedRunsAsync(_boardService.Config.RepositoryId, cancellationToken)
+                .ConfigureAwait(false);
+            recoveredDelegated = delegatedReport.RecoveredOrTerminatedRuns + delegatedReport.CascadeCancelledRuns;
+            cleanedDelegatedWorktrees = delegatedReport.CleanedRoWorktrees;
+        }
+
         WorkflowStartupRecoveryReport report = new(
             ScannedActiveRuns: activeRuns.Count,
             ReattachedVerifyRuns: reattachedVerify,
             ResumedServerSteps: resumedServer,
             RequeuedInterruptedAgentRuns: requeuedAgent,
             RepairedApprovalRuns: repairedApproval,
-            ReconciledTerminalRuns: reconciledTerminal);
+            ReconciledTerminalRuns: reconciledTerminal,
+            RecoveredDelegatedRuns: recoveredDelegated,
+            CleanedDelegatedWorktrees: cleanedDelegatedWorktrees);
 
-        if (activeRuns.Count > 0)
+        if (activeRuns.Count > 0 || recoveredDelegated > 0 || cleanedDelegatedWorktrees > 0)
         {
             _logger.LogInformation(
-                "工作流启动恢复完成：扫描 {Scanned} 个活跃运行（续挂验证={Verify}，重入服务端步骤={Server}，退回无会话Agent={Agent}，修复审批态={Approval}，对齐终态={Terminal}）",
+                "工作流启动恢复完成：扫描 {Scanned} 个活跃运行（续挂验证={Verify}，重入服务端步骤={Server}，退回无会话Agent={Agent}，修复审批态={Approval}，对齐终态={Terminal}，恢复委派={Delegated}，清理只读worktree={RoWorktrees}）",
                 report.ScannedActiveRuns,
                 report.ReattachedVerifyRuns,
                 report.ResumedServerSteps,
                 report.RequeuedInterruptedAgentRuns,
                 report.RepairedApprovalRuns,
-                report.ReconciledTerminalRuns);
+                report.ReconciledTerminalRuns,
+                report.RecoveredDelegatedRuns,
+                report.CleanedDelegatedWorktrees);
         }
 
         return report;

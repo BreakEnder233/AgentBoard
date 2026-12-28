@@ -20,7 +20,8 @@ public sealed record StepWorkspaceEnsureResult(
     VcsWorkspaceLease? Lease,
     bool NewlyAcquired,
     bool BlockedByInPlaceHolder = false,
-    long InPlaceHolderTaskId = 0);
+    long InPlaceHolderTaskId = 0,
+    bool BlockedByInPlaceReadLease = false);
 
 public sealed record ManualAssistSessionLaunchResult(
     TaskItem Task,
@@ -244,7 +245,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         SyncIsolationStateToRuntime();
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
             _boardService.RequiresInPlaceWorkspace(task) &&
-            _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out _))
+            _boardService.HasActiveInPlaceContention(task.Id, out _, out _))
         {
             return false;
         }
@@ -285,6 +286,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         return IsAdapterAvailable(task.AdapterName);
+    }
+
+    /// <summary>
+    /// 严格遵循全局单向锁序 <c>_inPlaceAcquireGate → TaskBoardService._mutationLock → InPlaceReadLeaseRegistry._sync</c>
+    /// 为只读委派原子申请原地读租约。
+    /// </summary>
+    public async Task<(bool Acquired, long ActiveWriteHolderTaskId)> TryAcquireInPlaceReadLeaseAsync(
+        string runId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            bool acquired = _boardService.TryAcquireInPlaceReadLease(runId, out long holderTaskId);
+            return (acquired, holderTaskId);
+        }
+        finally
+        {
+            _inPlaceAcquireGate.Release();
+        }
     }
 
     /// <summary>
@@ -336,13 +358,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace
-            && _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+            && _boardService.HasActiveInPlaceContention(task.Id, out long holderTaskId, out bool blockedByReadLease))
         {
             return new StepWorkspaceEnsureResult(
                 Lease: null,
                 NewlyAcquired: false,
                 BlockedByInPlaceHolder: true,
-                InPlaceHolderTaskId: holderTaskId);
+                InPlaceHolderTaskId: holderTaskId,
+                BlockedByInPlaceReadLease: blockedByReadLease);
         }
 
         VcsWorkspaceLease lease;
@@ -1129,8 +1152,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         SyncIsolationStateToRuntime();
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
-            _boardService.HasActiveInPlaceWorkspaceHolder(taskId, out long holderTaskId))
+            _boardService.HasActiveInPlaceContention(taskId, out long holderTaskId, out bool blockedByReadLease))
         {
+            if (blockedByReadLease)
+            {
+                throw new InvalidOperationException(
+                    $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约，请待只读委派结束后再启动工单 #{taskId}。");
+            }
+
             throw new InvalidOperationException(
                 $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
         }

@@ -37,12 +37,14 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         ILoggerFactory loggerFactory,
         string? globalWorkflowsRoot = null,
         WorkflowResourceLockManager? resourceLockManager = null,
-        string? userHomeDirectory = null)
+        string? userHomeDirectory = null,
+        DelegatedWorkflowService? delegatedWorkflowService = null)
     {
         Registration = registration;
         Config = config;
         RepoId = registration.Id;
         ResourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager(notifier);
+        InPlaceReadLeaseRegistry = new InPlaceReadLeaseRegistry(notifier);
 
         string databasePath = config.ResolveDatabasePath();
         _databasePath = databasePath;
@@ -133,7 +135,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             ScheduledTaskRepository,
             AttachmentService,
             StorageService,
-            GovernanceService);
+            GovernanceService,
+            inPlaceReadLeaseRegistry: InPlaceReadLeaseRegistry);
         BoardService.AttachKnowledgeService(KnowledgeService);
         GovernanceService.AttachKnowledgeService(KnowledgeService);
 
@@ -271,7 +274,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             WorkflowRunRepository,
             WorkflowCoordinator,
             scopedLoggerFactory.CreateLogger<WorkflowStartupRecoveryService>(),
-            TestQueueService);
+            TestQueueService,
+            delegatedWorkflowService);
         ParentEscalationCoordinator = new ParentEscalationCoordinator(
             BoardService,
             adapterRegistry,
@@ -455,6 +459,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public MergeWaitHub MergeWaitHub { get; }
     public WorkflowWaitHub WorkflowWaitHub { get; }
     public WorkflowResourceLockManager ResourceLockManager { get; }
+    public InPlaceReadLeaseRegistry InPlaceReadLeaseRegistry { get; }
     public TaskDeliveryGateService DeliveryGateService { get; }
     public WorkflowCoordinator WorkflowCoordinator { get; }
     public WorkflowStartupRecoveryService WorkflowStartupRecoveryService { get; }
@@ -759,6 +764,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
             Coordinator.Dispose();
             WorkflowCoordinator.Dispose();
+            InPlaceReadLeaseRegistry.ReleaseAll();
             ResourceLockManager.ReleaseAllForRepo(RepoId);
 
             try

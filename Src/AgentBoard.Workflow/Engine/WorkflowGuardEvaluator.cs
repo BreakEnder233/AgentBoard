@@ -199,6 +199,12 @@ public static partial class WorkflowGuardEvaluator
         ArgumentNullException.ThrowIfNull(graph);
         List<WorkflowDiagnostic> diagnostics = [];
 
+        if (carrier == WorkflowCarrierKind.Delegated)
+        {
+            ValidateDelegatedCarrierCompatibility(graph, diagnostics);
+            return diagnostics;
+        }
+
         if (carrier != WorkflowCarrierKind.SessionLocal)
         {
             return diagnostics;
@@ -274,6 +280,94 @@ public static partial class WorkflowGuardEvaluator
         }
 
         return diagnostics;
+    }
+
+    private static void ValidateDelegatedCarrierCompatibility(
+        CompiledWorkflowGraph graph,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.TestQueue)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_TEST_QUEUE_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持托管测试队列步骤 '{step.Id}'（verify.mode=test_queue），请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.Command)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_COMMAND_VERIFY_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持命令执行验证步骤 '{step.Id}'（verify.mode=command），请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.CheckPreset)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_CHECK_PRESET_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持 verify(mode: check_preset) 步骤 '{step.Id}'，请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Deliver && step.DeliverMode != WorkflowDeliverMode.Complete)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_DELIVER_MODE_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持代码交付模式 '{step.DeliverMode}'（步骤 '{step.Id}'），仅允许 deliver.mode=complete。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Publish)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_PUBLISH_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持 publish 步骤 '{step.Id}'（mode={step.PublishMode}），请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+                && step.Workspace == WorkflowWorkspaceMode.Isolated)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_ISOLATED_WORKSPACE_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持隔离写工作区步骤 '{step.Id}'（workspace=isolated），请改为只读或通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+                && step.EvidenceKind == WorkflowEvidenceKind.Code)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELEGATED_CODE_EVIDENCE_UNSUPPORTED",
+                    $"delegated 只读委派模式不支持代码修改证据步骤 '{step.Id}'（evidenceKind=code），请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Parallel)
+            {
+                foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+                {
+                    if (branch.Workspace == WorkflowWorkspaceMode.Isolated)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DELEGATED_ISOLATED_WORKSPACE_UNSUPPORTED",
+                            $"delegated 只读委派模式不支持隔离写工作区并行分支 '{branch.CompiledBranchId}'（workspace=isolated）。",
+                            branch.CompiledBranchId));
+                    }
+
+                    if (branch.EvidenceKind == WorkflowEvidenceKind.Code)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DELEGATED_CODE_EVIDENCE_UNSUPPORTED",
+                            $"delegated 只读委派模式不支持代码修改证据并行分支 '{branch.CompiledBranchId}'（evidenceKind=code）。",
+                            branch.CompiledBranchId));
+                    }
+                }
+            }
+        }
     }
 
     public static IReadOnlyList<WorkflowDiagnostic> ValidateCommandStepSafety(CompiledWorkflowStep step)
@@ -1223,6 +1317,15 @@ public static partial class WorkflowGuardEvaluator
                 "TEST_PASSED_UNSUPPORTED_IN_SESSION_LOCAL");
         }
 
+        if (context.CarrierKind == WorkflowCarrierKind.Delegated)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                "delegated 只读委派模式不支持托管测试校验（test_passed），请通过 task_bound 工单运行。",
+                "TEST_PASSED_UNSUPPORTED_IN_DELEGATED");
+        }
+
         if (!context.HasActiveWorkspace)
         {
             return new WorkflowCheckItemOutcome(
@@ -1340,7 +1443,7 @@ public static partial class WorkflowGuardEvaluator
 
     private static WorkflowCheckItemOutcome EvaluateWorkspaceCleanCheck(WorkflowCheckEvaluationContext context)
     {
-        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal || !context.HasActiveWorkspace)
+        if (context.CarrierKind is WorkflowCarrierKind.SessionLocal or WorkflowCarrierKind.Delegated || !context.HasActiveWorkspace)
         {
             return new WorkflowCheckItemOutcome(
                 WorkflowCheckKind.WorkspaceClean,
@@ -1366,7 +1469,7 @@ public static partial class WorkflowGuardEvaluator
 
     private static WorkflowCheckItemOutcome EvaluateHasChangesCheck(WorkflowCheckEvaluationContext context)
     {
-        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal || !context.HasActiveWorkspace)
+        if (context.CarrierKind is WorkflowCarrierKind.SessionLocal or WorkflowCarrierKind.Delegated || !context.HasActiveWorkspace)
         {
             return new WorkflowCheckItemOutcome(
                 WorkflowCheckKind.HasChanges,
@@ -1398,6 +1501,15 @@ public static partial class WorkflowGuardEvaluator
                 false,
                 "session_local 模式不支持工单修改范围校验（scope_compliant）。",
                 "SCOPE_CHECK_UNSUPPORTED_IN_SESSION_LOCAL");
+        }
+
+        if (context.CarrierKind == WorkflowCarrierKind.Delegated)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ScopeCompliant,
+                false,
+                "delegated 只读委派模式不支持工单修改范围校验（scope_compliant）。",
+                "SCOPE_CHECK_UNSUPPORTED_IN_DELEGATED");
         }
 
         if (!context.HasActiveWorkspace)

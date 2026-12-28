@@ -85,6 +85,13 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     Model TEXT NULL,
                     LastError TEXT NULL,
                     OutcomeSummary TEXT NULL,
+                    ParentRunId TEXT NULL,
+                    RootRunId TEXT NULL,
+                    DelegationDepth INTEGER NOT NULL DEFAULT 0,
+                    AllocatedMaxTokens INTEGER NULL,
+                    AllocatedMaxCostUsd REAL NULL,
+                    EffectiveDispatchMode TEXT NULL,
+                    IsolationGuarantee TEXT NULL,
                     CreatedAtUtc TEXT NOT NULL,
                     UpdatedAtUtc TEXT NOT NULL,
                     CompletedAtUtc TEXT NULL
@@ -159,6 +166,15 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             cmd.ExecuteNonQuery();
             EnsureRunColumns(conn, tx);
             EnsureStepExecutionColumns(conn, tx);
+            using (SqliteCommand idxCmd = CreateCommand(conn, tx, """
+                CREATE INDEX IF NOT EXISTS IX_WorkflowRuns_RootRunId_Status
+                    ON WorkflowRuns(RootRunId, Status);
+                CREATE INDEX IF NOT EXISTS IX_WorkflowRuns_ParentRunId
+                    ON WorkflowRuns(ParentRunId);
+                """))
+            {
+                idxCmd.ExecuteNonQuery();
+            }
             return 0;
         });
     }
@@ -187,7 +203,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("RoundStartCheckpointId", "TEXT NULL"),
             ("LastCheckpointId", "TEXT NULL"),
             ("GraphVersion", "INTEGER NOT NULL DEFAULT 1"),
-            ("SpliceHistoryJson", "TEXT NULL")
+            ("SpliceHistoryJson", "TEXT NULL"),
+            ("ParentRunId", "TEXT NULL"),
+            ("RootRunId", "TEXT NULL"),
+            ("DelegationDepth", "INTEGER NOT NULL DEFAULT 0"),
+            ("AllocatedMaxTokens", "INTEGER NULL"),
+            ("AllocatedMaxCostUsd", "REAL NULL"),
+            ("EffectiveDispatchMode", "TEXT NULL"),
+            ("IsolationGuarantee", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -316,7 +339,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
                     ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
                     TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
-                    GraphVersion, SpliceHistoryJson
+                    GraphVersion, SpliceHistoryJson,
+                    ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
+                    EffectiveDispatchMode, IsolationGuarantee
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
@@ -325,7 +350,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $lastError, $outcomeSummary, $createdAtUtc, $updatedAtUtc, $completedAtUtc,
                     $activeParallelBranchesJson, $totalInputTokens, $totalOutputTokens, $totalCachedTokens,
                     $totalEstimatedCostUsd, $budgetExceededTriggered, $currentRound, $roundStartCheckpointId, $lastCheckpointId,
-                    $graphVersion, $spliceHistoryJson
+                    $graphVersion, $spliceHistoryJson,
+                    $parentRunId, $rootRunId, $delegationDepth, $allocatedMaxTokens, $allocatedMaxCostUsd,
+                    $effectiveDispatchMode, $isolationGuarantee
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -378,7 +405,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     RoundStartCheckpointId = $roundStartCheckpointId,
                     LastCheckpointId = $lastCheckpointId,
                     GraphVersion = $graphVersion,
-                    SpliceHistoryJson = $spliceHistoryJson
+                    SpliceHistoryJson = $spliceHistoryJson,
+                    ParentRunId = $parentRunId,
+                    RootRunId = $rootRunId,
+                    DelegationDepth = $delegationDepth,
+                    AllocatedMaxTokens = $allocatedMaxTokens,
+                    AllocatedMaxCostUsd = $allocatedMaxCostUsd,
+                    EffectiveDispatchMode = $effectiveDispatchMode,
+                    IsolationGuarantee = $isolationGuarantee
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -444,7 +478,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     RoundStartCheckpointId = $roundStartCheckpointId,
                     LastCheckpointId = $lastCheckpointId,
                     GraphVersion = $graphVersion,
-                    SpliceHistoryJson = $spliceHistoryJson
+                    SpliceHistoryJson = $spliceHistoryJson,
+                    ParentRunId = $parentRunId,
+                    RootRunId = $rootRunId,
+                    DelegationDepth = $delegationDepth,
+                    AllocatedMaxTokens = $allocatedMaxTokens,
+                    AllocatedMaxCostUsd = $allocatedMaxCostUsd,
+                    EffectiveDispatchMode = $effectiveDispatchMode,
+                    IsolationGuarantee = $isolationGuarantee
                 {casCondition};
                 """);
             BindRunParameters(cmd, run);
@@ -680,6 +721,62 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         });
     }
 
+    public IReadOnlyList<WorkflowRunRecord> ListChildRuns(string parentRunId, bool activeOnly = false)
+    {
+        if (string.IsNullOrWhiteSpace(parentRunId))
+        {
+            return [];
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            string activeCondition = activeOnly ? " AND Status IN (0, 1, 2, 3)" : string.Empty;
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                WHERE ParentRunId = $parentRunId{activeCondition}
+                ORDER BY CreatedAtUtc ASC, RunId ASC;
+                """);
+            cmd.Parameters.AddWithValue("$parentRunId", parentRunId.Trim());
+            List<WorkflowRunRecord> list = [];
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadRun(reader));
+            }
+
+            return list;
+        });
+    }
+
+    public IReadOnlyList<WorkflowRunRecord> ListRunsByRootRunId(string rootRunId, bool activeOnly = false)
+    {
+        if (string.IsNullOrWhiteSpace(rootRunId))
+        {
+            return [];
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            string activeCondition = activeOnly ? " AND Status IN (0, 1, 2, 3)" : string.Empty;
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                WHERE (RootRunId = $rootRunId OR RunId = $rootRunId){activeCondition}
+                ORDER BY DelegationDepth ASC, CreatedAtUtc ASC, RunId ASC;
+                """);
+            cmd.Parameters.AddWithValue("$rootRunId", rootRunId.Trim());
+            List<WorkflowRunRecord> list = [];
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadRun(reader));
+            }
+
+            return list;
+        });
+    }
+
     public void InsertStepExecution(WorkflowStepExecutionRecord execution)
     {
         ArgumentNullException.ThrowIfNull(execution);
@@ -897,7 +994,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
         ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
         TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
-        GraphVersion, SpliceHistoryJson
+        GraphVersion, SpliceHistoryJson,
+        ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
+        EffectiveDispatchMode, IsolationGuarantee
         """;
 
     private const string ExecutionSelectColumns = """
@@ -951,6 +1050,13 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$lastCheckpointId", (object?)run.LastCheckpointId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$graphVersion", Math.Max(1, run.GraphVersion));
         cmd.Parameters.AddWithValue("$spliceHistoryJson", (object?)run.SpliceHistoryJson ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$parentRunId", (object?)run.ParentRunId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$rootRunId", (object?)run.RootRunId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$delegationDepth", Math.Max(0, run.DelegationDepth));
+        cmd.Parameters.AddWithValue("$allocatedMaxTokens", run.AllocatedMaxTokens.HasValue ? Math.Max(0L, run.AllocatedMaxTokens.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("$allocatedMaxCostUsd", run.AllocatedMaxCostUsd.HasValue ? (double)Math.Max(0m, run.AllocatedMaxCostUsd.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("$effectiveDispatchMode", (object?)run.EffectiveDispatchMode ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$isolationGuarantee", (object?)run.IsolationGuarantee ?? DBNull.Value);
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
@@ -1002,7 +1108,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             RoundStartCheckpointId = reader.IsDBNull(35) ? null : reader.GetString(35),
             LastCheckpointId = reader.IsDBNull(36) ? null : reader.GetString(36),
             GraphVersion = reader.IsDBNull(37) ? 1 : Math.Max(1, reader.GetInt32(37)),
-            SpliceHistoryJson = reader.IsDBNull(38) ? null : reader.GetString(38)
+            SpliceHistoryJson = reader.IsDBNull(38) ? null : reader.GetString(38),
+            ParentRunId = reader.IsDBNull(39) ? null : reader.GetString(39),
+            RootRunId = reader.IsDBNull(40) ? null : reader.GetString(40),
+            DelegationDepth = reader.IsDBNull(41) ? 0 : Math.Max(0, reader.GetInt32(41)),
+            AllocatedMaxTokens = reader.IsDBNull(42) ? null : reader.GetInt64(42),
+            AllocatedMaxCostUsd = reader.IsDBNull(43) ? null : Convert.ToDecimal(reader.GetDouble(43), CultureInfo.InvariantCulture),
+            EffectiveDispatchMode = reader.IsDBNull(44) ? null : reader.GetString(44),
+            IsolationGuarantee = reader.IsDBNull(45) ? null : reader.GetString(45)
         };
     }
 

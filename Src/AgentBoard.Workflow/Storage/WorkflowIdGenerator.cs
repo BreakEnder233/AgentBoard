@@ -11,7 +11,13 @@ public static class WorkflowIdGenerator
 
     public static string NewRunId(WorkflowCarrierKind carrier)
     {
-        string prefix = carrier == WorkflowCarrierKind.SessionLocal ? "wfl_" : "wft_";
+        string prefix = carrier switch
+        {
+            WorkflowCarrierKind.SessionLocal => "wfl_",
+            WorkflowCarrierKind.TaskBound => "wft_",
+            WorkflowCarrierKind.Delegated => "wfd_",
+            _ => throw new ArgumentOutOfRangeException(nameof(carrier), carrier, $"不支持的工作流载体类型：{carrier}")
+        };
         return prefix + NewUlidLower();
     }
 
