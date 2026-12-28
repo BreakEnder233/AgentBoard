@@ -436,6 +436,8 @@ public sealed class ServerEndpointsHttpParityTests
             Description = "统筹测试",
             AdapterName = AdapterConsts.ADAPTER_PASEO
         });
+        // 先认领父单进入 Running，再由运行中父单动态派发子单（避免父单因未终结子单隐式回退 Blocked）
+        gitCtx.BoardService.ClaimSpecificQueuedTask(parentTask.Id);
         TaskItem childTask = gitCtx.BoardService.CreateTask(new CreateTaskRequest
         {
             Title = "子工单",
@@ -530,7 +532,6 @@ public sealed class ServerEndpointsHttpParityTests
         }
 
         // 4. POST /api/tasks/{id}/start-wait -> 并发 GET wait-collaboration + POST force-wake
-        gitCtx.BoardService.ClaimSpecificQueuedTask(parentTask.Id);
         using (HttpResponseMessage startWaitResp = await host.Client.PostAsJsonAsync($"/api/tasks/{parentTask.Id}/start-wait", new
         {
             targetTaskIds = new[] { childTask.Id },
