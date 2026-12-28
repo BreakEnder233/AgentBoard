@@ -2170,8 +2170,24 @@ public sealed class DelegatedWorkflowService
             step,
             BuildComposeOptions(run, graph, step, runtimeState));
 
+        static string? RenderNonEmpty(string? raw, WorkflowTemplateContext templateCtx)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            string rendered = WorkflowTemplateRenderer.Render(raw, templateCtx).Trim();
+            return string.IsNullOrWhiteSpace(rendered) ? null : rendered;
+        }
+
         AdapterLaunchResult? launched = null;
-        string? effectiveAdapterName = adapterOverride?.Name ?? exec.AdapterName ?? run.AdapterName;
+        string? renderedStepAdapter = RenderNonEmpty(step.Adapter, prompt.TemplateContext)
+            ?? RenderNonEmpty(exec.AdapterName, prompt.TemplateContext);
+        string? effectiveAdapterName = adapterOverride?.Name ?? renderedStepAdapter ?? run.AdapterName;
+        string? renderedStepModel = RenderNonEmpty(step.Model, prompt.TemplateContext)
+            ?? RenderNonEmpty(exec.Model, prompt.TemplateContext);
+        string? resolvedStepModel = renderedStepModel ?? run.Model;
         List<WorkflowDiagnostic> diagnostics = [];
 
         if (_customStepLauncher is not null)
@@ -2184,7 +2200,7 @@ public sealed class DelegatedWorkflowService
                     runtimeState.WorkspacePath,
                     run.StorageDirPath ?? ResolveDelegationArtifactsDirectory(run.RunId),
                     effectiveAdapterName,
-                    exec.Model ?? run.Model,
+                    resolvedStepModel,
                     runtimeState.DirtyWorkspaceWarning),
                 cancellationToken).ConfigureAwait(false);
         }
@@ -2250,7 +2266,7 @@ public sealed class DelegatedWorkflowService
                     ExecutionMode = Enum_ExecutionMode.PlanOnly,
                     RepositoryRoot = runtimeState.RepoRoot ?? runtimeState.WorkspacePath,
                     WorktreePath = runtimeState.WorkspacePath,
-                    ModelOverride = exec.Model ?? run.Model,
+                    ModelOverride = resolvedStepModel,
                     ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
                     PromptTempDirectory = run.StorageDirPath,
                     RepositoryId = runtimeState.RepoId,
@@ -2263,7 +2279,7 @@ public sealed class DelegatedWorkflowService
                     ]
                 };
 
-                string? requestedModel = exec.Model ?? run.Model;
+                string? requestedModel = resolvedStepModel;
                 AdapterLaunchDegradedException? lastDegradedEx = null;
                 foreach (IHarnessAdapter candidate in candidates)
                 {
