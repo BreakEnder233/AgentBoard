@@ -74,6 +74,7 @@ internal static class CommandRouter
             "checkpoint" => await HandleCheckpointAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "collab" => await HandleCollabAsync(client, context, args, cancellationToken).ConfigureAwait(false),
             "wf" => await HandleWorkflowAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "brick" or "bricks" => await HandleBrickAsync(client, context, args, cancellationToken).ConfigureAwait(false),
 
             // Orchestrator & Ops 领域命令
             "task" => await HandleTaskAsync(client, context, args, cancellationToken).ConfigureAwait(false),
@@ -1036,11 +1037,63 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
+            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|splice|bricks|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
         JsonObject payload = args.CreateArgsBuilder();
+
+        // 运行期热插桩 -> board_workflow_run(action: "splice")
+        if (sub == "splice")
+        {
+            payload["action"] = "splice";
+            ParsedCommandArgs.SetIfNotNull(payload, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            ParsedCommandArgs.SetIfNotNull(payload, "ifGraphVersion", args.GetInt("if-graph-version", "graph-version"));
+            ParsedCommandArgs.SetIfNotNull(payload, "op", args.GetRawString("op", "operation"));
+            ParsedCommandArgs.SetIfNotNull(payload, "anchorStepId", args.GetRawString("anchor-step", "anchor-step-id", "anchor"));
+            ParsedCommandArgs.SetIfNotNull(payload, "anchorExit", args.GetRawString("exit", "anchor-exit"));
+            ParsedCommandArgs.SetIfNotNull(payload, "anchorBranch", args.GetRawString("branch", "anchor-branch"));
+            ParsedCommandArgs.SetIfNotNull(payload, "brickRef", args.GetRawString("brick", "brick-ref"));
+
+            string? draftId = args.GetRawString("draft-id");
+            string? draftSha = args.GetRawString("draft-sha256");
+            if (!string.IsNullOrWhiteSpace(draftId) || !string.IsNullOrWhiteSpace(draftSha))
+            {
+                payload["draftRef"] = new JsonObject
+                {
+                    ["draftId"] = draftId ?? string.Empty,
+                    ["sha256"] = draftSha ?? string.Empty
+                };
+            }
+
+            ParsedCommandArgs.SetIfNotNull(payload, "with", args.GetKeyValueObject("with"));
+            ParsedCommandArgs.SetIfNotNull(payload, "exits", args.GetKeyValueObject("exits", "exit-map"));
+            ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+            if (!string.IsNullOrWhiteSpace(context.IdempotencyKey))
+            {
+                payload["idempotencyKey"] = context.IdempotencyKey;
+            }
+            if (context.IfRevision.HasValue)
+            {
+                payload["ifRevision"] = context.IfRevision.Value;
+            }
+
+            return PrintInvokeResult(await client.InvokeToolAsync("board_workflow_run", payload, ct).ConfigureAwait(false), context);
+        }
+
+        // Brick 目录投影 -> board_manage_workflows(action: "list_bricks")
+        if (sub == "bricks")
+        {
+            payload["action"] = "list_bricks";
+            ParsedCommandArgs.SetIfNotNull(payload, "layer", args.GetRawString("layer"));
+            ParsedCommandArgs.SetIfNotNull(payload, "tag", args.GetRawString("tag"));
+            ParsedCommandArgs.SetIfNotNull(payload, "phase", args.GetRawString("phase"));
+            ParsedCommandArgs.SetIfNotNull(payload, "capability", args.GetRawString("capability"));
+            ParsedCommandArgs.SetIfNotNull(payload, "carrier", args.GetRawString("carrier"));
+            ParsedCommandArgs.SetIfNotNull(payload, "includeShadowed", args.GetBool("include-shadowed"));
+            ParsedCommandArgs.SetIfNotNull(payload, "includeDisabled", args.GetBool("include-disabled"));
+            return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+        }
 
         // 运行态 5 动作 -> board_workflow_run
         if (sub is "start" or "status" or "prompt" or "current-prompt" or "advance" or "cancel")
@@ -1188,6 +1241,67 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "includeLessonLifecycle", args.GetBool("include-lesson-lifecycle"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleBrickAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard brick <list|get|draft|drafts|draft-get> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        switch (sub)
+        {
+            case "list":
+                payload["action"] = "list_bricks";
+                ParsedCommandArgs.SetIfNotNull(payload, "layer", args.GetRawString("layer"));
+                ParsedCommandArgs.SetIfNotNull(payload, "tag", args.GetRawString("tag"));
+                ParsedCommandArgs.SetIfNotNull(payload, "phase", args.GetRawString("phase"));
+                ParsedCommandArgs.SetIfNotNull(payload, "capability", args.GetRawString("capability"));
+                ParsedCommandArgs.SetIfNotNull(payload, "carrier", args.GetRawString("carrier"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeShadowed", args.GetBool("include-shadowed"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeDisabled", args.GetBool("include-disabled"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+
+            case "get":
+                payload["action"] = "get_brick";
+                ParsedCommandArgs.SetIfNotNull(payload, "brickRef", args.GetRawString("brick", "brick-ref", "workflow-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+
+            case "draft":
+                payload["action"] = "submit_draft";
+                ParsedCommandArgs.SetIfNotNull(payload, "bareId", args.GetRawString("bare-id", "id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "assetKind", args.GetRawString("kind", "asset-kind"));
+                ParsedCommandArgs.SetIfNotNull(payload, "contentText", args.GetText("yaml", "content", "content-text"));
+                ParsedCommandArgs.SetIfNotNull(payload, "sourceTaskId", args.GetLong("task-id") ?? args.Global.TaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "sourceRunId", args.GetRawString("run-id", "source-run-id"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+
+            case "drafts":
+                payload["action"] = "list_drafts";
+                ParsedCommandArgs.SetIfNotNull(payload, "assetKind", args.GetRawString("kind", "asset-kind"));
+                ParsedCommandArgs.SetIfNotNull(payload, "approvalStatus", args.GetRawString("status", "approval-status"));
+                ParsedCommandArgs.SetIfNotNull(payload, "sourceTaskId", args.GetLong("task-id") ?? args.Global.TaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "sourceRunId", args.GetRawString("run-id", "source-run-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+                ParsedCommandArgs.SetIfNotNull(payload, "offset", args.GetInt("offset"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+
+            case "draft-get":
+                payload["action"] = "get_draft";
+                ParsedCommandArgs.SetIfNotNull(payload, "draftId", args.GetRawString("draft-id", "id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+
+            default:
+                throw new CliUsageException($"不支持的 brick 子命令：'{sub}'（支持 list | get | draft | drafts | draft-get）。");
+        }
     }
 
     private static async Task<int> HandleCheckpointAsync(
@@ -1373,6 +1487,7 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "executionMode", args.GetRawString("execution-mode", "mode"));
                 ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id"));
                 ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowRecipe", args.GetJsonNode("recipe", "workflow-recipe"));
                 ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
                 ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
                 ParsedCommandArgs.SetIfNotNull(payload, "dependencyIds", args.GetLongList("dependency-ids", "deps"));
@@ -1392,6 +1507,7 @@ internal static class CommandRouter
 
             case "create-batch":
                 ParsedCommandArgs.SetIfNotNull(payload, "tasks", args.GetJsonNode("tasks"));
+                ResolveBatchTaskRecipeFiles(payload);
                 return PrintInvokeResult(await client.InvokeToolAsync("board_create_task_batch", payload, ct).ConfigureAwait(false), context);
 
             case "update":
@@ -1409,6 +1525,8 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowId", args.GetBool("clear-workflow-id"));
                 ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
                 ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowInputs", args.GetBool("clear-workflow-inputs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowRecipe", args.GetJsonNode("recipe", "workflow-recipe"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowRecipe", args.GetBool("clear-workflow-recipe"));
                 ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
                 ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
                 ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-doc-path", "walkthrough-path"));
@@ -2113,6 +2231,51 @@ internal static class CommandRouter
             }
         };
         Console.Error.WriteLine(CliJson.Serialize(err, CliProtocolJsonContext.Default.CliInvokeResponse, context.Pretty));
+    }
+
+    private static void ResolveBatchTaskRecipeFiles(JsonObject payload)
+    {
+        if (!payload.TryGetPropertyValue("tasks", out JsonNode? tasksNode) || tasksNode is not JsonArray tasksArr)
+        {
+            return;
+        }
+
+        foreach (JsonNode? itemNode in tasksArr)
+        {
+            if (itemNode is not JsonObject itemObj)
+            {
+                continue;
+            }
+
+            if (itemObj.TryGetPropertyValue("recipeFile", out JsonNode? rfNode)
+                && rfNode is JsonValue rfVal
+                && rfVal.TryGetValue(out string? filePath)
+                && !string.IsNullOrWhiteSpace(filePath))
+            {
+                string fullPath = Path.GetFullPath(filePath.Trim());
+                if (!File.Exists(fullPath))
+                {
+                    throw new CliUsageException($"批量建单中的 recipeFile 不存在：{fullPath}");
+                }
+
+                string jsonText = File.ReadAllText(fullPath, System.Text.Encoding.UTF8);
+                try
+                {
+                    JsonNode? parsed = JsonNode.Parse(jsonText);
+                    if (parsed is not JsonObject)
+                    {
+                        throw new CliUsageException($"recipeFile '{fullPath}' 必须包含 JSON 对象。");
+                    }
+
+                    itemObj["workflowRecipe"] = parsed;
+                    itemObj.Remove("recipeFile");
+                }
+                catch (JsonException ex)
+                {
+                    throw new CliUsageException($"recipeFile '{fullPath}' JSON 解析失败：{ex.Message}");
+                }
+            }
+        }
     }
 
     private static void TryOpenBrowser(string url)

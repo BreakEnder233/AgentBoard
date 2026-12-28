@@ -77,6 +77,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         SqliteWorkflowRunRepository workflowRunRepo = new(taskRepo);
         workflowRunRepo.Initialize();
         WorkflowRunRepository = workflowRunRepo;
+        SqliteWorkflowDraftRepository workflowDraftRepo = new(taskRepo);
+        workflowDraftRepo.Initialize();
+        WorkflowDraftRepository = workflowDraftRepo;
         TagRepository = new SqliteTagRepository(databasePath, taskRepo);
         TimelineRepository = new SqliteTaskTimelineRepository(databasePath, taskRepo);
         MessageRepository = new SqliteTaskMessageRepository(databasePath, taskRepo);
@@ -235,6 +238,13 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             processRunner,
             notifier,
             resolvedUserHome);
+        WorkflowDraftService = new WorkflowDraftService(
+            WorkflowDraftRepository,
+            new WorkflowLibraryStore(resolvedGlobalWorkflowsRoot, config.RepositoryRoot),
+            config,
+            StorageService,
+            notifier,
+            RepoId);
         WorkflowCoordinator = new WorkflowCoordinator(
             BoardService,
             WorkflowRunRepository,
@@ -254,7 +264,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TaskLedgerService,
             KnowledgeService,
             ResourceLockManager,
-            SteeringService);
+            SteeringService,
+            WorkflowDraftService);
         WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
             BoardService,
             WorkflowRunRepository,
@@ -404,6 +415,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public ITaskRepository TaskRepository { get; }
     public CliIdempotencyStore IdempotencyStore { get; }
     public IWorkflowRunRepository WorkflowRunRepository { get; }
+    public IWorkflowDraftRepository WorkflowDraftRepository { get; }
+    public WorkflowDraftService WorkflowDraftService { get; }
     public ITagRepository TagRepository { get; }
     public ITaskTimelineRepository TimelineRepository { get; }
     public ITaskMessageRepository MessageRepository { get; }

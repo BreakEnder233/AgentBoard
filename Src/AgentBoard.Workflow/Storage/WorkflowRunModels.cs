@@ -65,6 +65,8 @@ public sealed class WorkflowRunRecord
     public string WorkflowName { get; set; } = string.Empty;
     public string WorkflowSourceSha256 { get; set; } = string.Empty;
     public string CompiledGraphJson { get; set; } = string.Empty;
+    public int GraphVersion { get; set; } = 1;
+    public string? SpliceHistoryJson { get; set; }
     public string InputsJson { get; set; } = "{}";
     public WorkflowRunStatus Status { get; set; } = WorkflowRunStatus.Running;
     public string? CurrentStepId { get; set; }
@@ -141,4 +143,43 @@ public sealed class WorkflowStepExecutionRecord
     public string? ReworkCauseNote { get; set; }
     public DateTimeOffset StartedAtUtc { get; set; }
     public DateTimeOffset? EndedAtUtc { get; set; }
+}
+
+/// <summary>
+/// 运行期热插桩审计历史条目（序列化存入 <see cref="WorkflowRunRecord.SpliceHistoryJson"/>）。
+/// </summary>
+public sealed class WorkflowSpliceHistoryEntry
+{
+    public string SpliceId { get; set; } = string.Empty;
+    public int GraphVersionBefore { get; set; }
+    public int GraphVersionAfter { get; set; }
+    public string Operation { get; set; } = string.Empty;
+    public string AnchorStepId { get; set; } = string.Empty;
+    public string? AnchorExit { get; set; }
+    public string? AnchorBranch { get; set; }
+    public bool AnchorIsSubflowDomain { get; set; }
+    public string BrickRef { get; set; } = string.Empty;
+    public string? DraftId { get; set; }
+    public string InsertedDomainId { get; set; } = string.Empty;
+    public string InsertedEntryStepId { get; set; } = string.Empty;
+    public List<string> InsertedStepIds { get; set; } = [];
+    public string? Reason { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public string? Actor { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; }
+}
+
+/// <summary>
+/// 独立 SQLite 幂等表 <c>WorkflowSpliceOperations</c> 记录（UNIQUE(RunId, IdempotencyKey)）。
+/// </summary>
+public sealed class WorkflowSpliceOperationRecord
+{
+    public string SpliceId { get; set; } = string.Empty;
+    public string RunId { get; set; } = string.Empty;
+    public int GraphVersionBefore { get; set; }
+    public int GraphVersionAfter { get; set; }
+    public string IdempotencyKey { get; set; } = string.Empty;
+    public string RequestSha256 { get; set; } = string.Empty;
+    public string ResponseJson { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAtUtc { get; set; }
 }

@@ -29,13 +29,59 @@ public delegate Task<bool> WorkflowAdvanceServerStepDelegate(
     string? artifactPath,
     IReadOnlyDictionary<string, string>? fields = null);
 
+public delegate Task<bool> WorkflowAdvanceServerStepUnderGateDelegate(
+    long taskId,
+    string runId,
+    string executionId,
+    string stepToken,
+    CompiledWorkflowGraph graph,
+    bool succeeded,
+    string verdict,
+    string summary,
+    string? error,
+    string? candidateFingerprint,
+    string? testRunId,
+    string? artifactPath,
+    RunGateToken gate,
+    IReadOnlyDictionary<string, string>? fields = null);
+
+public delegate Task WorkflowManagedTestCompletedDelegate(
+    long taskId,
+    string runId,
+    string executionId,
+    string stepToken,
+    string testRunId,
+    TestRunRecord finished,
+    CancellationToken cancellationToken);
+
 public sealed record WorkflowVerifyCoordinatorCallbacks(
-    WorkflowAdvanceServerStepDelegate AdvanceServerStepAsync,
-    Func<long, string, CancellationToken, Task<WorkflowTaskOperationResult>> DriveCurrentStepAsync,
+    WorkflowAdvanceServerStepUnderGateDelegate AdvanceServerStepUnderGateAsync,
+    Func<long, string, RunGateToken, CancellationToken, Task<WorkflowTaskOperationResult>> DriveCurrentStepUnderGateAsync,
+    WorkflowManagedTestCompletedDelegate OnManagedTestCompletedAsync,
     Func<TaskItem, string, CancellationToken, Task> TryPrepareCandidateAsync,
     Action<long, string, string, string> MarkRunAndTaskFailedInTransaction,
     Func<WorkflowRunRecord, CompiledWorkflowGraph, long, ComposedWorkflowStepPrompt?, WorkflowTaskOperationResult> BuildOperationSuccess,
-    Func<WorkflowRunRecord, CompiledWorkflowGraph, string, string, string?, WorkflowTaskOperationResult> BuildOperationFailure);
+    Func<WorkflowRunRecord, CompiledWorkflowGraph, string, string, string?, WorkflowTaskOperationResult> BuildOperationFailure)
+{
+    public WorkflowVerifyCoordinatorCallbacks(
+        WorkflowAdvanceServerStepDelegate advanceServerStepAsync,
+        Func<long, string, CancellationToken, Task<WorkflowTaskOperationResult>> driveCurrentStepAsync,
+        Func<TaskItem, string, CancellationToken, Task> tryPrepareCandidateAsync,
+        Action<long, string, string, string> markRunAndTaskFailedInTransaction,
+        Func<WorkflowRunRecord, CompiledWorkflowGraph, long, ComposedWorkflowStepPrompt?, WorkflowTaskOperationResult> buildOperationSuccess,
+        Func<WorkflowRunRecord, CompiledWorkflowGraph, string, string, string?, WorkflowTaskOperationResult> buildOperationFailure)
+        : this(
+            (taskId, runId, execId, stepToken, graph, succeeded, verdict, summary, error, fp, testRunId, artifactPath, _, fields) =>
+                advanceServerStepAsync(taskId, runId, execId, stepToken, graph, succeeded, verdict, summary, error, fp, testRunId, artifactPath, fields),
+            (taskId, runId, _, ct) => driveCurrentStepAsync(taskId, runId, ct),
+            (_, _, _, _, _, _, _) => Task.CompletedTask,
+            tryPrepareCandidateAsync,
+            markRunAndTaskFailedInTransaction,
+            buildOperationSuccess,
+            buildOperationFailure)
+    {
+    }
+}
 
 /// <summary>
 /// 工作流验证步骤执行器：收口 <c>verify(mode: test_queue | command | check_preset | check)</c>、
@@ -91,12 +137,13 @@ public sealed class WorkflowVerifyStepExecutor
 
     public int ActiveTestWatcherCount => _attachedTestWatchers.Count;
 
-    public async Task<(bool ShouldContinueLoop, WorkflowTaskOperationResult? Result)> DriveVerifyStepAsync(
+    public async Task<(bool ShouldContinueLoop, WorkflowTaskOperationResult? Result)> DriveVerifyStepUnderGateAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         if (step.Checkpoint is WorkflowCheckpointMode.Before or WorkflowCheckpointMode.Both)
@@ -111,19 +158,20 @@ public sealed class WorkflowVerifyStepExecutor
 
         if (step.VerifyMode == WorkflowVerifyMode.TestQueue)
         {
-            WorkflowTaskOperationResult result = await StartManagedTestVerifyStepAsync(
+            WorkflowTaskOperationResult result = await StartManagedTestVerifyStepUnderGateAsync(
                 taskId,
                 run,
                 exec,
                 graph,
                 step,
+                gate,
                 cancellationToken).ConfigureAwait(false);
             return (false, result);
         }
 
         if (step.VerifyMode == WorkflowVerifyMode.Command)
         {
-            bool shouldContinue = await ExecuteCommandVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+            bool shouldContinue = await ExecuteCommandVerifyStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                 .ConfigureAwait(false);
             return shouldContinue
                 ? (true, null)
@@ -132,7 +180,7 @@ public sealed class WorkflowVerifyStepExecutor
 
         if (step.VerifyMode == WorkflowVerifyMode.Check)
         {
-            bool shouldContinue = await ExecuteCheckVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+            bool shouldContinue = await ExecuteCheckVerifyStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                 .ConfigureAwait(false);
             return shouldContinue
                 ? (true, null)
@@ -141,7 +189,7 @@ public sealed class WorkflowVerifyStepExecutor
 
         if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
         {
-            bool shouldContinue = await ExecuteCheckPresetVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+            bool shouldContinue = await ExecuteCheckPresetVerifyStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                 .ConfigureAwait(false);
             return shouldContinue
                 ? (true, null)
@@ -242,12 +290,13 @@ public sealed class WorkflowVerifyStepExecutor
         }
     }
 
-    public async Task<WorkflowTaskOperationResult> StartManagedTestVerifyStepAsync(
+    public async Task<WorkflowTaskOperationResult> StartManagedTestVerifyStepUnderGateAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         if (_testQueueService is null)
@@ -280,7 +329,7 @@ public sealed class WorkflowVerifyStepExecutor
         bool hasWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
         if (!hasWorkspace)
         {
-            await _callbacks.AdvanceServerStepAsync(
+            await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -292,9 +341,10 @@ public sealed class WorkflowVerifyStepExecutor
                 error: "NO_ACTIVE_WORKSPACE",
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
 
-            return await _callbacks.DriveCurrentStepAsync(taskId, run.RunId, cancellationToken).ConfigureAwait(false);
+            return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken).ConfigureAwait(false);
         }
 
         // 托管测试门禁前先按范围自动提交未提交改动（严格在检查 preSnap.IsClean 之前）
@@ -312,7 +362,7 @@ public sealed class WorkflowVerifyStepExecutor
                 string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
                     ? $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。"
                     : $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先清理或确认工作区改动后再重测。";
-                await _callbacks.AdvanceServerStepAsync(
+                await _callbacks.AdvanceServerStepUnderGateAsync(
                     taskId,
                     run.RunId,
                     exec.ExecutionId,
@@ -324,9 +374,10 @@ public sealed class WorkflowVerifyStepExecutor
                     error: "WORKSPACE_DIRTY_BEFORE_TEST",
                     candidateFingerprint: null,
                     testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
+                    artifactPath: null,
+                    gate).ConfigureAwait(false);
 
-                return await _callbacks.DriveCurrentStepAsync(taskId, run.RunId, cancellationToken).ConfigureAwait(false);
+                return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -420,19 +471,47 @@ public sealed class WorkflowVerifyStepExecutor
         return _callbacks.BuildOperationSuccess(latestRunAfterEnqueue, graph, taskId, composed);
     }
 
-    public async Task<bool> ExecuteCommandVerifyStepAsync(
+    public Task<bool> ExecuteCommandVerifyStepAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        CancellationToken cancellationToken) =>
+        ExecuteCommandVerifyStepUnderGateAsync(taskId, run, exec, graph, step, new RunGateToken(run.RunId), cancellationToken);
+
+    public Task<bool> ExecuteCheckPresetVerifyStepAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        CancellationToken cancellationToken) =>
+        ExecuteCheckPresetVerifyStepUnderGateAsync(taskId, run, exec, graph, step, new RunGateToken(run.RunId), cancellationToken);
+
+    public Task<bool> ExecuteCheckVerifyStepAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        CancellationToken cancellationToken) =>
+        ExecuteCheckVerifyStepUnderGateAsync(taskId, run, exec, graph, step, new RunGateToken(run.RunId), cancellationToken);
+
+    public async Task<bool> ExecuteCommandVerifyStepUnderGateAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<WorkflowDiagnostic> safetyErrors = WorkflowGuardEvaluator.ValidateCommandStepSafety(step);
         if (safetyErrors.Any(d => !d.IsWarning))
         {
             string err = FormatDiagnostics(safetyErrors);
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -444,7 +523,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: err,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
@@ -468,7 +548,7 @@ public sealed class WorkflowVerifyStepExecutor
                 before?.Fingerprint,
                 before?.IsClean ?? false,
                 before?.Fingerprint);
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -480,7 +560,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: preIntegrity.FailureCode ?? preIntegrity.Summary,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         string workingDir = task.WorktreePath!;
@@ -490,7 +571,7 @@ public sealed class WorkflowVerifyStepExecutor
                 || resolvedWorkDir is null
                 || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
             {
-                return await _callbacks.AdvanceServerStepAsync(
+                return await _callbacks.AdvanceServerStepUnderGateAsync(
                     taskId,
                     run.RunId,
                     exec.ExecutionId,
@@ -502,7 +583,8 @@ public sealed class WorkflowVerifyStepExecutor
                     error: "WORKING_DIR_SANDBOX_VIOLATION",
                     candidateFingerprint: null,
                     testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
+                    artifactPath: null,
+                    gate).ConfigureAwait(false);
             }
 
             workingDir = resolvedWorkDir;
@@ -518,7 +600,7 @@ public sealed class WorkflowVerifyStepExecutor
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -530,7 +612,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: ex.Message,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         VcsCandidateSnapshot after = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
@@ -549,7 +632,7 @@ public sealed class WorkflowVerifyStepExecutor
                 ? $"verify(mode: command) 候选完整性失败：{integrity.Summary}"
                 : $"verify(mode: command) 失败（exit={cmdResult.ExitCode}）：{outputTail}";
 
-        return await _callbacks.AdvanceServerStepAsync(
+        return await _callbacks.AdvanceServerStepUnderGateAsync(
             taskId,
             run.RunId,
             exec.ExecutionId,
@@ -561,21 +644,23 @@ public sealed class WorkflowVerifyStepExecutor
             error: passed ? null : (!integrity.Valid ? integrity.FailureCode : summary),
             candidateFingerprint: passed ? after.Fingerprint : null,
             testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
+            artifactPath: null,
+            gate).ConfigureAwait(false);
     }
 
-    public async Task<bool> ExecuteCheckPresetVerifyStepAsync(
+    public async Task<bool> ExecuteCheckPresetVerifyStepUnderGateAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         string? resolvedPresetName = WorkflowPromptComposer.RenderCheckPreset(run, graph, step);
         if (string.IsNullOrWhiteSpace(resolvedPresetName))
         {
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -587,13 +672,14 @@ public sealed class WorkflowVerifyStepExecutor
                 error: "CHECK_PRESET_EMPTY",
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         // 安全红线：严禁读取任务 Worktree 内的 .agentboard.json，必须且仅能从主仓库受信任的 _boardService.Config.CheckPresets 读取。
         if (!_boardService.Config.TryGetCheckPreset(resolvedPresetName, out WorkflowCheckPresetConfig? preset) || preset is null)
         {
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -605,7 +691,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: "CHECK_PRESET_NOT_FOUND",
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         IReadOnlyList<WorkflowDiagnostic> presetSafetyErrors = WorkflowGuardEvaluator.ValidateCheckPresetConfigSafety(
@@ -615,7 +702,7 @@ public sealed class WorkflowVerifyStepExecutor
         if (presetSafetyErrors.Any(d => !d.IsWarning))
         {
             string err = FormatDiagnostics(presetSafetyErrors);
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -627,7 +714,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: err,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
@@ -651,7 +739,7 @@ public sealed class WorkflowVerifyStepExecutor
                 before?.Fingerprint,
                 before?.IsClean ?? false,
                 before?.Fingerprint);
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -663,7 +751,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: preIntegrity.FailureCode ?? preIntegrity.Summary,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         string workingDir = task.WorktreePath!;
@@ -673,7 +762,7 @@ public sealed class WorkflowVerifyStepExecutor
                 || resolvedWorkDir is null
                 || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
             {
-                return await _callbacks.AdvanceServerStepAsync(
+                return await _callbacks.AdvanceServerStepUnderGateAsync(
                     taskId,
                     run.RunId,
                     exec.ExecutionId,
@@ -685,7 +774,8 @@ public sealed class WorkflowVerifyStepExecutor
                     error: "WORKING_DIR_SANDBOX_VIOLATION",
                     candidateFingerprint: null,
                     testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
+                    artifactPath: null,
+                    gate).ConfigureAwait(false);
             }
 
             workingDir = resolvedWorkDir;
@@ -701,7 +791,7 @@ public sealed class WorkflowVerifyStepExecutor
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -713,7 +803,8 @@ public sealed class WorkflowVerifyStepExecutor
                 error: ex.Message,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         VcsCandidateSnapshot after = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
@@ -732,7 +823,7 @@ public sealed class WorkflowVerifyStepExecutor
                 ? $"verify(mode: check_preset '{resolvedPresetName}') 候选完整性失败：{integrity.Summary}"
                 : $"verify(mode: check_preset '{resolvedPresetName}') 失败（exit={cmdResult.ExitCode}）：{outputTail}";
 
-        return await _callbacks.AdvanceServerStepAsync(
+        return await _callbacks.AdvanceServerStepUnderGateAsync(
             taskId,
             run.RunId,
             exec.ExecutionId,
@@ -744,15 +835,17 @@ public sealed class WorkflowVerifyStepExecutor
             error: passed ? null : (!integrity.Valid ? integrity.FailureCode : summary),
             candidateFingerprint: passed ? after.Fingerprint : null,
             testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
+            artifactPath: null,
+            gate).ConfigureAwait(false);
     }
 
-    public async Task<bool> ExecuteCheckVerifyStepAsync(
+    public async Task<bool> ExecuteCheckVerifyStepUnderGateAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
@@ -770,7 +863,7 @@ public sealed class WorkflowVerifyStepExecutor
             cancellationToken).ConfigureAwait(false);
         WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
 
-        return await _callbacks.AdvanceServerStepAsync(
+        return await _callbacks.AdvanceServerStepUnderGateAsync(
             taskId,
             run.RunId,
             exec.ExecutionId,
@@ -782,7 +875,8 @@ public sealed class WorkflowVerifyStepExecutor
             error: checkResult.Passed ? null : (checkResult.FailureCode ?? checkResult.Summary),
             candidateFingerprint: checkResult.Passed ? checkCtx.CurrentCandidateFingerprint : null,
             testRunId: null,
-            artifactPath: checkResult.ResolvedArtifactPath).ConfigureAwait(false);
+            artifactPath: checkResult.ResolvedArtifactPath,
+            gate).ConfigureAwait(false);
     }
 
     public async Task<WorkflowCheckEvaluationContext> BuildCheckEvaluationContextAsync(
@@ -1085,68 +1179,14 @@ public sealed class WorkflowVerifyStepExecutor
                     return;
                 }
 
-                WorkflowRunRecord? latestRun = _workflowRepository.GetRun(runId);
-                if (latestRun is null
-                    || latestRun.IsTerminal
-                    || !string.Equals(latestRun.CurrentStepToken, stepToken, StringComparison.Ordinal))
-                {
-                    return;
-                }
-
-                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(latestRun);
-                CompiledWorkflowStep step = graph.GetStepRequired(latestRun.CurrentStepId!);
-                TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
-
-                bool passed = finished.Status == Enum_TestRunStatus.Succeeded;
-                string? fingerprint = null;
-                string? extraError = null;
-                if (task is not null && await _vcsProvider.HasActiveWorkspaceAsync(task, CancellationToken.None).ConfigureAwait(false))
-                {
-                    VcsCandidateSnapshot postSnap = await _vcsProvider.CaptureCandidateAsync(task, CancellationToken.None).ConfigureAwait(false);
-                    if (step.RequireCleanCandidate && !postSnap.IsClean)
-                    {
-                        passed = false;
-                        extraError = "托管测试结束后工作区出现未提交脏改动（requireCleanCandidate=true）。";
-                    }
-                    else
-                    {
-                        fingerprint = postSnap.Fingerprint;
-                    }
-                }
-
-                string summary = extraError ?? finished.Summary ?? (passed ? "托管测试验证通过。" : "托管测试验证未通过。");
-                string? error = passed ? null : (extraError ?? finished.ErrorMessage ?? summary);
-
-                _stateProbe.EnterServerSideTransition(taskId);
-                try
-                {
-                    bool advanced = await _callbacks.AdvanceServerStepAsync(
-                        taskId,
-                        runId,
-                        executionId,
-                        stepToken,
-                        graph,
-                        succeeded: passed,
-                        verdict: passed ? "pass" : "fail",
-                        summary: summary,
-                        error: error,
-                        candidateFingerprint: passed ? fingerprint : null,
-                        testRunId: testRunId,
-                        artifactPath: finished.LogFilePath).ConfigureAwait(false);
-
-                    if (advanced)
-                    {
-                        WorkflowRunRecord? postRun = _workflowRepository.GetRun(runId);
-                        if (postRun is not null && !postRun.IsTerminal)
-                        {
-                            await _callbacks.DriveCurrentStepAsync(taskId, runId, CancellationToken.None).ConfigureAwait(false);
-                        }
-                    }
-                }
-                finally
-                {
-                    _stateProbe.ExitServerSideTransition(taskId);
-                }
+                await _callbacks.OnManagedTestCompletedAsync(
+                    taskId,
+                    runId,
+                    executionId,
+                    stepToken,
+                    testRunId,
+                    finished,
+                    CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -1157,6 +1197,81 @@ public sealed class WorkflowVerifyStepExecutor
                 _attachedTestWatchers.TryRemove(watchKey, out _);
             }
         });
+    }
+
+    internal async Task CompleteManagedTestUnderGateAsync(
+        long taskId,
+        string runId,
+        string executionId,
+        string stepToken,
+        string testRunId,
+        TestRunRecord finished,
+        RunGateToken gate,
+        CancellationToken cancellationToken)
+    {
+        WorkflowRunRecord? latestRun = _workflowRepository.GetRun(runId);
+        if (latestRun is null
+            || latestRun.IsTerminal
+            || !string.Equals(latestRun.CurrentStepToken, stepToken, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(latestRun);
+        CompiledWorkflowStep step = graph.GetStepRequired(latestRun.CurrentStepId!);
+        TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
+
+        bool passed = finished.Status == Enum_TestRunStatus.Succeeded;
+        string? fingerprint = null;
+        string? extraError = null;
+        if (task is not null && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+        {
+            VcsCandidateSnapshot postSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+            if (step.RequireCleanCandidate && !postSnap.IsClean)
+            {
+                passed = false;
+                extraError = "托管测试结束后工作区出现未提交脏改动（requireCleanCandidate=true）。";
+            }
+            else
+            {
+                fingerprint = postSnap.Fingerprint;
+            }
+        }
+
+        string summary = extraError ?? finished.Summary ?? (passed ? "托管测试验证通过。" : "托管测试验证未通过。");
+        string? error = passed ? null : (extraError ?? finished.ErrorMessage ?? summary);
+
+        _stateProbe.EnterServerSideTransition(taskId);
+        try
+        {
+            bool advanced = await _callbacks.AdvanceServerStepUnderGateAsync(
+                taskId,
+                runId,
+                executionId,
+                stepToken,
+                graph,
+                succeeded: passed,
+                verdict: passed ? "pass" : "fail",
+                summary: summary,
+                error: error,
+                candidateFingerprint: passed ? fingerprint : null,
+                testRunId: testRunId,
+                artifactPath: finished.LogFilePath,
+                gate).ConfigureAwait(false);
+
+            if (advanced)
+            {
+                WorkflowRunRecord? postRun = _workflowRepository.GetRun(runId);
+                if (postRun is not null && !postRun.IsTerminal)
+                {
+                    await _callbacks.DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            _stateProbe.ExitServerSideTransition(taskId);
+        }
     }
 
     private static bool IsStepExecutionTerminal(WorkflowStepExecutionRecord exec) =>

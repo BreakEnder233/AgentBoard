@@ -145,14 +145,48 @@ public sealed class BoardMcpWorkflowHandler
                 }),
             "mark_promoted" => HandleUpdateLessonLifecycle(args, repoSelector, LessonLifecycleStatuses.Promoted),
             "retire" => HandleUpdateLessonLifecycle(args, repoSelector, LessonLifecycleStatuses.Retired),
-            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics / lesson_lifecycle / mark_promoted / retire）。")
+            "list_bricks" or "bricks" => _workflowApp.ListBricks(
+                McpJsonArgReader.GetString(args, "layer"),
+                McpJsonArgReader.GetString(args, "tag"),
+                McpJsonArgReader.GetString(args, "phase"),
+                McpJsonArgReader.GetString(args, "capability"),
+                McpJsonArgReader.GetString(args, "carrier"),
+                McpJsonArgReader.GetBool(args, "includeShadowed") ?? false,
+                McpJsonArgReader.GetBool(args, "includeDisabled") ?? false,
+                ctx),
+            "get_brick" => _workflowApp.GetBrick(
+                (McpJsonArgReader.GetString(args, "brickRef")
+                    ?? McpJsonArgReader.GetString(args, "brick")
+                    ?? McpJsonArgReader.RequireString(args, "workflowId")).Trim(),
+                ctx),
+            "submit_draft" => _workflowApp.SubmitDraft(
+                McpJsonArgReader.GetString(args, "assetKind") ?? McpJsonArgReader.GetString(args, "kind"),
+                McpJsonArgReader.RequireString(args, "bareId").Trim(),
+                McpJsonArgReader.RequireString(args, "contentText"),
+                McpJsonArgReader.GetLong(args, "sourceTaskId") ?? McpJsonArgReader.GetLong(args, "taskId"),
+                McpJsonArgReader.GetString(args, "sourceRunId") ?? McpJsonArgReader.GetString(args, "runId"),
+                repoSelector ?? ctx?.RepoId),
+            "list_drafts" or "drafts" => _workflowApp.ListDrafts(
+                McpJsonArgReader.GetString(args, "assetKind") ?? McpJsonArgReader.GetString(args, "kind"),
+                McpJsonArgReader.GetString(args, "approvalStatus") ?? McpJsonArgReader.GetString(args, "status"),
+                McpJsonArgReader.GetLong(args, "sourceTaskId") ?? McpJsonArgReader.GetLong(args, "taskId"),
+                McpJsonArgReader.GetString(args, "sourceRunId") ?? McpJsonArgReader.GetString(args, "runId"),
+                McpJsonArgReader.GetInt(args, "limit") ?? 100,
+                McpJsonArgReader.GetInt(args, "offset") ?? 0,
+                repoSelector ?? ctx?.RepoId),
+            "get_draft" => _workflowApp.GetDraft(
+                McpJsonArgReader.RequireString(args, "draftId").Trim(),
+                repoSelector ?? ctx?.RepoId),
+            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics / lesson_lifecycle / mark_promoted / retire / list_bricks / get_brick / submit_draft / list_drafts / get_draft）。")
         };
     }
 
     public async Task<object> HandleWorkflowRunAsync(
         JsonElement args,
         string? repoSelector,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? ambientIfRevision = null,
+        string? ambientIdempotencyKey = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
@@ -267,8 +301,60 @@ public sealed class BoardMcpWorkflowHandler
                 return WorkflowApplicationService.BuildSanitizedOperationPayload(cancelled);
             }
 
+            case "splice":
+            {
+                string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
+                int expectedGraphVersion = McpJsonArgReader.GetInt(args, "ifGraphVersion")
+                    ?? McpJsonArgReader.GetInt(args, "expectedGraphVersion")
+                    ?? 0;
+                long? expectedRevision = McpJsonArgReader.GetLong(args, "expectedTaskRevision")
+                    ?? McpJsonArgReader.GetLong(args, "expectedRevision")
+                    ?? McpJsonArgReader.GetLong(args, "ifRevision")
+                    ?? ambientIfRevision
+                    ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
+                string op = McpJsonArgReader.GetString(args, "op")
+                    ?? McpJsonArgReader.GetString(args, "operation")
+                    ?? string.Empty;
+                string anchorStep = McpJsonArgReader.GetString(args, "anchorStepId")
+                    ?? McpJsonArgReader.GetString(args, "anchorStep")
+                    ?? string.Empty;
+                string? anchorExit = McpJsonArgReader.GetString(args, "anchorExit")
+                    ?? McpJsonArgReader.GetString(args, "exit");
+                string? anchorBranch = McpJsonArgReader.GetString(args, "anchorBranch")
+                    ?? McpJsonArgReader.GetString(args, "branch");
+                string? brickRef = McpJsonArgReader.GetString(args, "brickRef")
+                    ?? McpJsonArgReader.GetString(args, "brick");
+                WorkflowDraftRef? draftRef = ReadDraftRef(args, "draftRef");
+                string reason = McpJsonArgReader.GetString(args, "reason") ?? string.Empty;
+                string key = McpJsonArgReader.GetString(args, "idempotencyKey")
+                    ?? McpJsonArgReader.GetString(args, "key")
+                    ?? ambientIdempotencyKey
+                    ?? string.Empty;
+
+                return await _workflowApp.SpliceWorkflowRunAsync(
+                    runId,
+                    new WorkflowSpliceRequest
+                    {
+                        ExpectedGraphVersion = expectedGraphVersion,
+                        ExpectedTaskRevision = expectedRevision,
+                        Operation = op,
+                        AnchorStepId = anchorStep,
+                        AnchorExit = anchorExit,
+                        AnchorBranch = anchorBranch,
+                        BrickRef = brickRef,
+                        DraftRef = draftRef,
+                        With = ReadStringDictionary(args, "with"),
+                        Exits = ReadStringDictionary(args, "exits"),
+                        Reason = reason,
+                        IdempotencyKey = key,
+                        Actor = McpJsonArgReader.GetString(args, "actor") ?? "orchestrator"
+                    },
+                    repoSelector,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             default:
-                throw new ArgumentException($"不支持的工作流运行操作：{action}（支持 start / status / current_prompt / advance / cancel）。");
+                throw new ArgumentException($"不支持的工作流运行操作：{action}（支持 start / status / current_prompt / advance / cancel / splice）。");
         }
     }
 
@@ -294,8 +380,40 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
-        string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
         const string auditSource = "user:mcp_app";
+
+        if (action is "approve_draft_trial" or "promote_draft" or "reject_draft")
+        {
+            string draftId = McpJsonArgReader.RequireString(args, "draftId").Trim();
+            string actor = McpJsonArgReader.GetString(args, "approvedBy")
+                ?? McpJsonArgReader.GetString(args, "rejectedBy")
+                ?? "user";
+
+            return action switch
+            {
+                "approve_draft_trial" => _workflowApp.ApproveDraftForTrial(
+                    draftId,
+                    McpJsonArgReader.RequireString(args, "expectedContentSha256").Trim(),
+                    actor,
+                    auditSource,
+                    repoSelector),
+                "promote_draft" => _workflowApp.PromoteDraft(
+                    draftId,
+                    McpJsonArgReader.RequireString(args, "expectedContentSha256").Trim(),
+                    McpJsonArgReader.GetString(args, "targetLayer") ?? McpJsonArgReader.GetString(args, "layer"),
+                    actor,
+                    auditSource,
+                    repoSelector),
+                "reject_draft" => _workflowApp.RejectDraft(
+                    draftId,
+                    actor,
+                    auditSource,
+                    repoSelector),
+                _ => throw new ArgumentException($"不支持的草稿审批操作：{action}")
+            };
+        }
+
+        string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
 
         if (action == "get")
         {
@@ -618,5 +736,19 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         return dict;
+    }
+
+    private static WorkflowDraftRef? ReadDraftRef(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(propertyName, out JsonElement prop)
+            || prop.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        string draftId = McpJsonArgReader.GetString(prop, "draftId") ?? string.Empty;
+        string sha256 = McpJsonArgReader.GetString(prop, "sha256") ?? string.Empty;
+        return new WorkflowDraftRef(draftId, sha256);
     }
 }

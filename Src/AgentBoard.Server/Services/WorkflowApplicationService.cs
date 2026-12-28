@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -79,6 +80,384 @@ public sealed class WorkflowApplicationService
             globalWorkflowsRoot = library.GlobalWorkflowsRoot,
             repoWorkflowsRoot = library.RepoWorkflowsRoot,
             workflows = items
+        };
+    }
+
+    public object ListBricks(
+        string? rawLayer,
+        string? tag,
+        string? phase,
+        string? capability,
+        string? carrier,
+        bool includeShadowed,
+        bool includeDisabled,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ListBricks(rawLayer, tag, phase, capability, carrier, includeShadowed, includeDisabled, ctx);
+    }
+
+    public object ListBricks(
+        string? rawLayer,
+        string? tag,
+        string? phase,
+        string? capability,
+        string? carrier,
+        bool includeShadowed,
+        bool includeDisabled,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowSourceLayer? layerFilter = ParseSourceLayerOptional(rawLayer);
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        IReadOnlyList<WorkflowBrickSummary> bricks = library.ListBricks(
+            tagFilter: tag,
+            phaseFilter: phase,
+            capabilityFilter: capability,
+            carrierFilter: carrier,
+            layerFilter: layerFilter,
+            includeDisabled: includeDisabled,
+            includeShadowed: includeShadowed);
+
+        Dictionary<string, WorkflowBrickAnalytics> statsByRef = new(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            WorkflowAnalyticsResult analytics = GetAnalytics(
+                workflowId: null,
+                limit: 100,
+                carrier: "all",
+                ctx: ctx,
+                includeRounds: false,
+                includeLessonLifecycle: false);
+            if (analytics.Bricks is { Count: > 0 })
+            {
+                foreach (WorkflowBrickAnalytics b in analytics.Bricks)
+                {
+                    statsByRef[b.BrickRef] = b;
+                }
+            }
+        }
+        catch
+        {
+            // 聚合统计不可用时降级为空指标，不阻断 Brick 目录浏览
+        }
+
+        var enriched = bricks.Select(b =>
+        {
+            statsByRef.TryGetValue(b.CanonicalRef, out WorkflowBrickAnalytics? metrics);
+            return new
+            {
+                canonicalRef = b.CanonicalRef,
+                bareId = b.BareId,
+                layer = b.Layer,
+                trustLevel = b.TrustLevel,
+                name = b.Name,
+                description = b.Description,
+                isReadOnly = b.IsReadOnly,
+                sourceSha256 = b.SourceSha256,
+                hasCommandVerify = b.HasCommandVerify,
+                brick = b.Brick,
+                inputs = b.Inputs,
+                exits = b.Exits,
+                shadowedBy = b.ShadowedBy,
+                filePath = b.FilePath,
+                analytics = metrics
+            };
+        }).ToList();
+
+        return new
+        {
+            repoId = ctx?.RepoId,
+            hasRepoLibrary = ctx is not null,
+            count = enriched.Count,
+            bricks = enriched
+        };
+    }
+
+    public object GetBrick(string brickRef, string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return GetBrick(brickRef, ctx);
+    }
+
+    public object GetBrick(string brickRef, BoardRepositoryContext? ctx)
+    {
+        if (string.IsNullOrWhiteSpace(brickRef))
+        {
+            throw new ArgumentException("缺少必填参数：brickRef / workflowId。");
+        }
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (!library.TryGet(brickRef.Trim(), out WorkflowSourceDocument? doc, out string? error) || doc is null)
+        {
+            throw new KeyNotFoundException(error ?? $"未找到 Brick '{brickRef}'。");
+        }
+
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(doc.YamlContent);
+        if (!parsed.Succeeded || parsed.Definition is null)
+        {
+            throw new InvalidOperationException($"Brick '{doc.CanonicalRef}' 解析失败：{parsed.Error?.Message}");
+        }
+
+        if (parsed.Definition.Kind != WorkflowKind.Subflow)
+        {
+            throw new ArgumentException($"'{doc.CanonicalRef}' 不是 kind: subflow（无法作为 Brick 获取）。");
+        }
+
+        WorkflowCompileResult compiled = library.LoadAndCompile(doc.CanonicalRef);
+        WorkflowBrickAnalytics? brickStats = null;
+        try
+        {
+            WorkflowAnalyticsResult analytics = GetAnalytics(null, 100, "all", ctx, false, false);
+            brickStats = analytics.Bricks?.FirstOrDefault(
+                b => string.Equals(b.BrickRef, doc.CanonicalRef, StringComparison.OrdinalIgnoreCase));
+        }
+        catch
+        {
+            // ignore stats error
+        }
+
+        return new
+        {
+            canonicalRef = doc.CanonicalRef,
+            bareId = doc.BareId,
+            layer = doc.Layer,
+            trustLevel = doc.Layer == WorkflowSourceLayer.Builtin ? "builtin" : "verified",
+            name = string.IsNullOrWhiteSpace(parsed.Definition.Name) ? doc.BareId : parsed.Definition.Name,
+            description = parsed.Definition.Description ?? string.Empty,
+            isReadOnly = doc.IsReadOnly,
+            sourceSha256 = doc.SourceSha256,
+            filePath = doc.FilePath,
+            brick = parsed.Definition.Brick,
+            inputs = parsed.Definition.Inputs,
+            exits = parsed.Definition.Exits,
+            yamlContent = doc.YamlContent,
+            valid = compiled.Succeeded,
+            hasCommandVerify = compiled.Graph?.HasCommandVerify ?? false,
+            diagnostics = compiled.Diagnostics,
+            preview = compiled.Graph?.BuildPreview(),
+            analytics = brickStats
+        };
+    }
+
+    public object SubmitDraft(
+        string? rawAssetKind,
+        string bareId,
+        string contentText,
+        long? sourceTaskId,
+        string? sourceRunId,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowDraftAssetKind assetKind = ParseDraftAssetKind(rawAssetKind);
+        WorkflowDraftSubmissionResult submitted = ctx.WorkflowDraftService.SubmitDraft(new SubmitWorkflowDraftRequest
+        {
+            AssetKind = assetKind,
+            BareId = bareId,
+            ContentText = contentText,
+            SourceTaskId = sourceTaskId,
+            SourceRunId = sourceRunId,
+            RepoId = ctx.RepoId
+        });
+
+        return new
+        {
+            repoId = ctx.RepoId,
+            draft = submitted.Draft,
+            mirrorFilePath = submitted.MirrorFilePath
+        };
+    }
+
+    public object ListDrafts(
+        string? rawAssetKind,
+        string? rawApprovalStatus,
+        long? sourceTaskId,
+        string? sourceRunId,
+        int limit,
+        int offset,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowDraftAssetKind? kindFilter = string.IsNullOrWhiteSpace(rawAssetKind)
+            ? null
+            : ParseDraftAssetKind(rawAssetKind);
+        WorkflowDraftApprovalStatus? statusFilter = string.IsNullOrWhiteSpace(rawApprovalStatus)
+            ? null
+            : ParseDraftApprovalStatus(rawApprovalStatus);
+
+        IReadOnlyList<WorkflowDraftAssetRecord> drafts = ctx.WorkflowDraftService.ListDrafts(
+            repoId: ctx.RepoId,
+            assetKind: kindFilter,
+            approvalStatus: statusFilter,
+            sourceTaskId: sourceTaskId,
+            sourceRunId: sourceRunId,
+            limit: limit,
+            offset: offset);
+
+        return new
+        {
+            repoId = ctx.RepoId,
+            count = drafts.Count,
+            drafts
+        };
+    }
+
+    public object GetDraft(string draftId, string? repoSelector)
+    {
+        if (string.IsNullOrWhiteSpace(draftId))
+        {
+            throw new ArgumentException("缺少必填参数：draftId。");
+        }
+
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowDraftAssetRecord draft = ctx.WorkflowDraftService.GetDraft(draftId.Trim())
+            ?? throw new KeyNotFoundException($"找不到工作流草稿 '{draftId}'。");
+        return new
+        {
+            repoId = ctx.RepoId,
+            draft
+        };
+    }
+
+    public object ApproveDraftForTrial(
+        string draftId,
+        string expectedContentSha256,
+        string approvedBy,
+        string approvalSource,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowDraftAssetRecord approved = ctx.WorkflowDraftService.ApproveForTrial(
+            draftId,
+            expectedContentSha256,
+            approvedBy,
+            approvalSource);
+        return new
+        {
+            repoId = ctx.RepoId,
+            approved = true,
+            draft = approved
+        };
+    }
+
+    public object PromoteDraft(
+        string draftId,
+        string expectedContentSha256,
+        string? rawTargetLayer,
+        string approvedBy,
+        string approvalSource,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowSourceLayer targetLayer = ParseSourceLayerOptional(rawTargetLayer) ?? WorkflowSourceLayer.Repo;
+        PromoteWorkflowDraftResult promoted = ctx.WorkflowDraftService.PromoteDraft(
+            draftId,
+            expectedContentSha256,
+            targetLayer,
+            approvedBy,
+            approvalSource);
+        return new
+        {
+            repoId = ctx.RepoId,
+            promoted = true,
+            promotedTargetRef = promoted.PromotedTargetRef,
+            savedFilePath = promoted.SavedFilePath,
+            draft = promoted.Draft
+        };
+    }
+
+    public object RejectDraft(
+        string draftId,
+        string rejectedBy,
+        string approvalSource,
+        string? repoSelector)
+    {
+        BoardRepositoryContext ctx = _repoManager.ResolveRequiredContext(repoSelector);
+        WorkflowDraftAssetRecord rejected = ctx.WorkflowDraftService.RejectDraft(
+            draftId,
+            rejectedBy,
+            approvalSource);
+        return new
+        {
+            repoId = ctx.RepoId,
+            rejected = true,
+            draft = rejected
+        };
+    }
+
+    public async Task<object> SpliceWorkflowRunAsync(
+        string runId,
+        WorkflowSpliceRequest request,
+        string? repoSelector,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+
+        string normalizedRunId = runId.Trim();
+        if (!normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"运行期热插桩（wf splice）目前仅支持 task_bound 运行（以 '{TaskBoundRunIdPrefix}' 开头），实际收到：'{normalizedRunId}'。");
+        }
+
+        BoardRepositoryContext ctx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+        WorkflowSpliceOperationResult result = await ctx.WorkflowCoordinator
+            .SpliceAsync(normalizedRunId, request, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!result.Succeeded)
+        {
+            string primaryCode = result.Diagnostics.FirstOrDefault(d => !d.IsWarning)?.Code ?? "WORKFLOW_SPLICE_FAILED";
+            throw new GovernanceGateException(
+                primaryCode,
+                result.TaskId ?? 0,
+                FormatDiagnostics(result.Diagnostics));
+        }
+
+        return new
+        {
+            succeeded = true,
+            replayed = result.Replayed,
+            repoId = ctx.RepoId,
+            spliceId = result.SpliceId,
+            runId = result.RunId,
+            taskId = result.TaskId,
+            graphVersionBefore = result.GraphVersionBefore,
+            graphVersionAfter = result.GraphVersionAfter,
+            brickRef = result.CanonicalBrickRef,
+            insertedDomainId = result.InsertedDomainId,
+            insertedEntryStepId = result.InsertedEntryStepId,
+            insertedStepIds = result.InsertedStepIds,
+            anchorIsSubflowDomain = result.AnchorIsSubflowDomain,
+            autoAttachedBeforeCheckpoint = result.AutoAttachedBeforeCheckpoint,
+            diagnostics = result.Diagnostics,
+            run = result.Run is null ? null : BuildSanitizedRunSummary(result.Run)
+        };
+    }
+
+    private static WorkflowDraftAssetKind ParseDraftAssetKind(string? rawKind)
+    {
+        if (string.IsNullOrWhiteSpace(rawKind))
+        {
+            return WorkflowDraftAssetKind.Brick;
+        }
+
+        return rawKind.Trim().ToLowerInvariant() switch
+        {
+            "brick" or "subflow" => WorkflowDraftAssetKind.Brick,
+            "check_preset" or "checkpreset" or "check_preset_proposal" or "checkpresetproposal" => WorkflowDraftAssetKind.CheckPresetProposal,
+            _ => throw new ArgumentException($"不支持的草稿资产类型 '{rawKind}'（支持 brick / check_preset_proposal）。")
+        };
+    }
+
+    private static WorkflowDraftApprovalStatus ParseDraftApprovalStatus(string rawStatus)
+    {
+        return rawStatus.Trim().ToLowerInvariant() switch
+        {
+            "pending" => WorkflowDraftApprovalStatus.Pending,
+            "trial_approved" or "trialapproved" => WorkflowDraftApprovalStatus.TrialApproved,
+            "promoted" => WorkflowDraftApprovalStatus.Promoted,
+            "rejected" => WorkflowDraftApprovalStatus.Rejected,
+            _ => throw new ArgumentException($"不支持的草稿审批状态 '{rawStatus}'（支持 pending / trial_approved / promoted / rejected）。")
         };
     }
 
@@ -1063,6 +1442,21 @@ public sealed class WorkflowApplicationService
     {
         bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
         bool suppressToken = ShouldSuppressStepToken(run, currentStep);
+        List<WorkflowSpliceHistoryEntry>? spliceHistory = null;
+        if (!string.IsNullOrWhiteSpace(run.SpliceHistoryJson))
+        {
+            try
+            {
+                spliceHistory = JsonSerializer.Deserialize<List<WorkflowSpliceHistoryEntry>>(
+                    run.SpliceHistoryJson,
+                    BoardJsonOptions.McpCompact);
+            }
+            catch (JsonException)
+            {
+                spliceHistory = null;
+            }
+        }
+
         return new
         {
             runId = run.RunId,
@@ -1072,6 +1466,9 @@ public sealed class WorkflowApplicationService
             workflowId = run.WorkflowId,
             workflowName = run.WorkflowName,
             workflowSourceSha256 = run.WorkflowSourceSha256,
+            graphVersion = Math.Max(1, run.GraphVersion),
+            spliceCount = spliceHistory?.Count ?? 0,
+            spliceHistory,
             status = run.Status,
             isTerminal = run.IsTerminal,
             waitingApproval,

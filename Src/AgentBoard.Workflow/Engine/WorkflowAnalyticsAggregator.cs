@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Workflow.Dsl;
@@ -97,6 +98,20 @@ public sealed record WorkflowBrickAnalytics(
     long TotalCachedTokens,
     decimal TotalEstimatedCostUsd);
 
+public sealed record WorkflowSplicePromotionCandidate(
+    string BrickRef,
+    string Operation,
+    string AnchorStepId,
+    string? AnchorExit,
+    int SpliceCount,
+    int DistinctRunCount,
+    int DistinctTaskCount,
+    int PostSpliceCompletedRunCount,
+    double PostSpliceCompletionRate,
+    IReadOnlyList<string> WorkflowIds,
+    IReadOnlyList<string> SampleReasons,
+    string Recommendation);
+
 public sealed record WorkflowAnalyticsResult(
     string? WorkflowIdFilter,
     int TotalRuns,
@@ -117,7 +132,8 @@ public sealed record WorkflowAnalyticsResult(
     IReadOnlyList<WorkflowRoundAnalytics>? Rounds = null,
     WorkflowReworkBreakdown? ReworkBreakdown = null,
     RepoLessonLifecycleReport? LessonLifecycle = null,
-    IReadOnlyList<WorkflowBrickAnalytics>? Bricks = null);
+    IReadOnlyList<WorkflowBrickAnalytics>? Bricks = null,
+    IReadOnlyList<WorkflowSplicePromotionCandidate>? SplicePromotionCandidates = null);
 
 /// <summary>
 /// 多运行聚合分析器（analytics）：
@@ -333,6 +349,7 @@ public static class WorkflowAnalyticsAggregator
 
         WorkflowReworkBreakdown reworkBreakdown = ComputeReworkBreakdown(nonSyntheticExecutions);
         IReadOnlyList<WorkflowBrickAnalytics> brickAnalytics = AggregateBricks(filtered);
+        IReadOnlyList<WorkflowSplicePromotionCandidate> splicePromotionCandidates = AggregateSplicePromotionCandidates(filtered);
 
         return new WorkflowAnalyticsResult(
             normalizedFilter,
@@ -353,7 +370,128 @@ public static class WorkflowAnalyticsAggregator
             modelUsage,
             rounds,
             reworkBreakdown,
-            Bricks: brickAnalytics);
+            Bricks: brickAnalytics,
+            SplicePromotionCandidates: splicePromotionCandidates);
+    }
+
+    /// <summary>
+    /// 独立聚合运行期热插桩（Runtime Splice）高频模式，产出推荐沉淀到模板/Recipe 的 <c>SplicePromotionCandidates</c>（不污染文本教训表）。
+    /// </summary>
+    public static IReadOnlyList<WorkflowSplicePromotionCandidate> AggregateSplicePromotionCandidates(
+        IReadOnlyList<WorkflowRunAnalyticsInput> runs,
+        int minSpliceCount = 2)
+    {
+        ArgumentNullException.ThrowIfNull(runs);
+        int threshold = Math.Max(1, minSpliceCount);
+
+        Dictionary<(string BrickRef, string Op, string Anchor, string Exit), SpliceCandidateAccumulator> accMap =
+            new(SpliceCandidateKeyComparer.Instance);
+
+        foreach (WorkflowRunAnalyticsInput item in runs)
+        {
+            if (string.IsNullOrWhiteSpace(item.Run.SpliceHistoryJson))
+            {
+                continue;
+            }
+
+            List<WorkflowSpliceHistoryEntry>? history;
+            try
+            {
+                history = JsonSerializer.Deserialize<List<WorkflowSpliceHistoryEntry>>(
+                    item.Run.SpliceHistoryJson,
+                    BoardJsonOptions.McpCompact);
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+
+            if (history is null || history.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (WorkflowSpliceHistoryEntry entry in history)
+            {
+                if (string.IsNullOrWhiteSpace(entry.BrickRef) || string.IsNullOrWhiteSpace(entry.AnchorStepId))
+                {
+                    continue;
+                }
+
+                string brickRef = entry.BrickRef.Trim();
+                string op = string.IsNullOrWhiteSpace(entry.Operation) ? "insert_before" : entry.Operation.Trim().ToLowerInvariant();
+                string anchor = entry.AnchorStepId.Trim();
+                string exit = string.IsNullOrWhiteSpace(entry.AnchorExit) ? string.Empty : entry.AnchorExit.Trim();
+
+                (string, string, string, string) key = (brickRef, op, anchor, exit);
+                if (!accMap.TryGetValue(key, out SpliceCandidateAccumulator? acc))
+                {
+                    acc = new SpliceCandidateAccumulator(brickRef, op, anchor, string.IsNullOrEmpty(exit) ? null : exit);
+                    accMap[key] = acc;
+                }
+
+                acc.SpliceCount++;
+                acc.RunIds.Add(item.Run.RunId);
+                if (item.Run.TaskId is > 0)
+                {
+                    acc.TaskIds.Add(item.Run.TaskId.Value);
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.Run.WorkflowId))
+                {
+                    acc.WorkflowIds.Add(item.Run.WorkflowId.Trim());
+                }
+
+                if (item.Run.Status == WorkflowRunStatus.Completed)
+                {
+                    acc.CompletedRunIds.Add(item.Run.RunId);
+                }
+
+                if (item.Run.IsTerminal)
+                {
+                    acc.TerminalRunIds.Add(item.Run.RunId);
+                }
+
+                if (!string.IsNullOrWhiteSpace(entry.Reason) && acc.SampleReasons.Count < 3)
+                {
+                    string reason = entry.Reason.Trim();
+                    if (!acc.SampleReasons.Contains(reason, StringComparer.Ordinal))
+                    {
+                        acc.SampleReasons.Add(reason);
+                    }
+                }
+            }
+        }
+
+        return accMap.Values
+            .Where(a => a.SpliceCount >= threshold)
+            .OrderByDescending(a => a.DistinctRunCount)
+            .ThenByDescending(a => a.SpliceCount)
+            .ThenBy(a => a.BrickRef, StringComparer.OrdinalIgnoreCase)
+            .Select(a =>
+            {
+                double completionRate = a.TerminalRunIds.Count > 0
+                    ? Math.Round((double)a.CompletedRunIds.Count / a.TerminalRunIds.Count, 4)
+                    : 0d;
+                string anchorDesc = string.IsNullOrWhiteSpace(a.AnchorExit)
+                    ? $"{a.Operation} {a.AnchorStepId}"
+                    : $"{a.Operation} {a.AnchorStepId}[exit:{a.AnchorExit}]";
+                string rec = $"高频热插桩模式（{a.SpliceCount} 次 / {a.DistinctRunCount} 次运行）：建议将 '{a.BrickRef}'（{anchorDesc}）固化为仓库 Dynamic Recipe 或常驻模板。";
+                return new WorkflowSplicePromotionCandidate(
+                    BrickRef: a.BrickRef,
+                    Operation: a.Operation,
+                    AnchorStepId: a.AnchorStepId,
+                    AnchorExit: a.AnchorExit,
+                    SpliceCount: a.SpliceCount,
+                    DistinctRunCount: a.DistinctRunCount,
+                    DistinctTaskCount: a.TaskIds.Count,
+                    PostSpliceCompletedRunCount: a.CompletedRunIds.Count,
+                    PostSpliceCompletionRate: completionRate,
+                    WorkflowIds: a.WorkflowIds.OrderBy(w => w, StringComparer.OrdinalIgnoreCase).ToList(),
+                    SampleReasons: [.. a.SampleReasons],
+                    Recommendation: rec);
+            })
+            .ToList();
     }
 
     public static IReadOnlyList<WorkflowBrickAnalytics> AggregateBricks(
@@ -988,6 +1126,48 @@ public static class WorkflowAnalyticsAggregator
         public long TotalOutputTokens { get; set; }
         public long TotalCachedTokens { get; set; }
         public decimal TotalEstimatedCostUsd { get; set; }
+    }
+
+    private sealed class SpliceCandidateAccumulator(
+        string brickRef,
+        string operation,
+        string anchorStepId,
+        string? anchorExit)
+    {
+        public string BrickRef { get; } = brickRef;
+        public string Operation { get; } = operation;
+        public string AnchorStepId { get; } = anchorStepId;
+        public string? AnchorExit { get; } = anchorExit;
+        public int SpliceCount { get; set; }
+        public HashSet<string> RunIds { get; } = new(StringComparer.Ordinal);
+        public HashSet<long> TaskIds { get; } = [];
+        public HashSet<string> WorkflowIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> CompletedRunIds { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> TerminalRunIds { get; } = new(StringComparer.Ordinal);
+        public List<string> SampleReasons { get; } = [];
+        public int DistinctRunCount => RunIds.Count;
+    }
+
+    private sealed class SpliceCandidateKeyComparer : IEqualityComparer<(string BrickRef, string Op, string Anchor, string Exit)>
+    {
+        public static SpliceCandidateKeyComparer Instance { get; } = new();
+
+        public bool Equals((string BrickRef, string Op, string Anchor, string Exit) x, (string BrickRef, string Op, string Anchor, string Exit) y)
+        {
+            return string.Equals(x.BrickRef, y.BrickRef, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Op, y.Op, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Anchor, y.Anchor, StringComparison.Ordinal)
+                && string.Equals(x.Exit, y.Exit, StringComparison.Ordinal);
+        }
+
+        public int GetHashCode((string BrickRef, string Op, string Anchor, string Exit) obj)
+        {
+            return HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.BrickRef),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Op),
+                StringComparer.Ordinal.GetHashCode(obj.Anchor),
+                StringComparer.Ordinal.GetHashCode(obj.Exit));
+        }
     }
 
     private sealed class ModelKeyComparer : IEqualityComparer<(string Adapter, string Model)>

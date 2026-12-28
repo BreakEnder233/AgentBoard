@@ -12,10 +12,27 @@ namespace AgentBoard.Server.Services;
 
 public sealed record WorkflowPublishDeliverCallbacks(
     Func<TaskExecutionCoordinator?> GetTaskCoordinator,
-    WorkflowAdvanceServerStepDelegate AdvanceServerStepAsync,
-    Func<long, string, CancellationToken, Task<WorkflowTaskOperationResult>> DriveCurrentStepAsync,
+    WorkflowAdvanceServerStepUnderGateDelegate AdvanceServerStepUnderGateAsync,
+    Action<long, string> ScheduleAsyncDriveAfterMergeFail,
     Func<TaskItem, string, CancellationToken, Task> TryPrepareCandidateAsync,
-    Action<string> OnTerminalRunCleanup);
+    Action<string> OnTerminalRunCleanup)
+{
+    public WorkflowPublishDeliverCallbacks(
+        Func<TaskExecutionCoordinator?> getTaskCoordinator,
+        WorkflowAdvanceServerStepDelegate advanceServerStepAsync,
+        Func<long, string, CancellationToken, Task<WorkflowTaskOperationResult>> driveCurrentStepAsync,
+        Func<TaskItem, string, CancellationToken, Task> tryPrepareCandidateAsync,
+        Action<string> onTerminalRunCleanup)
+        : this(
+            getTaskCoordinator,
+            (taskId, runId, execId, stepToken, graph, succeeded, verdict, summary, error, fp, testRunId, artifactPath, _, fields) =>
+                advanceServerStepAsync(taskId, runId, execId, stepToken, graph, succeeded, verdict, summary, error, fp, testRunId, artifactPath, fields),
+            (taskId, runId) => _ = Task.Run(() => driveCurrentStepAsync(taskId, runId, CancellationToken.None)),
+            tryPrepareCandidateAsync,
+            onTerminalRunCleanup)
+    {
+    }
+}
 
 /// <summary>
 /// 工作流 Publish / Deliver 步骤执行与合并队列交接协作者：
@@ -105,12 +122,31 @@ public sealed class WorkflowPublishDeliverExecutor
         return WorkflowPromptComposer.RenderTargetBranch(activeRun, graph, step);
     }
 
-    public async Task<bool> ExecutePublishStepAsync(
+    public Task<bool> ExecutePublishStepAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        CancellationToken cancellationToken) =>
+        ExecutePublishStepUnderGateAsync(taskId, run, exec, graph, step, new RunGateToken(run.RunId), cancellationToken);
+
+    public Task<bool> ExecuteDeliverStepAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        CancellationToken cancellationToken) =>
+        ExecuteDeliverStepUnderGateAsync(taskId, run, exec, graph, step, new RunGateToken(run.RunId), cancellationToken);
+
+    public async Task<bool> ExecutePublishStepUnderGateAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
@@ -119,7 +155,7 @@ public sealed class WorkflowPublishDeliverExecutor
 
         if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
         {
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -131,7 +167,8 @@ public sealed class WorkflowPublishDeliverExecutor
                 error: "NO_ACTIVE_WORKSPACE",
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         await _callbacks.TryPrepareCandidateAsync(task, $"publish:{step.Id}", cancellationToken)
@@ -144,7 +181,7 @@ public sealed class WorkflowPublishDeliverExecutor
             string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
                 ? $"执行 publish 前工作区存在未提交改动：{dirtyList}，请先 git commit 后再试。"
                 : $"执行 publish 前工作区存在未清理改动：{dirtyList}，请先清理或确认工作区状态后再试。";
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -156,7 +193,8 @@ public sealed class WorkflowPublishDeliverExecutor
                 error: "WORKSPACE_DIRTY_BEFORE_PUBLISH",
                 candidateFingerprint: candidate.Fingerprint,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
 
         if (_governanceService is not null)
@@ -167,7 +205,7 @@ public sealed class WorkflowPublishDeliverExecutor
             }
             catch (Exception ex)
             {
-                return await _callbacks.AdvanceServerStepAsync(
+                return await _callbacks.AdvanceServerStepUnderGateAsync(
                     taskId,
                     run.RunId,
                     exec.ExecutionId,
@@ -179,7 +217,8 @@ public sealed class WorkflowPublishDeliverExecutor
                     error: ex.Message,
                     candidateFingerprint: candidate.Fingerprint,
                     testRunId: null,
-                    artifactPath: null).ConfigureAwait(false);
+                    artifactPath: null,
+                    gate).ConfigureAwait(false);
             }
         }
 
@@ -357,7 +396,7 @@ public sealed class WorkflowPublishDeliverExecutor
 
             _boardService.AppendTaskNotice(taskId, $"[Workflow Publish:{step.Id}] {okSummary}");
 
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -370,11 +409,12 @@ public sealed class WorkflowPublishDeliverExecutor
                 candidateFingerprint: candidate.Fingerprint,
                 testRunId: null,
                 artifactPath: null,
+                gate,
                 fields: fields).ConfigureAwait(false);
         }
 
         string errMsg = publishResult.FailureReason ?? $"分阶段发布步骤 '{step.Id}' 失败。";
-        return await _callbacks.AdvanceServerStepAsync(
+        return await _callbacks.AdvanceServerStepUnderGateAsync(
             taskId,
             run.RunId,
             exec.ExecutionId,
@@ -386,15 +426,17 @@ public sealed class WorkflowPublishDeliverExecutor
             error: errMsg,
             candidateFingerprint: candidate.Fingerprint,
             testRunId: null,
-            artifactPath: null).ConfigureAwait(false);
+            artifactPath: null,
+            gate).ConfigureAwait(false);
     }
 
-    public async Task<bool> ExecuteDeliverStepAsync(
+    public async Task<bool> ExecuteDeliverStepUnderGateAsync(
         long taskId,
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         TaskExecutionCoordinator taskCoordinator = _callbacks.GetTaskCoordinator()
@@ -522,7 +564,7 @@ public sealed class WorkflowPublishDeliverExecutor
             }
 
             // 分支交付模式（BranchOnly 或 Auto && !AutoMerge）已直接完成交付 -> 原子结束工作流。
-            await _callbacks.AdvanceServerStepAsync(
+            await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -534,13 +576,14 @@ public sealed class WorkflowPublishDeliverExecutor
                 error: null,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: walkthroughPath).ConfigureAwait(false);
+                artifactPath: walkthroughPath,
+                gate).ConfigureAwait(false);
             return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "工作流交付步骤 '{StepId}'（工单 #{TaskId}）未通过交付门禁", step.Id, taskId);
-            return await _callbacks.AdvanceServerStepAsync(
+            return await _callbacks.AdvanceServerStepUnderGateAsync(
                 taskId,
                 run.RunId,
                 exec.ExecutionId,
@@ -552,7 +595,8 @@ public sealed class WorkflowPublishDeliverExecutor
                 error: ex.Message,
                 candidateFingerprint: null,
                 testRunId: null,
-                artifactPath: null).ConfigureAwait(false);
+                artifactPath: null,
+                gate).ConfigureAwait(false);
         }
     }
 
@@ -753,25 +797,32 @@ public sealed class WorkflowPublishDeliverExecutor
                 .ToList();
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        // 合并回调绝不等待包含慢 I/O 的 _runAdvanceGates[runId]，直接在事务内重读 latestRun/latestGraph + WaitingMerge CAS 原子切态。
         (bool handled, string? runId, string? completedExecId) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
             WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(task.Id);
-            if (run is null || run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
+            if (run is null
+                || run.IsTerminal
+                || run.Status is not (WorkflowRunStatus.WaitingMerge or WorkflowRunStatus.Running)
+                || string.IsNullOrWhiteSpace(run.CurrentStepId)
+                || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
             {
                 return (false, (string?)null, (string?)null);
             }
 
-            CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
-            CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+            int expectedGraphVersion = run.GraphVersion;
+            string expectedExecId = run.CurrentExecutionId;
+            CompiledWorkflowGraph latestGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+            CompiledWorkflowStep step = latestGraph.GetStepRequired(run.CurrentStepId);
             if (step.Kind != WorkflowStepKind.Deliver)
             {
                 return (false, (string?)null, (string?)null);
             }
 
-            WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
-                ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{run.CurrentExecutionId}'。");
+            WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(expectedExecId)
+                ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{expectedExecId}'。");
 
-            WorkflowAdvanceResult adv = _engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+            WorkflowAdvanceResult adv = _engine.Advance(run, exec, latestGraph, new WorkflowAdvanceRequest
             {
                 StepToken = run.CurrentStepToken!,
                 Succeeded = true,
@@ -789,7 +840,10 @@ public sealed class WorkflowPublishDeliverExecutor
                 _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
             }
 
-            _workflowRepository.UpdateRun(run);
+            if (!_workflowRepository.TryUpdateRunWithCas(run, expectedGraphVersion, expectedExecId))
+            {
+                return (false, (string?)null, (string?)null);
+            }
 
             IReadOnlyList<TaskItem> allTasks = repo.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(t => t.Id);
@@ -852,22 +906,30 @@ public sealed class WorkflowPublishDeliverExecutor
         return Task.FromResult(true);
     }
 
-    public async Task<bool> OnMergeFailedAsync(
+    public Task<bool> OnMergeFailedAsync(
         TaskItem task,
         VcsApplyResult applyResult,
         string failureReason,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        // 合并回调绝不等待包含慢 I/O 的 _runAdvanceGates[runId]，直接在事务内重读 latestRun/latestGraph + CAS 原子切态。
         (bool handled, WorkflowRunRecord? updatedRun, CompiledWorkflowGraph? graph, string? prevExecId, bool shouldDriveNext) =
             _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
                 WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(task.Id);
-                if (run is null || run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
+                if (run is null
+                    || run.IsTerminal
+                    || run.Status is not (WorkflowRunStatus.WaitingMerge or WorkflowRunStatus.Running)
+                    || string.IsNullOrWhiteSpace(run.CurrentStepId)
+                    || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
                 {
                     return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
                 }
 
+                int expectedGraphVersion = run.GraphVersion;
+                string expectedExecId = run.CurrentExecutionId;
                 CompiledWorkflowGraph compiledGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
                 CompiledWorkflowStep step = compiledGraph.GetStepRequired(run.CurrentStepId);
                 if (step.Kind != WorkflowStepKind.Deliver)
@@ -875,8 +937,8 @@ public sealed class WorkflowPublishDeliverExecutor
                     return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
                 }
 
-                WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
-                    ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{run.CurrentExecutionId}'。");
+                WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(expectedExecId)
+                    ?? throw new InvalidOperationException($"找不到交付步骤执行记录 '{expectedExecId}'。");
 
                 WorkflowAdvanceResult adv = _engine.Advance(run, exec, compiledGraph, new WorkflowAdvanceRequest
                 {
@@ -910,7 +972,10 @@ public sealed class WorkflowPublishDeliverExecutor
                     }
                 }
 
-                _workflowRepository.UpdateRun(run);
+                if (!_workflowRepository.TryUpdateRunWithCas(run, expectedGraphVersion, expectedExecId))
+                {
+                    return (false, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null, (string?)null, false);
+                }
 
                 TaskItem currentTask = repo.GetTask(task.Id)
                     ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
@@ -944,7 +1009,7 @@ public sealed class WorkflowPublishDeliverExecutor
 
         if (!handled || updatedRun is null || graph is null)
         {
-            return false;
+            return Task.FromResult(false);
         }
 
         // 确认由工作流成功接管后再释放合并独占锁，避免后续修复/重测流程被旧锁卡死。
@@ -962,28 +1027,16 @@ public sealed class WorkflowPublishDeliverExecutor
                 ? task.BaseBranchOverride.Trim()
                 : _boardService.Config.BaseBranch;
             _mergeWaitHub?.NotifyMergeFailed(task.Id, effectiveBaseBranch, updatedRun.LastError ?? failureReason);
-            return true;
+            return Task.FromResult(true);
         }
 
+        // onMergeFail 恢复步在合并主循环外异步投递驱动，绝不在合并线程内同步等待 LaunchSessionAsync 或 _runAdvanceGates。
         if (shouldDriveNext)
         {
-            _stateProbe.EnterServerSideTransition(task.Id);
-            try
-            {
-                await _callbacks.DriveCurrentStepAsync(task.Id, updatedRun.RunId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "工作流工单 #{TaskId} 合并失败后驱动 onMergeFail 步骤 '{StepId}' 异常", task.Id, updatedRun.CurrentStepId);
-                _boardService.MarkBlockedOrFailed(task.Id, $"驱动 onMergeFail 步骤失败：{ex.Message}", isBlockedReport: false);
-            }
-            finally
-            {
-                _stateProbe.ExitServerSideTransition(task.Id);
-            }
+            _callbacks.ScheduleAsyncDriveAfterMergeFail(task.Id, updatedRun.RunId);
         }
 
-        return true;
+        return Task.FromResult(true);
     }
 
     private static string ResolveCurrentSessionModel(TaskItem task)

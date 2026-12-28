@@ -284,10 +284,10 @@ internal sealed class ParsedCommandArgs
                 or "unarchive" or "diff-stat" or "no-diff-stat" or "cleanup-worktree"
                 or "no-cleanup-worktree" or "wake-existing" or "wake-existing-session"
                 or "auto-complete-on-idle-push" or "allow-unbounded" or "write-walkthrough-skeleton"
-                or "write-file" or "include-hidden" or "include-shadowed" or "include-rounds" or "create-directory"
+                or "write-file" or "include-hidden" or "include-shadowed" or "include-disabled" or "include-rounds" or "create-directory"
                 or "initialize-git" or "create-initial-commit" or "activate" or "allow-agent-self-expand-scope"
                 or "allow-excluded-override"
-                or "clear-parent-task-id" or "clear-workflow-id" or "clear-workflow-inputs"
+                or "clear-parent-task-id" or "clear-workflow-id" or "clear-workflow-inputs" or "clear-workflow-recipe"
                 or "clear-walkthrough-doc-path" or "clear-base-branch-override" or "use-default-model"
                 or "clear-parent-id" or "clear-default-model" or "clear-default-verify-preset"
                 or "clear-default-require-walkthrough" or "clear-default-workflow-id"
@@ -536,6 +536,57 @@ internal sealed class ParsedCommandArgs
         }
 
         return nums;
+    }
+
+    public JsonObject? GetKeyValueObject(params string[] names)
+    {
+        List<string>? entries = GetStringList(splitCommas: false, names);
+        if (entries is null || entries.Count == 0)
+        {
+            return null;
+        }
+
+        JsonObject map = new();
+        foreach (string rawEntry in entries)
+        {
+            string entry = rawEntry.Trim();
+            if (string.IsNullOrEmpty(entry))
+            {
+                continue;
+            }
+
+            if (entry.StartsWith('{'))
+            {
+                try
+                {
+                    JsonNode? parsed = JsonNode.Parse(entry);
+                    if (parsed is JsonObject obj)
+                    {
+                        foreach (KeyValuePair<string, JsonNode?> kv in obj)
+                        {
+                            map[kv.Key] = kv.Value?.DeepClone();
+                        }
+                        continue;
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    throw new CliUsageException($"参数 --{names[0]} JSON 对象解析失败：{ex.Message}");
+                }
+            }
+
+            int eq = entry.IndexOf('=', StringComparison.Ordinal);
+            if (eq <= 0)
+            {
+                throw new CliUsageException($"参数 --{names[0]} 项 '{entry}' 格式无效，期望 key=value 或 JSON 对象。");
+            }
+
+            string key = entry[..eq].Trim();
+            string val = entry[(eq + 1)..];
+            map[key] = val;
+        }
+
+        return map.Count > 0 ? map : null;
     }
 
     public JsonNode? GetJsonNode(params string[] names)

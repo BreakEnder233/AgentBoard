@@ -11,6 +11,31 @@ public interface IWorkflowRunRepository
 
     void InsertRun(WorkflowRunRecord run);
     void UpdateRun(WorkflowRunRecord run);
+
+    /// <summary>
+    /// 基于 <c>GraphVersion</c>（以及可选 <c>CurrentExecutionId</c>）的 CAS 原子更新；
+    /// 命中并发版本漂移时返回 false，绝不静默覆盖。
+    /// </summary>
+    bool TryUpdateRunWithCas(
+        WorkflowRunRecord run,
+        int expectedGraphVersion,
+        string? expectedCurrentExecutionId,
+        bool checkCurrentExecutionId = true);
+
+    /// <summary>
+    /// 基于 <c>GraphVersion</c> + <c>CurrentExecutionId</c> 的 CAS 原子更新，冲突时抛出
+    /// <see cref="AgentBoard.Core.Models.GovernanceGateException"/>（<c>STALE_GRAPH_VERSION</c>，HTTP 409）。
+    /// </summary>
+    void UpdateRunWithCasOrThrow(
+        WorkflowRunRecord run,
+        int expectedGraphVersion,
+        string? expectedCurrentExecutionId,
+        bool checkCurrentExecutionId = true);
+
+    WorkflowSpliceOperationRecord? GetSpliceOperationByIdempotencyKey(string runId, string idempotencyKey);
+    void InsertSpliceOperation(WorkflowSpliceOperationRecord operation);
+    IReadOnlyList<WorkflowSpliceOperationRecord> ListSpliceOperations(string runId);
+
     WorkflowRunRecord? GetRun(string runId);
     WorkflowRunRecord? GetLatestRunByTaskId(long taskId);
     WorkflowRunRecord? GetActiveRunByTaskId(long taskId);

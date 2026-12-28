@@ -155,6 +155,150 @@ public static class WorkflowDynamicSkillBinder
         return new WorkflowSkillBindResult(succeeded, succeeded ? clone : null, diagnostics);
     }
 
+    /// <summary>
+    /// 仅对指定步骤子集（如 Runtime Splice 新插入的 Brick 步骤）执行参数化 Skill / includeDiff / requireCandidateMatchMode 绑定冻结：
+    /// - 绝不触碰原图顶层 <see cref="CompiledWorkflowGraph.ContextPrefix"/>、<see cref="CompiledWorkflowGraph.Budgets"/>、
+    ///   原已有步骤的 <see cref="CompiledWorkflowStep.DefaultSkillRefs"/> / <see cref="CompiledWorkflowStep.SkillRefs"/>
+    ///   及原已有 <see cref="CompiledWorkflowGraph.Skills"/> 条目，确保原会话 <c>StablePrefix</c> 字节级不变。
+    /// </summary>
+    public static WorkflowSkillBindResult BindAndFreezeStepSubset(
+        CompiledWorkflowGraph sourceGraph,
+        IReadOnlySet<string> targetStepIds,
+        IReadOnlyDictionary<string, string>? resolvedRootInputs,
+        IWorkflowSkillResolver? skillResolver = null,
+        bool runValidator = true)
+    {
+        ArgumentNullException.ThrowIfNull(sourceGraph);
+        ArgumentNullException.ThrowIfNull(targetStepIds);
+
+        CompiledWorkflowGraph clone = DeepCloneGraph(sourceGraph);
+        Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(clone, resolvedRootInputs);
+        List<WorkflowDiagnostic> diagnostics = [];
+        SortedDictionary<string, string> dynamicHashParts = new(StringComparer.Ordinal);
+        bool mutated = false;
+
+        IWorkflowSkillResolver resolver = skillResolver ?? WorkflowSkillStore.BuiltinOnly;
+
+        foreach (CompiledWorkflowStep step in clone.Steps)
+        {
+            if (!targetStepIds.Contains(step.Id))
+            {
+                continue;
+            }
+
+            WorkflowTemplateContext? stepInputsCtx = null;
+            WorkflowTemplateContext GetStepInputsCtx() =>
+                stepInputsCtx ??= WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, step, rootInputs);
+
+            if (step.DynamicSkillRefTemplates.Count > 0 || step.DefaultDynamicSkillRefTemplates.Count > 0)
+            {
+                BindStepSkills(
+                    clone,
+                    step.Id,
+                    step.SkillRefs,
+                    step.DefaultSkillRefs,
+                    step.DynamicSkillRefTemplates,
+                    step.DefaultDynamicSkillRefTemplates,
+                    GetStepInputsCtx(),
+                    resolver,
+                    dynamicHashParts,
+                    diagnostics);
+                step.DynamicSkillRefTemplates.Clear();
+                step.DefaultDynamicSkillRefTemplates.Clear();
+                mutated = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(step.IncludeDiffTemplate))
+            {
+                step.IncludeDiff = BindIncludeDiff(step.IncludeDiffTemplate, step.Id, GetStepInputsCtx(), diagnostics);
+                step.IncludeDiffTemplate = null;
+                mutated = true;
+            }
+
+            if (BindCheckCandidateMatchModes(step.Checks, step.Id, "checks", GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
+            if (step.ExitConditions is not null
+                && BindCheckCandidateMatchModes(step.ExitConditions.Checks, step.Id, "exitConditions.checks", GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                WorkflowTemplateContext? branchInputsCtx = null;
+                WorkflowTemplateContext GetBranchInputsCtx()
+                {
+                    if (branchInputsCtx is null)
+                    {
+                        CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(step.Next);
+                        branchInputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(clone, synthetic, rootInputs);
+                    }
+                    return branchInputsCtx;
+                }
+
+                if (branch.DynamicSkillRefTemplates.Count > 0 || branch.DefaultDynamicSkillRefTemplates.Count > 0)
+                {
+                    BindStepSkills(
+                        clone,
+                        branch.CompiledBranchId,
+                        branch.SkillRefs,
+                        branch.DefaultSkillRefs,
+                        branch.DynamicSkillRefTemplates,
+                        branch.DefaultDynamicSkillRefTemplates,
+                        GetBranchInputsCtx(),
+                        resolver,
+                        dynamicHashParts,
+                        diagnostics);
+                    branch.DynamicSkillRefTemplates.Clear();
+                    branch.DefaultDynamicSkillRefTemplates.Clear();
+                    mutated = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(branch.IncludeDiffTemplate))
+                {
+                    branch.IncludeDiff = BindIncludeDiff(branch.IncludeDiffTemplate, branch.CompiledBranchId, GetBranchInputsCtx(), diagnostics);
+                    branch.IncludeDiffTemplate = null;
+                    mutated = true;
+                }
+
+                if (branch.ExitConditions is not null
+                    && BindCheckCandidateMatchModes(branch.ExitConditions.Checks, branch.CompiledBranchId, "exitConditions.checks", GetBranchInputsCtx, diagnostics))
+                {
+                    mutated = true;
+                }
+            }
+        }
+
+        if (diagnostics.Any(d => !d.IsWarning))
+        {
+            return new WorkflowSkillBindResult(false, null, diagnostics);
+        }
+
+        if (mutated && dynamicHashParts.Count > 0)
+        {
+            StringBuilder sb = new();
+            sb.Append("base=").Append(clone.SourceSha256).Append('\n');
+            foreach ((string key, string hash) in dynamicHashParts)
+            {
+                sb.Append(key).Append('=').Append(hash).Append('\n');
+            }
+
+            clone.SourceSha256 = WorkflowCompiler.ComputeSha256(sb.ToString());
+        }
+
+        if (runValidator)
+        {
+            IReadOnlyList<WorkflowDiagnostic> validationDiags = WorkflowValidator.Validate(clone);
+            diagnostics.AddRange(validationDiags);
+        }
+
+        bool succeeded = !diagnostics.Any(d => !d.IsWarning);
+        return new WorkflowSkillBindResult(succeeded, succeeded ? clone : null, diagnostics);
+    }
+
     public static CompiledWorkflowGraph DeepCloneGraph(CompiledWorkflowGraph source)
     {
         string json = JsonSerializer.Serialize(source, BoardJsonOptions.McpCompact);

@@ -184,6 +184,7 @@ public static class CliCapabilitiesCatalog
             "files" or "attachment" or "attachments" => "file",
             "knowledge" => "kb",
             "extension" or "extensions" => "ext",
+            "bricks" => "brick",
             "tasks" => "task",
             _ => normalized
         };
@@ -316,6 +317,27 @@ public static class CliCapabilitiesCatalog
             ExitCode = CliExitCodes.ConflictOrGovernanceGate,
             Retryable = false,
             Description = "Optimistic concurrency conflict; re-read task state and never silently overwrite."
+        },
+        [CliErrorCodes.STALE_GRAPH_VERSION] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Workflow graph_version or current_execution_id CAS conflict; re-read workflow status and retry."
+        },
+        [CliErrorCodes.POLICY_REQUIRES_SPLICE] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Scope or tag change activated stricter workflow policy; run wf splice to insert missing verified bricks first."
+        },
+        [CliErrorCodes.DRAFT_BRICK_UNAPPROVED] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Referenced draft brick has not passed independent trial approval or SHA-256 verification."
         },
         [CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT] = new()
         {
@@ -463,7 +485,7 @@ public static class CliCapabilitiesCatalog
             "agentboard task list --active --brief"),
 
         Cmd("task", "task create", "board_create_task", RolesOrchOps, true, true, "none", false,
-            "Create a single task",
+            "Create a single task (supports static workflowId or Dynamic Recipe via --recipe-file / recipe)",
             Schema(["title"], new()
             {
                 ["title"] = Prop("string", "--title|-t"),
@@ -471,17 +493,19 @@ public static class CliCapabilitiesCatalog
                 ["parentTaskId"] = Prop("integer", "--parent"),
                 ["priority"] = Prop("integer", "--priority"),
                 ["executionMode"] = Prop("string", "--mode|--execution-mode", enumVals: ["AutoImplement", "PlanOnly", "Workflow", "Manual"]),
+                ["workflowId"] = Prop("string", "--workflow-id"),
+                ["workflowRecipe"] = Prop("object", "--recipe|--recipe-file|--workflow-recipe", description: "Dynamic Recipe JSON (mode: chain|extend)"),
                 ["allowedScopes"] = Prop("array", "--allowed-scopes"),
                 ["excludedScopes"] = Prop("array", "--excluded-scopes"),
                 ["publishImmediately"] = Prop("boolean", "--publish", defaultVal: "false")
             }),
-            "agentboard task create -t \"Fix bug\" --publish --key create-fix-1"),
+            "agentboard task create -t \"Fix bug\" --recipe-file recipe.json --publish --key create-fix-1"),
 
         Cmd("task", "task create-batch", "board_create_task_batch", RolesOrchOps, true, true, "none", false,
-            "Create multiple tasks atomically with DAG dependencies",
+            "Create multiple tasks atomically with DAG dependencies (each task supports optional recipe/workflowRecipe)",
             Schema(["tasks"], new()
             {
-                ["tasks"] = Prop("array", "--tasks")
+                ["tasks"] = Prop("array", "--tasks", description: "Array of task specs; each item may include recipe or workflowRecipe object")
             }),
             "agentboard task create-batch --input batch.json --key batch-61"),
 
@@ -802,6 +826,84 @@ public static class CliCapabilitiesCatalog
                 ["workflowId"] = Prop("string", "--workflow-id|positional[2]")
             }),
             "agentboard wf schema"),
+
+        Cmd("wf", "wf bricks", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "List composable Brick subflows across builtin/global/repo layers with aggregated pass-rate and rework analytics",
+            Schema([], new()
+            {
+                ["layer"] = Prop("string", "--layer", enumVals: ["builtin", "global", "repo"]),
+                ["tag"] = Prop("string", "--tag"),
+                ["phase"] = Prop("string", "--phase"),
+                ["capability"] = Prop("string", "--capability"),
+                ["carrier"] = Prop("string", "--carrier"),
+                ["includeShadowed"] = Prop("boolean", "--include-shadowed", defaultVal: "false"),
+                ["includeDisabled"] = Prop("boolean", "--include-disabled", defaultVal: "false")
+            }),
+            "agentboard wf bricks --tag perf"),
+
+        Cmd("wf", "wf splice <runId>", "board_workflow_run", RolesOrchOps, true, true, "optional", false,
+            "Monotonically splice a Brick into an active task_bound workflow run with graph_version CAS and crash-safe idempotency",
+            Schema(["runId", "ifGraphVersion", "op", "anchorStepId", "brickRef", "reason", "idempotencyKey"], new()
+            {
+                ["runId"] = Prop("string", "positional[2]|--run-id"),
+                ["ifGraphVersion"] = Prop("integer", "--if-graph-version", description: "Required optimistic graph_version lock (409 STALE_GRAPH_VERSION on mismatch)"),
+                ["ifRevision"] = Prop("integer", "--if-revision", description: "Optional task revision double-check"),
+                ["op"] = Prop("string", "--op", enumVals: ["insert_after", "insert_before"]),
+                ["anchorStepId"] = Prop("string", "--anchor-step", description: "Target future top-level step ID or top-level SubflowDomain ID"),
+                ["anchorExit"] = Prop("string", "--exit", description: "Required when insert_after targets a top-level SubflowDomain outer boundary"),
+                ["anchorBranch"] = Prop("string", "--branch", description: "Required when insert_after targets a Decision step (must have Role=Pass)"),
+                ["brickRef"] = Prop("string", "--brick", description: "Canonical Brick subflow ref (builtin:/global:/repo:)"),
+                ["with"] = Prop("object", "--with", description: "Repeatable key=value bindings or JSON object"),
+                ["reason"] = Prop("string", "--reason|-r"),
+                ["idempotencyKey"] = Prop("string", "--key|--idempotency-key")
+            }),
+            "agentboard wf splice wft_123 --if-graph-version 1 --op insert_before --anchor-step deliver --brick builtin:test-verify-loop --reason \"Add extra verify gate\" --key splice-1"),
+
+        // brick (aliases over board_manage_workflows Brick & Draft catalog)
+        Cmd("brick", "brick list", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "List composable Brick subflows with aggregated analytics (alias of wf bricks)",
+            Schema([], new()
+            {
+                ["layer"] = Prop("string", "--layer", enumVals: ["builtin", "global", "repo"]),
+                ["tag"] = Prop("string", "--tag"),
+                ["phase"] = Prop("string", "--phase"),
+                ["capability"] = Prop("string", "--capability"),
+                ["includeShadowed"] = Prop("boolean", "--include-shadowed", defaultVal: "false")
+            }),
+            "agentboard brick list --phase verify"),
+
+        Cmd("brick", "brick get <brickRef>", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "Inspect Brick metadata, inputs, exits, YAML, graph preview, and analytics",
+            Schema(["brickRef"], new()
+            {
+                ["brickRef"] = Prop("string", "positional[2]|--brick|--workflow-id")
+            }),
+            "agentboard brick get builtin:bricks/bug-repro-gate"),
+
+        Cmd("brick", "brick draft <bareId>", "board_manage_workflows", RolesOrchOps, true, false, "none", false,
+            "Submit an out-of-repo Brick or CheckPresetProposal draft awaiting lightweight independent approval",
+            Schema(["bareId", "contentText"], new()
+            {
+                ["bareId"] = Prop("string", "positional[2]|--bare-id|--id"),
+                ["assetKind"] = Prop("string", "--kind|--asset-kind", enumVals: ["brick", "check_preset_proposal"], defaultVal: "brick"),
+                ["contentText"] = Prop("string", "--yaml|--yaml-file|--content|--content-file"),
+                ["sourceTaskId"] = Prop("integer", "--task|--task-id"),
+                ["sourceRunId"] = Prop("string", "--run-id")
+            }),
+            "agentboard brick draft perf-gate --yaml-file perf-gate.yaml"),
+
+        Cmd("brick", "brick drafts", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "List out-of-repo workflow draft assets and their approval status",
+            Schema([], new()
+            {
+                ["assetKind"] = Prop("string", "--kind|--asset-kind", enumVals: ["brick", "check_preset_proposal"]),
+                ["approvalStatus"] = Prop("string", "--status", enumVals: ["pending", "trial_approved", "promoted", "rejected"]),
+                ["sourceTaskId"] = Prop("integer", "--task|--task-id"),
+                ["sourceRunId"] = Prop("string", "--run-id"),
+                ["limit"] = Prop("integer", "--limit"),
+                ["offset"] = Prop("integer", "--offset")
+            }),
+            "agentboard brick drafts --status pending"),
 
         Cmd("wf", "wf lesson-lifecycle", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
             "Evaluate repository lesson lifecycle promotion and retirement candidates",

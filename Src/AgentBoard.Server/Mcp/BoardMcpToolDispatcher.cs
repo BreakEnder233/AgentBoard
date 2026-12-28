@@ -793,6 +793,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
             WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
             ClearWorkflowInputs = McpJsonArgReader.GetBool(args, "clearWorkflowInputs") ?? false,
+            WorkflowRecipe = TryReadWorkflowRecipeElement(args),
+            ClearWorkflowRecipe = McpJsonArgReader.GetBool(args, "clearWorkflowRecipe") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             WalkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath"),
@@ -828,6 +830,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             updated.WorkflowId,
             updated.WorkflowInputs,
             updated.WorkflowRunId,
+            updated.HasWorkflowRecipe,
+            updated.CompiledRecipeSha256,
             updated.BaseBranchOverride,
             updated.Priority,
             updated.AdapterName,
@@ -966,6 +970,51 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         };
     }
 
+    private static JsonElement? TryReadWorkflowRecipeElement(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        JsonElement prop;
+        if (!args.TryGetProperty("workflowRecipe", out prop) && !args.TryGetProperty("recipe", out prop))
+        {
+            return null;
+        }
+
+        if (prop.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        if (prop.ValueKind == JsonValueKind.Object)
+        {
+            return prop.Clone();
+        }
+
+        if (prop.ValueKind == JsonValueKind.String)
+        {
+            string? raw = prop.GetString();
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            try
+            {
+                using JsonDocument parsed = JsonDocument.Parse(raw);
+                return parsed.RootElement.Clone();
+            }
+            catch (JsonException ex)
+            {
+                throw new ArgumentException($"workflowRecipe/recipe JSON 字符串解析失败：{ex.Message}", ex);
+            }
+        }
+
+        throw new ArgumentException("workflowRecipe/recipe 必须为 JSON 对象或合法 JSON 字符串。");
+    }
+
     private object HandleCreateTask(JsonElement args)
     {
         CreateTaskRequest request = new()
@@ -979,6 +1028,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "executionMode"),
             WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
             WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
+            WorkflowRecipe = TryReadWorkflowRecipeElement(args),
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
@@ -1008,6 +1058,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             created.WorkflowId,
             created.WorkflowInputs,
             created.WorkflowRunId,
+            created.HasWorkflowRecipe,
+            created.CompiledRecipeSha256,
             created.BaseBranchOverride,
             created.AutoMerge,
             created.RequireWalkthrough,
@@ -1047,6 +1099,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     "executionMode"),
                 WorkflowId = McpJsonArgReader.GetString(itemEl, "workflowId"),
                 WorkflowInputs = McpJsonArgReader.GetStringDictionary(itemEl, "workflowInputs"),
+                WorkflowRecipe = TryReadWorkflowRecipeElement(itemEl),
                 AutoMerge = McpJsonArgReader.GetBool(itemEl, "autoMerge"),
                 RequireWalkthrough = McpJsonArgReader.GetBool(itemEl, "requireWalkthrough"),
                 ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
@@ -1082,6 +1135,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 item.WorkflowId,
                 item.WorkflowInputs,
                 item.WorkflowRunId,
+                item.HasWorkflowRecipe,
+                item.CompiledRecipeSha256,
                 item.BaseBranchOverride,
                 item.AutoMerge,
                 item.RequireWalkthrough,

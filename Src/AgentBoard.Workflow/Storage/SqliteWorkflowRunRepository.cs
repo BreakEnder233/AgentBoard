@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 using AgentBoard.Core.Storage;
 using AgentBoard.Workflow.Dsl;
 using Microsoft.Data.Sqlite;
@@ -56,6 +57,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     WorkflowName TEXT NOT NULL,
                     WorkflowSourceSha256 TEXT NOT NULL,
                     CompiledGraphJson TEXT NOT NULL,
+                    GraphVersion INTEGER NOT NULL DEFAULT 1,
+                    SpliceHistoryJson TEXT NULL,
                     InputsJson TEXT NOT NULL,
                     Status INTEGER NOT NULL,
                     CurrentStepId TEXT NULL,
@@ -136,6 +139,22 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
                 CREATE INDEX IF NOT EXISTS IX_WorkflowStepExecutions_RunId_Sequence
                     ON WorkflowStepExecutions(RunId, Sequence);
+
+                CREATE TABLE IF NOT EXISTS WorkflowSpliceOperations (
+                    SpliceId TEXT PRIMARY KEY,
+                    RunId TEXT NOT NULL,
+                    GraphVersionBefore INTEGER NOT NULL,
+                    GraphVersionAfter INTEGER NOT NULL,
+                    IdempotencyKey TEXT NOT NULL,
+                    RequestSha256 TEXT NOT NULL,
+                    ResponseJson TEXT NOT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UNIQUE (RunId, IdempotencyKey),
+                    FOREIGN KEY (RunId) REFERENCES WorkflowRuns(RunId) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_WorkflowSpliceOperations_RunId_Created
+                    ON WorkflowSpliceOperations(RunId, CreatedAtUtc DESC);
                 """);
             cmd.ExecuteNonQuery();
             EnsureRunColumns(conn, tx);
@@ -166,7 +185,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("BudgetExceededTriggered", "INTEGER NOT NULL DEFAULT 0"),
             ("CurrentRound", "INTEGER NOT NULL DEFAULT 1"),
             ("RoundStartCheckpointId", "TEXT NULL"),
-            ("LastCheckpointId", "TEXT NULL")
+            ("LastCheckpointId", "TEXT NULL"),
+            ("GraphVersion", "INTEGER NOT NULL DEFAULT 1"),
+            ("SpliceHistoryJson", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -294,7 +315,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
                     LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
                     ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
-                    TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId
+                    TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
+                    GraphVersion, SpliceHistoryJson
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
@@ -302,7 +324,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $loopDomainIterationsJson, $stepOutputsJson, $storageDirPath, $sessionId, $adapterName, $model,
                     $lastError, $outcomeSummary, $createdAtUtc, $updatedAtUtc, $completedAtUtc,
                     $activeParallelBranchesJson, $totalInputTokens, $totalOutputTokens, $totalCachedTokens,
-                    $totalEstimatedCostUsd, $budgetExceededTriggered, $currentRound, $roundStartCheckpointId, $lastCheckpointId
+                    $totalEstimatedCostUsd, $budgetExceededTriggered, $currentRound, $roundStartCheckpointId, $lastCheckpointId,
+                    $graphVersion, $spliceHistoryJson
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -353,7 +376,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     BudgetExceededTriggered = $budgetExceededTriggered,
                     CurrentRound = $currentRound,
                     RoundStartCheckpointId = $roundStartCheckpointId,
-                    LastCheckpointId = $lastCheckpointId
+                    LastCheckpointId = $lastCheckpointId,
+                    GraphVersion = $graphVersion,
+                    SpliceHistoryJson = $spliceHistoryJson
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -365,6 +390,188 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
             return affected;
         });
+    }
+
+    public bool TryUpdateRunWithCas(
+        WorkflowRunRecord run,
+        int expectedGraphVersion,
+        string? expectedCurrentExecutionId,
+        bool checkCurrentExecutionId = true)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            string casCondition = checkCurrentExecutionId
+                ? "WHERE RunId = $runId AND GraphVersion = $expectedGraphVersion AND ((CurrentExecutionId IS NULL AND $expectedCurrentExecutionId IS NULL) OR CurrentExecutionId = $expectedCurrentExecutionId)"
+                : "WHERE RunId = $runId AND GraphVersion = $expectedGraphVersion";
+
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                UPDATE WorkflowRuns SET
+                    CarrierKind = $carrierKind,
+                    TaskId = $taskId,
+                    RepoId = $repoId,
+                    WorkflowId = $workflowId,
+                    WorkflowName = $workflowName,
+                    WorkflowSourceSha256 = $workflowSourceSha256,
+                    CompiledGraphJson = $compiledGraphJson,
+                    InputsJson = $inputsJson,
+                    Status = $status,
+                    CurrentStepId = $currentStepId,
+                    CurrentExecutionId = $currentExecutionId,
+                    ActiveSubflowDomainId = $activeSubflowDomainId,
+                    CurrentStepToken = $currentStepToken,
+                    ApprovalNonce = $approvalNonce,
+                    TotalStepsExecuted = $totalStepsExecuted,
+                    StepGlobalAttemptsJson = $stepGlobalAttemptsJson,
+                    LoopDomainIterationsJson = $loopDomainIterationsJson,
+                    StepOutputsJson = $stepOutputsJson,
+                    StorageDirPath = $storageDirPath,
+                    SessionId = $sessionId,
+                    AdapterName = $adapterName,
+                    Model = $model,
+                    LastError = $lastError,
+                    OutcomeSummary = $outcomeSummary,
+                    CreatedAtUtc = $createdAtUtc,
+                    UpdatedAtUtc = $updatedAtUtc,
+                    CompletedAtUtc = $completedAtUtc,
+                    ActiveParallelBranchesJson = $activeParallelBranchesJson,
+                    TotalInputTokens = $totalInputTokens,
+                    TotalOutputTokens = $totalOutputTokens,
+                    TotalCachedTokens = $totalCachedTokens,
+                    TotalEstimatedCostUsd = $totalEstimatedCostUsd,
+                    BudgetExceededTriggered = $budgetExceededTriggered,
+                    CurrentRound = $currentRound,
+                    RoundStartCheckpointId = $roundStartCheckpointId,
+                    LastCheckpointId = $lastCheckpointId,
+                    GraphVersion = $graphVersion,
+                    SpliceHistoryJson = $spliceHistoryJson
+                {casCondition};
+                """);
+            BindRunParameters(cmd, run);
+            cmd.Parameters.AddWithValue("$expectedGraphVersion", expectedGraphVersion);
+            if (checkCurrentExecutionId)
+            {
+                cmd.Parameters.AddWithValue("$expectedCurrentExecutionId", (object?)expectedCurrentExecutionId ?? DBNull.Value);
+            }
+
+            return cmd.ExecuteNonQuery() > 0;
+        });
+    }
+
+    public void UpdateRunWithCasOrThrow(
+        WorkflowRunRecord run,
+        int expectedGraphVersion,
+        string? expectedCurrentExecutionId,
+        bool checkCurrentExecutionId = true)
+    {
+        if (TryUpdateRunWithCas(run, expectedGraphVersion, expectedCurrentExecutionId, checkCurrentExecutionId))
+        {
+            return;
+        }
+
+        WorkflowRunRecord? actual = GetRun(run.RunId);
+        if (actual is null)
+        {
+            throw new KeyNotFoundException($"找不到工作流运行记录 '{run.RunId}'。");
+        }
+
+        string execDetail = checkCurrentExecutionId
+            ? $"（期望 GraphVersion={expectedGraphVersion}, CurrentExecutionId={expectedCurrentExecutionId ?? "<null>"}；实际 GraphVersion={actual.GraphVersion}, CurrentExecutionId={actual.CurrentExecutionId ?? "<null>"}）"
+            : $"（期望 GraphVersion={expectedGraphVersion}；实际 GraphVersion={actual.GraphVersion}）";
+        throw new GovernanceGateException(
+            "STALE_GRAPH_VERSION",
+            actual.TaskId ?? run.TaskId ?? 0,
+            $"工作流运行 '{run.RunId}' 状态或图版本已发生并发变更{execDetail}，请重新读取最新状态后再试。",
+            suggestedActions: [$"agentboard wf status {run.RunId}"]);
+    }
+
+    public WorkflowSpliceOperationRecord? GetSpliceOperationByIdempotencyKey(string runId, string idempotencyKey)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(idempotencyKey))
+        {
+            return null;
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT SpliceId, RunId, GraphVersionBefore, GraphVersionAfter, IdempotencyKey, RequestSha256, ResponseJson, CreatedAtUtc
+                FROM WorkflowSpliceOperations
+                WHERE RunId = $runId AND IdempotencyKey = $idempotencyKey
+                LIMIT 1;
+                """);
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            cmd.Parameters.AddWithValue("$idempotencyKey", idempotencyKey.Trim());
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadSpliceOperation(reader) : null;
+        });
+    }
+
+    public void InsertSpliceOperation(WorkflowSpliceOperationRecord operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO WorkflowSpliceOperations (
+                    SpliceId, RunId, GraphVersionBefore, GraphVersionAfter, IdempotencyKey, RequestSha256, ResponseJson, CreatedAtUtc
+                ) VALUES (
+                    $spliceId, $runId, $graphVersionBefore, $graphVersionAfter, $idempotencyKey, $requestSha256, $responseJson, $createdAtUtc
+                );
+                """);
+            cmd.Parameters.AddWithValue("$spliceId", operation.SpliceId);
+            cmd.Parameters.AddWithValue("$runId", operation.RunId);
+            cmd.Parameters.AddWithValue("$graphVersionBefore", operation.GraphVersionBefore);
+            cmd.Parameters.AddWithValue("$graphVersionAfter", operation.GraphVersionAfter);
+            cmd.Parameters.AddWithValue("$idempotencyKey", operation.IdempotencyKey);
+            cmd.Parameters.AddWithValue("$requestSha256", operation.RequestSha256);
+            cmd.Parameters.AddWithValue("$responseJson", operation.ResponseJson);
+            cmd.Parameters.AddWithValue("$createdAtUtc", operation.CreatedAtUtc.ToString("O"));
+            cmd.ExecuteNonQuery();
+            return 0;
+        });
+    }
+
+    public IReadOnlyList<WorkflowSpliceOperationRecord> ListSpliceOperations(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return [];
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT SpliceId, RunId, GraphVersionBefore, GraphVersionAfter, IdempotencyKey, RequestSha256, ResponseJson, CreatedAtUtc
+                FROM WorkflowSpliceOperations
+                WHERE RunId = $runId
+                ORDER BY CreatedAtUtc ASC, SpliceId ASC;
+                """);
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            List<WorkflowSpliceOperationRecord> list = [];
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadSpliceOperation(reader));
+            }
+
+            return list;
+        });
+    }
+
+    private static WorkflowSpliceOperationRecord ReadSpliceOperation(SqliteDataReader reader)
+    {
+        return new WorkflowSpliceOperationRecord
+        {
+            SpliceId = reader.GetString(0),
+            RunId = reader.GetString(1),
+            GraphVersionBefore = reader.GetInt32(2),
+            GraphVersionAfter = reader.GetInt32(3),
+            IdempotencyKey = reader.GetString(4),
+            RequestSha256 = reader.GetString(5),
+            ResponseJson = reader.GetString(6),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+        };
     }
 
     public WorkflowRunRecord? GetRun(string runId)
@@ -665,6 +872,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
             foreach (string runId in toDelete)
             {
+                using SqliteCommand delSplice = CreateCommand(conn, tx, "DELETE FROM WorkflowSpliceOperations WHERE RunId = $runId;");
+                delSplice.Parameters.AddWithValue("$runId", runId);
+                delSplice.ExecuteNonQuery();
+
                 using SqliteCommand delExec = CreateCommand(conn, tx, "DELETE FROM WorkflowStepExecutions WHERE RunId = $runId;");
                 delExec.Parameters.AddWithValue("$runId", runId);
                 delExec.ExecuteNonQuery();
@@ -685,7 +896,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
         LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
         ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
-        TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId
+        TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
+        GraphVersion, SpliceHistoryJson
         """;
 
     private const string ExecutionSelectColumns = """
@@ -737,6 +949,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$currentRound", Math.Max(1, run.CurrentRound));
         cmd.Parameters.AddWithValue("$roundStartCheckpointId", (object?)run.RoundStartCheckpointId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$lastCheckpointId", (object?)run.LastCheckpointId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$graphVersion", Math.Max(1, run.GraphVersion));
+        cmd.Parameters.AddWithValue("$spliceHistoryJson", (object?)run.SpliceHistoryJson ?? DBNull.Value);
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
@@ -786,7 +1000,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             BudgetExceededTriggered = !reader.IsDBNull(33) && reader.GetInt32(33) != 0,
             CurrentRound = reader.IsDBNull(34) ? 1 : Math.Max(1, reader.GetInt32(34)),
             RoundStartCheckpointId = reader.IsDBNull(35) ? null : reader.GetString(35),
-            LastCheckpointId = reader.IsDBNull(36) ? null : reader.GetString(36)
+            LastCheckpointId = reader.IsDBNull(36) ? null : reader.GetString(36),
+            GraphVersion = reader.IsDBNull(37) ? 1 : Math.Max(1, reader.GetInt32(37)),
+            SpliceHistoryJson = reader.IsDBNull(38) ? null : reader.GetString(38)
         };
     }
 

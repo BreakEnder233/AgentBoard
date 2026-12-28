@@ -644,6 +644,15 @@ public static class CliApiEndpoints
                 }
             }
 
+            if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
+            {
+                string? action = McpJsonArgReader.GetString(args, "action")?.Trim().ToLowerInvariant();
+                if (string.Equals(action, "splice", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。";
+                }
+            }
+
             return null;
         }
 

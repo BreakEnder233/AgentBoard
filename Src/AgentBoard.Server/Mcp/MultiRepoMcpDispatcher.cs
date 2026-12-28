@@ -532,8 +532,11 @@ public sealed class MultiRepoMcpDispatcher
             ? TryGetPositiveTaskRevision(preCtx, preTaskId.Value)
             : null;
 
+        bool isWorkflowSplice = string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal)
+            && string.Equals(McpJsonArgReader.GetString(args, "action")?.Trim(), "splice", StringComparison.OrdinalIgnoreCase);
         bool useOuterIdempotencyStore = !string.IsNullOrWhiteSpace(idempotencyKey)
-            && !string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal);
+            && !string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal)
+            && !isWorkflowSplice;
         CliIdempotencyStore? idempotencyStore = null;
         string? idempotencyRepoScope = null;
         string? requestSha256 = null;
@@ -878,10 +881,41 @@ public sealed class MultiRepoMcpDispatcher
                 }
 
                 object payload = await _workflowHandler
-                    .HandleWorkflowRunAsync(args, runRepoSelector, cancellationToken)
+                    .HandleWorkflowRunAsync(
+                        args,
+                        runRepoSelector,
+                        cancellationToken,
+                        ambientIfRevision: context.IfRevision,
+                        ambientIdempotencyKey: context.IdempotencyKey)
                     .ConfigureAwait(false);
                 string? resolvedRepo = _repoManager.TryGetContext(runRepoSelector)?.Config.RepositoryId;
-                return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
+                ToolInvocationResult wfRunSuccess = BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
+                if (string.Equals(McpJsonArgReader.GetString(args, "action")?.Trim(), "splice", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool spliceReplayed = false;
+                    try
+                    {
+                        JsonElement el = JsonSerializer.SerializeToElement(payload, JsonOptions);
+                        if (el.ValueKind == JsonValueKind.Object
+                            && el.TryGetProperty("replayed", out JsonElement repEl)
+                            && repEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            spliceReplayed = repEl.GetBoolean();
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    return wfRunSuccess with
+                    {
+                        StateChanged = !spliceReplayed,
+                        Replayed = spliceReplayed
+                    };
+                }
+
+                return wfRunSuccess;
             }
 
             if (string.Equals(toolName, BoardMcpExtensionHandler.TOOL_NAME, StringComparison.Ordinal))
@@ -1624,6 +1658,11 @@ public sealed class MultiRepoMcpDispatcher
             return false;
         }
 
+        if (action is "submit_draft" or "list_drafts" or "drafts" or "get_draft")
+        {
+            return true;
+        }
+
         if (taskId.HasValue)
         {
             return true;
@@ -1919,6 +1958,7 @@ public sealed class MultiRepoMcpDispatcher
             "board_manage_workflows" => action is "" or "list" or "get" or "validate" or "parse" or "serialize"
                 or "preview" or "preview_graph" or "trace" or "export_trace" or "skills" or "list_skills"
                 or "describe_schema" or "simulate" or "analytics"
+                or "list_bricks" or "bricks" or "get_brick" or "list_drafts" or "drafts" or "get_draft"
                 || (action == "lesson_lifecycle" && !(McpJsonArgReader.GetBool(args, "persist") ?? false)),
             "board_workflow_run" => action is "" or "status" or "current_prompt",
             "board_workflow_approval" => action is "" or "get",

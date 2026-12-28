@@ -34,7 +34,8 @@ public static class CliExitCodes
                 or CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED
                 or CliErrorCodes.HUMAN_ACTION_REQUIRED
                 or CliErrorCodes.UI_TOOL_FORBIDDEN
-                or CliErrorCodes.EXTENSION_FORBIDDEN)
+                or CliErrorCodes.EXTENSION_FORBIDDEN
+                or CliErrorCodes.DRAFT_BRICK_UNAPPROVED)
             {
                 return Forbidden;
             }
@@ -46,6 +47,8 @@ public static class CliExitCodes
                 or CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN
                 or CliErrorCodes.CONFLICT
                 or CliErrorCodes.STALE_REVISION
+                or CliErrorCodes.STALE_GRAPH_VERSION
+                or CliErrorCodes.POLICY_REQUIRES_SPLICE
                 or CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT
                 or CliErrorCodes.WORKSPACE_DIVERGED
                 or CliErrorCodes.STEERING_REJECTED
@@ -100,6 +103,9 @@ public static class CliErrorCodes
     public const string MCP_UI_ONLY_MODE = "MCP_UI_ONLY_MODE";
     public const string SESSION_EXPIRED = "SESSION_EXPIRED";
     public const string STALE_REVISION = "STALE_REVISION";
+    public const string STALE_GRAPH_VERSION = "STALE_GRAPH_VERSION";
+    public const string POLICY_REQUIRES_SPLICE = "POLICY_REQUIRES_SPLICE";
+    public const string DRAFT_BRICK_UNAPPROVED = "DRAFT_BRICK_UNAPPROVED";
     public const string IDEMPOTENCY_KEY_CONFLICT = "IDEMPOTENCY_KEY_CONFLICT";
     public const string WORKSPACE_DIVERGED = "WORKSPACE_DIVERGED";
     public const string STEERING_REJECTED = "STEERING_REJECTED";

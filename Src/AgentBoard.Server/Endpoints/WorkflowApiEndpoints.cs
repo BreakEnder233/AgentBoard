@@ -32,6 +32,217 @@ public static class WorkflowApiEndpoints
                 return Results.Ok(workflowApp.ListWorkflows(layer, kind, includeShadowed ?? false, repoSelector));
             }));
 
+        app.MapGet("/api/workflows/bricks", (
+            string? layer,
+            string? tag,
+            string? phase,
+            string? capability,
+            string? carrier,
+            bool? includeShadowed,
+            bool? includeDisabled,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.ListBricks(
+                    layer,
+                    tag,
+                    phase,
+                    capability,
+                    carrier,
+                    includeShadowed ?? false,
+                    includeDisabled ?? false,
+                    repoSelector));
+            }));
+
+        app.MapGet("/api/workflows/bricks/item", (HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string brickRef = (httpContext.Request.Query["ref"].ToString() is { Length: > 0 } r
+                    ? r
+                    : httpContext.Request.Query["brick"].ToString() is { Length: > 0 } b
+                        ? b
+                        : httpContext.Request.Query["workflowId"].ToString()).Trim();
+                if (string.IsNullOrWhiteSpace(brickRef))
+                {
+                    throw new ArgumentException("缺少必填查询参数：ref / brick / workflowId。");
+                }
+
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.GetBrick(brickRef, repoSelector));
+            }));
+
+        app.MapGet("/api/workflows/drafts", (
+            string? assetKind,
+            string? status,
+            long? sourceTaskId,
+            string? sourceRunId,
+            int? limit,
+            int? offset,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.ListDrafts(
+                    assetKind,
+                    status,
+                    sourceTaskId,
+                    sourceRunId,
+                    limit ?? 100,
+                    offset ?? 0,
+                    repoSelector));
+            }));
+
+        app.MapGet("/api/workflows/drafts/{draftId}", (
+            string draftId,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.GetDraft(draftId, repoSelector));
+            }));
+
+        app.MapPost("/api/workflows/drafts", (
+            SubmitWorkflowDraftApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                return Results.Ok(workflowApp.SubmitDraft(
+                    request.AssetKind,
+                    request.BareId,
+                    request.ContentText,
+                    request.SourceTaskId,
+                    request.SourceRunId,
+                    repoSelector));
+            }));
+
+        app.MapPost("/api/workflows/drafts/{draftId}/approve-trial", (
+            string draftId,
+            ApproveWorkflowDraftTrialApiRequest request,
+            HttpContext httpContext,
+            ILoggerFactory loggerFactory) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                string approvalSource = string.IsNullOrWhiteSpace(request.ApprovalSource)
+                    ? "user:http_api"
+                    : request.ApprovalSource.Trim();
+                string approvedBy = string.IsNullOrWhiteSpace(request.ApprovedBy)
+                    ? "user"
+                    : request.ApprovedBy.Trim();
+                object res = workflowApp.ApproveDraftForTrial(
+                    draftId,
+                    request.ExpectedContentSha256,
+                    approvedBy,
+                    approvalSource,
+                    repoSelector);
+                loggerFactory.CreateLogger("WorkflowDraftApprovalAudit").LogInformation(
+                    "WorkflowDraftAudit action=approve_trial draftId={DraftId} approvedBy={ApprovedBy} source={Source}",
+                    draftId,
+                    approvedBy,
+                    approvalSource);
+                return Results.Ok(res);
+            }));
+
+        app.MapPost("/api/workflows/drafts/{draftId}/promote", (
+            string draftId,
+            PromoteWorkflowDraftApiRequest request,
+            HttpContext httpContext,
+            ILoggerFactory loggerFactory) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                string approvalSource = string.IsNullOrWhiteSpace(request.ApprovalSource)
+                    ? "user:http_api"
+                    : request.ApprovalSource.Trim();
+                string approvedBy = string.IsNullOrWhiteSpace(request.ApprovedBy)
+                    ? "user"
+                    : request.ApprovedBy.Trim();
+                object res = workflowApp.PromoteDraft(
+                    draftId,
+                    request.ExpectedContentSha256,
+                    request.TargetLayer,
+                    approvedBy,
+                    approvalSource,
+                    repoSelector);
+                loggerFactory.CreateLogger("WorkflowDraftApprovalAudit").LogInformation(
+                    "WorkflowDraftAudit action=promote draftId={DraftId} targetLayer={TargetLayer} approvedBy={ApprovedBy} source={Source}",
+                    draftId,
+                    request.TargetLayer ?? "repo",
+                    approvedBy,
+                    approvalSource);
+                return Results.Ok(res);
+            }));
+
+        app.MapPost("/api/workflows/drafts/{draftId}/reject", (
+            string draftId,
+            RejectWorkflowDraftApiRequest? request,
+            HttpContext httpContext,
+            ILoggerFactory loggerFactory) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                string approvalSource = string.IsNullOrWhiteSpace(request?.ApprovalSource)
+                    ? "user:http_api"
+                    : request.ApprovalSource.Trim();
+                string rejectedBy = string.IsNullOrWhiteSpace(request?.RejectedBy)
+                    ? "user"
+                    : request.RejectedBy.Trim();
+                object res = workflowApp.RejectDraft(
+                    draftId,
+                    rejectedBy,
+                    approvalSource,
+                    repoSelector);
+                loggerFactory.CreateLogger("WorkflowDraftApprovalAudit").LogInformation(
+                    "WorkflowDraftAudit action=reject draftId={DraftId} rejectedBy={RejectedBy} source={Source}",
+                    draftId,
+                    rejectedBy,
+                    approvalSource);
+                return Results.Ok(res);
+            }));
+
+        app.MapPost("/api/workflows/runs/{runId}/splice", async (
+            string runId,
+            SpliceWorkflowRunApiRequest request,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedTaskRevision ?? request.IfRevision);
+                string? headerKey = httpContext.Request.Headers[AgentBoard.Protocol.ProtocolConsts.HEADER_IDEMPOTENCY_KEY].FirstOrDefault();
+                string effectiveKey = !string.IsNullOrWhiteSpace(request.IdempotencyKey)
+                    ? request.IdempotencyKey.Trim()
+                    : (headerKey?.Trim() ?? string.Empty);
+
+                WorkflowDraftRef? draftRef = request.DraftRef is not null
+                    ? new WorkflowDraftRef(request.DraftRef.DraftId, request.DraftRef.Sha256)
+                    : null;
+
+                object res = await workflowApp.SpliceWorkflowRunAsync(
+                    runId,
+                    new WorkflowSpliceRequest
+                    {
+                        ExpectedGraphVersion = request.ExpectedGraphVersion ?? request.IfGraphVersion ?? 0,
+                        ExpectedTaskRevision = expectedRevision,
+                        Operation = request.Op ?? request.Operation ?? string.Empty,
+                        AnchorStepId = request.AnchorStepId ?? request.AnchorStep ?? string.Empty,
+                        AnchorExit = request.AnchorExit ?? request.Exit,
+                        AnchorBranch = request.AnchorBranch ?? request.Branch,
+                        BrickRef = request.BrickRef ?? request.Brick,
+                        DraftRef = draftRef,
+                        With = request.With,
+                        Exits = request.Exits,
+                        Reason = request.Reason ?? string.Empty,
+                        IdempotencyKey = effectiveKey,
+                        Actor = request.Actor ?? "http_api"
+                    },
+                    repoSelector,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(res);
+            }).ConfigureAwait(false));
+
         app.MapGet("/api/workflows/item", (
             HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
@@ -807,4 +1018,64 @@ public static class WorkflowApiEndpoints
             remoteIp,
             userAgent);
     }
+}
+
+public sealed class SubmitWorkflowDraftApiRequest
+{
+    public string? AssetKind { get; set; }
+    public string BareId { get; set; } = string.Empty;
+    public string ContentText { get; set; } = string.Empty;
+    public long? SourceTaskId { get; set; }
+    public string? SourceRunId { get; set; }
+}
+
+public sealed class ApproveWorkflowDraftTrialApiRequest
+{
+    public string ExpectedContentSha256 { get; set; } = string.Empty;
+    public string? ApprovedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class PromoteWorkflowDraftApiRequest
+{
+    public string ExpectedContentSha256 { get; set; } = string.Empty;
+    public string? TargetLayer { get; set; }
+    public string? ApprovedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class RejectWorkflowDraftApiRequest
+{
+    public string? RejectedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class WorkflowDraftRefApiDto
+{
+    public string DraftId { get; set; } = string.Empty;
+    public string Sha256 { get; set; } = string.Empty;
+}
+
+public sealed class SpliceWorkflowRunApiRequest
+{
+    public int? ExpectedGraphVersion { get; set; }
+    public int? IfGraphVersion { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
+    public long? IfRevision { get; set; }
+    public string? Op { get; set; }
+    public string? Operation { get; set; }
+    public string? AnchorStepId { get; set; }
+    public string? AnchorStep { get; set; }
+    public string? AnchorExit { get; set; }
+    public string? Exit { get; set; }
+    public string? AnchorBranch { get; set; }
+    public string? Branch { get; set; }
+    public string? BrickRef { get; set; }
+    public string? Brick { get; set; }
+    public WorkflowDraftRefApiDto? DraftRef { get; set; }
+    public Dictionary<string, string>? With { get; set; }
+    public Dictionary<string, string>? Exits { get; set; }
+    public string? Reason { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public string? Actor { get; set; }
 }

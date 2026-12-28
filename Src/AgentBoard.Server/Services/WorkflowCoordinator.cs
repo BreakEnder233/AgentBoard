@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
@@ -15,11 +16,36 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Server.Services;
+
+/// <summary>
+/// 编译期门禁令牌：由 <see cref="WorkflowCoordinator"/> 最外层公共入口在获取 <c>_runAdvanceGates[runId]</c> 后签发，
+/// 内部 <c>*UnderGateAsync(..., RunGateToken gate)</c> 方法凭此令牌静态保证绝不二次获锁，彻底根治 <see cref="SemaphoreSlim"/> 重入自死锁。
+/// </summary>
+public readonly record struct RunGateToken(string RunId);
+
+public sealed record WorkflowSpliceOperationResult(
+    bool Succeeded,
+    bool Replayed,
+    string? SpliceId,
+    string RunId,
+    long? TaskId,
+    int GraphVersionBefore,
+    int GraphVersionAfter,
+    string? CanonicalBrickRef,
+    string? InsertedDomainId,
+    string? InsertedEntryStepId,
+    IReadOnlyList<string> InsertedStepIds,
+    bool AnchorIsSubflowDomain,
+    bool AutoAttachedBeforeCheckpoint,
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics,
+    WorkflowRunRecord? Run = null,
+    CompiledWorkflowGraph? Graph = null);
 
 public sealed record WorkflowTaskOperationResult(
     bool Succeeded,
@@ -90,6 +116,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly WorkflowStepPromptBuilder _promptBuilder;
     private readonly WorkflowVerifyStepExecutor _verifyExecutor;
     private readonly WorkflowPublishDeliverExecutor _publishDeliverExecutor;
+    private IWorkflowRecipeDraftResolver? _draftResolver;
 
     // 保留静态字段供既有契约测试校验步骤用量查询超时（真源位于 WorkflowStepUsageBackfillService）。
     internal static readonly TimeSpan StepUsageQueryTimeout = WorkflowStepUsageBackfillService.StepUsageQueryTimeout;
@@ -117,7 +144,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskLedgerService? taskLedgerService = null,
         RepoKnowledgeService? knowledgeService = null,
         WorkflowResourceLockManager? resourceLockManager = null,
-        TaskSteeringService? steeringService = null)
+        TaskSteeringService? steeringService = null,
+        WorkflowDraftService? draftService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
@@ -137,6 +165,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _knowledgeService = knowledgeService;
         _steeringService = steeringService;
         _resourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager();
+        if (draftService is not null)
+        {
+            _draftResolver = new WorkflowDraftServiceRecipeResolver(draftService);
+        }
 
         GraphResolver = new WorkflowGraphResolver(_boardService.Repository, CreateLibraryStore);
         StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore, _resourceLockManager, GraphResolver);
@@ -173,8 +205,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             processRunner,
             _promptBuilder,
             new WorkflowVerifyCoordinatorCallbacks(
-                AdvanceServerStepAndNotifyAsync,
-                DriveCurrentStepAsync,
+                AdvanceServerStepUnderGateAsync,
+                DriveCurrentStepUnderGateAsync,
+                OnManagedTestCompletedAsync,
                 TryPrepareCandidateBeforeWorkflowGateAsync,
                 MarkRunAndTaskFailedInTransaction,
                 BuildOperationSuccess,
@@ -196,8 +229,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             _promptBuilder,
             new WorkflowPublishDeliverCallbacks(
                 () => _taskCoordinator,
-                AdvanceServerStepAndNotifyAsync,
-                DriveCurrentStepAsync,
+                AdvanceServerStepUnderGateAsync,
+                ScheduleAsyncDriveAfterMergeFail,
                 TryPrepareCandidateBeforeWorkflowGateAsync,
                 ClearRunUsageWatermarks),
             _logger,
@@ -211,6 +244,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _testQueueService?.SetWorkflowTestCancelHandler(HandleManagedTestCancelled);
     }
 
+    public void AttachDraftService(WorkflowDraftService draftService)
+    {
+        ArgumentNullException.ThrowIfNull(draftService);
+        _draftResolver = new WorkflowDraftServiceRecipeResolver(draftService);
+    }
+
     public IWorkflowGraphResolver GraphResolver { get; }
     public WorkflowRuntimeStateProbe StateProbe { get; }
     public WorkflowWaitHub WaitHub { get; }
@@ -219,7 +258,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
     private CompiledTaskWorkflowRecipe CompileTaskWorkflowRecipe(string recipeJson, TaskItem? existingTask)
     {
-        RecipeCompiler compiler = new(CreateLibraryStore(), CreateSkillStore());
+        RecipeCompiler compiler = new(CreateLibraryStore(), CreateSkillStore(), _draftResolver);
         RecipeCompileResult compiled = compiler.CompileFromJson(recipeJson);
         if (!compiled.Succeeded || compiled.Graph is null
             || string.IsNullOrWhiteSpace(compiled.CanonicalRecipeJson)
@@ -729,7 +768,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 StateProbe.UpdateFromRun(detail.Task.Id, activeRun);
             }
 
-            return await DriveCurrentStepAsync(detail.Task.Id, activeRun.RunId, cancellationToken).ConfigureAwait(false);
+            return await ExecuteUnderAdvanceGateAsync(
+                activeRun.RunId,
+                gate => DriveCurrentStepUnderGateAsync(detail.Task.Id, activeRun.RunId, gate, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -751,19 +793,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    public async Task<WorkflowTaskOperationResult> AdvanceFromAgentAsync(
+    private async Task<T> ExecuteUnderAdvanceGateAsync<T>(
         string runId,
-        WorkflowAdvanceRequest request,
+        Func<RunGateToken, Task<T>> action,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(request);
         RefCountedAsyncLock advanceGate = AcquireAdvanceGate(runId);
         bool enteredSemaphore = false;
         try
         {
             await advanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             enteredSemaphore = true;
-            return await AdvanceFromAgentCoreAsync(runId, request, cancellationToken).ConfigureAwait(false);
+            return await action(new RunGateToken(runId)).ConfigureAwait(false);
         }
         finally
         {
@@ -794,9 +835,119 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    private async Task<WorkflowTaskOperationResult> AdvanceFromAgentCoreAsync(
+    public Task<WorkflowTaskOperationResult> AdvanceFromAgentAsync(
         string runId,
         WorkflowAdvanceRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return ExecuteUnderAdvanceGateAsync(
+            runId,
+            gate => AdvanceFromAgentUnderGateAsync(runId, request, gate, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<WorkflowSpliceOperationResult> SpliceAsync(
+        string runId,
+        WorkflowSpliceRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+        return ExecuteUnderAdvanceGateAsync(
+            runId.Trim(),
+            gate => SpliceUnderGateAsync(runId.Trim(), request, gate, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task CancelRunAsync(
+        string runId,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        return ExecuteUnderAdvanceGateAsync<int>(
+            runId.Trim(),
+            gate =>
+            {
+                CancelRunUnderGate(runId.Trim(), reason, gate);
+                return Task.FromResult(0);
+            },
+            cancellationToken);
+    }
+
+    public Task OnManagedTestCompletedAsync(
+        long taskId,
+        string runId,
+        string executionId,
+        string stepToken,
+        string testRunId,
+        TestRunRecord finished,
+        CancellationToken cancellationToken = default)
+    {
+        return ExecuteUnderAdvanceGateAsync<int>(
+            runId,
+            async gate =>
+            {
+                await _verifyExecutor.CompleteManagedTestUnderGateAsync(
+                    taskId,
+                    runId,
+                    executionId,
+                    stepToken,
+                    testRunId,
+                    finished,
+                    gate,
+                    cancellationToken).ConfigureAwait(false);
+                return 0;
+            },
+            cancellationToken);
+    }
+
+    private void ScheduleAsyncDriveAfterMergeFail(long taskId, string runId)
+    {
+        _ = Task.Run(async () =>
+        {
+            CancellationToken ct = _disposeCts.Token;
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            StateProbe.EnterServerSideTransition(taskId);
+            try
+            {
+                await ExecuteUnderAdvanceGateAsync(
+                    runId,
+                    gate => DriveCurrentStepUnderGateAsync(taskId, runId, gate, ct),
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 服务停机释放期间忽略取消
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "工作流工单 #{TaskId} 合并失败后异步驱动 onMergeFail 步骤异常（Run={RunId}）", taskId, runId);
+                try
+                {
+                    _boardService.MarkBlockedOrFailed(taskId, $"驱动 onMergeFail 步骤失败：{ex.Message}", isBlockedReport: false);
+                }
+                catch
+                {
+                    // 忽略二次错误
+                }
+            }
+            finally
+            {
+                StateProbe.ExitServerSideTransition(taskId);
+            }
+        });
+    }
+
+    private async Task<WorkflowTaskOperationResult> AdvanceFromAgentUnderGateAsync(
+        string runId,
+        WorkflowAdvanceRequest request,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
@@ -842,13 +993,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         if (currentStep.Kind == WorkflowStepKind.Parallel)
         {
-            return await AdvanceParallelBranchFromAgentCoreAsync(
+            return await AdvanceParallelBranchUnderGateAsync(
                 runId,
                 taskId,
                 initialRun,
                 graph,
                 currentStep,
                 request,
+                gate,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -1052,12 +1204,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             DateTimeOffset advanceNow = request.NowUtc ?? DateTimeOffset.UtcNow;
             (WorkflowAdvanceResult adv,
                 WorkflowRunRecord updatedRun,
+                CompiledWorkflowGraph latestGraph,
                 (string Key, WorkflowSessionUsageWatermark Watermark)? pendingWatermark,
                 bool recordedZeroTokens) =
                 _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
                 WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                     ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                int expectedGraphVersion = run.GraphVersion;
+                string? expectedExecId = run.CurrentExecutionId;
+                CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
                 WorkflowStepExecutionRecord exec = string.IsNullOrWhiteSpace(run.CurrentExecutionId)
                     ? throw new InvalidOperationException($"工作流运行 '{runId}' 没有活跃步骤执行记录。")
                     : _workflowRepository.GetStepExecution(run.CurrentExecutionId)
@@ -1102,10 +1258,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     AfterCheckpointId = request.AfterCheckpointId ?? afterCheckpointId
                 };
 
-                WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, graph, enrichedRequest);
+                WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, txGraph, enrichedRequest);
                 if (!advanceResult.Succeeded)
                 {
-                    return (advanceResult, run, ((string Key, WorkflowSessionUsageWatermark Watermark)?)null, false);
+                    return (advanceResult, run, txGraph, ((string Key, WorkflowSessionUsageWatermark Watermark)?)null, false);
                 }
 
                 if (advanceResult.CompletedExecution is not null)
@@ -1126,13 +1282,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
                 }
 
-                _workflowRepository.UpdateRun(run);
+                _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
                 SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, advanceResult.CompletedExecution, advanceNow);
                 bool zeroTokens = usageDelta.InputTokensDelta == 0
                     && usageDelta.OutputTokensDelta == 0
                     && usageDelta.CachedTokensDelta == 0
                     && usageDelta.EstimatedCostUsdDelta == 0m;
-                return (advanceResult, run, usageDelta.NextWatermark, zeroTokens);
+                return (advanceResult, run, txGraph, usageDelta.NextWatermark, zeroTokens);
             }, $"workflow_step_advanced:{taskId}");
 
             if (!adv.Succeeded)
@@ -1140,9 +1296,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return new WorkflowTaskOperationResult(
                     false,
                     updatedRun,
-                    graph,
+                    latestGraph,
                     _workflowRepository.GetStepExecutions(runId),
-                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, latestGraph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进工作流失败。")]);
             }
 
@@ -1164,7 +1320,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     effectiveSessionId);
             }
 
-            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
             WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
 
             if (updatedRun.IsTerminal)
@@ -1172,10 +1328,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
-                return BuildOperationSuccess(updatedRun, graph, taskId);
+                return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
-            return await DriveCurrentStepAsync(taskId, runId, cancellationToken).ConfigureAwait(false);
+            return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1183,13 +1339,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    private async Task<WorkflowTaskOperationResult> AdvanceParallelBranchFromAgentCoreAsync(
+    private async Task<WorkflowTaskOperationResult> AdvanceParallelBranchUnderGateAsync(
         string runId,
         long taskId,
         WorkflowRunRecord initialRun,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep parallelStep,
         WorkflowAdvanceRequest request,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         WorkflowActiveParallelBranch? activeBranch = initialRun.ActiveParallelBranches
@@ -1467,6 +1624,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             DateTimeOffset advanceNow = request.NowUtc ?? DateTimeOffset.UtcNow;
             (WorkflowAdvanceResult adv,
                 WorkflowRunRecord updatedRun,
+                CompiledWorkflowGraph latestGraph,
                 (string Key, WorkflowSessionUsageWatermark Watermark)? pendingWatermark,
                 bool recordedZeroTokens,
                 List<(string SessionId, string AdapterName)> cancelledSiblingSessions,
@@ -1475,6 +1633,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 {
                     WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                         ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                    int expectedGraphVersion = run.GraphVersion;
+                    string? expectedExecId = run.CurrentExecutionId;
+                    CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
                     WorkflowStepExecutionRecord? parentExec = string.IsNullOrWhiteSpace(run.CurrentExecutionId)
                         ? null
                         : _workflowRepository.GetStepExecution(run.CurrentExecutionId);
@@ -1533,7 +1694,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     WorkflowAdvanceResult advanceResult = _engine.Advance(
                         run,
                         branchExec,
-                        graph,
+                        txGraph,
                         enrichedRequest,
                         parentExecution: parentExec,
                         siblingExecutions: siblings);
@@ -1541,6 +1702,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     {
                         return (advanceResult,
                             run,
+                            txGraph,
                             ((string Key, WorkflowSessionUsageWatermark Watermark)?)null,
                             false,
                             new List<(string, string)>(),
@@ -1590,7 +1752,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         }
                     }
 
-                    _workflowRepository.UpdateRun(run);
+                    _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
                     if (!advanceResult.ParallelJoinPending)
                     {
                         SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, parentExec ?? advanceResult.CompletedExecution, advanceNow);
@@ -1608,7 +1770,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         && usageDelta.OutputTokensDelta == 0
                         && usageDelta.CachedTokensDelta == 0
                         && usageDelta.EstimatedCostUsdDelta == 0m;
-                    return (advanceResult, run, usageDelta.NextWatermark, zeroTokens, toCancel, allJoinedExecs);
+                    return (advanceResult, run, txGraph, usageDelta.NextWatermark, zeroTokens, toCancel, allJoinedExecs);
                 }, $"workflow_step_advanced:{taskId}");
 
             if (!adv.Succeeded)
@@ -1616,9 +1778,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return new WorkflowTaskOperationResult(
                     false,
                     updatedRun,
-                    graph,
+                    latestGraph,
                     _workflowRepository.GetStepExecutions(runId),
-                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, latestGraph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进并行分支失败。")]);
             }
 
@@ -1715,22 +1877,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 WaitHub.NotifyExecutionChanged(runId, parentExecutionId, taskId);
             }
 
-            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
 
             if (updatedRun.IsTerminal)
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
-                return BuildOperationSuccess(updatedRun, graph, taskId);
+                return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
             if (adv.ParallelJoinPending)
             {
-                return BuildOperationSuccess(updatedRun, graph, taskId);
+                return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
-            return await DriveCurrentStepAsync(taskId, runId, cancellationToken).ConfigureAwait(false);
+            return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1738,7 +1900,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
-    public async Task<WorkflowTaskOperationResult> ResolveApprovalAsync(
+    public Task<WorkflowTaskOperationResult> ResolveApprovalAsync(
         string runId,
         bool approved,
         string approvalNonce,
@@ -1748,6 +1910,34 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string approvalSource = "user:ui",
         CancellationToken cancellationToken = default,
         long? expectedTaskRevision = null)
+    {
+        return ExecuteUnderAdvanceGateAsync(
+            runId,
+            gate => ResolveApprovalUnderGateAsync(
+                runId,
+                approved,
+                approvalNonce,
+                note,
+                approvedScopes,
+                approvedBy,
+                approvalSource,
+                gate,
+                cancellationToken,
+                expectedTaskRevision),
+            cancellationToken);
+    }
+
+    private async Task<WorkflowTaskOperationResult> ResolveApprovalUnderGateAsync(
+        string runId,
+        bool approved,
+        string approvalNonce,
+        string? note,
+        IReadOnlyList<string>? approvedScopes,
+        string approvedBy,
+        string approvalSource,
+        RunGateToken gate,
+        CancellationToken cancellationToken,
+        long? expectedTaskRevision)
     {
         WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
             ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
@@ -1811,11 +2001,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             string previousExecutionId = initialRun.CurrentExecutionId;
             DateTimeOffset now = DateTimeOffset.UtcNow;
 
-            (WorkflowAdvanceResult adv, WorkflowRunRecord updatedRun, bool shouldDriveNext) =
+            (WorkflowAdvanceResult adv, WorkflowRunRecord updatedRun, CompiledWorkflowGraph latestGraph, bool shouldDriveNext) =
                 _boardService.ExecuteWorkflowTaskTransaction(repo =>
                 {
                     WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                         ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                    int expectedGraphVersion = run.GraphVersion;
+                    string? expectedExecId = run.CurrentExecutionId;
+                    CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
                     if (expectedTaskRevision.HasValue)
                     {
                         repo.EnsureTaskRevision(taskId, expectedTaskRevision.Value, "workflow_approval");
@@ -1829,13 +2022,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             null,
                             new WorkflowStepDirective(WorkflowDirectiveKind.Failed, run.RunId, run.Status, run.CurrentStepId, run.CurrentExecutionId, null, null, "状态已变更"),
                             Error: new WorkflowDiagnostic("NOT_WAITING_APPROVAL", $"工作流运行 '{runId}' 当前未处于等待审批状态。"));
-                        return (invalid, run, false);
+                        return (invalid, run, txGraph, false);
                     }
 
                     WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
                         ?? throw new InvalidOperationException($"找不到审批步骤执行记录 '{run.CurrentExecutionId}'。");
 
-                    WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+                    WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, txGraph, new WorkflowAdvanceRequest
                     {
                         StepToken = run.CurrentStepToken!,
                         Approved = approved,
@@ -1846,7 +2039,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                     if (!advanceResult.Succeeded)
                     {
-                        return (advanceResult, run, false);
+                        return (advanceResult, run, txGraph, false);
                     }
 
                     if (advanceResult.CompletedExecution is not null)
@@ -1867,7 +2060,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         }
                     }
 
-                    _workflowRepository.UpdateRun(run);
+                    _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
 
                     TaskItem task = repo.GetTask(taskId)
                         ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -1908,7 +2101,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     if (run.IsTerminal)
                     {
                         SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, advanceResult.CompletedExecution, now);
-                        return (advanceResult, run, false);
+                        return (advanceResult, run, txGraph, false);
                     }
 
                     // 从 Waiting(WorkflowApproval) 恢复前严格检查 DispatchPaused 与 MaxConcurrentTasks，严禁超发并发槽。
@@ -1932,7 +2125,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             task.Id,
                             Enum_EventKind.WaitingResumed,
                             $"{resumeLabel}（步骤：{approvalStep.Id}，下一步：{run.CurrentStepId}）{(string.IsNullOrWhiteSpace(note) ? string.Empty : $"：{note.Trim()}")}");
-                        return (advanceResult, run, true);
+                        return (advanceResult, run, txGraph, true);
                     }
 
                     string queueReason = dispatchPaused
@@ -1946,7 +2139,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         task.Id,
                         Enum_EventKind.WaitingResumed,
                         $"{resumeLabel}（步骤：{approvalStep.Id}，下一步：{run.CurrentStepId}）；{queueReason}{(string.IsNullOrWhiteSpace(note) ? string.Empty : $" 备注：{note.Trim()}")}");
-                    return (advanceResult, run, false);
+                    return (advanceResult, run, txGraph, false);
                 }, $"workflow_approval_resolved:{taskId}");
 
             if (!adv.Succeeded)
@@ -1954,9 +2147,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return new WorkflowTaskOperationResult(
                     false,
                     updatedRun,
-                    graph,
+                    latestGraph,
                     _workflowRepository.GetStepExecutions(runId),
-                    _promptBuilder.TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, latestGraph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("APPROVAL_FAILED", "审批推进失败。")]);
             }
 
@@ -1978,7 +2171,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             }
 
             _resourceLockManager.ReleaseByExecution(runId, previousExecutionId);
-            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
             WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
 
             if (updatedRun.IsTerminal)
@@ -1990,10 +2183,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (shouldDriveNext && !updatedRun.IsTerminal)
             {
-                return await DriveCurrentStepAsync(taskId, runId, cancellationToken).ConfigureAwait(false);
+                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
             }
 
-            return BuildOperationSuccess(updatedRun, graph, taskId);
+            return BuildOperationSuccess(updatedRun, latestGraph, taskId);
         }
         finally
         {
@@ -2291,6 +2484,448 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
+    private void CancelRunUnderGate(string runId, string reason, RunGateToken gate)
+    {
+        WorkflowRunRecord? existing = _workflowRepository.GetRun(runId);
+        if (existing is null || existing.IsTerminal)
+        {
+            return;
+        }
+
+        if (existing.TaskId.HasValue)
+        {
+            CancelActiveRunForTask(existing.TaskId.Value, reason);
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "工作流运行已取消" : reason.Trim();
+        _boardService.ExecuteWorkflowTaskTransaction(_ =>
+        {
+            WorkflowRunRecord? run = _workflowRepository.GetRun(runId);
+            if (run is null || run.IsTerminal)
+            {
+                return;
+            }
+
+            int expectedGraphVersion = run.GraphVersion;
+            string? expectedExecId = run.CurrentExecutionId;
+            WorkflowStepExecutionRecord? currentExec = string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                ? null
+                : _workflowRepository.GetStepExecution(run.CurrentExecutionId);
+            _engine.Cancel(run, currentExec, effectiveReason, now);
+            if (currentExec is not null)
+            {
+                _workflowRepository.UpdateStepExecution(currentExec);
+            }
+
+            _workflowRepository.TryUpdateRunWithCas(run, expectedGraphVersion, expectedExecId);
+        }, $"workflow_run_cancelled:{runId}");
+    }
+
+    private Task<WorkflowSpliceOperationResult> SpliceUnderGateAsync(
+        string runId,
+        WorkflowSpliceRequest request,
+        RunGateToken gate,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string idempotencyKey = (request.IdempotencyKey ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || !ProtocolConsts.IsValidIdempotencyKey(idempotencyKey))
+        {
+            throw new ArgumentException(
+                $"运行期热插桩必须提供合法的幂等键 --key（须匹配 {ProtocolConsts.IDEMPOTENCY_KEY_PATTERN}）。");
+        }
+
+        if (request.ExpectedGraphVersion < 1)
+        {
+            throw new ArgumentException("运行期热插桩必须提供正整数 --if-graph-version。");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Reason))
+        {
+            throw new ArgumentException("运行期热插桩必须提供非空 --reason 说明插桩原因。");
+        }
+
+        string requestSha256 = request.ComputeCanonicalRequestSha256();
+
+        // 1) 独立幂等表优先查重（支持崩溃重启后同 --key 无副作用重放）
+        WorkflowSpliceOperationRecord? existingOp = _workflowRepository.GetSpliceOperationByIdempotencyKey(runId, idempotencyKey);
+        if (existingOp is not null)
+        {
+            return Task.FromResult(ReplayExistingSpliceOperation(runId, existingOp, requestSha256));
+        }
+
+        WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
+            ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+        if (!initialRun.TaskId.HasValue)
+        {
+            throw new InvalidOperationException($"工作流运行 '{runId}' 未绑定工单。");
+        }
+
+        long taskId = initialRun.TaskId.Value;
+
+        if (request.ExpectedTaskRevision.HasValue)
+        {
+            _boardService.EnsureExpectedRevision(taskId, request.ExpectedTaskRevision.Value, "workflow_splice");
+        }
+
+        if (initialRun.GraphVersion != request.ExpectedGraphVersion)
+        {
+            throw new GovernanceGateException(
+                "STALE_GRAPH_VERSION",
+                taskId,
+                $"工作流运行 '{runId}' 图版本冲突（期望 GraphVersion={request.ExpectedGraphVersion}，实际 GraphVersion={initialRun.GraphVersion}），请重新读取最新状态后重试。",
+                suggestedActions: [$"agentboard wf status {runId}"]);
+        }
+
+        if (initialRun.IsTerminal)
+        {
+            return Task.FromResult(BuildSpliceFailure(
+                runId,
+                taskId,
+                initialRun.GraphVersion,
+                [new WorkflowDiagnostic("RUN_ALREADY_TERMINAL", $"工作流运行 '{runId}' 已终结（{initialRun.Status}），禁止热插桩。")]));
+        }
+
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        CompiledWorkflowGraph oldGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(runId);
+
+        // 2) RuntimeSpliceEngine 构图、外边界重连、局部 Skill 绑定、自动检查点、WorkflowValidator + Carrier + MaxTotalSteps 全量校验
+        RuntimeSpliceEngine spliceEngine = new(CreateLibraryStore(), CreateSkillStore(), _draftResolver);
+        WorkflowSpliceResult spliceRes = spliceEngine.ApplySplice(initialRun, oldGraph, executions, request);
+        if (!spliceRes.Succeeded || spliceRes.MutatedGraph is null)
+        {
+            return Task.FromResult(BuildSpliceFailure(
+                runId,
+                taskId,
+                initialRun.GraphVersion,
+                spliceRes.Diagnostics,
+                spliceRes.CanonicalBrickRef));
+        }
+
+        CompiledWorkflowGraph mutatedGraph = spliceRes.MutatedGraph;
+
+        // 3) 单调 Policy 校验（含完整 Post-Last-Write 支配校验）
+        List<string> taskTags = ResolveTaskTagNamesForPolicy(detail.Task);
+        WorkflowPolicyContext policyCtx = new()
+        {
+            Config = _boardService.Config,
+            Stage = WorkflowPolicyEvaluationStage.Splice,
+            AllowedScopes = detail.Task.AllowedScopes,
+            TaskTags = taskTags,
+            WorkflowInputs = detail.Task.WorkflowInputs,
+            TaskVerifyPreset = detail.Task.VerifyPreset,
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            DefaultModel = detail.Task.Model
+        };
+
+        WorkflowMonotonicSpliceResult policyRes = WorkflowPolicyEvaluator.ValidateMonotonicSplice(
+            oldGraph,
+            mutatedGraph,
+            policyCtx);
+        if (!policyRes.Passed)
+        {
+            List<WorkflowDiagnostic> policyDiags = policyRes.Violations
+                .Select(v => new WorkflowDiagnostic(v.Code, v.Message))
+                .ToList();
+            return Task.FromResult(BuildSpliceFailure(
+                runId,
+                taskId,
+                initialRun.GraphVersion,
+                policyDiags,
+                spliceRes.CanonicalBrickRef));
+        }
+
+        // 4) 治理策略与 VCS 能力兼容性复验
+        IReadOnlyList<WorkflowDiagnostic> govDiags =
+            _deliveryGateService.ValidateWorkflowGovernanceCompatibility(detail, mutatedGraph);
+        if (govDiags.Any(d => !d.IsWarning))
+        {
+            return Task.FromResult(BuildSpliceFailure(
+                runId,
+                taskId,
+                initialRun.GraphVersion,
+                govDiags,
+                spliceRes.CanonicalBrickRef));
+        }
+
+        // 5) 单事务重读 + graph_version + current_execution_id CAS 原子落库 + 写入独立幂等表 WorkflowSpliceOperations
+        string spliceId = "wsp_" + WorkflowIdGenerator.NewUlidLower();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        int graphVersionBefore = request.ExpectedGraphVersion;
+        int graphVersionAfter = graphVersionBefore + 1;
+        string? expectedExecId = initialRun.CurrentExecutionId;
+        string serializedMutatedGraph = JsonSerializer.Serialize(mutatedGraph, BoardJsonOptions.McpCompact);
+
+        WorkflowSpliceHistoryEntry historyEntry = new()
+        {
+            SpliceId = spliceId,
+            GraphVersionBefore = graphVersionBefore,
+            GraphVersionAfter = graphVersionAfter,
+            Operation = (request.Operation ?? string.Empty).Trim().ToLowerInvariant(),
+            AnchorStepId = request.AnchorStepId.Trim(),
+            AnchorExit = string.IsNullOrWhiteSpace(request.AnchorExit) ? null : request.AnchorExit.Trim(),
+            AnchorBranch = string.IsNullOrWhiteSpace(request.AnchorBranch) ? null : request.AnchorBranch.Trim(),
+            AnchorIsSubflowDomain = spliceRes.AnchorIsSubflowDomain,
+            BrickRef = spliceRes.CanonicalBrickRef ?? request.BrickRef?.Trim() ?? string.Empty,
+            DraftId = request.DraftRef?.DraftId?.Trim(),
+            InsertedDomainId = spliceRes.InsertedDomainId ?? string.Empty,
+            InsertedEntryStepId = spliceRes.InsertedEntryStepId ?? string.Empty,
+            InsertedStepIds = [.. spliceRes.InsertedStepIds],
+            Reason = request.Reason.Trim(),
+            IdempotencyKey = idempotencyKey,
+            Actor = string.IsNullOrWhiteSpace(request.Actor) ? "orchestrator" : request.Actor.Trim(),
+            CreatedAtUtc = now
+        };
+
+        WorkflowSpliceOperationResult persistedSummaryResult = new(
+            Succeeded: true,
+            Replayed: false,
+            SpliceId: spliceId,
+            RunId: runId,
+            TaskId: taskId,
+            GraphVersionBefore: graphVersionBefore,
+            GraphVersionAfter: graphVersionAfter,
+            CanonicalBrickRef: spliceRes.CanonicalBrickRef,
+            InsertedDomainId: spliceRes.InsertedDomainId,
+            InsertedEntryStepId: spliceRes.InsertedEntryStepId,
+            InsertedStepIds: spliceRes.InsertedStepIds,
+            AnchorIsSubflowDomain: spliceRes.AnchorIsSubflowDomain,
+            AutoAttachedBeforeCheckpoint: spliceRes.AutoAttachedBeforeCheckpoint,
+            Diagnostics: spliceRes.Diagnostics);
+        string responseJson = JsonSerializer.Serialize(persistedSummaryResult, BoardJsonOptions.McpCompact);
+
+        (WorkflowSpliceOperationResult finalResult, WorkflowRunRecord? committedRun) =
+            _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        {
+            WorkflowSpliceOperationRecord? txExisting = _workflowRepository.GetSpliceOperationByIdempotencyKey(runId, idempotencyKey);
+            if (txExisting is not null)
+            {
+                return (ReplayExistingSpliceOperation(runId, txExisting, requestSha256), (WorkflowRunRecord?)null);
+            }
+
+            if (request.ExpectedTaskRevision.HasValue)
+            {
+                repo.EnsureTaskRevision(taskId, request.ExpectedTaskRevision.Value, "workflow_splice");
+            }
+
+            WorkflowRunRecord latestRun = _workflowRepository.GetRun(runId)
+                ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+            if (latestRun.GraphVersion != graphVersionBefore
+                || !string.Equals(latestRun.CurrentExecutionId, expectedExecId, StringComparison.Ordinal))
+            {
+                throw new GovernanceGateException(
+                    "STALE_GRAPH_VERSION",
+                    taskId,
+                    $"工作流运行 '{runId}' 在热插桩提交期间发生并发变更（期望 GraphVersion={graphVersionBefore}, Exec={expectedExecId ?? "<null>"}；实际 GraphVersion={latestRun.GraphVersion}, Exec={latestRun.CurrentExecutionId ?? "<null>"}）。",
+                    suggestedActions: [$"agentboard wf status {runId}"]);
+            }
+
+            List<WorkflowSpliceHistoryEntry> history = DeserializeSpliceHistory(latestRun.SpliceHistoryJson);
+            history.Add(historyEntry);
+
+            latestRun.CompiledGraphJson = serializedMutatedGraph;
+            latestRun.WorkflowSourceSha256 = mutatedGraph.SourceSha256;
+            latestRun.GraphVersion = graphVersionAfter;
+            latestRun.SpliceHistoryJson = JsonSerializer.Serialize(history, BoardJsonOptions.McpCompact);
+            latestRun.UpdatedAtUtc = now;
+
+            _workflowRepository.UpdateRunWithCasOrThrow(
+                latestRun,
+                graphVersionBefore,
+                expectedExecId,
+                checkCurrentExecutionId: true);
+
+            _workflowRepository.InsertSpliceOperation(new WorkflowSpliceOperationRecord
+            {
+                SpliceId = spliceId,
+                RunId = runId,
+                GraphVersionBefore = graphVersionBefore,
+                GraphVersionAfter = graphVersionAfter,
+                IdempotencyKey = idempotencyKey,
+                RequestSha256 = requestSha256,
+                ResponseJson = responseJson,
+                CreatedAtUtc = now
+            });
+
+            repo.AppendEvent(
+                taskId,
+                Enum_EventKind.SystemNotice,
+                $"运行期热插桩完成（{spliceId}，GraphVersion {graphVersionBefore} -> {graphVersionAfter}）：{request.Operation} '{request.AnchorStepId}' 插入 Brick '{spliceRes.CanonicalBrickRef}'（域：{spliceRes.InsertedDomainId}，原因：{request.Reason.Trim()}）。",
+                $"RunId={runId}; SpliceId={spliceId}; Key={idempotencyKey}; Steps={string.Join(",", spliceRes.InsertedStepIds)}");
+
+            return (persistedSummaryResult with { Run = latestRun, Graph = mutatedGraph }, latestRun);
+        }, $"workflow_spliced:{taskId}");
+
+        if (committedRun is not null)
+        {
+            StateProbe.UpdateFromRun(taskId, committedRun, mutatedGraph);
+            WaitHub.NotifyTaskChanged(taskId);
+        }
+
+        return Task.FromResult(finalResult);
+    }
+
+    private WorkflowSpliceOperationResult ReplayExistingSpliceOperation(
+        string runId,
+        WorkflowSpliceOperationRecord existingOp,
+        string requestSha256)
+    {
+        WorkflowRunRecord? currentRun = _workflowRepository.GetRun(runId);
+        long taskId = currentRun?.TaskId ?? 0;
+        if (!string.Equals(existingOp.RequestSha256, requestSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT,
+                taskId,
+                $"热插桩幂等键 '{existingOp.IdempotencyKey}' 已被用于不同的请求参数（原始 SpliceId={existingOp.SpliceId}），禁止复用同一 --key 提交不同热插桩。");
+        }
+
+        WorkflowSpliceOperationResult? cached = null;
+        if (!string.IsNullOrWhiteSpace(existingOp.ResponseJson))
+        {
+            try
+            {
+                cached = JsonSerializer.Deserialize<WorkflowSpliceOperationResult>(
+                    existingOp.ResponseJson,
+                    BoardJsonOptions.McpCompact);
+            }
+            catch (JsonException)
+            {
+                cached = null;
+            }
+        }
+
+        CompiledWorkflowGraph? currentGraph = currentRun is not null
+            ? WorkflowRuntimeEngine.DeserializeCompiledGraph(currentRun)
+            : null;
+
+        if (cached is not null)
+        {
+            return cached with
+            {
+                Replayed = true,
+                Run = currentRun,
+                Graph = currentGraph
+            };
+        }
+
+        return new WorkflowSpliceOperationResult(
+            Succeeded: true,
+            Replayed: true,
+            SpliceId: existingOp.SpliceId,
+            RunId: existingOp.RunId,
+            TaskId: currentRun?.TaskId,
+            GraphVersionBefore: existingOp.GraphVersionBefore,
+            GraphVersionAfter: existingOp.GraphVersionAfter,
+            CanonicalBrickRef: null,
+            InsertedDomainId: null,
+            InsertedEntryStepId: null,
+            InsertedStepIds: [],
+            AnchorIsSubflowDomain: false,
+            AutoAttachedBeforeCheckpoint: false,
+            Diagnostics: [],
+            Run: currentRun,
+            Graph: currentGraph);
+    }
+
+    private List<string> ResolveTaskTagNamesForPolicy(TaskItem task)
+    {
+        if (task.TagIds is not { Count: > 0 } || _tagService is null)
+        {
+            return [];
+        }
+
+        IReadOnlyList<TagItem> allTags = _tagService.GetAllTags();
+        Dictionary<long, string> byId = allTags.ToDictionary(t => t.Id, t => t.Name);
+        List<string> names = [];
+        foreach (long id in task.TagIds)
+        {
+            if (byId.TryGetValue(id, out string? name) && !string.IsNullOrWhiteSpace(name))
+            {
+                names.Add(name.Trim());
+            }
+        }
+
+        return names;
+    }
+
+    private static List<WorkflowSpliceHistoryEntry> DeserializeSpliceHistory(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<WorkflowSpliceHistoryEntry>>(json, BoardJsonOptions.McpCompact) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static WorkflowSpliceOperationResult BuildSpliceFailure(
+        string runId,
+        long? taskId,
+        int graphVersion,
+        IReadOnlyList<WorkflowDiagnostic> diagnostics,
+        string? canonicalBrickRef = null)
+    {
+        return new WorkflowSpliceOperationResult(
+            Succeeded: false,
+            Replayed: false,
+            SpliceId: null,
+            RunId: runId,
+            TaskId: taskId,
+            GraphVersionBefore: graphVersion,
+            GraphVersionAfter: graphVersion,
+            CanonicalBrickRef: canonicalBrickRef,
+            InsertedDomainId: null,
+            InsertedEntryStepId: null,
+            InsertedStepIds: [],
+            AnchorIsSubflowDomain: false,
+            AutoAttachedBeforeCheckpoint: false,
+            Diagnostics: diagnostics);
+    }
+
+    private sealed class WorkflowDraftServiceRecipeResolver(WorkflowDraftService draftService) : IWorkflowRecipeDraftResolver
+    {
+        public WorkflowRecipeDraftResolution ResolveApprovedDraft(WorkflowRecipeDraftRef draftRef)
+        {
+            WorkflowDraftTrialVerificationResult check = draftService.VerifyApprovedForTrial(
+                new WorkflowDraftRef(draftRef.DraftId, draftRef.Sha256),
+                expectedKind: WorkflowDraftAssetKind.Brick,
+                throwOnViolation: false);
+            if (!check.Approved || check.Draft is null)
+            {
+                return new WorkflowRecipeDraftResolution(
+                    Approved: false,
+                    Document: null,
+                    ErrorCode: check.ErrorCode ?? "DRAFT_BRICK_UNAPPROVED",
+                    ErrorMessage: check.Reason ?? "草稿 Brick 未通过独立审批。");
+            }
+
+            WorkflowSourceDocument doc = new(
+                CanonicalRef: $"repo:{check.Draft.BareId}",
+                BareId: check.Draft.BareId,
+                Layer: WorkflowSourceLayer.Repo,
+                YamlContent: check.Draft.ContentText,
+                SourceSha256: check.Draft.ContentSha256,
+                RootDirectory: null,
+                FilePath: null,
+                IsReadOnly: true);
+
+            return new WorkflowRecipeDraftResolution(true, doc);
+        }
+    }
+
     /// <summary>
     /// 托管测试被 UI 手动取消时的单事务处理：
     /// 不消耗 LoopDomainIterations（不耗 maxRounds），单事务转为可重试 Failed 并唤醒 WorkflowWaitHub。
@@ -2512,7 +3147,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.EnterServerSideTransition(taskId);
         try
         {
-            await DriveCurrentStepAsync(taskId, runId, cancellationToken).ConfigureAwait(false);
+            await ExecuteUnderAdvanceGateAsync(
+                runId,
+                gate => DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -2548,9 +3186,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             cancellationToken);
     }
 
-    private async Task<WorkflowTaskOperationResult> DriveCurrentStepAsync(
+    private async Task<WorkflowTaskOperationResult> DriveCurrentStepUnderGateAsync(
         long taskId,
         string runId,
+        RunGateToken gate,
         CancellationToken cancellationToken)
     {
         int safetyGuard = 0;
@@ -2581,11 +3220,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 && !string.IsNullOrWhiteSpace(step.When)
                 && !WorkflowGuardEvaluator.EvaluateWhenCondition(run, graph, step))
             {
-                bool skipped = SkipConditionalStepAndNotify(taskId, run.RunId, exec.ExecutionId, graph, step);
+                bool skipped = SkipConditionalStepUnderGate(taskId, run.RunId, exec.ExecutionId, step, gate);
                 if (!skipped)
                 {
                     WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
-                    return BuildOperationSuccess(latest, graph, taskId);
+                    return BuildOperationSuccess(latest, WorkflowRuntimeEngine.DeserializeCompiledGraph(latest), taskId);
                 }
                 continue;
             }
@@ -2614,7 +3253,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     try
                     {
                         (bool shouldContinue, WorkflowTaskOperationResult? verifyResult) =
-                            await _verifyExecutor.DriveVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                            await _verifyExecutor.DriveVerifyStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                                 .ConfigureAwait(false);
                         if (!shouldContinue)
                         {
@@ -2638,7 +3277,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                     try
                     {
-                        bool shouldContinue = await _publishDeliverExecutor.ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        bool shouldContinue = await _publishDeliverExecutor.ExecuteDeliverStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                             .ConfigureAwait(false);
                         if (!shouldContinue)
                         {
@@ -2673,7 +3312,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             }
                         }
 
-                        bool shouldContinue = await _publishDeliverExecutor.ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        bool shouldContinue = await _publishDeliverExecutor.ExecutePublishStepUnderGateAsync(taskId, run, exec, graph, step, gate, cancellationToken)
                             .ConfigureAwait(false);
                         if (!shouldContinue)
                         {
@@ -3727,33 +4366,37 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return _publishDeliverExecutor.ResolveActiveDeliverTargetBranch(taskId);
     }
 
-    private bool SkipConditionalStepAndNotify(
+    private bool SkipConditionalStepUnderGate(
         long taskId,
         string runId,
         string executionId,
-        CompiledWorkflowGraph graph,
-        CompiledWorkflowStep step)
+        CompiledWorkflowStep step,
+        RunGateToken gate)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string reason = $"条件 when ({step.When}) 评估为 false，已自动无副作用跳过步骤 '{step.Id}'。";
-        (bool skipped, WorkflowRunRecord? updatedRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        (bool skipped, WorkflowRunRecord? updatedRun, CompiledWorkflowGraph? latestGraph) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
             WorkflowRunRecord? currentRun = _workflowRepository.GetRun(runId);
             if (currentRun is null || currentRun.IsTerminal || !string.Equals(currentRun.CurrentExecutionId, executionId, StringComparison.Ordinal))
             {
-                return (false, currentRun);
+                return (false, currentRun, (CompiledWorkflowGraph?)null);
             }
+
+            int expectedGraphVersion = currentRun.GraphVersion;
+            string? expectedExecId = currentRun.CurrentExecutionId;
+            CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(currentRun);
 
             WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(executionId);
             if (currentExec is null)
             {
-                return (false, currentRun);
+                return (false, currentRun, txGraph);
             }
 
-            WorkflowAdvanceResult adv = _engine.SkipCurrentStep(currentRun, currentExec, graph, reason, now);
+            WorkflowAdvanceResult adv = _engine.SkipCurrentStep(currentRun, currentExec, txGraph, reason, now);
             if (!adv.Succeeded)
             {
-                return (false, currentRun);
+                return (false, currentRun, txGraph);
             }
 
             if (adv.CompletedExecution is not null)
@@ -3774,14 +4417,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
             }
 
-            _workflowRepository.UpdateRun(currentRun);
+            if (!_workflowRepository.TryUpdateRunWithCas(currentRun, expectedGraphVersion, expectedExecId))
+            {
+                return (false, currentRun, txGraph);
+            }
             repo.AppendEvent(
                 taskId,
                 Enum_EventKind.SystemNotice,
                 $"工作流步骤 '{step.Id}' 已按 when 条件自动跳过 -> {(currentRun.CurrentStepId ?? currentRun.Status.ToString())}。",
                 reason);
             SyncTaskAfterRunTransitionInTransaction(repo, taskId, currentRun, adv.CompletedExecution, now);
-            return (true, currentRun);
+            return (true, currentRun, txGraph);
         }, $"workflow_step_skipped:{taskId}");
 
         if (skipped && updatedRun is not null)
@@ -3794,9 +4440,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
             }
-            else
+            else if (latestGraph is not null)
             {
-                StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+                StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
             }
             WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         }
@@ -3804,7 +4450,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return skipped && updatedRun is not null && !updatedRun.IsTerminal;
     }
 
-    private async Task<bool> AdvanceServerStepAndNotifyAsync(
+    private async Task<bool> AdvanceServerStepUnderGateAsync(
         long taskId,
         string runId,
         string executionId,
@@ -3817,6 +4463,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string? candidateFingerprint,
         string? testRunId,
         string? artifactPath,
+        RunGateToken gate,
         IReadOnlyDictionary<string, string>? fields = null)
     {
         string? afterCheckpointId = null;
@@ -3824,8 +4471,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         {
             WorkflowRunRecord? preRun = _workflowRepository.GetRun(runId);
             WorkflowStepExecutionRecord? preExec = _workflowRepository.GetStepExecution(executionId);
+            CompiledWorkflowGraph preGraph = preRun is not null
+                ? WorkflowRuntimeEngine.DeserializeCompiledGraph(preRun)
+                : graph;
             CompiledWorkflowStep? preStep = preRun is not null && !string.IsNullOrWhiteSpace(preRun.CurrentStepId)
-                ? graph.FindStep(preRun.CurrentStepId)
+                ? preGraph.FindStep(preRun.CurrentStepId)
                 : null;
             if (preRun is not null
                 && preStep is not null
@@ -3835,28 +4485,32 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
                 if (preTask is not null)
                 {
-                    afterCheckpointId = await _promptBuilder.TrySaveAfterCheckpointAsync(preTask, preRun, graph, preStep, CancellationToken.None)
+                    afterCheckpointId = await _promptBuilder.TrySaveAfterCheckpointAsync(preTask, preRun, preGraph, preStep, CancellationToken.None)
                         .ConfigureAwait(false);
                 }
             }
         }
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        (bool advanced, WorkflowRunRecord? updatedRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        (bool advanced, WorkflowRunRecord? updatedRun, CompiledWorkflowGraph? latestGraph) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
             WorkflowRunRecord? run = _workflowRepository.GetRun(runId);
             if (run is null || run.IsTerminal || !string.Equals(run.CurrentStepToken, stepToken, StringComparison.Ordinal))
             {
-                return (false, run);
+                return (false, run, (CompiledWorkflowGraph?)null);
             }
+
+            int expectedGraphVersion = run.GraphVersion;
+            string? expectedExecId = run.CurrentExecutionId;
+            CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
 
             WorkflowStepExecutionRecord? exec = _workflowRepository.GetStepExecution(executionId);
             if (exec is null)
             {
-                return (false, run);
+                return (false, run, txGraph);
             }
 
-            WorkflowAdvanceResult adv = _engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+            WorkflowAdvanceResult adv = _engine.Advance(run, exec, txGraph, new WorkflowAdvanceRequest
             {
                 StepToken = stepToken,
                 Succeeded = succeeded,
@@ -3873,7 +4527,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (!adv.Succeeded)
             {
-                return (false, run);
+                return (false, run, txGraph);
             }
 
             if (adv.CompletedExecution is not null)
@@ -3894,15 +4548,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
             }
 
-            _workflowRepository.UpdateRun(run);
+            if (!_workflowRepository.TryUpdateRunWithCas(run, expectedGraphVersion, expectedExecId))
+            {
+                return (false, run, txGraph);
+            }
             SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, adv.CompletedExecution, now);
-            return (true, run);
+            return (true, run, txGraph);
         }, $"workflow_step_advanced:{taskId}");
 
         if (advanced && updatedRun is not null)
         {
             _resourceLockManager.ReleaseByExecution(runId, executionId);
-            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph ?? graph);
             if (updatedRun.IsTerminal)
             {
                 _resourceLockManager.ReleaseAllForRun(runId);
