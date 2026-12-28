@@ -542,6 +542,10 @@ public sealed class DelegatedWorkflowService
                     throw;
                 }
             }
+            else
+            {
+                await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+            }
 
             ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, effectiveGraph, runtimeState);
             _notifier?.NotifyChanged($"delegated_run_started:{run.RunId}");

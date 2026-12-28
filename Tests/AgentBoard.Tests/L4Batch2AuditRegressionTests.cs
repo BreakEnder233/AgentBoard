@@ -413,7 +413,18 @@ public sealed class L4Batch2AuditRegressionTests : IDisposable
         ctx.BoardService.CancelTask(child.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "暂时撤销");
         Assert.Equal(Enum_TaskStatus.Queued, ctx.BoardService.GetTaskDetail(parent.Id)!.Task.Status);
 
-        // 通过 WorkflowCoordinator 重启 Workflow 子单 -> 父单必须同步回退为 Blocked
+        // 1) 通过 WorkflowCoordinator 默认 ResumeFailedStep（未启动过 Run 的 run is null 早返回路径）重试 -> 父单必须同步回退为 Blocked
+        TaskItem resumedUnstarted = await ctx.WorkflowCoordinator.RetryWorkflowTaskAsync(
+            child.Id,
+            Enum_WorkflowRetryMode.ResumeFailedStep,
+            CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Queued, resumedUnstarted.Status);
+        Assert.Equal(Enum_TaskStatus.Blocked, ctx.BoardService.GetTaskDetail(parent.Id)!.Task.Status);
+
+        // 2) 再次撤销后按 RestartWorkflow 重启 Workflow 子单 -> 父单同样必须同步回退为 Blocked
+        ctx.BoardService.CancelTask(child.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "再次撤销");
+        Assert.Equal(Enum_TaskStatus.Queued, ctx.BoardService.GetTaskDetail(parent.Id)!.Task.Status);
+
         TaskItem restarted = await ctx.WorkflowCoordinator.RetryWorkflowTaskAsync(
             child.Id,
             Enum_WorkflowRetryMode.RestartWorkflow,

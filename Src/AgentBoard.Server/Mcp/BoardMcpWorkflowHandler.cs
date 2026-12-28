@@ -28,7 +28,7 @@ public sealed class BoardMcpWorkflowHandler
         BoardRepositoryManager repoManager,
         SessionLocalWorkflowService sessionLocalService,
         ILogger? logger = null)
-        : this(new WorkflowApplicationService(repoManager, sessionLocalService), logger)
+        : this(new WorkflowApplicationService(repoManager, sessionLocalService, repoManager.DelegatedWorkflowService), logger)
     {
     }
 

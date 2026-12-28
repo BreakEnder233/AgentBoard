@@ -4870,6 +4870,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         ? eventMessageOverride.Trim()
                         : $"工作流工单已重新激活，进入状态：{task.Status}";
                     repo.AppendEvent(task.Id, Enum_EventKind.Retried, unstartedMsg, eventDetail);
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        _boardService.ReconcileParentPrerequisiteStatesInTransaction(
+                            [task.ParentTaskId.Value],
+                            allTasks,
+                            taskById,
+                            now,
+                            triggerChildTaskId: task.Id,
+                            triggerAction: "重新激活工作流工单");
+                    }
                     return (task, (WorkflowRunRecord?)null, (CompiledWorkflowGraph?)null);
                 }
 
