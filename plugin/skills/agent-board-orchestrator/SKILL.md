@@ -17,11 +17,11 @@ description: 用 agentboard CLI 统筹研发：排冲突、拆单、工作流与
 
 ## 二、开单与 5 步派发
 1. **排冲突**：`agentboard task list --active`（按需 `tag list`/`model list`）；外部前置填 `--dependency-ids`/`existingDependencyIds`。
-2. **多任务 5 步法**（父单自动隐式依赖全部未归档直接子单，拆单/追单无需给父单设子单 `dependencyIds`，仅外部前置才设）：
+2. **多任务 5 步法**（父单自动隐式依赖未归档直接子单，拆单/追单无需为父单设子单依赖，仅外部前置才设）：
    - 草稿父单：`agentboard task create --title "..." --description-file desc.md --execution-mode PlanOnly --publish false --shared-context-file context.md`（默认合入；2~6 KB 底稿命中缓存）；
    - 批量子单：`agentboard task create-batch --input batch.json`（分级选 `model`，精准填 `contextRefs`/`allowedScopes`/`excludedScopes`）；
    - 登记会话：`agentboard session bind-wait <parentId> --session-id <ID> [--adapter <A>]`；
-   - 逐一 `agentboard task publish <id>` 后结束本轮（父单自动 `Blocked`，子单全终结拉起 `[收尾]`）。
+   - 逐一 `agentboard task publish <id>` 结束本轮（父单自动 `Blocked`，子单终结拉起 `[收尾]`）。
 3. **Walkthrough**：默认关闭；仅启用 `requireWalkthrough=true` 时编写。
 
 ## 三、执行与收尾
