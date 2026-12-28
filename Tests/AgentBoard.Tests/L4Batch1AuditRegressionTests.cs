@@ -148,6 +148,7 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
             RepositoryId = "repo-draft-iso",
             RepositoryRoot = repoRoot,
             DataDirectory = dataDir,
+            WorkflowDraftApprovalPolicy = Enum_WorkflowDraftApprovalPolicy.RequireManualApproval,
             WorkflowPolicies =
             [
                 new WorkflowPolicyRule
@@ -843,7 +844,7 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
             }));
         Assert.Equal("DRAFT_MIRROR_INSIDE_REPO", protectedEx.Code);
 
-        // 数据目录内合法存储路径允许镜像
+        // 数据目录内合法存储路径允许镜像（默认策略 AutoPromote 自动批准并晋升落盘）
         WorkflowDraftAssetRecord ok = draftService.SubmitDraft(new SubmitWorkflowDraftRequest
         {
             AssetKind = WorkflowDraftAssetKind.Brick,
@@ -851,7 +852,8 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
             ContentText = validBrickYaml,
             OutOfRepoMirrorRootDir = Path.Combine(dataDir, "draft-reviews")
         }).Draft;
-        Assert.Equal(WorkflowDraftApprovalStatus.Pending, ok.ApprovalStatus);
+        Assert.Equal(WorkflowDraftApprovalStatus.Promoted, ok.ApprovalStatus);
+        Assert.Equal("repo:bricks/mirror-check", ok.PromotedTargetRef);
     }
 
     // 行为: ReadOnlyWorkspaceGuardService 在相对路径 DataDirectory=".agentboard" 下落盘至 RepositoryRoot/.agentboard 而非当前进程 CWD。

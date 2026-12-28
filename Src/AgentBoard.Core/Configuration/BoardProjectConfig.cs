@@ -33,6 +33,8 @@ public sealed class BoardProjectConfig
     [JsonIgnore]
     public Enum_ReviewPolicy? RepoOverrideReviewPolicy { get; set; }
     [JsonIgnore]
+    public Enum_WorkflowDraftApprovalPolicy? RepoOverrideWorkflowDraftApprovalPolicy { get; set; }
+    [JsonIgnore]
     public bool? RepoOverrideAllowAgentSelfExpandScope { get; set; }
     [JsonIgnore]
     public bool? RepoOverrideRequireParentAuditRound { get; set; }
@@ -44,6 +46,8 @@ public sealed class BoardProjectConfig
     public bool HasExplicitScopeEnforcement { get; set; }
     [JsonIgnore]
     public bool HasExplicitReviewPolicy { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitWorkflowDraftApprovalPolicy { get; set; }
     [JsonIgnore]
     public bool HasExplicitAllowAgentSelfExpandScope { get; set; }
     [JsonIgnore]
@@ -72,6 +76,7 @@ public sealed class BoardProjectConfig
     public bool EnableFastScopeArbiter { get; set; } = false;
     public int FastScopeArbiterTimeoutSeconds { get; set; } = 90;
     public Enum_ReviewPolicy ReviewPolicy { get; set; } = Enum_ReviewPolicy.Agent;
+    public Enum_WorkflowDraftApprovalPolicy WorkflowDraftApprovalPolicy { get; set; } = Enum_WorkflowDraftApprovalPolicy.AutoPromote;
     public List<string> DefaultAllowedScopes { get; set; } = [];
     public bool BlockPushOnAutoMergedByteDrift { get; set; } = false;
     public List<string> ScopeExemptPatterns { get; set; } = [];

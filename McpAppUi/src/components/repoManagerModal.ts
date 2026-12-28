@@ -518,6 +518,14 @@ export function createRepoManagerModal(
                     <option value="InPlaceBackup"${repo.workspaceIsolationMode === 'InPlaceBackup' ? ' selected' : ''}>InPlaceBackup（原地备份 · 串行）</option>
                   </select>
                 </label>
+                <label class="field" style="flex:1;min-width:170px;font-size:11.5px;">
+                  <span>工作流草稿审批策略</span>
+                  <select data-mgr-draft-approval-policy="${esc(repo.id)}">
+                    <option value="AutoPromote"${(repo.workflowDraftApprovalPolicy || 'AutoPromote') === 'AutoPromote' ? ' selected' : ''}>AutoPromote（默认自动批准并晋升）</option>
+                    <option value="AutoApproveTrial"${repo.workflowDraftApprovalPolicy === 'AutoApproveTrial' ? ' selected' : ''}>AutoApproveTrial（自动放行试用 · 人工晋升）</option>
+                    <option value="RequireManualApproval"${repo.workflowDraftApprovalPolicy === 'RequireManualApproval' ? ' selected' : ''}>RequireManualApproval（严格人工审批）</option>
+                  </select>
+                </label>
               </div>
               <label class="checkbox-inline" style="margin-top:4px;font-size:11.5px;">
                 <input type="checkbox" data-mgr-self-expand="${esc(repo.id)}" ${repo.allowAgentSelfExpandScope ? 'checked' : ''} />
@@ -770,6 +778,29 @@ export function createRepoManagerModal(
         }).catch(err => {
           sel.value = prevVal;
           showToast(`更新隔离策略失败：${(err as Error).message}`);
+        }).finally(() => {
+          sel.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLSelectElement>('[data-mgr-draft-approval-policy]').forEach(sel => {
+      const repoId = sel.dataset.mgrDraftApprovalPolicy || '';
+      const initialVal = sel.value;
+      sel.dataset.prev = initialVal;
+      sel.onchange = () => {
+        if (!repoId) return;
+        const nextVal = sel.value;
+        const prevVal = sel.dataset.prev || 'AutoPromote';
+        sel.disabled = true;
+        void transport.updateRepositorySettings(repoId, { workflowDraftApprovalPolicy: nextVal }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          sel.dataset.prev = nextVal;
+          showToast(`已将「${res.repository.name}」工作流草稿审批策略设为 ${nextVal}`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          sel.value = prevVal;
+          showToast(`更新工作流草稿审批策略失败：${(err as Error).message}`);
         }).finally(() => {
           sel.disabled = false;
         });

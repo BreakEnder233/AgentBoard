@@ -42,7 +42,8 @@ public static class RepositoryApiEndpoints
                     workspaceIsolationMode: request.WorkspaceIsolationMode,
                     defaultAdapter: request.DefaultAdapter,
                     defaultModel: request.DefaultModel,
-                    requireParentAuditRound: request.RequireParentAuditRound).ConfigureAwait(false);
+                    requireParentAuditRound: request.RequireParentAuditRound,
+                    workflowDraftApprovalPolicy: request.WorkflowDraftApprovalPolicy).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
                     repository = summary,
@@ -72,7 +73,8 @@ public static class RepositoryApiEndpoints
                     workspaceIsolationMode: request.WorkspaceIsolationMode,
                     defaultAdapter: request.DefaultAdapter,
                     defaultModel: request.DefaultModel,
-                    requireParentAuditRound: request.RequireParentAuditRound).ConfigureAwait(false);
+                    requireParentAuditRound: request.RequireParentAuditRound,
+                    workflowDraftApprovalPolicy: request.WorkflowDraftApprovalPolicy).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     repository = updated,

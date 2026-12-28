@@ -1530,6 +1530,7 @@ public static class McpToolCatalog
                         workspaceIsolationMode = new { type = "string", @enum = new[] { "Auto", "Isolated", "InPlaceBackup" } },
                         scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },
                         reviewPolicy = new { type = "string", @enum = new[] { "None", "Agent", "RequiredHuman" } },
+                        workflowDraftApprovalPolicy = new { type = "string", @enum = new[] { "AutoPromote", "AutoApproveTrial", "RequireManualApproval" } },
                         allowAgentSelfExpandScope = new { type = "boolean" },
                         defaultAllowedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         force = new { type = "boolean" },

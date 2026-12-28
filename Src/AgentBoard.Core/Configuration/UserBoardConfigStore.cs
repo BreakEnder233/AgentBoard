@@ -272,7 +272,8 @@ public sealed class UserBoardConfigStore
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
         string? defaultModel = null,
-        bool? requireParentAuditRound = null)
+        bool? requireParentAuditRound = null,
+        Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -306,6 +307,7 @@ public sealed class UserBoardConfigStore
                     VcsKind = vcsKind,
                     ScopeEnforcement = scopeEnforcement,
                     ReviewPolicy = reviewPolicy,
+                    WorkflowDraftApprovalPolicy = workflowDraftApprovalPolicy,
                     AllowAgentSelfExpandScope = allowAgentSelfExpandScope,
                     DefaultAllowedScopes = defaultAllowedScopes is null ? null : NormalizeScopeList(defaultAllowedScopes),
                     WorkspaceIsolationMode = workspaceIsolationMode,
@@ -368,6 +370,11 @@ public sealed class UserBoardConfigStore
                     existing.ReviewPolicy = reviewPolicy.Value;
                 }
 
+                if (workflowDraftApprovalPolicy.HasValue)
+                {
+                    existing.WorkflowDraftApprovalPolicy = workflowDraftApprovalPolicy.Value;
+                }
+
                 if (allowAgentSelfExpandScope.HasValue)
                 {
                     existing.AllowAgentSelfExpandScope = allowAgentSelfExpandScope.Value;
@@ -424,7 +431,8 @@ public sealed class UserBoardConfigStore
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
         string? defaultModel = null,
-        bool? requireParentAuditRound = null)
+        bool? requireParentAuditRound = null,
+        Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = null)
     {
         lock (_syncRoot)
         {
@@ -469,6 +477,11 @@ public sealed class UserBoardConfigStore
             if (reviewPolicy.HasValue)
             {
                 target.ReviewPolicy = reviewPolicy.Value;
+            }
+
+            if (workflowDraftApprovalPolicy.HasValue)
+            {
+                target.WorkflowDraftApprovalPolicy = workflowDraftApprovalPolicy.Value;
             }
 
             if (allowAgentSelfExpandScope.HasValue)
@@ -788,6 +801,7 @@ public sealed class UserBoardConfigStore
             VcsKind = source.VcsKind,
             ScopeEnforcement = source.ScopeEnforcement,
             ReviewPolicy = source.ReviewPolicy,
+            WorkflowDraftApprovalPolicy = source.WorkflowDraftApprovalPolicy,
             AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope,
             DefaultAllowedScopes = source.DefaultAllowedScopes?.ToList(),
             WorkspaceIsolationMode = source.WorkspaceIsolationMode,

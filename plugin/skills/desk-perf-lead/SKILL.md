@@ -21,7 +21,7 @@ description: 性能调优组组长技能：对齐量化性能指标与正确性�
    ```
 2. 若仓库尚未配置对应的性能基准测试或受信任 `CheckPreset`：
    - **先开前置基准子单**：在隔离工作区新增真实可复现的基准测试（接受 `EvaluateNewTestAsset` 反作弊校验）；
-   - 如需新增 `CheckPreset` 或仓库级 `repo:bricks/perf-*` 积木，通过 `agentboard brick draft <bareId> --kind check_preset_proposal|brick --yaml-file <path>` 提交仓外草稿，并经看板轻量独立审批放行，严禁优化工单静默改写 `.agentboard.json`；
+   - 如需新增 `CheckPreset` 或仓库级 `repo:bricks/perf-*` 积木，通过 `agentboard brick draft <bareId> --kind check_preset_proposal|brick --yaml-file <path>` 提交仓外草稿（仓库默认 `workflowDraftApprovalPolicy=AutoPromote`，通过静态安全门禁后即自动批准并晋升；若目标仓库显式配置为 `AutoApproveTrial` / `RequireManualApproval` 则按仓库策略在看板完成审批），严禁优化工单静默改写 `.agentboard.json`；
    - `CheckPresetProposal` 涉及构建/测速时，确保先基于最新候选代码干净构建（**勿对未构建的新改动盲传 `--no-build`**），并按需声明 `"grantsCapabilities": ["perf_benchmark"]` 以便命中仓库性能 Policy。
 
 ## 三、拼装基线先行 + 独占锁 + 检查点回滚配方

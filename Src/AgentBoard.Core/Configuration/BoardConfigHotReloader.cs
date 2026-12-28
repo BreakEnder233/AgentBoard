@@ -276,6 +276,7 @@ public static class BoardConfigHotReloader
             config.AllowAgentSelfExpandScope,
             config.ScopeEnforcement,
             config.ReviewPolicy,
+            config.WorkflowDraftApprovalPolicy,
             config.RequireParentAuditRound,
             config.ScopeExemptPatterns,
             config.RequireWalkthroughByDefault
@@ -452,6 +453,7 @@ public static class BoardConfigHotReloader
         target.AllowAgentSelfExpandScope = target.RepoOverrideAllowAgentSelfExpandScope ?? source.AllowAgentSelfExpandScope;
         target.ScopeEnforcement = target.RepoOverrideScopeEnforcement ?? source.ScopeEnforcement;
         target.ReviewPolicy = target.RepoOverrideReviewPolicy ?? source.ReviewPolicy;
+        target.WorkflowDraftApprovalPolicy = target.RepoOverrideWorkflowDraftApprovalPolicy ?? source.WorkflowDraftApprovalPolicy;
         target.RequireParentAuditRound = target.RepoOverrideRequireParentAuditRound ?? source.RequireParentAuditRound;
         target.ScopeExemptPatterns = [.. (source.ScopeExemptPatterns ?? [])];
         target.RequireWalkthroughByDefault = target.RepoOverrideRequireWalkthrough ?? source.RequireWalkthroughByDefault;

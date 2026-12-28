@@ -8,7 +8,7 @@ description: 使用 agentboard CLI 运维 AgentBoard：仓库、适配器、模�
 > 环境运维统一走 `agentboard` CLI（`agentboard schema --role ops` 离线自省，遵循 `agentboard.collab/1`）；建单与研发编排查 `agent-board-orchestrator`。
 
 ## 一、仓库、配置与目录
-- **仓库**：`agentboard repo list|switch|remove`、`repo add <path> [--vcs-kind Auto|Git|Svn|Directory] [--isolation Isolated|InPlaceBackup] [--activate true]`、`repo create <path> --create-directory true --initialize-git true`、`repo update <id> [--review-policy Agent|None|RequiredHuman] [--scope-enforcement ...] [--require-walkthrough true|false] [--require-parent-audit-round true|false] [--default-allowed-scopes ...]`。
+- **仓库**：`agentboard repo list|switch|remove`、`repo add <path> [--vcs-kind Auto|Git|Svn|Directory] [--isolation Isolated|InPlaceBackup] [--activate true]`、`repo create <path> --create-directory true --initialize-git true`、`repo update <id> [--review-policy Agent|None|RequiredHuman] [--draft-approval-policy AutoPromote|AutoApproveTrial|RequireManualApproval] [--scope-enforcement ...] [--require-walkthrough true|false] [--require-parent-audit-round true|false] [--default-allowed-scopes ...]`。
 - **配置与目录**：`agentboard config get|set --default-adapter ... --default-model ... --server-host ... --server-port ... --update-feed-url ...`（`~/.agentboard/user-config.json`）；`fs browse [path]`、`fs mkdir <parent> <name>`。
 
 ## 二、适配器、模型、标签与定时

@@ -263,7 +263,8 @@ public sealed class L4SecurityAndDraftFoundationTests : IDisposable
             RepositoryName = "DraftRepo",
             RepositoryRoot = repoDir,
             DataDirectory = dataDir,
-            WorktreeRoot = worktreeRoot
+            WorktreeRoot = worktreeRoot,
+            WorkflowDraftApprovalPolicy = Enum_WorkflowDraftApprovalPolicy.RequireManualApproval
         };
 
         string dbPath = cfg.ResolveDatabasePath();
@@ -516,6 +517,152 @@ public sealed class L4SecurityAndDraftFoundationTests : IDisposable
         Assert.Single(standaloneRepo.ListDrafts(assetKind: WorkflowDraftAssetKind.Brick, approvalStatus: WorkflowDraftApprovalStatus.Rejected));
         Assert.True(standaloneRepo.DeleteDraft(rejected.DraftId));
         Assert.Null(standaloneRepo.GetDraft(rejected.DraftId));
+    }
+
+    // 行为: WorkflowDraftService 默认采用 AutoPromote 自动批准并晋升落盘，同时支持仓库级配置切换 AutoApproveTrial / RequireManualApproval，且静态安全门禁在所有模式下强制生效
+    [Fact]
+    public void WorkflowDraftService_DefaultsToAutoPromote_AndSupportsRepoConfigurableApprovalPolicies()
+    {
+        string repoDir = Path.Combine(_rootDir, "draft-auto-repo");
+        string dataDir = Path.Combine(_rootDir, "draft-auto-data");
+        string globalWorkflowsRoot = Path.Combine(_rootDir, "draft-auto-global");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(globalWorkflowsRoot);
+
+        File.WriteAllText(
+            Path.Combine(repoDir, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            """{"repositoryName":"AutoDraftRepo","baseBranch":"main"}""",
+            TestGitHelper.Utf8NoBom);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-auto-draft",
+            RepositoryName = "AutoDraftRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir
+        };
+        Assert.Equal(Enum_WorkflowDraftApprovalPolicy.AutoPromote, cfg.WorkflowDraftApprovalPolicy);
+
+        string dbPath = cfg.ResolveDatabasePath();
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteWorkflowDraftRepository draftRepo = new(taskRepo);
+        draftRepo.Initialize();
+
+        WorkflowLibraryStore library = new(globalWorkflowsRoot: globalWorkflowsRoot, repoRoot: repoDir);
+        WorkflowDraftService draftService = new(draftRepo, library, cfg);
+
+        // 1. 默认 AutoPromote 下静态安全门禁依然强制拦截
+        Assert.Equal("COMMAND_VERIFY_FORBIDDEN", Assert.Throws<GovernanceGateException>(() =>
+            draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+            {
+                AssetKind = WorkflowDraftAssetKind.Brick,
+                BareId = "unsafe-cmd",
+                ContentText = """
+                    schemaVersion: 1
+                    id: bricks/unsafe-cmd
+                    kind: subflow
+                    entry: s1
+                    name: Unsafe Cmd
+                    exits: [pass]
+                    steps:
+                      - id: s1
+                        kind: verify
+                        mode: command
+                        command: "echo bad"
+                        onPass: pass
+                        onFail: $escalate
+                    """
+            })).Code);
+        Assert.Equal("CHECK_PRESET_INTERPOLATION_FORBIDDEN", Assert.Throws<GovernanceGateException>(() =>
+            draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+            {
+                AssetKind = WorkflowDraftAssetKind.CheckPresetProposal,
+                BareId = "unsafe-preset",
+                ContentText = """{"command":"dotnet test {{steps.a.summary}}"}"""
+            })).Code);
+
+        // 2. 默认 AutoPromote：CheckPresetProposal 自动写入 .agentboard.json 并立即可用
+        WorkflowDraftSubmissionResult presetAuto = draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+        {
+            AssetKind = WorkflowDraftAssetKind.CheckPresetProposal,
+            BareId = "auto-bench",
+            ContentText = """{"executable":"dotnet","args":["test","--filter","Category=Bench"],"timeoutSeconds":120}"""
+        });
+        Assert.Equal(WorkflowDraftApprovalStatus.Promoted, presetAuto.Draft.ApprovalStatus);
+        Assert.Equal("policy:auto", presetAuto.Draft.ApprovedBy);
+        Assert.Equal("check_preset:auto-bench", presetAuto.PromotedTargetRef);
+        Assert.Equal("check_preset:auto-bench", presetAuto.Draft.PromotedTargetRef);
+        Assert.True(cfg.TryGetCheckPreset("auto-bench", out WorkflowCheckPresetConfig? loadedPreset));
+        Assert.Equal("dotnet", loadedPreset!.Executable);
+
+        // 3. 默认 AutoPromote：Brick 自动晋升至 repo:bricks/<id> 且 draftRef 校验同样通过
+        const string autoBrickYaml = """
+            schemaVersion: 1
+            id: bricks/auto-perf-gate
+            kind: subflow
+            entry: verify_perf
+            name: Auto Perf Gate
+            exits: [pass, regressed]
+            steps:
+              - id: verify_perf
+                kind: verify
+                mode: check_preset
+                checkPreset: auto-bench
+                onPass: pass
+                onFail: regressed
+            """;
+        WorkflowDraftSubmissionResult brickAuto = draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+        {
+            AssetKind = WorkflowDraftAssetKind.Brick,
+            BareId = "auto-perf-gate",
+            ContentText = autoBrickYaml
+        });
+        Assert.Equal(WorkflowDraftApprovalStatus.Promoted, brickAuto.Draft.ApprovalStatus);
+        Assert.Equal("policy:auto", brickAuto.Draft.ApprovedBy);
+        Assert.Equal("repo:bricks/auto-perf-gate", brickAuto.PromotedTargetRef);
+        Assert.True(library.TryGet("repo:bricks/auto-perf-gate", out WorkflowSourceDocument? promotedDoc, out _));
+        Assert.NotNull(promotedDoc);
+        Assert.True(draftService.VerifyApprovedForTrial(
+            new WorkflowDraftRef(brickAuto.Draft.DraftId, brickAuto.Draft.ContentSha256),
+            WorkflowDraftAssetKind.Brick).Approved);
+
+        // 4. 切换为 AutoApproveTrial：仅放行试用，不自动落盘至仓库积木库或 .agentboard.json
+        cfg.WorkflowDraftApprovalPolicy = Enum_WorkflowDraftApprovalPolicy.AutoApproveTrial;
+        WorkflowDraftSubmissionResult brickTrial = draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+        {
+            AssetKind = WorkflowDraftAssetKind.Brick,
+            BareId = "trial-only-gate",
+            ContentText = autoBrickYaml.Replace("bricks/auto-perf-gate", "bricks/trial-only-gate")
+        });
+        Assert.Equal(WorkflowDraftApprovalStatus.TrialApproved, brickTrial.Draft.ApprovalStatus);
+        Assert.Equal("policy:auto", brickTrial.Draft.ApprovedBy);
+        Assert.Null(brickTrial.PromotedTargetRef);
+        Assert.False(library.TryGet("repo:bricks/trial-only-gate", out _, out _));
+        Assert.True(draftService.VerifyApprovedForTrial(
+            new WorkflowDraftRef(brickTrial.Draft.DraftId, brickTrial.Draft.ContentSha256),
+            WorkflowDraftAssetKind.Brick).Approved);
+
+        WorkflowDraftSubmissionResult presetTrial = draftService.SubmitDraft(new SubmitWorkflowDraftRequest
+        {
+            AssetKind = WorkflowDraftAssetKind.CheckPresetProposal,
+            BareId = "trial-only-preset",
+            ContentText = """{"executable":"dotnet","args":["--info"],"timeoutSeconds":30}"""
+        });
+        Assert.Equal(WorkflowDraftApprovalStatus.TrialApproved, presetTrial.Draft.ApprovalStatus);
+        Assert.False(cfg.TryGetCheckPreset("trial-only-preset", out _));
+
+        // 5. .agentboard.json 支持显式声明 workflowDraftApprovalPolicy
+        string manualRepoDir = Path.Combine(_rootDir, "draft-manual-cfg-repo");
+        Directory.CreateDirectory(manualRepoDir);
+        File.WriteAllText(
+            Path.Combine(manualRepoDir, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            """{"repositoryName":"ManualCfgRepo","workflowDraftApprovalPolicy":"RequireManualApproval"}""",
+            TestGitHelper.Utf8NoBom);
+        BoardProjectConfig loadedManualCfg = BoardConfigLoader.Load(manualRepoDir);
+        Assert.Equal(Enum_WorkflowDraftApprovalPolicy.RequireManualApproval, loadedManualCfg.WorkflowDraftApprovalPolicy);
+        Assert.True(loadedManualCfg.HasExplicitWorkflowDraftApprovalPolicy);
     }
 
     // 行为: TestRepairAntiCheatGuard.EvaluateNewTestAsset 强制拦截无测试方法/Skip/恒真断言/零断言空壳，取消 120 行硬限放行合法大体积新测并支持可配置限额

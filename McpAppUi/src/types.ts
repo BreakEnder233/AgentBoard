@@ -698,6 +698,7 @@ export interface AddOrCreateRepositoryPayload {
   workspaceIsolationMode?: WorkspaceIsolationMode;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
+  workflowDraftApprovalPolicy?: WorkflowDraftApprovalPolicy;
   allowAgentSelfExpandScope?: boolean;
   defaultAllowedScopes?: string[];
   defaultAdapter?: string;
@@ -713,6 +714,7 @@ export interface UpdateRepositorySettingsPayload {
   workspaceIsolationMode?: WorkspaceIsolationMode;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
+  workflowDraftApprovalPolicy?: WorkflowDraftApprovalPolicy;
   allowAgentSelfExpandScope?: boolean;
   defaultAllowedScopes?: string[];
   defaultAdapter?: string;
@@ -734,6 +736,7 @@ export interface BoardRepositorySummary {
   isolationModeReason?: string | null;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
+  workflowDraftApprovalPolicy?: WorkflowDraftApprovalPolicy;
   allowAgentSelfExpandScope?: boolean;
   defaultAllowedScopes?: string[];
   isLoaded: boolean;
@@ -2301,6 +2304,7 @@ export interface WorkflowSplicePromotionCandidateItem {
 
 export type WorkflowDraftAssetKind = 'Brick' | 'CheckPresetProposal' | string;
 export type WorkflowDraftApprovalStatus = 'Pending' | 'TrialApproved' | 'Promoted' | 'Rejected' | string;
+export type WorkflowDraftApprovalPolicy = 'AutoPromote' | 'AutoApproveTrial' | 'RequireManualApproval' | string;
 
 export interface WorkflowDraftAssetRecord {
   draftId: string;

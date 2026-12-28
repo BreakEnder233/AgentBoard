@@ -664,6 +664,7 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                     IsolationModeReason = summaryCaps?.IsolationModeReason,
                     ScopeEnforcement = ctx?.Config.ScopeEnforcement ?? entry.ScopeEnforcement ?? Enum_ScopeEnforcementMode.EnforceWhenDeclared,
                     ReviewPolicy = ctx?.Config.ReviewPolicy ?? entry.ReviewPolicy ?? Enum_ReviewPolicy.Agent,
+                    WorkflowDraftApprovalPolicy = ctx?.Config.WorkflowDraftApprovalPolicy ?? entry.WorkflowDraftApprovalPolicy ?? Enum_WorkflowDraftApprovalPolicy.AutoPromote,
                     AllowAgentSelfExpandScope = ctx?.Config.AllowAgentSelfExpandScope ?? entry.AllowAgentSelfExpandScope ?? false,
                     DefaultAllowedScopes = ctx?.Config.DefaultAllowedScopes ?? entry.DefaultAllowedScopes ?? [],
                     IsLoaded = isLoaded,
@@ -712,7 +713,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
         string? defaultModel = null,
-        bool? requireParentAuditRound = null)
+        bool? requireParentAuditRound = null,
+        Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -780,7 +782,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             workspaceIsolationMode: workspaceIsolationMode,
             defaultAdapter: defaultAdapter,
             defaultModel: defaultModel,
-            requireParentAuditRound: requireParentAuditRound);
+            requireParentAuditRound: requireParentAuditRound,
+            workflowDraftApprovalPolicy: workflowDraftApprovalPolicy);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -872,7 +875,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
         string? defaultModel = null,
-        bool? requireParentAuditRound = null)
+        bool? requireParentAuditRound = null,
+        Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = null)
     {
         (BoardRepositorySummary summary, _) = await UpdateRepositorySettingsWithSyncAsync(
             repoId,
@@ -888,7 +892,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             workspaceIsolationMode,
             defaultAdapter,
             defaultModel,
-            requireParentAuditRound).ConfigureAwait(false);
+            requireParentAuditRound,
+            workflowDraftApprovalPolicy).ConfigureAwait(false);
         return summary;
     }
 
@@ -906,7 +911,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
         string? defaultModel = null,
-        bool? requireParentAuditRound = null)
+        bool? requireParentAuditRound = null,
+        Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = null)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
@@ -982,7 +988,8 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                 workspaceIsolationMode: workspaceIsolationMode,
                 defaultAdapter: defaultAdapter,
                 defaultModel: defaultModel,
-                requireParentAuditRound: requireParentAuditRound);
+                requireParentAuditRound: requireParentAuditRound,
+                workflowDraftApprovalPolicy: workflowDraftApprovalPolicy);
 
             UserBoardConfig userConfigAfter = _userConfigStore.Load();
             bool needReloadContext = false;
@@ -1020,6 +1027,11 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
                         if (updated.ReviewPolicy.HasValue)
                         {
                             ctx.Config.ReviewPolicy = updated.ReviewPolicy.Value;
+                        }
+                        ctx.Config.RepoOverrideWorkflowDraftApprovalPolicy = updated.WorkflowDraftApprovalPolicy;
+                        if (updated.WorkflowDraftApprovalPolicy.HasValue)
+                        {
+                            ctx.Config.WorkflowDraftApprovalPolicy = updated.WorkflowDraftApprovalPolicy.Value;
                         }
                         ctx.Config.RepoOverrideAllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope;
                         if (updated.AllowAgentSelfExpandScope.HasValue)
@@ -1757,6 +1769,12 @@ public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
             if (entry.ReviewPolicy.HasValue)
             {
                 projectConfig.ReviewPolicy = entry.ReviewPolicy.Value;
+            }
+
+            projectConfig.RepoOverrideWorkflowDraftApprovalPolicy = entry.WorkflowDraftApprovalPolicy;
+            if (entry.WorkflowDraftApprovalPolicy.HasValue)
+            {
+                projectConfig.WorkflowDraftApprovalPolicy = entry.WorkflowDraftApprovalPolicy.Value;
             }
 
             projectConfig.RepoOverrideAllowAgentSelfExpandScope = entry.AllowAgentSelfExpandScope;

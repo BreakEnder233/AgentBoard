@@ -320,6 +320,10 @@ public static class BoardConfigLoader
                 {
                     config.HasExplicitReviewPolicy = true;
                 }
+                else if (string.Equals(prop.Name, "workflowDraftApprovalPolicy", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitWorkflowDraftApprovalPolicy = true;
+                }
                 else if (string.Equals(prop.Name, "allowAgentSelfExpandScope", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitAllowAgentSelfExpandScope = true;

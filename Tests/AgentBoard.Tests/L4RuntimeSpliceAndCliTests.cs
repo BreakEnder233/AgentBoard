@@ -1079,7 +1079,8 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             name: "DraftHttpRepo",
             vcsKind: Enum_VcsKind.Directory,
             workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
-            activate: true);
+            activate: true,
+            workflowDraftApprovalPolicy: Enum_WorkflowDraftApprovalPolicy.RequireManualApproval);
 
         const string draftYaml = """
             schemaVersion: 1
@@ -1286,15 +1287,85 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         {
             Assert.True(draftResp.StatusCode == HttpStatusCode.OK, $"Expected 200, got {(int)draftResp.StatusCode}: {draftBody}");
             Assert.True(draftBody.GetProperty("ok").GetBoolean());
+            Assert.Equal("Promoted", draftBody.GetProperty("data").GetProperty("draft").GetProperty("approvalStatus").GetString());
+            Assert.Equal("repo:bricks/cli-draft-1", draftBody.GetProperty("data").GetProperty("promotedTargetRef").GetString());
         }
 
         (HttpResponseMessage listDraftsResp, JsonElement listDraftsBody) = await PostCliInvokeAsync(
             host.Client,
-            new { tool = "board_manage_workflows", args = new { action = "list_drafts", status = "pending" }, repoId = repo.Id });
+            new { tool = "board_manage_workflows", args = new { action = "list_drafts", status = "promoted" }, repoId = repo.Id });
         using (listDraftsResp)
         {
             Assert.Equal(HttpStatusCode.OK, listDraftsResp.StatusCode);
             Assert.Equal(1, listDraftsBody.GetProperty("data").GetProperty("count").GetInt32());
+        }
+
+        // 2b-2) 仓库级配置切换为 RequireManualApproval 后，新提交草稿保持 Pending
+        (HttpResponseMessage updatePolicyResp, JsonElement updatePolicyBody) = await PostCliInvokeAsync(
+            host.Client,
+            new
+            {
+                tool = "board_manage_repositories",
+                args = new
+                {
+                    action = "update",
+                    repoId = repo.Id,
+                    workflowDraftApprovalPolicy = "RequireManualApproval"
+                },
+                repoId = repo.Id
+            });
+        using (updatePolicyResp)
+        {
+            Assert.Equal(HttpStatusCode.OK, updatePolicyResp.StatusCode);
+            Assert.Equal("RequireManualApproval", updatePolicyBody.GetProperty("data").GetProperty("repository").GetProperty("workflowDraftApprovalPolicy").GetString());
+        }
+
+        (HttpResponseMessage manualDraftResp, JsonElement manualDraftBody) = await PostCliInvokeAsync(
+            host.Client,
+            new
+            {
+                tool = "board_manage_workflows",
+                args = new
+                {
+                    action = "submit_draft",
+                    bareId = "cli-draft-manual",
+                    assetKind = "brick",
+                    contentText = """
+                        schemaVersion: 1
+                        id: bricks/cli-draft-manual
+                        kind: subflow
+                        name: CLI Manual Draft
+                        brick:
+                          enabled: true
+                          phase: verify
+                          defaultExitMap:
+                            passed: $next
+                        entry: s1
+                        exits: [passed]
+                        steps:
+                          - id: s1
+                            kind: agent
+                            workspace: read_only
+                            session: fresh
+                            prompt: check
+                            next: passed
+                        """
+                },
+                repoId = repo.Id
+            });
+        using (manualDraftResp)
+        {
+            Assert.Equal(HttpStatusCode.OK, manualDraftResp.StatusCode);
+            Assert.Equal("Pending", manualDraftBody.GetProperty("data").GetProperty("draft").GetProperty("approvalStatus").GetString());
+        }
+
+        (HttpResponseMessage listPendingDraftsResp, JsonElement listPendingDraftsBody) = await PostCliInvokeAsync(
+            host.Client,
+            new { tool = "board_manage_workflows", args = new { action = "list_drafts", status = "pending" }, repoId = repo.Id });
+        using (listPendingDraftsResp)
+        {
+            Assert.Equal(HttpStatusCode.OK, listPendingDraftsResp.StatusCode);
+            Assert.Equal(1, listPendingDraftsBody.GetProperty("data").GetProperty("count").GetInt32());
         }
 
         // 2c) task create 支持 workflowRecipe / recipe 字段（预编译写入冷表）

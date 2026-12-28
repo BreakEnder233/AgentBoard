@@ -18,6 +18,7 @@ public sealed class AddRepositoryApiRequest
     public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public Enum_WorkflowDraftApprovalPolicy? WorkflowDraftApprovalPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
     public List<string>? DefaultAllowedScopes { get; set; }
     public string? DefaultAdapter { get; set; }
@@ -34,6 +35,7 @@ public sealed class UpdateRepositorySettingsApiRequest
     public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public Enum_WorkflowDraftApprovalPolicy? WorkflowDraftApprovalPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
     public List<string>? DefaultAllowedScopes { get; set; }
     public string? DefaultAdapter { get; set; }

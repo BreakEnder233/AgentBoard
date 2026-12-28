@@ -1960,6 +1960,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "workspaceIsolationMode", args.GetRawString("workspace-isolation-mode", "isolation"));
         ParsedCommandArgs.SetIfNotNull(payload, "scopeEnforcement", args.GetRawString("scope-enforcement"));
         ParsedCommandArgs.SetIfNotNull(payload, "reviewPolicy", args.GetRawString("review-policy"));
+        ParsedCommandArgs.SetIfNotNull(payload, "workflowDraftApprovalPolicy", args.GetRawString("workflow-draft-approval-policy", "draft-approval-policy"));
         ParsedCommandArgs.SetIfNotNull(payload, "allowAgentSelfExpandScope", args.GetBool("allow-agent-self-expand-scope"));
         ParsedCommandArgs.SetIfNotNull(payload, "defaultAllowedScopes", args.GetStringList("default-allowed-scopes"));
         ParsedCommandArgs.SetIfNotNull(payload, "force", args.GetBool("force"));

@@ -104,6 +104,7 @@ public sealed class BoardSnapshotPayloadBuilder
                 vcsCapabilities = _vcsProvider?.Capabilities ?? ResolveFallbackCapabilities(_boardService.Config.VcsKind),
                 scopeEnforcement = _boardService.Config.ScopeEnforcement,
                 reviewPolicy = _boardService.Config.ReviewPolicy,
+                workflowDraftApprovalPolicy = _boardService.Config.WorkflowDraftApprovalPolicy,
                 allowAgentSelfExpandScope = _boardService.Config.AllowAgentSelfExpandScope,
                 defaultAllowedScopes = _boardService.Config.DefaultAllowedScopes,
                 verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList(),

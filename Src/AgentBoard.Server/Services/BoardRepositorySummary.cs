@@ -21,6 +21,7 @@ public sealed class BoardRepositorySummary
     public string? IsolationModeReason { get; init; }
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; init; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
     public Enum_ReviewPolicy ReviewPolicy { get; init; } = Enum_ReviewPolicy.Agent;
+    public Enum_WorkflowDraftApprovalPolicy WorkflowDraftApprovalPolicy { get; init; } = Enum_WorkflowDraftApprovalPolicy.AutoPromote;
     public bool AllowAgentSelfExpandScope { get; init; }
     public IReadOnlyList<string> DefaultAllowedScopes { get; init; } = [];
     public bool IsLoaded { get; init; }

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Workflow.Dsl;
@@ -29,7 +30,9 @@ public sealed class SubmitWorkflowDraftRequest
 
 public sealed record WorkflowDraftSubmissionResult(
     WorkflowDraftAssetRecord Draft,
-    string? MirrorFilePath);
+    string? MirrorFilePath,
+    string? PromotedTargetRef = null,
+    string? SavedFilePath = null);
 
 public sealed record WorkflowDraftTrialVerificationResult(
     bool Approved,
@@ -130,9 +133,30 @@ public sealed partial class WorkflowDraftService
         };
 
         string? mirrorPath = WriteOutOfRepoReadOnlyMirror(record, request.OutOfRepoMirrorRootDir);
+
+        string? promotedTargetRef = null;
+        string? savedFilePath = null;
+        Enum_WorkflowDraftApprovalPolicy policy = _config.WorkflowDraftApprovalPolicy;
+        DateTimeOffset approvedAtUtc = DateTimeOffset.UtcNow;
+
+        if (policy == Enum_WorkflowDraftApprovalPolicy.AutoPromote)
+        {
+            (promotedTargetRef, savedFilePath) = PersistPromotedDraftAsset(record, WorkflowSourceLayer.Repo);
+            record.ApprovalStatus = WorkflowDraftApprovalStatus.Promoted;
+            record.ApprovedBy = "policy:auto";
+            record.ApprovedAtUtc = approvedAtUtc;
+            record.PromotedTargetRef = promotedTargetRef;
+        }
+        else if (policy == Enum_WorkflowDraftApprovalPolicy.AutoApproveTrial)
+        {
+            record.ApprovalStatus = WorkflowDraftApprovalStatus.TrialApproved;
+            record.ApprovedBy = "policy:auto";
+            record.ApprovedAtUtc = approvedAtUtc;
+        }
+
         _repository.InsertDraft(record);
         NotifyDraftChanged(record);
-        return new WorkflowDraftSubmissionResult(record, mirrorPath);
+        return new WorkflowDraftSubmissionResult(record, mirrorPath, promotedTargetRef, savedFilePath);
     }
 
     public WorkflowDraftAssetRecord? GetDraft(string draftId)
@@ -340,51 +364,7 @@ public sealed partial class WorkflowDraftService
                     $"草稿 '{draft.DraftId}' 已晋升至 '{draft.PromotedTargetRef}'。");
             }
 
-            string promotedTargetRef;
-            string? savedFilePath;
-
-            if (draft.AssetKind == WorkflowDraftAssetKind.Brick)
-            {
-                string normalizedBareId = ValidateAndNormalizeBrickDraft(draft.BareId, draft.ContentText, draft.SourceTaskId ?? 0);
-                WorkflowSaveScope saveScope = targetLayer == WorkflowSourceLayer.Global
-                    ? WorkflowSaveScope.Global
-                    : WorkflowSaveScope.Repo;
-                string prefix = targetLayer == WorkflowSourceLayer.Global ? "global" : "repo";
-                string targetRef = $"{prefix}:{normalizedBareId}";
-
-                WorkflowSaveResult saveRes = _libraryStore.Save(
-                    targetRef,
-                    draft.ContentText,
-                    saveScope,
-                    new WorkflowSaveOptions { RejectCommandVerify = true });
-                if (!saveRes.Succeeded || saveRes.Document is null)
-                {
-                    string diagMsg = saveRes.Diagnostics.Count > 0
-                        ? string.Join("；", saveRes.Diagnostics.Select(d => $"[{d.Code}] {d.Message}"))
-                        : "工作流库保存失败。";
-                    throw new GovernanceGateException(
-                        "DRAFT_PROMOTE_SAVE_FAILED",
-                        draft.SourceTaskId ?? 0,
-                        $"晋升草稿 '{draft.DraftId}' 至 '{targetRef}' 失败：{diagMsg}");
-                }
-
-                promotedTargetRef = saveRes.Document.CanonicalRef;
-                savedFilePath = saveRes.Document.FilePath;
-            }
-            else
-            {
-                if (targetLayer != WorkflowSourceLayer.Repo)
-                {
-                    throw new GovernanceGateException(
-                        "CHECK_PRESET_REPO_ONLY",
-                        draft.SourceTaskId ?? 0,
-                        "CheckPresetProposal 仅允许晋升写入主仓库 .agentboard.json（Repo 层）。");
-                }
-
-                string presetName = ValidateAndNormalizeCheckPresetDraft(draft.BareId, draft.ContentText, draft.SourceTaskId ?? 0);
-                savedFilePath = PromoteCheckPresetToMainRepoConfig(presetName, draft.ContentText, draft.SourceTaskId ?? 0);
-                promotedTargetRef = $"check_preset:{presetName}";
-            }
+            (string promotedTargetRef, string? savedFilePath) = PersistPromotedDraftAsset(draft, targetLayer);
 
             draft.ApprovalStatus = WorkflowDraftApprovalStatus.Promoted;
             draft.ApprovedBy = approvedBy.Trim();
@@ -397,6 +377,51 @@ public sealed partial class WorkflowDraftService
 
         NotifyDraftChanged(result.Draft);
         return result;
+    }
+
+    private (string PromotedTargetRef, string? SavedFilePath) PersistPromotedDraftAsset(
+        WorkflowDraftAssetRecord draft,
+        WorkflowSourceLayer targetLayer)
+    {
+        if (draft.AssetKind == WorkflowDraftAssetKind.Brick)
+        {
+            string normalizedBareId = ValidateAndNormalizeBrickDraft(draft.BareId, draft.ContentText, draft.SourceTaskId ?? 0);
+            WorkflowSaveScope saveScope = targetLayer == WorkflowSourceLayer.Global
+                ? WorkflowSaveScope.Global
+                : WorkflowSaveScope.Repo;
+            string prefix = targetLayer == WorkflowSourceLayer.Global ? "global" : "repo";
+            string targetRef = $"{prefix}:{normalizedBareId}";
+
+            WorkflowSaveResult saveRes = _libraryStore.Save(
+                targetRef,
+                draft.ContentText,
+                saveScope,
+                new WorkflowSaveOptions { RejectCommandVerify = true });
+            if (!saveRes.Succeeded || saveRes.Document is null)
+            {
+                string diagMsg = saveRes.Diagnostics.Count > 0
+                    ? string.Join("；", saveRes.Diagnostics.Select(d => $"[{d.Code}] {d.Message}"))
+                    : "工作流库保存失败。";
+                throw new GovernanceGateException(
+                    "DRAFT_PROMOTE_SAVE_FAILED",
+                    draft.SourceTaskId ?? 0,
+                    $"晋升草稿 '{draft.DraftId}' 至 '{targetRef}' 失败：{diagMsg}");
+            }
+
+            return (saveRes.Document.CanonicalRef, saveRes.Document.FilePath);
+        }
+
+        if (targetLayer != WorkflowSourceLayer.Repo)
+        {
+            throw new GovernanceGateException(
+                "CHECK_PRESET_REPO_ONLY",
+                draft.SourceTaskId ?? 0,
+                "CheckPresetProposal 仅允许晋升写入主仓库 .agentboard.json（Repo 层）。");
+        }
+
+        string presetName = ValidateAndNormalizeCheckPresetDraft(draft.BareId, draft.ContentText, draft.SourceTaskId ?? 0);
+        string? savedFilePath = PromoteCheckPresetToMainRepoConfig(presetName, draft.ContentText, draft.SourceTaskId ?? 0);
+        return ($"check_preset:{presetName}", savedFilePath);
     }
 
     private string ValidateAndNormalizeBrickDraft(string rawBareId, string contentText, long taskId)

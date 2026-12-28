@@ -1197,6 +1197,10 @@ public sealed class MultiRepoMcpDispatcher
                 Enum_ReviewPolicy? reviewPolicy = !string.IsNullOrWhiteSpace(rawReviewPolicy) && Enum.TryParse(rawReviewPolicy, true, out Enum_ReviewPolicy parsedReview)
                     ? parsedReview
                     : null;
+                string? rawDraftApprovalPolicy = McpJsonArgReader.GetString(args, "workflowDraftApprovalPolicy");
+                Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = !string.IsNullOrWhiteSpace(rawDraftApprovalPolicy) && Enum.TryParse(rawDraftApprovalPolicy, true, out Enum_WorkflowDraftApprovalPolicy parsedDraftPolicy)
+                    ? parsedDraftPolicy
+                    : null;
                 bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
                 List<string>? defaultAllowedScopes = args.ValueKind == JsonValueKind.Object &&
                     args.TryGetProperty("defaultAllowedScopes", out JsonElement addScopesProp) &&
@@ -1222,7 +1226,8 @@ public sealed class MultiRepoMcpDispatcher
                     workspaceIsolationMode: workspaceIsolationMode,
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
                     defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
-                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound")).ConfigureAwait(false);
+                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound"),
+                    workflowDraftApprovalPolicy: workflowDraftApprovalPolicy).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -1250,6 +1255,10 @@ public sealed class MultiRepoMcpDispatcher
                 Enum_ReviewPolicy? reviewPolicy = !string.IsNullOrWhiteSpace(rawReviewPolicy) && Enum.TryParse(rawReviewPolicy, true, out Enum_ReviewPolicy parsedReview)
                     ? parsedReview
                     : null;
+                string? rawDraftApprovalPolicy = McpJsonArgReader.GetString(args, "workflowDraftApprovalPolicy");
+                Enum_WorkflowDraftApprovalPolicy? workflowDraftApprovalPolicy = !string.IsNullOrWhiteSpace(rawDraftApprovalPolicy) && Enum.TryParse(rawDraftApprovalPolicy, true, out Enum_WorkflowDraftApprovalPolicy parsedDraftPolicy)
+                    ? parsedDraftPolicy
+                    : null;
                 bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
                 List<string>? defaultAllowedScopes = args.ValueKind == JsonValueKind.Object &&
                     args.TryGetProperty("defaultAllowedScopes", out JsonElement updateScopesProp) &&
@@ -1271,7 +1280,8 @@ public sealed class MultiRepoMcpDispatcher
                     workspaceIsolationMode: workspaceIsolationMode,
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
                     defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
-                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound")).ConfigureAwait(false);
+                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound"),
+                    workflowDraftApprovalPolicy: workflowDraftApprovalPolicy).ConfigureAwait(false);
                 return new
                 {
                     repository = updated,

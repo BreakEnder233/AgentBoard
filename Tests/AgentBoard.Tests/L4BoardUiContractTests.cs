@@ -259,7 +259,8 @@ public sealed class L4BoardUiContractTests : IDisposable
             httpBricksDoc.RootElement.GetProperty("count").GetInt32(),
             mcpBricksDoc.RootElement.GetProperty("count").GetInt32());
 
-        // 2) 提交两条草稿：一条 Draft Brick（走 HTTP 批准试用 + MCP UI 晋升），一条 CheckPresetProposal（走 MCP 非 UI 拒绝 + MCP UI 驳回）
+        // 2) 将仓库草稿审批策略切换为 RequireManualApproval，测试两条草稿：一条 Draft Brick（走 HTTP 批准试用 + MCP UI 晋升），一条 CheckPresetProposal（走 MCP 非 UI 拒绝 + MCP UI 驳回）
+        ctx.Config.WorkflowDraftApprovalPolicy = Enum_WorkflowDraftApprovalPolicy.RequireManualApproval;
         string draftBrickYaml = """
             schemaVersion: 1
             id: bricks/ui-promoted-brick

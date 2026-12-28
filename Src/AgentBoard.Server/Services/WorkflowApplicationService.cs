@@ -448,7 +448,10 @@ public sealed class WorkflowApplicationService
         {
             repoId = ctx.RepoId,
             draft = submitted.Draft,
-            mirrorFilePath = submitted.MirrorFilePath
+            mirrorFilePath = submitted.MirrorFilePath,
+            promotedTargetRef = submitted.PromotedTargetRef,
+            savedFilePath = submitted.SavedFilePath,
+            workflowDraftApprovalPolicy = ctx.Config.WorkflowDraftApprovalPolicy.ToString()
         };
     }
 

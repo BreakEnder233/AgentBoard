@@ -18,6 +18,7 @@ public sealed class RegisteredRepositoryEntry
     public Enum_VcsKind? VcsKind { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public Enum_WorkflowDraftApprovalPolicy? WorkflowDraftApprovalPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
     public List<string>? DefaultAllowedScopes { get; set; }
     public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
