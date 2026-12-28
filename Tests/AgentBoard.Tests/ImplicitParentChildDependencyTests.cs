@@ -208,7 +208,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         TaskItem runningSub = _service.CreateTask(new CreateTaskRequest { Title = "Running动态子单", ParentTaskId = runningParent.Id, PublishImmediately = true });
         Assert.Equal(Enum_TaskStatus.Running, _service.GetTaskDetail(runningParent.Id)!.Task.Status);
 
-        _service.EnterCollaborationWait(runningParent.Id, [runningSub.Id], Enum_WaitMode.All, timeoutSeconds: 120, reason: "等待动态子单");
+        _service.BeginWaitingForTasks(runningParent.Id, [runningSub.Id], Enum_WaitMode.All, timeoutSeconds: 120, reason: "等待动态子单");
         Assert.Equal(Enum_TaskStatus.Waiting, _service.GetTaskDetail(runningParent.Id)!.Task.Status);
         Assert.Equal(Enum_WaitKind.Collaboration, _service.GetTaskDetail(runningParent.Id)!.Task.WaitKind);
         _service.CreateTask(new CreateTaskRequest { Title = "Waiting协作期间再追加子单", ParentTaskId = runningParent.Id, PublishImmediately = true });
@@ -402,7 +402,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
 
         // Failed 子单重试（含父单控重 requireFailedOnly=true）：父单维持 Blocked 且不改显式依赖
         _service.ClaimSpecificQueuedTask(child.Id);
-        _service.MarkTaskFailed(child.Id, "模拟瞬时失败");
+        _service.MarkBlockedOrFailed(child.Id, "模拟瞬时失败", isBlockedReport: false);
         Assert.Equal(Enum_TaskStatus.Failed, _service.GetTaskDetail(child.Id)!.Task.Status);
         Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(parent.Id)!.Task.Status);
 
