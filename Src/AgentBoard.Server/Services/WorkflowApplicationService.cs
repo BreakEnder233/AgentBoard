@@ -841,6 +841,448 @@ public sealed class WorkflowApplicationService
         };
     }
 
+    public object ValidateRecipe(
+        string? recipeJson,
+        JsonElement? recipeElement,
+        JsonElement? batchElement,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<long>? tagIds,
+        string? verifyPreset,
+        bool allowUnapprovedDrafts,
+        IReadOnlyDictionary<string, string>? inlineDrafts,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (batchElement.HasValue && batchElement.Value.ValueKind != JsonValueKind.Undefined && batchElement.Value.ValueKind != JsonValueKind.Null)
+        {
+            return ValidateRecipeBatchInternal(batchElement.Value, allowUnapprovedDrafts, inlineDrafts, library, ctx);
+        }
+
+        string? effectiveRecipeJson = !string.IsNullOrWhiteSpace(recipeJson)
+            ? recipeJson
+            : (recipeElement.HasValue && recipeElement.Value.ValueKind == JsonValueKind.Object
+                ? recipeElement.Value.GetRawText()
+                : null);
+
+        if (string.IsNullOrWhiteSpace(effectiveRecipeJson))
+        {
+            throw new ArgumentException("需要提供 recipe / recipeJson 或 batch（--recipe-file / --batch-file）。");
+        }
+
+        RecipeValidationItemResult single = ValidateSingleRecipeInternal(
+            effectiveRecipeJson,
+            allowedScopes ?? [],
+            tagIds ?? [],
+            verifyPreset,
+            allowUnapprovedDrafts,
+            inlineDrafts,
+            library,
+            ctx);
+
+        return new
+        {
+            mode = "single",
+            repoId = ctx?.RepoId,
+            valid = single.Valid,
+            compileValid = single.CompileValid,
+            policyValid = single.PolicyValid,
+            hasCommandVerify = single.HasCommandVerify,
+            hasCheckPresetVerify = single.HasCheckPresetVerify,
+            compiledSha256 = single.CompiledSha256,
+            nodeCount = single.NodeCount,
+            derivedCapabilities = single.DerivedCapabilities,
+            missingCapabilities = single.MissingCapabilities,
+            diagnostics = single.Diagnostics,
+            policyDiagnostics = single.PolicyDiagnostics,
+            preview = single.Preview
+        };
+    }
+
+    private object ValidateRecipeBatchInternal(
+        JsonElement batchElement,
+        bool allowUnapprovedDrafts,
+        IReadOnlyDictionary<string, string>? inlineDrafts,
+        WorkflowLibraryStore library,
+        BoardRepositoryContext? ctx)
+    {
+        JsonElement tasksElement;
+        if (batchElement.ValueKind == JsonValueKind.Array)
+        {
+            tasksElement = batchElement;
+        }
+        else if (batchElement.ValueKind == JsonValueKind.Object
+            && (batchElement.TryGetProperty("tasks", out tasksElement) || batchElement.TryGetProperty("Tasks", out tasksElement))
+            && tasksElement.ValueKind == JsonValueKind.Array)
+        {
+            // ok
+        }
+        else
+        {
+            throw new ArgumentException("batch 参数必须为包含 tasks 数组的 JSON 对象或任务数组。");
+        }
+
+        List<object> itemPayloads = [];
+        int taskCount = 0;
+        int validatedRecipeCount = 0;
+        bool allValid = true;
+
+        foreach (JsonElement taskEl in tasksElement.EnumerateArray())
+        {
+            taskCount++;
+            if (taskEl.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? tempKey = TryGetJsonStringProperty(taskEl, "tempKey", "TempKey");
+            string? title = TryGetJsonStringProperty(taskEl, "title", "Title");
+            string? verifyPreset = TryGetJsonStringProperty(taskEl, "verifyPreset", "VerifyPreset");
+            List<string> scopes = TryGetJsonStringListProperty(taskEl, "allowedScopes", "AllowedScopes");
+            List<long> taskTags = TryGetJsonLongListProperty(taskEl, "tagIds", "TagIds");
+
+            if (!TryGetJsonObjectProperty(taskEl, out JsonElement recipeEl, "workflowRecipe", "WorkflowRecipe"))
+            {
+                itemPayloads.Add(new
+                {
+                    index = taskCount - 1,
+                    tempKey,
+                    title,
+                    hasRecipe = false,
+                    valid = true,
+                    skippedReason = "未声明 workflowRecipe"
+                });
+                continue;
+            }
+
+            validatedRecipeCount++;
+            RecipeValidationItemResult itemResult = ValidateSingleRecipeInternal(
+                recipeEl.GetRawText(),
+                scopes,
+                taskTags,
+                verifyPreset,
+                allowUnapprovedDrafts,
+                inlineDrafts,
+                library,
+                ctx);
+
+            if (!itemResult.Valid)
+            {
+                allValid = false;
+            }
+
+            itemPayloads.Add(new
+            {
+                index = taskCount - 1,
+                tempKey,
+                title,
+                hasRecipe = true,
+                valid = itemResult.Valid,
+                compileValid = itemResult.CompileValid,
+                policyValid = itemResult.PolicyValid,
+                hasCommandVerify = itemResult.HasCommandVerify,
+                hasCheckPresetVerify = itemResult.HasCheckPresetVerify,
+                compiledSha256 = itemResult.CompiledSha256,
+                nodeCount = itemResult.NodeCount,
+                derivedCapabilities = itemResult.DerivedCapabilities,
+                missingCapabilities = itemResult.MissingCapabilities,
+                diagnostics = itemResult.Diagnostics,
+                policyDiagnostics = itemResult.PolicyDiagnostics,
+                preview = itemResult.Preview
+            });
+        }
+
+        return new
+        {
+            mode = "batch",
+            repoId = ctx?.RepoId,
+            valid = allValid,
+            taskCount,
+            validatedRecipeCount,
+            results = itemPayloads
+        };
+    }
+
+    private sealed record RecipeValidationItemResult(
+        bool Valid,
+        bool CompileValid,
+        bool PolicyValid,
+        bool HasCommandVerify,
+        bool HasCheckPresetVerify,
+        string? CompiledSha256,
+        int NodeCount,
+        IReadOnlyList<string> DerivedCapabilities,
+        IReadOnlyList<string> MissingCapabilities,
+        IReadOnlyList<WorkflowDiagnostic> Diagnostics,
+        IReadOnlyList<WorkflowDiagnostic> PolicyDiagnostics,
+        WorkflowGraphPreview? Preview);
+
+    private static RecipeValidationItemResult ValidateSingleRecipeInternal(
+        string recipeJson,
+        IReadOnlyList<string> allowedScopes,
+        IReadOnlyList<long> tagIds,
+        string? verifyPreset,
+        bool allowUnapprovedDrafts,
+        IReadOnlyDictionary<string, string>? inlineDrafts,
+        WorkflowLibraryStore library,
+        BoardRepositoryContext? ctx)
+    {
+        List<WorkflowDiagnostic> dryRunWarnings = [];
+        DryRunRecipeDraftResolver draftResolver = new(
+            ctx?.WorkflowDraftService,
+            allowUnapprovedDrafts,
+            inlineDrafts,
+            dryRunWarnings);
+
+        RecipeCompiler compiler = new(library, library, draftResolver);
+        RecipeCompileResult compiled = compiler.CompileFromJson(recipeJson);
+
+        List<WorkflowDiagnostic> combinedDiagnostics = [.. dryRunWarnings, .. compiled.Diagnostics];
+        if (!compiled.Succeeded || compiled.Graph is null)
+        {
+            return new RecipeValidationItemResult(
+                Valid: false,
+                CompileValid: false,
+                PolicyValid: false,
+                HasCommandVerify: false,
+                HasCheckPresetVerify: false,
+                CompiledSha256: null,
+                NodeCount: 0,
+                DerivedCapabilities: [],
+                MissingCapabilities: [],
+                Diagnostics: combinedDiagnostics,
+                PolicyDiagnostics: [],
+                Preview: null);
+        }
+
+        CompiledWorkflowGraph graph = compiled.Graph;
+        WorkflowGraphPreview preview = graph.BuildPreview();
+        bool policyValid = true;
+        List<WorkflowDiagnostic> policyDiagnostics = [];
+        List<string> derivedCapabilities = [];
+        List<string> missingCapabilities = [];
+
+        if (ctx is not null)
+        {
+            List<string> tagNames = ResolveTagNames(ctx, tagIds);
+            WorkflowPolicyContext policyCtx = new()
+            {
+                Config = ctx.Config,
+                Stage = WorkflowPolicyEvaluationStage.CreateOrUpdate,
+                AllowedScopes = allowedScopes,
+                TaskTags = tagNames,
+                TaskVerifyPreset = verifyPreset,
+                ExecutionMode = Enum_ExecutionMode.Workflow,
+                DefaultModel = ctx.Config.DefaultModel
+            };
+
+            WorkflowPolicyEvaluationResult policyEval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx);
+            policyValid = policyEval.Passed;
+            derivedCapabilities = policyEval.DerivedCapabilities.OrderBy(c => c, StringComparer.Ordinal).ToList();
+            missingCapabilities = policyEval.MissingCapabilities.ToList();
+            policyDiagnostics = policyEval.ToDiagnostics().ToList();
+        }
+
+        return new RecipeValidationItemResult(
+            Valid: compiled.Succeeded && policyValid,
+            CompileValid: compiled.Succeeded,
+            PolicyValid: policyValid,
+            HasCommandVerify: graph.HasCommandVerify,
+            HasCheckPresetVerify: graph.HasCheckPresetVerify,
+            CompiledSha256: compiled.CompiledSha256,
+            NodeCount: graph.Steps.Count,
+            DerivedCapabilities: derivedCapabilities,
+            MissingCapabilities: missingCapabilities,
+            Diagnostics: combinedDiagnostics,
+            PolicyDiagnostics: policyDiagnostics,
+            Preview: preview);
+    }
+
+    private static List<string> ResolveTagNames(BoardRepositoryContext ctx, IReadOnlyList<long> tagIds)
+    {
+        if (tagIds.Count == 0)
+        {
+            return [];
+        }
+
+        HashSet<long> idSet = [.. tagIds];
+        return ctx.TagService.GetAllTags()
+            .Where(t => idSet.Contains(t.Id))
+            .Select(t => t.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static string? TryGetJsonStringProperty(JsonElement obj, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (obj.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.String)
+            {
+                return val.GetString();
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetJsonObjectProperty(JsonElement obj, out JsonElement value, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (obj.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.Object)
+            {
+                value = val;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static List<string> TryGetJsonStringListProperty(JsonElement obj, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (obj.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.Array)
+            {
+                List<string> list = [];
+                foreach (JsonElement item in val.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                    {
+                        list.Add(item.GetString()!.Trim());
+                    }
+                }
+
+                return list;
+            }
+        }
+
+        return [];
+    }
+
+    private static List<long> TryGetJsonLongListProperty(JsonElement obj, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (obj.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.Array)
+            {
+                List<long> list = [];
+                foreach (JsonElement item in val.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out long id))
+                    {
+                        list.Add(id);
+                    }
+                }
+
+                return list;
+            }
+        }
+
+        return [];
+    }
+
+    private sealed class DryRunRecipeDraftResolver(
+        WorkflowDraftService? draftService,
+        bool allowUnapprovedDrafts,
+        IReadOnlyDictionary<string, string>? inlineDrafts,
+        List<WorkflowDiagnostic> warnings) : IWorkflowRecipeDraftResolver
+    {
+        public WorkflowRecipeDraftResolution ResolveApprovedDraft(WorkflowRecipeDraftRef draftRef)
+        {
+            string draftId = draftRef.DraftId?.Trim() ?? string.Empty;
+            if (inlineDrafts is not null && !string.IsNullOrWhiteSpace(draftId)
+                && inlineDrafts.TryGetValue(draftId, out string? inlineYaml))
+            {
+                string actualSha = WorkflowCompiler.ComputeSha256(inlineYaml);
+                warnings.Add(new WorkflowDiagnostic(
+                    "DRY_RUN_INLINE_DRAFT",
+                    $"草稿 '{draftId}' 正在通过 --inline-draft 本地文件执行只读预检（sha256={actualSha}），正式建单前仍须提交并通过独立审批。",
+                    IsWarning: true));
+                if (!string.IsNullOrWhiteSpace(draftRef.Sha256)
+                    && !draftRef.Sha256.Contains('<', StringComparison.Ordinal)
+                    && !string.Equals(draftRef.Sha256.Trim(), actualSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    warnings.Add(new WorkflowDiagnostic(
+                        "DRY_RUN_DRAFT_SHA_MISMATCH",
+                        $"草稿 '{draftId}' 在配方中声明的 sha256 与本地文件内容不一致（实际：{actualSha}）。",
+                        IsWarning: true));
+                }
+
+                string safeBare = WorkflowLimits.IsValidBareWorkflowId(draftId)
+                    ? draftId
+                    : $"bricks/inline-{actualSha[..12]}";
+                WorkflowSourceDocument inlineDoc = new(
+                    CanonicalRef: $"draft:{draftId}",
+                    BareId: safeBare,
+                    Layer: WorkflowSourceLayer.Repo,
+                    YamlContent: inlineYaml,
+                    SourceSha256: actualSha,
+                    RootDirectory: null,
+                    FilePath: null,
+                    IsReadOnly: true);
+                return new WorkflowRecipeDraftResolution(Approved: true, Document: inlineDoc);
+            }
+
+            if (draftService is null)
+            {
+                return new WorkflowRecipeDraftResolution(
+                    Approved: false,
+                    Document: null,
+                    ErrorCode: "DRAFT_RESOLVER_UNAVAILABLE",
+                    ErrorMessage: $"当前未绑定仓库草稿库，无法解析 draftRef '{draftId}'（可使用 --inline-draft <id>=<yamlPath> 传入本地草稿预检）。");
+            }
+
+            WorkflowDraftTrialVerificationResult check = draftService.VerifyApprovedForTrial(
+                new WorkflowDraftRef(draftId, draftRef.Sha256 ?? string.Empty),
+                expectedKind: WorkflowDraftAssetKind.Brick,
+                throwOnViolation: false);
+            if (check.Approved && check.Draft is not null)
+            {
+                WorkflowSourceDocument approvedDoc = new(
+                    CanonicalRef: $"draft:{check.Draft.DraftId}",
+                    BareId: check.Draft.BareId,
+                    Layer: WorkflowSourceLayer.Repo,
+                    YamlContent: check.Draft.ContentText,
+                    SourceSha256: check.Draft.ContentSha256,
+                    RootDirectory: null,
+                    FilePath: null,
+                    IsReadOnly: true);
+                return new WorkflowRecipeDraftResolution(Approved: true, Document: approvedDoc);
+            }
+
+            if (allowUnapprovedDrafts)
+            {
+                WorkflowDraftAssetRecord? pending = draftService.GetDraft(draftId);
+                if (pending is not null && pending.AssetKind == WorkflowDraftAssetKind.Brick)
+                {
+                    warnings.Add(new WorkflowDiagnostic(
+                        "DRY_RUN_UNAPPROVED_DRAFT",
+                        $"草稿 '{draftId}' 当前状态为 {pending.ApprovalStatus}，已按 --allow-unapproved-drafts 放行只读预检；正式建单前仍须经独立审批。",
+                        IsWarning: true));
+                    WorkflowSourceDocument pendingDoc = new(
+                        CanonicalRef: $"draft:{pending.DraftId}",
+                        BareId: pending.BareId,
+                        Layer: WorkflowSourceLayer.Repo,
+                        YamlContent: pending.ContentText,
+                        SourceSha256: pending.ContentSha256,
+                        RootDirectory: null,
+                        FilePath: null,
+                        IsReadOnly: true);
+                    return new WorkflowRecipeDraftResolution(Approved: true, Document: pendingDoc);
+                }
+            }
+
+            return new WorkflowRecipeDraftResolution(
+                Approved: false,
+                Document: null,
+                ErrorCode: check.ErrorCode ?? "DRAFT_BRICK_UNAPPROVED",
+                ErrorMessage: check.Reason ?? $"草稿 '{draftId}' 尚未获批试用或指纹不匹配。");
+        }
+    }
+
     public object PreviewGraph(
         string? yamlContent,
         string? workflowId,

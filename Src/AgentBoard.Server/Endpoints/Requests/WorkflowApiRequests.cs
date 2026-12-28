@@ -21,6 +21,18 @@ public sealed class ValidateWorkflowApiRequest
     public string? Scope { get; set; }
 }
 
+public sealed class ValidateRecipeApiRequest
+{
+    public string? RecipeJson { get; set; }
+    public JsonElement? Recipe { get; set; }
+    public JsonElement? Batch { get; set; }
+    public List<string>? AllowedScopes { get; set; }
+    public List<long>? TagIds { get; set; }
+    public string? VerifyPreset { get; set; }
+    public bool? AllowUnapprovedDrafts { get; set; }
+    public Dictionary<string, string>? InlineDrafts { get; set; }
+}
+
 public sealed class ParseWorkflowApiRequest
 {
     public string? YamlContent { get; set; }

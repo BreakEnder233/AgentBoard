@@ -1,0 +1,119 @@
+schemaVersion: 1
+id: bricks/perf-bench-gate
+name: 性能基准测量与防退化门禁
+description: 在独占宿主资源锁下运行可复现的性能基准测试并采集结构化指标（P50/P95/P99、吞吐、GC 分配），与基线对比并拦截性能退化。
+kind: subflow
+entry: run_perf_benchmark
+maxTotalSteps: 20
+brick:
+  enabled: true
+  phase: verify
+  tags:
+    - perf
+    - benchmark
+    - verify
+  capabilities:
+    - perf_benchmark
+  compatibleCarriers:
+    - task_bound
+  workspaceRequirement: isolated
+  defaultExitMap:
+    passed: $next
+    regressed: $escalate
+    escalated: $escalate
+inputs:
+  benchCommandHint:
+    type: string
+    required: false
+    default: ""
+    description: 可选基准测试运行指引（如 dotnet test 过滤或预设名；改码后须先干净构建，勿对陈旧产物盲传 --no-build）
+  resourceLock:
+    type: string
+    required: false
+    default: host-cpu-bench
+    description: 独占宿主资源锁名称，防止并行构建/测试干扰测速
+  minImprovementPct:
+    type: string
+    required: false
+    default: "0"
+    description: 相对基线的最小达标提升百分比（0 表示仅要求不退化）
+  criteria:
+    type: string
+    required: false
+    default: 核对 P95/P99 耗时、吞吐与 GC 分配指标无退化且达到目标提升门槛，且工作区保持干净
+    description: 性能门禁判定准则
+  benchModel:
+    type: string
+    required: false
+    default: flash
+    description: 基准采样与指标汇总模型档位
+exits:
+  - passed
+  - regressed
+  - escalated
+steps:
+  - id: run_perf_benchmark
+    title: 独占资源锁运行性能基准并采集结构化指标
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.benchModel}}"
+    resourceLock: "{{inputs.resourceLock}}"
+    evidenceKind: artifact
+    outputs:
+      - path: perf-metrics.json
+        required: true
+        role: metrics
+        description: 机读性能指标快照（含 baseline/candidate P50/P95/P99、GC 分配与变化百分比）
+      - path: perf-report.md
+        required: true
+        role: report
+        description: "性能基准对比报告（须含单行 Verdict: PASS 或 Verdict: REGRESSED）"
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 必须落盘 perf-metrics.json 与 perf-report.md
+        - kind: workspace_clean
+          description: 性能测量不得残留未提交改动污染工作区
+    prompt: |
+      你正在执行性能基准测量与防退化门禁（第 {{step.globalAttempt}} 轮，子流程实例：`{{subflow.instanceId}}`）。
+      当前步骤已持有宿主独占资源锁 `{{inputs.resourceLock}}`。
+
+      执行要求：
+      1. 在确保目标二进制已基于最新候选代码干净构建（严禁在未构建时盲传 `--no-build` 跑旧产物）的前提下，按固定种子、预热轮次与多轮采样运行性能基准（参考指引：`{{inputs.benchCommandHint}}`）；
+      2. 将结构化对比指标写入 `perf-metrics.json`（至少包含 `baselineP95Ms`、`candidateP95Ms`、`candidateP99Ms`、`gcAllocDeltaPct`、`improvementPct`、`minImprovementPct`、`verdict`）；
+      3. 将清晰对比结论写入 `perf-report.md`，并在首段明确给出机器可解析裁决行（最小提升要求：`{{inputs.minImprovementPct}}%`；判定准则：{{inputs.criteria}}）：
+         `Verdict: PASS`（达标且无退化）或 `Verdict: REGRESSED`（出现退化或未达标）
+         `blockingFindings: 0`（PASS 时为 0；REGRESSED 时填具体阻塞项数量）
+      4. 严禁修改任何仓库源码或弱化测试断言，完成后保持工作区干净。
+    next: verify_perf_gate
+
+  - id: verify_perf_gate
+    title: 确定性核验性能报告与防退化裁决
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: artifact_exists
+        artifactPath: perf-metrics.json
+        nonEmpty: true
+        description: 机读性能指标文件 perf-metrics.json 必须存在且非空
+      - kind: artifact_exists
+        artifactPath: perf-report.md
+        nonEmpty: true
+        description: 性能对比报告 perf-report.md 必须存在且非空
+      - kind: verdict
+        artifactPath: perf-report.md
+        verdictField: Verdict
+        passValues:
+          - PASS
+        failValues:
+          - REGRESSED
+          - FAIL
+        maxBlockingFindings: 0
+        description: 性能报告裁决必须为 PASS 且零阻塞退化项
+      - kind: workspace_clean
+        description: 基准门禁结束后工作区必须保持干净
+    onPass: passed
+    onFail: regressed

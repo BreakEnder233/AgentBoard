@@ -860,14 +860,14 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard wf status wfrun_123 --brief"),
 
-        Cmd("wf", "wf list|get|validate|save|delete|schema|trace|analytics", "board_manage_workflows", RolesOrchOps, true, true, "none", false,
-            "Manage workflow library definitions and analytics",
+        Cmd("wf", "wf list|get|validate|validate-recipe|save|delete|schema|trace|analytics", "board_manage_workflows", RolesOrchOps, true, true, "none", false,
+            "Manage workflow library definitions, validate recipes/batches, and inspect analytics",
             Schema(["action"], new()
             {
-                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "get", "validate", "parse", "serialize", "save", "delete", "preview", "trace", "skills", "describe_schema", "simulate", "analytics"]),
+                ["action"] = Prop("string", "positional[1]", enumVals: ["list", "get", "validate", "validate_recipe", "parse", "serialize", "save", "delete", "preview", "trace", "skills", "describe_schema", "simulate", "analytics"]),
                 ["workflowId"] = Prop("string", "--workflow-id|positional[2]")
             }),
-            "agentboard wf schema"),
+            "agentboard wf validate-recipe --batch-file batch.json"),
 
         Cmd("wf", "wf bricks", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
             "List composable Brick subflows across builtin/global/repo layers with aggregated pass-rate and rework analytics",

@@ -161,6 +161,7 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard wf start <workflowId> [--inputs <json>] [--adapter A] [--model M]");
                 Console.WriteLine("  agentboard wf status|prompt|advance|cancel <runId> ...");
                 Console.WriteLine("  agentboard wf bricks [--layer builtin|global|repo] [--tag T] [--phase P] [--capability C]");
+                Console.WriteLine("  agentboard wf validate-recipe (--recipe-file <r.json> | --batch-file <b.json>) [--allow-unapproved-drafts] [--inline-draft id=brick.yaml]");
                 Console.WriteLine("  agentboard wf splice <runId> --if-graph-version <N> [--if-revision R] --op insert_after|insert_before --anchor-step <id> [--exit E] [--branch B] (--brick <ref> | --draft-id <id> --draft-sha256 <sha>) [--with k=v] [--exits k=v] --reason \"...\" --key <idem>");
                 Console.WriteLine("  agentboard wf analytics [workflowId] [--run <runId>] [--include-rounds] [--carrier all|task_bound|session_local] [--limit N]");
                 Console.WriteLine("  agentboard wf list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate ...");

@@ -314,6 +314,25 @@ public static class WorkflowApiEndpoints
                     ctx));
             }));
 
+        app.MapPost("/api/workflows/validate-recipe", (
+            ValidateRecipeApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardRepositoryContext? ctx = workflowApp.ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+                return Results.Ok(workflowApp.ValidateRecipe(
+                    request.RecipeJson,
+                    request.Recipe,
+                    request.Batch,
+                    request.AllowedScopes,
+                    request.TagIds,
+                    request.VerifyPreset,
+                    request.AllowUnapprovedDrafts ?? false,
+                    request.InlineDrafts,
+                    ctx));
+            }));
+
         app.MapPost("/api/workflows/preview-graph", (
             ValidateWorkflowApiRequest request,
             HttpContext httpContext) =>

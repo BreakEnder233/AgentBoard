@@ -91,6 +91,7 @@ public sealed class BoardMcpWorkflowHandler
                 McpJsonArgReader.GetString(args, "workflowId"),
                 McpJsonArgReader.GetString(args, "layer") ?? McpJsonArgReader.GetString(args, "scope"),
                 ctx),
+            "validate_recipe" => HandleValidateRecipe(args, ctx),
             "parse" => _workflowApp.ParseWorkflow(
                 McpJsonArgReader.GetString(args, "yamlContent"),
                 McpJsonArgReader.GetString(args, "workflowId"),
@@ -768,6 +769,43 @@ public sealed class BoardMcpWorkflowHandler
             default:
                 throw new ArgumentException($"不支持的 task_bound 工作流运行操作：{action}");
         }
+    }
+
+    private object HandleValidateRecipe(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        string? recipeJson = McpJsonArgReader.GetString(args, "recipeJson");
+        JsonElement? recipeElement = null;
+        if (args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty("recipe", out JsonElement rProp)
+            && rProp.ValueKind == JsonValueKind.Object)
+        {
+            recipeElement = rProp;
+        }
+
+        JsonElement? batchElement = null;
+        if (args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty("batch", out JsonElement bProp)
+            && bProp.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+        {
+            batchElement = bProp;
+        }
+
+        List<string>? allowedScopes = McpJsonArgReader.GetStringList(args, "allowedScopes");
+        List<long>? tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
+        string? verifyPreset = McpJsonArgReader.GetString(args, "verifyPreset");
+        bool allowUnapprovedDrafts = McpJsonArgReader.GetBool(args, "allowUnapprovedDrafts") ?? false;
+        Dictionary<string, string>? inlineDrafts = ReadStringDictionary(args, "inlineDrafts");
+
+        return _workflowApp.ValidateRecipe(
+            recipeJson,
+            recipeElement,
+            batchElement,
+            allowedScopes,
+            tagIds,
+            verifyPreset,
+            allowUnapprovedDrafts,
+            inlineDrafts,
+            ctx);
     }
 
     private static Dictionary<string, string>? ReadStringDictionary(JsonElement element, string propertyName)

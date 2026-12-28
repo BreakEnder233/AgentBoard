@@ -1227,6 +1227,83 @@ internal static class CommandRouter
             return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
         }
 
+        // Dynamic Recipe / Batch 预检校验 -> board_manage_workflows(action: "validate_recipe")
+        if (sub is "validate-recipe" or "validate_recipe")
+        {
+            payload["action"] = "validate_recipe";
+            string? recipeFile = args.GetRawString("recipe-file");
+            string? batchFile = args.GetRawString("batch-file");
+            if (!string.IsNullOrWhiteSpace(batchFile))
+            {
+                string batchText = ReadTextFileForCli(batchFile, "--batch-file");
+                JsonNode? parsedBatch = JsonNode.Parse(batchText);
+                if (parsedBatch is null)
+                {
+                    throw new CliUsageException($"--batch-file '{batchFile}' 解析为空 JSON。");
+                }
+
+                payload["batch"] = parsedBatch;
+            }
+            else if (!string.IsNullOrWhiteSpace(recipeFile))
+            {
+                string recipeText = ReadTextFileForCli(recipeFile, "--recipe-file");
+                payload["recipeJson"] = recipeText;
+            }
+            else if (args.GetJsonNode("recipe") is JsonNode recipeNode)
+            {
+                payload["recipe"] = recipeNode;
+            }
+            else if (args.GetJsonNode("batch") is JsonNode batchNode)
+            {
+                payload["batch"] = batchNode;
+            }
+            else if (args.Positionals.Count > 2)
+            {
+                string posPath = args.Positionals[2].Trim();
+                string content = ReadTextFileForCli(posPath, "recipe/batch 文件");
+                JsonNode? parsed = JsonNode.Parse(content);
+                if (parsed is JsonObject obj && (obj.ContainsKey("tasks") || obj.ContainsKey("Tasks")))
+                {
+                    payload["batch"] = obj;
+                }
+                else
+                {
+                    payload["recipeJson"] = content;
+                }
+            }
+            else
+            {
+                throw new CliUsageException("用法：agentboard wf validate-recipe (--recipe-file <recipe.json> | --batch-file <batch.json>) [--allowed-scopes a,b] [--tag-ids 1,2] [--verify-preset default] [--allow-unapproved-drafts] [--inline-draft id=brick.yaml]");
+            }
+
+            ParsedCommandArgs.SetIfNotNull(payload, "allowedScopes", args.GetStringList("allowed-scopes"));
+            ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids"));
+            ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset"));
+            ParsedCommandArgs.SetIfNotNull(payload, "allowUnapprovedDrafts", args.GetBool("allow-unapproved-drafts"));
+
+            List<string>? inlineDraftSpecs = args.GetStringList(splitCommas: false, "inline-draft", "inline-drafts");
+            if (inlineDraftSpecs is { Count: > 0 })
+            {
+                JsonObject inlineMap = new();
+                foreach (string spec in inlineDraftSpecs)
+                {
+                    int eq = spec.IndexOf('=');
+                    if (eq <= 0 || eq >= spec.Length - 1)
+                    {
+                        throw new CliUsageException($"--inline-draft 参数格式无效：'{spec}'，应为 <draftId>=<yamlFilePath>。");
+                    }
+
+                    string draftId = spec[..eq].Trim();
+                    string yamlPath = spec[(eq + 1)..].Trim();
+                    inlineMap[draftId] = ReadTextFileForCli(yamlPath, $"--inline-draft({draftId})");
+                }
+
+                payload["inlineDrafts"] = inlineMap;
+            }
+
+            return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+        }
+
         // 运行态 5 动作 -> board_workflow_run
         if (sub is "start" or "status" or "prompt" or "current-prompt" or "advance" or "cancel")
         {
@@ -2410,6 +2487,22 @@ internal static class CommandRouter
                 }
             }
         }
+    }
+
+    private static string ReadTextFileForCli(string filePath, string flagName)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            throw new CliUsageException($"{flagName} 文件路径不能为空。");
+        }
+
+        string fullPath = Path.GetFullPath(filePath.Trim());
+        if (!File.Exists(fullPath))
+        {
+            throw new CliUsageException($"{flagName} 指定的文件不存在：{fullPath}");
+        }
+
+        return File.ReadAllText(fullPath, System.Text.Encoding.UTF8);
     }
 
     private static void TryOpenBrowser(string url)

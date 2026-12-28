@@ -646,6 +646,16 @@ public sealed class RecipeCompiler
                 return results;
             }
 
+            if (string.Equals(retry.Exit.Trim(), "escalated", StringComparison.OrdinalIgnoreCase)
+                && brickDef.Steps.Any(s => s.MaxIterations.HasValue && s.MaxIterations.Value > 1))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "NESTED_ESCALATED_RETRY_WARNING",
+                    $"阶段 '{stage.Id}' 在已内置有界循环的 Brick '{brickDoc.CanonicalRef}' 的 'escalated' 出口上再次套挂 onExitRetry(maxRetries={retry.MaxRetries})，可能导致内外层重试次数相乘放大；建议改挂明确业务失败出口（如 regressed/failed）或交由人工升级。",
+                    stage.Id,
+                    IsWarning: true));
+            }
+
             if (retry.MaxRetries < MinMaxRetries || retry.MaxRetries > MaxMaxRetries)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
