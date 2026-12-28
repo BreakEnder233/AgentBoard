@@ -10,9 +10,54 @@ using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Core.Services;
 
+public static class ReadOnlyBaselineOwnerKey
+{
+    public const string TaskPrefix = "task:";
+    public const string DelegationPrefix = "wfd:";
+
+    public static string ForTask(long taskId) => $"{TaskPrefix}{taskId}";
+
+    public static string ForDelegation(string runId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        string trimmed = runId.Trim();
+        return trimmed.StartsWith(DelegationPrefix, StringComparison.Ordinal)
+            ? trimmed
+            : $"{DelegationPrefix}{trimmed}";
+    }
+
+    public static string Normalize(string? ownerKey, long fallbackTaskId = 0)
+    {
+        if (!string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return ownerKey.Trim();
+        }
+
+        return ForTask(fallbackTaskId);
+    }
+
+    public static bool TryParseTaskId(string? ownerKey, out long taskId)
+    {
+        taskId = 0;
+        if (string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return false;
+        }
+
+        string trimmed = ownerKey.Trim();
+        if (!trimmed.StartsWith(TaskPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return long.TryParse(trimmed[TaskPrefix.Length..], out taskId);
+    }
+}
+
 public sealed class ReadOnlyWorkspaceBaseline
 {
     public string ScopeKey { get; set; } = string.Empty;
+    public string OwnerKey { get; set; } = string.Empty;
     public long TaskId { get; set; }
     public string TargetDirectory { get; set; } = string.Empty;
     public Enum_VcsKind VcsKind { get; set; }
@@ -45,6 +90,28 @@ public sealed class ReadOnlyWorkspaceGuardService
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true
     };
+
+    private static readonly string[] ProtectedConfigIncludePatterns =
+    [
+        ".agentboard.json",
+        ".agentboard/workflows/**",
+        ".agentboard/skills/**",
+        ".agentboard/extensions/**"
+    ];
+
+    /// <summary>
+    /// 高优先级受保护配置白名单：即使 DataDirectory 与 &lt;repoRoot&gt;/.agentboard 重合或默认忽略 .agentboard/**，
+    /// 仍强制纳入只读快照与零篡改核验，防止只读代理毒化受信任工作流/技能/扩展/项目配置。
+    /// </summary>
+    public static readonly ScopePathMatcher.ScopeRuleSet ProtectedConfigIncludeRules =
+        ScopePathMatcher.Compile(ProtectedConfigIncludePatterns);
+
+    private static readonly string[] ProtectedConfigSubdirectories =
+    [
+        ".agentboard/workflows",
+        ".agentboard/skills",
+        ".agentboard/extensions"
+    ];
 
     private static readonly string[] DefaultReadOnlyScanIgnorePatterns =
     [
@@ -86,6 +153,42 @@ public sealed class ReadOnlyWorkspaceGuardService
         Enum_VcsKind? vcsKindOverride = null,
         Enum_WorkspaceIsolationMode? isolationModeOverride = null)
     {
+        return RecordReadOnlyWorkspaceBaselineInternal(
+            ReadOnlyBaselineOwnerKey.ForTask(taskId),
+            taskId,
+            scopeKey,
+            targetDirectory,
+            vcsKindOverride,
+            isolationModeOverride);
+    }
+
+    public ReadOnlyWorkspaceBaseline RecordReadOnlyWorkspaceBaseline(
+        string ownerKey,
+        string scopeKey,
+        string targetDirectory,
+        Enum_VcsKind? vcsKindOverride = null,
+        Enum_WorkspaceIsolationMode? isolationModeOverride = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ownerKey);
+        string normalizedOwnerKey = ownerKey.Trim();
+        long parsedTaskId = ReadOnlyBaselineOwnerKey.TryParseTaskId(normalizedOwnerKey, out long id) ? id : 0;
+        return RecordReadOnlyWorkspaceBaselineInternal(
+            normalizedOwnerKey,
+            parsedTaskId,
+            scopeKey,
+            targetDirectory,
+            vcsKindOverride,
+            isolationModeOverride);
+    }
+
+    private ReadOnlyWorkspaceBaseline RecordReadOnlyWorkspaceBaselineInternal(
+        string ownerKey,
+        long taskId,
+        string scopeKey,
+        string targetDirectory,
+        Enum_VcsKind? vcsKindOverride,
+        Enum_WorkspaceIsolationMode? isolationModeOverride)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(scopeKey);
         string resolvedDir = !string.IsNullOrWhiteSpace(targetDirectory)
             ? Path.GetFullPath(targetDirectory.Trim())
@@ -99,6 +202,7 @@ public sealed class ReadOnlyWorkspaceGuardService
         ReadOnlyWorkspaceBaseline baseline = new()
         {
             ScopeKey = scopeKey.Trim(),
+            OwnerKey = ownerKey,
             TaskId = taskId,
             TargetDirectory = resolvedDir,
             VcsKind = vcsKind,
@@ -118,6 +222,33 @@ public sealed class ReadOnlyWorkspaceGuardService
         long taskId,
         string scopeKey,
         bool throwOnViolation = true)
+    {
+        return VerifyReadOnlyWorkspaceUntamperedInternal(
+            ReadOnlyBaselineOwnerKey.ForTask(taskId),
+            taskId,
+            scopeKey,
+            throwOnViolation);
+    }
+
+    public ReadOnlyWorkspaceVerificationResult VerifyReadOnlyWorkspaceUntampered(
+        string ownerKey,
+        string scopeKey,
+        bool throwOnViolation = true)
+    {
+        string normalizedOwnerKey = string.IsNullOrWhiteSpace(ownerKey) ? string.Empty : ownerKey.Trim();
+        long parsedTaskId = ReadOnlyBaselineOwnerKey.TryParseTaskId(normalizedOwnerKey, out long id) ? id : 0;
+        return VerifyReadOnlyWorkspaceUntamperedInternal(
+            normalizedOwnerKey,
+            parsedTaskId,
+            scopeKey,
+            throwOnViolation);
+    }
+
+    private ReadOnlyWorkspaceVerificationResult VerifyReadOnlyWorkspaceUntamperedInternal(
+        string ownerKey,
+        long taskId,
+        string scopeKey,
+        bool throwOnViolation)
     {
         if (string.IsNullOrWhiteSpace(scopeKey))
         {
@@ -215,8 +346,14 @@ public sealed class ReadOnlyWorkspaceGuardService
         string baseShort = baseline.TreeFingerprint[..Math.Min(12, baseline.TreeFingerprint.Length)];
         string curShort = currentFingerprint[..Math.Min(12, currentFingerprint.Length)];
         string detailSummary = details.Count > 0 ? string.Join("；", details) : "目录指纹不一致";
+        string effectiveOwner = !string.IsNullOrWhiteSpace(ownerKey)
+            ? ownerKey
+            : ResolveEffectiveOwnerKey(baseline);
+        string ownerDisplay = taskId > 0
+            ? $"工单 #{taskId}"
+            : (!string.IsNullOrWhiteSpace(effectiveOwner) ? $"只读上下文 {effectiveOwner}" : $"工单 #{taskId}");
         string message =
-            $"只读工作区零篡改门禁拦截（READ_ONLY_WORKSPACE_MUTATED）：工单 #{taskId} 在只读规划/步骤期间检测到源码树发生未授权改动" +
+            $"只读工作区零篡改门禁拦截（READ_ONLY_WORKSPACE_MUTATED）：{ownerDisplay} 在只读规划/步骤期间检测到源码树发生未授权改动" +
             $"（VCS={baseline.VcsKind}/{baseline.IsolationMode}，基线指纹={baseShort} -> 当前指纹={curShort}；{detailSummary}）。" +
             "严禁在只读阶段修改代码仓库文件，请还原工作区改动（仅在工单存储空间保留方案/报告文档）后重试。";
 
@@ -249,6 +386,11 @@ public sealed class ReadOnlyWorkspaceGuardService
         _ = VerifyReadOnlyWorkspaceUntampered(taskId, scopeKey, throwOnViolation: true);
     }
 
+    public void EnsureReadOnlyWorkspaceUntampered(string ownerKey, string scopeKey)
+    {
+        _ = VerifyReadOnlyWorkspaceUntampered(ownerKey, scopeKey, throwOnViolation: true);
+    }
+
     public void ClearReadOnlyWorkspaceBaseline(string scopeKey)
     {
         if (string.IsNullOrWhiteSpace(scopeKey))
@@ -278,9 +420,24 @@ public sealed class ReadOnlyWorkspaceGuardService
     public void ClearTaskReadOnlyBaselines(long taskId)
     {
         ClearReadOnlyWorkspaceBaseline($"plan:{taskId}");
+        ClearOwnerReadOnlyBaselines(ReadOnlyBaselineOwnerKey.ForTask(taskId));
+    }
+
+    /// <summary>
+    /// 按作用域归属键（如 <c>task:&lt;id&gt;</c> / <c>wfd:&lt;runId&gt;</c>）精确清理只读基线缓存与磁盘文件，
+    /// 避免无工单委派共用 <c>TaskId == 0</c> 时互相清空基线。
+    /// </summary>
+    public void ClearOwnerReadOnlyBaselines(string ownerKey)
+    {
+        if (string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return;
+        }
+
+        string normalizedOwnerKey = ownerKey.Trim();
         foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
         {
-            if (kv.Value.TaskId == taskId)
+            if (string.Equals(ResolveEffectiveOwnerKey(kv.Value), normalizedOwnerKey, StringComparison.Ordinal))
             {
                 ClearReadOnlyWorkspaceBaseline(kv.Key);
             }
@@ -305,7 +462,8 @@ public sealed class ReadOnlyWorkspaceGuardService
                 {
                     string json = File.ReadAllText(file, Encoding.UTF8);
                     ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
-                    if (loaded is not null && loaded.TaskId == taskId)
+                    if (loaded is not null &&
+                        string.Equals(ResolveEffectiveOwnerKey(loaded), normalizedOwnerKey, StringComparison.Ordinal))
                     {
                         _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
                         File.Delete(file);
@@ -321,6 +479,18 @@ public sealed class ReadOnlyWorkspaceGuardService
         {
             // 忽略目录枚举异常
         }
+    }
+
+    private static string ResolveEffectiveOwnerKey(ReadOnlyWorkspaceBaseline baseline)
+    {
+        if (!string.IsNullOrWhiteSpace(baseline.OwnerKey))
+        {
+            return baseline.OwnerKey.Trim();
+        }
+
+        return baseline.TaskId > 0
+            ? ReadOnlyBaselineOwnerKey.ForTask(baseline.TaskId)
+            : string.Empty;
     }
 
     /// <summary>
@@ -399,6 +569,7 @@ public sealed class ReadOnlyWorkspaceGuardService
             ReadOnlyWorkspaceBaseline refreshed = new()
             {
                 ScopeKey = scopeKey,
+                OwnerKey = existing.OwnerKey,
                 TaskId = existing.TaskId,
                 TargetDirectory = existing.TargetDirectory,
                 VcsKind = existing.VcsKind,
@@ -467,7 +638,8 @@ public sealed class ReadOnlyWorkspaceGuardService
                 }
 
                 string dirProbe = relDir.EndsWith('/') ? relDir : relDir + "/";
-                if (ignoreRules.IsMatch(dirProbe) || ignoreRules.IsMatch(dirProbe + "_"))
+                if (!MayContainProtectedConfig(dirProbe)
+                    && (ignoreRules.IsMatch(dirProbe) || ignoreRules.IsMatch(dirProbe + "_")))
                 {
                     continue;
                 }
@@ -493,7 +665,7 @@ public sealed class ReadOnlyWorkspaceGuardService
                 }
 
                 string relFile = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, file), allowTrailingSlash: false);
-                if (string.IsNullOrEmpty(relFile) || ignoreRules.IsMatch(relFile))
+                if (!ShouldScanReadOnlyPath(relFile, ignoreRules))
                 {
                     continue;
                 }
@@ -534,6 +706,97 @@ public sealed class ReadOnlyWorkspaceGuardService
 
         string fingerprint = TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
         return (gitHeadSig, map, fingerprint);
+    }
+
+    private static bool ShouldScanReadOnlyPath(string normalizedPath, ScopePathMatcher.ScopeRuleSet ignoreRules)
+    {
+        if (string.IsNullOrEmpty(normalizedPath))
+        {
+            return false;
+        }
+
+        return ProtectedConfigIncludeRules.IsMatch(normalizedPath) || !ignoreRules.IsMatch(normalizedPath);
+    }
+
+    private static bool MayContainProtectedConfig(string normalizedDirWithTrailingSlash)
+    {
+        if (string.IsNullOrEmpty(normalizedDirWithTrailingSlash))
+        {
+            return false;
+        }
+
+        string dirProbe = normalizedDirWithTrailingSlash.EndsWith('/')
+            ? normalizedDirWithTrailingSlash
+            : normalizedDirWithTrailingSlash + "/";
+        if (ProtectedConfigIncludeRules.IsMatch(dirProbe) || ProtectedConfigIncludeRules.IsMatch(dirProbe + "_"))
+        {
+            return true;
+        }
+
+        foreach (string pattern in ProtectedConfigIncludePatterns)
+        {
+            if (pattern.StartsWith(dirProbe, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AppendProtectedConfigHashes(string fullRoot, Dictionary<string, string> map)
+    {
+        string configFilePath = Path.Combine(fullRoot, ".agentboard.json");
+        if (File.Exists(configFilePath) && !map.ContainsKey(".agentboard.json"))
+        {
+            try
+            {
+                map[".agentboard.json"] = $"CFG:{TaskGovernanceService.ComputeFileSha256(configFilePath)}";
+            }
+            catch
+            {
+                map[".agentboard.json"] = "CFG:<unreadable>";
+            }
+        }
+
+        foreach (string relSubdir in ProtectedConfigSubdirectories)
+        {
+            string fullSubdir = Path.Combine(fullRoot, relSubdir.Replace('/', Path.DirectorySeparatorChar));
+            if (!Directory.Exists(fullSubdir))
+            {
+                continue;
+            }
+
+            IEnumerable<string> protectedFiles;
+            try
+            {
+                protectedFiles = Directory.EnumerateFiles(fullSubdir, "*", SearchOption.AllDirectories);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string fullFile in protectedFiles)
+            {
+                string relPath = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, fullFile), allowTrailingSlash: false);
+                if (string.IsNullOrEmpty(relPath)
+                    || !ProtectedConfigIncludeRules.IsMatch(relPath)
+                    || map.ContainsKey(relPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    map[relPath] = $"CFG:{TaskGovernanceService.ComputeFileSha256(fullFile)}";
+                }
+                catch
+                {
+                    map[relPath] = "CFG:<unreadable>";
+                }
+            }
+        }
     }
 
     private static bool IsGitFastTrackedModifyHash(string hashValue)
@@ -628,7 +891,7 @@ public sealed class ReadOnlyWorkspaceGuardService
                 }
 
                 string normPath = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
-                if (!string.IsNullOrEmpty(normPath) && !ignoreRules.IsMatch(normPath))
+                if (ShouldScanReadOnlyPath(normPath, ignoreRules))
                 {
                     dirtyEntries.Add((statusXY, normPath));
                 }
@@ -636,7 +899,7 @@ public sealed class ReadOnlyWorkspaceGuardService
                 if (!string.IsNullOrEmpty(oldRenamePath) && (x == 'R' || y == 'R'))
                 {
                     string normOld = ScopePathMatcher.NormalizePath(oldRenamePath, allowTrailingSlash: false);
-                    if (!string.IsNullOrEmpty(normOld) && !ignoreRules.IsMatch(normOld))
+                    if (ShouldScanReadOnlyPath(normOld, ignoreRules))
                     {
                         dirtyEntries.Add(("R-", normOld));
                     }
@@ -675,6 +938,9 @@ public sealed class ReadOnlyWorkspaceGuardService
                     map[relPath] = $"{statusXY}:<deleted>";
                 }
             }
+
+            // 即使 .gitignore 忽略了 .agentboard/ 或 .agentboard.json，仍强制采集受保护配置资产指纹。
+            AppendProtectedConfigHashes(fullRoot, map);
 
             StringBuilder sb = new();
             sb.Append("MODE:git-fast\n");

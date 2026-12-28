@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using AgentBoard.Core.Configuration;
 
 namespace AgentBoard.Core.Services;
 
@@ -11,17 +12,36 @@ public sealed record TestRepairAntiCheatResult(
     int CandidateTestMethodCount,
     int BaselineSkipCount,
     int CandidateSkipCount,
-    int ChangedLines);
+    int ChangedLines,
+    int CandidateTautologyCount = 0,
+    int CandidateRealAssertionCount = 0);
 
 /// <summary>
 /// 100% VCS 中立的防作弊测试 Diff 守卫：
-/// 仅基于基线与候选纯文本，拦截删减测试方法、新增 Skip/Ignore、恒真/空断言作弊与超限重写。
+/// 拆分为既有测试修改评估（<see cref="EvaluateExistingTestModification"/>）与新建测试/复现/Benchmark 资产评估（<see cref="EvaluateNewTestAsset(string, string?, VerifyScalePolicyConfig?)"/>），
+/// 仅基于纯文本拦截删减测试方法、新增 Skip/Ignore、恒真/空断言作弊与超限重写。
 /// </summary>
 public static partial class TestRepairAntiCheatGuard
 {
     public const int DEFAULT_MAX_CHANGED_LINES = 120;
 
+    /// <summary>
+    /// 向后兼容入口：等价于 <see cref="EvaluateExistingTestModification"/>。
+    /// </summary>
     public static TestRepairAntiCheatResult Evaluate(
+        string relativePath,
+        string? baselineText,
+        string? candidateText,
+        int maxChangedLines = DEFAULT_MAX_CHANGED_LINES)
+    {
+        return EvaluateExistingTestModification(relativePath, baselineText, candidateText, maxChangedLines);
+    }
+
+    /// <summary>
+    /// 面向既有测试文件的修改反作弊评估（策略开启时覆盖全量已改旧测）：
+    /// 拦截整文件删除、测试方法净减少、新增 Skip/Ignore、恒真断言替换/清空全部有效断言与超限重写。
+    /// </summary>
+    public static TestRepairAntiCheatResult EvaluateExistingTestModification(
         string relativePath,
         string? baselineText,
         string? candidateText,
@@ -36,6 +56,10 @@ public static partial class TestRepairAntiCheatGuard
         int baseSkips = CountSkipMarkers(baseSrc, ext);
         int candSkips = CountSkipMarkers(candSrc, ext);
         int changedLines = ComputeChangedLines(baseSrc, candSrc);
+        (int baseTotalAsserts, int baseTautologies) = CountAssertions(baseSrc, ext);
+        (int candTotalAsserts, int candTautologies) = CountAssertions(candSrc, ext);
+        int baseRealAsserts = Math.Max(0, baseTotalAsserts - baseTautologies);
+        int candRealAsserts = Math.Max(0, candTotalAsserts - candTautologies);
 
         if (!string.IsNullOrEmpty(baseSrc) && candidateText is null)
         {
@@ -47,7 +71,9 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         // 规则 1：严禁测试方法声明数净减少
@@ -61,7 +87,9 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         // 规则 2：严禁跳过/忽略标记净增加
@@ -75,15 +103,12 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         // 规则 3：严禁恒真断言替换原断言或清空全部断言
-        (int baseTotalAsserts, int baseTautologies) = CountAssertions(baseSrc, ext);
-        (int candTotalAsserts, int candTautologies) = CountAssertions(candSrc, ext);
-        int baseRealAsserts = Math.Max(0, baseTotalAsserts - baseTautologies);
-        int candRealAsserts = Math.Max(0, candTotalAsserts - candTautologies);
-
         if (candTautologies > baseTautologies && candRealAsserts < baseRealAsserts)
         {
             return new TestRepairAntiCheatResult(
@@ -94,7 +119,9 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         if (baseRealAsserts > 0 && candRealAsserts == 0)
@@ -107,7 +134,9 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         // 规则 4：单文件净变更行数上限
@@ -121,7 +150,9 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateTestMethodCount: candMethods,
                 BaselineSkipCount: baseSkips,
                 CandidateSkipCount: candSkips,
-                ChangedLines: changedLines);
+                ChangedLines: changedLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
         }
 
         return new TestRepairAntiCheatResult(
@@ -132,7 +163,177 @@ public static partial class TestRepairAntiCheatGuard
             CandidateTestMethodCount: candMethods,
             BaselineSkipCount: baseSkips,
             CandidateSkipCount: candSkips,
-            ChangedLines: changedLines);
+            ChangedLines: changedLines,
+            CandidateTautologyCount: candTautologies,
+            CandidateRealAssertionCount: candRealAsserts);
+    }
+
+    /// <summary>
+    /// 面向全新测试/复现/Benchmark 文件（<c>baselineText == null</c>）的反作弊评估：
+    /// 取消 120 行硬上限改接 <see cref="VerifyScalePolicyConfig"/> 可配置限额，
+    /// 强制校验 <c>candMethods &gt;= 1</c>、<c>candSkips == 0</c>、<c>candTautologies == 0</c> 与 <c>candRealAsserts &gt;= candMethods</c>。
+    /// </summary>
+    public static TestRepairAntiCheatResult EvaluateNewTestAsset(
+        string relativePath,
+        string? candidateText,
+        VerifyScalePolicyConfig? scalePolicy = null)
+    {
+        int? maxLines = scalePolicy is { Enabled: true, MaxAddedTestLines: > 0 }
+            ? scalePolicy.MaxAddedTestLines
+            : null;
+        int? maxMethods = scalePolicy is { Enabled: true, MaxAddedTestMethods: > 0 }
+            ? scalePolicy.MaxAddedTestMethods
+            : null;
+        IReadOnlyList<string>? disallowedPatterns = scalePolicy is { Enabled: true, DisallowedPatterns.Count: > 0 }
+            ? scalePolicy.DisallowedPatterns
+            : null;
+
+        return EvaluateNewTestAsset(relativePath, candidateText, maxLines, maxMethods, disallowedPatterns);
+    }
+
+    /// <summary>
+    /// 面向全新测试/复现/Benchmark 文件的反作弊评估（显式限额重载）。
+    /// </summary>
+    public static TestRepairAntiCheatResult EvaluateNewTestAsset(
+        string relativePath,
+        string? candidateText,
+        int? maxLines,
+        int? maxMethods = null,
+        IReadOnlyList<string>? disallowedPatterns = null)
+    {
+        string ext = Path.GetExtension(relativePath ?? string.Empty).ToLowerInvariant();
+        string candSrc = (candidateText ?? string.Empty).TrimStart('\uFEFF');
+
+        int candMethods = CountTestMethods(candSrc, ext);
+        int candSkips = CountSkipMarkers(candSrc, ext);
+        (int candTotalAsserts, int candTautologies) = CountAssertions(candSrc, ext);
+        int candRealAsserts = Math.Max(0, candTotalAsserts - candTautologies);
+        int totalLines = SplitLines(candSrc).Length;
+
+        if (candSkips > 0)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_SKIP_FORBIDDEN",
+                Reason: $"新建测试防作弊拦截：{relativePath} 严禁包含跳过/忽略标记（检测到 {candSkips} 处）。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (candMethods < 1)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_NO_METHODS",
+                Reason: $"新建测试防作弊拦截：{relativePath} 必须至少包含 1 个有效测试方法（当前检测到 {candMethods} 个）。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (candTautologies > 0)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_TAUTOLOGICAL_ASSERTION",
+                Reason: $"新建测试防作弊拦截：{relativePath} 严禁包含恒真/空断言（检测到 {candTautologies} 处）。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (candRealAsserts < candMethods)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_INSUFFICIENT_ASSERTIONS",
+                Reason: $"新建测试防作弊拦截：{relativePath} 有效断言数（{candRealAsserts}）少于测试方法数（{candMethods}），存在零断言空壳测试。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (maxLines is > 0 && totalLines > maxLines.Value)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_EXCESSIVE_LINES",
+                Reason: $"新建测试防作弊拦截：{relativePath} 总行数 {totalLines} 超过配置上限 {maxLines.Value} 行。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (maxMethods is > 0 && candMethods > maxMethods.Value)
+        {
+            return new TestRepairAntiCheatResult(
+                Passed: false,
+                ViolationCode: "NEW_TEST_EXCESSIVE_METHODS",
+                Reason: $"新建测试防作弊拦截：{relativePath} 测试方法数 {candMethods} 超过配置上限 {maxMethods.Value} 个。",
+                BaselineTestMethodCount: 0,
+                CandidateTestMethodCount: candMethods,
+                BaselineSkipCount: 0,
+                CandidateSkipCount: candSkips,
+                ChangedLines: totalLines,
+                CandidateTautologyCount: candTautologies,
+                CandidateRealAssertionCount: candRealAsserts);
+        }
+
+        if (disallowedPatterns is { Count: > 0 })
+        {
+            string strippedCode = StripCommentsAndInactiveBlocks(candSrc, ext);
+            foreach (string pattern in disallowedPatterns)
+            {
+                if (!string.IsNullOrWhiteSpace(pattern)
+                    && strippedCode.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new TestRepairAntiCheatResult(
+                        Passed: false,
+                        ViolationCode: "NEW_TEST_DISALLOWED_PATTERN",
+                        Reason: $"新建测试防作弊拦截：{relativePath} 命中禁用模式 '{pattern}'。",
+                        BaselineTestMethodCount: 0,
+                        CandidateTestMethodCount: candMethods,
+                        BaselineSkipCount: 0,
+                        CandidateSkipCount: candSkips,
+                        ChangedLines: totalLines,
+                        CandidateTautologyCount: candTautologies,
+                        CandidateRealAssertionCount: candRealAsserts);
+                }
+            }
+        }
+
+        return new TestRepairAntiCheatResult(
+            Passed: true,
+            ViolationCode: null,
+            Reason: null,
+            BaselineTestMethodCount: 0,
+            CandidateTestMethodCount: candMethods,
+            BaselineSkipCount: 0,
+            CandidateSkipCount: candSkips,
+            ChangedLines: totalLines,
+            CandidateTautologyCount: candTautologies,
+            CandidateRealAssertionCount: candRealAsserts);
     }
 
     private static int CountTestMethods(string text, string ext)
@@ -950,6 +1151,6 @@ public static partial class TestRepairAntiCheatGuard
     [GeneratedRegex(@"\bAssert\s*\.|\bexpect\s*\(|^\s*assert\b|\bassert_(?:eq|ne)!\s*\(|\bassert!\s*\(|\.Should\s*\(|\brequire\.\w+\s*\(|\bt\s*\.\s*(?:Error|Errorf|Fatal|Fatalf)\s*\(", RegexOptions.Multiline)]
     private static partial Regex GenericAssertionRegex();
 
-    [GeneratedRegex(@"Assert\s*\.\s*True\s*\(\s*true\s*[,)]|Assert\s*\.\s*False\s*\(\s*false\s*[,)]|Assert\s*\.\s*Equal\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*\)|Assert\s*\.\s*Pass\s*\(|expect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)|expect\s*\(\s*1\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*1\s*\)|^\s*assert\s+True\b|assert!\s*\(\s*true\s*\)", RegexOptions.Multiline)]
+    [GeneratedRegex(@"Assert\s*\.\s*True\s*\(\s*true\s*[,)]|Assert\s*\.\s*False\s*\(\s*false\s*[,)]|Assert\s*\.\s*Equal\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*\)|Assert\s*\.\s*Pass\s*\(|expect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)|expect\s*\(\s*1\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*1\s*\)|^\s*assert\s+(?:True\b|1\s*==\s*1|0\s*==\s*0)|assert!\s*\(\s*true\s*\)|assert_eq!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*\)", RegexOptions.Multiline)]
     private static partial Regex TautologicalAssertionRegex();
 }
