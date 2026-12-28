@@ -100,3 +100,63 @@ public sealed class CancelWorkflowRunApiRequest
 {
     public string? Reason { get; set; }
 }
+
+public sealed class SubmitWorkflowDraftApiRequest
+{
+    public string? AssetKind { get; set; }
+    public string BareId { get; set; } = string.Empty;
+    public string ContentText { get; set; } = string.Empty;
+    public long? SourceTaskId { get; set; }
+    public string? SourceRunId { get; set; }
+}
+
+public sealed class ApproveWorkflowDraftTrialApiRequest
+{
+    public string ExpectedContentSha256 { get; set; } = string.Empty;
+    public string? ApprovedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class PromoteWorkflowDraftApiRequest
+{
+    public string ExpectedContentSha256 { get; set; } = string.Empty;
+    public string? TargetLayer { get; set; }
+    public string? ApprovedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class RejectWorkflowDraftApiRequest
+{
+    public string? RejectedBy { get; set; }
+    public string? ApprovalSource { get; set; }
+}
+
+public sealed class WorkflowDraftRefApiDto
+{
+    public string DraftId { get; set; } = string.Empty;
+    public string Sha256 { get; set; } = string.Empty;
+}
+
+public sealed class SpliceWorkflowRunApiRequest
+{
+    public int? ExpectedGraphVersion { get; set; }
+    public int? IfGraphVersion { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
+    public long? IfRevision { get; set; }
+    public string? Op { get; set; }
+    public string? Operation { get; set; }
+    public string? AnchorStepId { get; set; }
+    public string? AnchorStep { get; set; }
+    public string? AnchorExit { get; set; }
+    public string? Exit { get; set; }
+    public string? AnchorBranch { get; set; }
+    public string? Branch { get; set; }
+    public string? BrickRef { get; set; }
+    public string? Brick { get; set; }
+    public WorkflowDraftRefApiDto? DraftRef { get; set; }
+    public Dictionary<string, string>? With { get; set; }
+    public Dictionary<string, string>? Exits { get; set; }
+    public string? Reason { get; set; }
+    public string? IdempotencyKey { get; set; }
+    public string? Actor { get; set; }
+}
