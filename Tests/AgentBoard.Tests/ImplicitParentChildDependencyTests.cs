@@ -133,7 +133,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             TaskIds = [parentA.Id],
             RemoveDependencyIds = [external.Id]
         });
-        Assert.Empty(batchRes.Failures);
+        Assert.Empty(batchRes.FailedTasks);
         Assert.Single(batchRes.UpdatedTasks);
         Assert.Equal(Enum_TaskStatus.Blocked, batchRes.UpdatedTasks[0].Status);
         Assert.Empty(batchRes.UpdatedTasks[0].DependencyIds);
@@ -219,7 +219,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
         Assert.Equal(Enum_TaskStatus.Blocked, reopenedDetail.Task.Status);
         Assert.Null(reopenedDetail.Task.CompletedAtUtc);
         Assert.Empty(reopenedDetail.Task.DependencyIds);
-        Assert.Contains(reopenedDetail.RecentEvents, ev =>
+        Assert.Contains(reopenedDetail.Events, ev =>
             ev.Kind == Enum_EventKind.StatusChanged &&
             ev.Message.Contains($"#{appendedChild.Id}") &&
             ev.Message.Contains("自动重开"));
@@ -304,7 +304,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             TaskIds = [child.Id],
             ParentTaskId = oldParent.Id
         });
-        Assert.Empty(batchAttach.Failures);
+        Assert.Empty(batchAttach.FailedTasks);
         TaskItem reopenedOldParent = _service.GetTaskDetail(oldParent.Id)!.Task;
         Assert.Equal(Enum_TaskStatus.Blocked, reopenedOldParent.Status);
         Assert.Null(reopenedOldParent.CompletedAtUtc);
@@ -315,7 +315,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             TaskIds = [child.Id],
             ClearParentTaskId = true
         });
-        Assert.Empty(batchDetach.Failures);
+        Assert.Empty(batchDetach.FailedTasks);
         Assert.Equal(Enum_TaskStatus.Queued, _service.GetTaskDetail(oldParent.Id)!.Task.Status);
     }
 
@@ -460,7 +460,7 @@ public sealed class ImplicitParentChildDependencyTests : IDisposable
             TaskIds = [taskA.Id],
             ParentTaskId = taskB.Id
         });
-        Assert.Single(batchCycle.Failures);
+        Assert.Single(batchCycle.FailedTasks);
         Assert.Empty(batchCycle.UpdatedTasks);
 
         // 6. CreateTaskBatch 批量内隐式环（直接与间接）原子拦截
