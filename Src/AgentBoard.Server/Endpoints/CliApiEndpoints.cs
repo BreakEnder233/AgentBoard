@@ -509,6 +509,346 @@ public static class CliApiEndpoints
                 Encoding.UTF8,
                 statusCode: StatusCodes.Status200OK);
         });
+
+        // 专用回环端点：POST /api/cli/workflows/delegations（agentboard wf delegate）
+        app.MapPost(ProtocolConsts.ROUTE_CLI_WF_DELEGATIONS, async (
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+        {
+            const string toolLabel = "cli_wf_delegate";
+            Stopwatch sw = Stopwatch.StartNew();
+            string? bootId = ApplyCliProtocolHeaders(httpContext);
+            if (!UpdateApiEndpoints.IsLoopbackRequest(httpContext))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_LOOPBACK_ONLY,
+                    message: "仅允许本机回环地址调用 /api/cli/workflows/delegations 接口。");
+            }
+
+            (string? _, string? roleParseError) = ResolveRequestRole(httpContext);
+            if (!string.IsNullOrWhiteSpace(roleParseError))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                    message: roleParseError);
+            }
+
+            CliWorkflowDelegateRequest? request;
+            try
+            {
+                using StreamReader reader = new(httpContext.Request.Body, Encoding.UTF8);
+                string body = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    return BuildErrorResult(
+                        StatusCodes.Status400BadRequest,
+                        tool: toolLabel,
+                        code: CliErrorCodes.INVALID_ARGUMENTS,
+                        message: "wf delegate 请求体不能为空，须提供 workflow 参数。");
+                }
+
+                request = JsonSerializer.Deserialize<CliWorkflowDelegateRequest>(body, RequestJsonOptions);
+            }
+            catch (JsonException jex)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: toolLabel,
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: $"wf delegate 请求体 JSON 解析失败：{jex.Message}");
+            }
+
+            if (request is null)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: toolLabel,
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: "wf delegate 请求体无效。");
+            }
+
+            WorkflowApplicationService workflowApp = ResolveWorkflowApplicationService(httpContext);
+            McpRequestContext reqCtx = BoardRequestContextResolver.ExtractRequestContext(httpContext.Request);
+            string? explicitRepo = string.IsNullOrWhiteSpace(request.RepoId) ? null : request.RepoId.Trim();
+            RepoRoutingResolution routing = BoardRequestContextResolver.ResolveRepoRouting(
+                repoManager,
+                args: default,
+                session: null,
+                requestContext: reqCtx,
+                requireRegisteredWorkspaceCwd: false,
+                explicitRepoOverride: explicitRepo);
+            if (routing.HasError)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status409Conflict,
+                    tool: toolLabel,
+                    code: routing.ErrorCode ?? CliErrorCodes.UNREGISTERED_WORKSPACE_REPO,
+                    message: routing.ErrorMessage ?? "目标仓库路由失败。",
+                    details: routing.ErrorPayload);
+            }
+
+            try
+            {
+                DelegatedWorkflowStartRequest startReq = WorkflowApiEndpoints.BuildDelegatedStartRequest(request);
+                object data = await workflowApp
+                    .StartDelegationAsync(startReq, routing.RepoSelector, cancellationToken)
+                    .ConfigureAwait(false);
+                sw.Stop();
+
+                object okBody = new
+                {
+                    ok = true,
+                    tool = toolLabel,
+                    data,
+                    text = "已启动只读委派工作流运行。",
+                    meta = new
+                    {
+                        protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                        repoId = routing.RepoSelector,
+                        elapsedMs = sw.ElapsedMilliseconds,
+                        bootId,
+                        stateChanged = true
+                    }
+                };
+                return Results.Text(
+                    JsonSerializer.Serialize(okBody, ResponseJsonOptions),
+                    "application/json",
+                    Encoding.UTF8,
+                    statusCode: StatusCodes.Status200OK);
+            }
+            catch (Exception ex)
+            {
+                return MapDelegationExceptionToCliError(toolLabel, ex);
+            }
+        });
+
+        // 专用回环端点：GET /api/cli/workflows/delegations（agentboard wf delegations）
+        app.MapGet(ProtocolConsts.ROUTE_CLI_WF_DELEGATIONS, (HttpContext httpContext) =>
+        {
+            const string toolLabel = "cli_wf_delegations";
+            Stopwatch sw = Stopwatch.StartNew();
+            string? bootId = ApplyCliProtocolHeaders(httpContext);
+            if (!UpdateApiEndpoints.IsLoopbackRequest(httpContext))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_LOOPBACK_ONLY,
+                    message: "仅允许本机回环地址调用 /api/cli/workflows/delegations 接口。");
+            }
+
+            (string? _, string? roleParseError) = ResolveRequestRole(httpContext);
+            if (!string.IsNullOrWhiteSpace(roleParseError))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                    message: roleParseError);
+            }
+
+            string? status = httpContext.Request.Query["status"].FirstOrDefault();
+            string? rootRunId = httpContext.Request.Query["rootRunId"].FirstOrDefault();
+            string? rawActive = httpContext.Request.Query["activeOnly"].FirstOrDefault();
+            bool activeOnly = string.Equals(rawActive, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawActive, "1", StringComparison.Ordinal);
+            int limit = int.TryParse(httpContext.Request.Query["limit"].FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedLimit)
+                ? parsedLimit
+                : 100;
+            int offset = int.TryParse(httpContext.Request.Query["offset"].FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedOffset)
+                ? parsedOffset
+                : 0;
+
+            try
+            {
+                WorkflowApplicationService workflowApp = ResolveWorkflowApplicationService(httpContext);
+                object data = workflowApp.ListDelegations(status, activeOnly, rootRunId, limit, offset);
+                sw.Stop();
+                object okBody = new
+                {
+                    ok = true,
+                    tool = toolLabel,
+                    data,
+                    text = "已获取只读委派运行列表。",
+                    meta = new
+                    {
+                        protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                        elapsedMs = sw.ElapsedMilliseconds,
+                        bootId,
+                        stateChanged = false
+                    }
+                };
+                return Results.Text(
+                    JsonSerializer.Serialize(okBody, ResponseJsonOptions),
+                    "application/json",
+                    Encoding.UTF8,
+                    statusCode: StatusCodes.Status200OK);
+            }
+            catch (Exception ex)
+            {
+                return MapDelegationExceptionToCliError(toolLabel, ex);
+            }
+        });
+
+        // 专用回环端点：POST /api/cli/workflows/delegations/{runId}/cancel（agentboard wf delegate-cancel）
+        app.MapPost(ProtocolConsts.ROUTE_CLI_WF_DELEGATION_CANCEL_TEMPLATE, async (
+            string runId,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+        {
+            const string toolLabel = "cli_wf_delegate_cancel";
+            Stopwatch sw = Stopwatch.StartNew();
+            string? bootId = ApplyCliProtocolHeaders(httpContext);
+            if (!UpdateApiEndpoints.IsLoopbackRequest(httpContext))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_LOOPBACK_ONLY,
+                    message: "仅允许本机回环地址调用 /api/cli/workflows/delegations/{runId}/cancel 接口。");
+            }
+
+            (string? _, string? roleParseError) = ResolveRequestRole(httpContext);
+            if (!string.IsNullOrWhiteSpace(roleParseError))
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status403Forbidden,
+                    tool: toolLabel,
+                    code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                    message: roleParseError);
+            }
+
+            string? reason = null;
+            try
+            {
+                using StreamReader reader = new(httpContext.Request.Body, Encoding.UTF8);
+                string body = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    CliWorkflowDelegateCancelRequest? cancelReq = JsonSerializer.Deserialize<CliWorkflowDelegateCancelRequest>(body, RequestJsonOptions);
+                    reason = cancelReq?.Reason;
+                }
+            }
+            catch (JsonException jex)
+            {
+                return BuildErrorResult(
+                    StatusCodes.Status400BadRequest,
+                    tool: toolLabel,
+                    code: CliErrorCodes.INVALID_ARGUMENTS,
+                    message: $"wf delegate-cancel 请求体 JSON 解析失败：{jex.Message}");
+            }
+
+            try
+            {
+                WorkflowApplicationService workflowApp = ResolveWorkflowApplicationService(httpContext);
+                object data = await workflowApp
+                    .CancelDelegationAsync(runId.Trim(), reason, cancellationToken)
+                    .ConfigureAwait(false);
+                sw.Stop();
+                object okBody = new
+                {
+                    ok = true,
+                    tool = toolLabel,
+                    data,
+                    text = $"已取消只读委派运行 {runId.Trim()} 及其活跃后代。",
+                    meta = new
+                    {
+                        protocol = ProtocolConsts.COLLAB_PROTOCOL_VERSION,
+                        elapsedMs = sw.ElapsedMilliseconds,
+                        bootId,
+                        stateChanged = true
+                    }
+                };
+                return Results.Text(
+                    JsonSerializer.Serialize(okBody, ResponseJsonOptions),
+                    "application/json",
+                    Encoding.UTF8,
+                    statusCode: StatusCodes.Status200OK);
+            }
+            catch (Exception ex)
+            {
+                return MapDelegationExceptionToCliError(toolLabel, ex);
+            }
+        });
+    }
+
+    private static string? ApplyCliProtocolHeaders(HttpContext httpContext)
+    {
+        UpdateService? updateService = httpContext.RequestServices.GetService<UpdateService>();
+        string? bootId = updateService?.BootId;
+        httpContext.Response.Headers[ProtocolConsts.HEADER_PROTOCOL] = ProtocolConsts.COLLAB_PROTOCOL_VERSION;
+        if (!string.IsNullOrWhiteSpace(bootId))
+        {
+            httpContext.Response.Headers[ProtocolConsts.HEADER_BOOT_ID] = bootId;
+        }
+
+        return bootId;
+    }
+
+    private static (string? EffectiveRole, string? ErrorMessage) ResolveRequestRole(HttpContext httpContext)
+    {
+        List<string?> roleCandidates = [];
+        foreach (string? v in httpContext.Request.Headers[ProtocolConsts.HEADER_ROLE]) { roleCandidates.Add(v); }
+        foreach (string? v in httpContext.Request.Query[ProtocolConsts.QUERY_ROLE]) { roleCandidates.Add(v); }
+        foreach (string? v in httpContext.Request.Headers[ProtocolConsts.HEADER_TOOL_PROFILE]) { roleCandidates.Add(v); }
+        foreach (string? v in httpContext.Request.Query[ProtocolConsts.QUERY_PROFILE]) { roleCandidates.Add(v); }
+        return ResolveNarrowestRole([.. roleCandidates]);
+    }
+
+    private static WorkflowApplicationService ResolveWorkflowApplicationService(HttpContext httpContext)
+    {
+        DelegatedWorkflowService? delegatedService = httpContext.RequestServices.GetService<DelegatedWorkflowService>();
+        WorkflowApplicationService workflowApp = httpContext.RequestServices.GetService<WorkflowApplicationService>()
+            ?? new WorkflowApplicationService(
+                httpContext.RequestServices.GetRequiredService<BoardRepositoryManager>(),
+                httpContext.RequestServices.GetRequiredService<SessionLocalWorkflowService>(),
+                delegatedService);
+        if (delegatedService is not null && workflowApp.DelegatedService is null)
+        {
+            workflowApp.AttachDelegatedWorkflowService(delegatedService);
+        }
+
+        return workflowApp;
+    }
+
+    private static IResult MapDelegationExceptionToCliError(string toolLabel, Exception ex)
+    {
+        return ex switch
+        {
+            GovernanceGateException gex => BuildErrorResult(
+                string.Equals(gex.Code, CliErrorCodes.DRAFT_BRICK_UNAPPROVED, StringComparison.OrdinalIgnoreCase)
+                    ? StatusCodes.Status403Forbidden
+                    : StatusCodes.Status409Conflict,
+                tool: toolLabel,
+                code: string.IsNullOrWhiteSpace(gex.Code) ? CliErrorCodes.GOVERNANCE_GATE : gex.Code,
+                message: gex.Message,
+                details: gex.SuggestedActions is { Count: > 0 } ? new { suggestedActions = gex.SuggestedActions } : null),
+            KeyNotFoundException kex => BuildErrorResult(
+                StatusCodes.Status404NotFound,
+                tool: toolLabel,
+                code: CliErrorCodes.NOT_FOUND,
+                message: kex.Message),
+            ArgumentException aex => BuildErrorResult(
+                StatusCodes.Status400BadRequest,
+                tool: toolLabel,
+                code: CliErrorCodes.INVALID_ARGUMENTS,
+                message: aex.Message),
+            InvalidOperationException iex => BuildErrorResult(
+                StatusCodes.Status409Conflict,
+                tool: toolLabel,
+                code: CliErrorCodes.GOVERNANCE_GATE,
+                message: iex.Message),
+            _ => BuildErrorResult(
+                StatusCodes.Status500InternalServerError,
+                tool: toolLabel,
+                code: CliErrorCodes.INTERNAL_ERROR,
+                message: ex.Message)
+        };
     }
 
     private static (long? Value, string? Error) ResolveIfRevision(HttpContext httpContext, long? bodyValue)

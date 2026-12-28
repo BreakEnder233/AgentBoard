@@ -30,6 +30,7 @@ public sealed class WorkflowConflictException : InvalidOperationException
 public sealed class WorkflowApplicationService
 {
     public const string TaskBoundRunIdPrefix = "wft_";
+    public const string DelegatedRunIdPrefix = DelegatedWorkflowService.DelegatedRunIdPrefix;
 
     private static readonly JsonSerializerOptions DefinitionJsonOptions = new()
     {
@@ -39,17 +40,190 @@ public sealed class WorkflowApplicationService
 
     private readonly BoardRepositoryManager _repoManager;
     private readonly SessionLocalWorkflowService _sessionLocalService;
+    private DelegatedWorkflowService? _delegatedService;
 
     public WorkflowApplicationService(
         BoardRepositoryManager repoManager,
-        SessionLocalWorkflowService sessionLocalService)
+        SessionLocalWorkflowService sessionLocalService,
+        DelegatedWorkflowService? delegatedService = null)
     {
         _repoManager = repoManager ?? throw new ArgumentNullException(nameof(repoManager));
         _sessionLocalService = sessionLocalService ?? throw new ArgumentNullException(nameof(sessionLocalService));
+        _delegatedService = delegatedService;
     }
 
     public BoardRepositoryManager RepositoryManager => _repoManager;
     public SessionLocalWorkflowService SessionLocalService => _sessionLocalService;
+    public DelegatedWorkflowService? DelegatedService => _delegatedService;
+
+    public void AttachDelegatedWorkflowService(DelegatedWorkflowService delegatedService)
+    {
+        ArgumentNullException.ThrowIfNull(delegatedService);
+        _delegatedService = delegatedService;
+    }
+
+    public DelegatedWorkflowService RequireDelegatedService()
+    {
+        return _delegatedService
+            ?? throw new InvalidOperationException("Delegated 工作流服务（DelegatedWorkflowService）尚未初始化。");
+    }
+
+    public async Task<object> StartDelegationAsync(
+        DelegatedWorkflowStartRequest request,
+        string? repoSelector,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+
+        string? effectiveSelector = !string.IsNullOrWhiteSpace(request.RepoId)
+            ? request.RepoId.Trim()
+            : repoSelector;
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(effectiveSelector);
+
+        DelegatedWorkflowStartRequest effectiveRequest = new()
+        {
+            WorkflowRef = request.WorkflowRef,
+            RepoId = ctx?.RepoId ?? request.RepoId,
+            RepoRoot = ctx?.Config.RepositoryRoot ?? request.RepoRoot,
+            ParentRunId = request.ParentRunId,
+            Inputs = request.Inputs,
+            AdapterName = request.AdapterName,
+            Model = request.Model,
+            SessionId = request.SessionId,
+            MaxTokens = request.MaxTokens,
+            MaxCostUsd = request.MaxCostUsd,
+            AllowDirtyInPlace = request.AllowDirtyInPlace,
+            CallerDrivenFallback = request.CallerDrivenFallback,
+            ForceCallerDriven = request.ForceCallerDriven,
+            HardTimeout = request.HardTimeout,
+            NowUtc = request.NowUtc
+        };
+
+        DelegatedWorkflowOperationResult started = await delegatedService
+            .StartDelegationAsync(effectiveRequest, cancellationToken)
+            .ConfigureAwait(false);
+        if (!started.Succeeded)
+        {
+            throw new InvalidOperationException(FormatDiagnostics(started.Diagnostics));
+        }
+
+        return BuildSanitizedDelegatedOperationPayload(started);
+    }
+
+    public object ListDelegations(
+        string? rawStatus,
+        bool activeOnly,
+        string? rootRunId,
+        int limit = 100,
+        int offset = 0)
+    {
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        WorkflowRunStatus? statusFilter = null;
+        if (!string.IsNullOrWhiteSpace(rawStatus))
+        {
+            if (!Enum.TryParse(rawStatus.Trim(), ignoreCase: true, out WorkflowRunStatus parsed))
+            {
+                throw new ArgumentException($"无效的工作流运行状态：{rawStatus}");
+            }
+
+            statusFilter = parsed;
+        }
+
+        IReadOnlyList<WorkflowRunRecord> runs;
+        string? normalizedRoot = string.IsNullOrWhiteSpace(rootRunId) ? null : rootRunId.Trim();
+        if (normalizedRoot is not null)
+        {
+            runs = delegatedService.ListTreeRuns(normalizedRoot, activeOnly);
+            if (statusFilter.HasValue)
+            {
+                runs = runs.Where(r => r.Status == statusFilter.Value).ToList();
+            }
+        }
+        else
+        {
+            runs = delegatedService.ListRuns(statusFilter, activeOnly, Math.Clamp(limit, 1, 500), Math.Max(0, offset));
+        }
+
+        return new
+        {
+            carrierKind = WorkflowCarrierKind.Delegated,
+            activeOnly,
+            rootRunId = normalizedRoot,
+            count = runs.Count,
+            runs = runs.Select(BuildSanitizedRunSummary).ToList()
+        };
+    }
+
+    public object GetDelegationSnapshot(string runId)
+    {
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        DelegatedWorkflowRunSnapshot snapshot = delegatedService.GetRunSnapshot(runId)
+            ?? throw new KeyNotFoundException($"找不到 delegated 工作流运行 '{runId}'。");
+        return BuildSanitizedDelegatedRunSnapshotPayload(snapshot);
+    }
+
+    public object GetDelegationCurrentPrompt(string runId)
+    {
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        DelegatedWorkflowRunSnapshot snapshot = delegatedService.GetRunSnapshot(runId)
+            ?? throw new KeyNotFoundException($"找不到 delegated 工作流运行 '{runId}'。");
+        return BuildSanitizedDelegatedCurrentPromptPayload(snapshot);
+    }
+
+    public async Task<object> AdvanceDelegationAsync(
+        string runId,
+        DelegatedWorkflowAdvanceRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        DelegatedWorkflowOperationResult advanced = await delegatedService
+            .AdvanceStepAsync(runId, request, cancellationToken)
+            .ConfigureAwait(false);
+        if (!advanced.Succeeded)
+        {
+            throw new InvalidOperationException(FormatDiagnostics(advanced.Diagnostics));
+        }
+
+        return BuildSanitizedDelegatedOperationPayload(advanced);
+    }
+
+    public async Task<object> CancelDelegationAsync(
+        string runId,
+        string? reason,
+        CancellationToken cancellationToken = default)
+    {
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        DelegatedWorkflowService.ValidateDelegatedRunId(runId);
+        if (delegatedService.GetRun(runId) is null)
+        {
+            throw new KeyNotFoundException($"找不到 delegated 工作流运行 '{runId}'。");
+        }
+
+        IReadOnlyList<string> cancelledIds = await delegatedService
+            .CancelRunAsync(runId, reason, cancellationToken)
+            .ConfigureAwait(false);
+        DelegatedWorkflowRunSnapshot? refreshed = delegatedService.GetRunSnapshot(runId);
+
+        return new
+        {
+            succeeded = true,
+            runId = runId.Trim(),
+            cancelledRunIds = cancelledIds,
+            cancelledCount = cancelledIds.Count,
+            run = refreshed is null ? null : BuildSanitizedRunSummary(refreshed.Run),
+            descendants = refreshed?.Descendants.Select(BuildSanitizedRunSummary).ToList() ?? []
+        };
+    }
+
+    public Task<DelegatedRunWaitSignal> WaitForDelegationTerminalAsync(
+        string runId,
+        CancellationToken cancellationToken = default)
+    {
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        return delegatedService.WaitForTerminalAsync(runId, cancellationToken);
+    }
 
     public object ListWorkflows(
         string? rawLayer,
@@ -1463,6 +1637,20 @@ public sealed class WorkflowApplicationService
             carrierKind = run.CarrierKind,
             taskId = run.TaskId,
             repoId = run.RepoId,
+            parentRunId = run.ParentRunId,
+            rootRunId = run.RootRunId,
+            delegationDepth = run.DelegationDepth,
+            allocatedMaxTokens = run.AllocatedMaxTokens,
+            allocatedMaxCostUsd = run.AllocatedMaxCostUsd,
+            effectiveDispatchMode = run.EffectiveDispatchMode,
+            isolationGuarantee = run.IsolationGuarantee,
+            adapterName = run.AdapterName,
+            model = run.Model,
+            totalInputTokens = run.TotalInputTokens,
+            totalOutputTokens = run.TotalOutputTokens,
+            totalCachedTokens = run.TotalCachedTokens,
+            totalEstimatedCostUsd = run.TotalEstimatedCostUsd,
+            budgetExceededTriggered = run.BudgetExceededTriggered,
             workflowId = run.WorkflowId,
             workflowName = run.WorkflowName,
             workflowSourceSha256 = run.WorkflowSourceSha256,
@@ -1753,6 +1941,120 @@ public sealed class WorkflowApplicationService
             auditSource,
             createdAtUtc = pending.CreatedAtUtc,
             updatedAtUtc = pending.UpdatedAtUtc
+        };
+    }
+
+    public static object BuildSanitizedDelegatedCurrentPromptPayload(DelegatedWorkflowRunSnapshot snapshot)
+    {
+        WorkflowRunRecord run = snapshot.Run;
+        bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
+            ? snapshot.Graph.FindStep(run.CurrentStepId)
+            : null;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
+        ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
+
+        return new
+        {
+            runId = run.RunId,
+            rootRunId = run.RootRunId,
+            parentRunId = run.ParentRunId,
+            delegationDepth = run.DelegationDepth,
+            repoId = run.RepoId,
+            workflowId = run.WorkflowId,
+            workflowName = run.WorkflowName,
+            status = run.Status,
+            isTerminal = run.IsTerminal,
+            waitingApproval,
+            workspacePath = snapshot.WorkspacePath,
+            storageDirPath = run.StorageDirPath,
+            dirtyWorkspaceWarning = snapshot.DirtyWorkspaceWarning,
+            effectiveDispatchMode = run.EffectiveDispatchMode,
+            isolationGuarantee = run.IsolationGuarantee,
+            stepId = currentStep?.Id,
+            stepTitle = prompt?.StepTitle,
+            stepKind = currentStep?.Kind,
+            globalAttempt = prompt?.GlobalAttempt,
+            loopIteration = prompt?.LoopIteration,
+            stepToken = suppressToken ? null : run.CurrentStepToken,
+            effectiveSessionMode = prompt?.EffectiveSessionMode,
+            prompt = prompt?.RenderedPrompt,
+            fullPrompt = waitingApproval
+                ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进。"
+                : suppressToken
+                    ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
+                    : prompt?.FullPrompt,
+            outputs = prompt?.RenderedOutputs,
+            artifactPaths = prompt?.RenderedArtifactPaths,
+            outcomeSummary = run.OutcomeSummary,
+            lastError = run.LastError
+        };
+    }
+
+    public static object BuildSanitizedDelegatedRunSnapshotPayload(DelegatedWorkflowRunSnapshot snapshot)
+    {
+        return new
+        {
+            runId = snapshot.Run.RunId,
+            rootRunId = snapshot.Run.RootRunId,
+            parentRunId = snapshot.Run.ParentRunId,
+            delegationDepth = snapshot.Run.DelegationDepth,
+            repoId = snapshot.Run.RepoId,
+            workspacePath = snapshot.WorkspacePath,
+            storageDirPath = snapshot.Run.StorageDirPath,
+            artifactsDirectory = snapshot.Run.StorageDirPath,
+            dirtyWorkspaceWarning = snapshot.DirtyWorkspaceWarning,
+            effectiveDispatchMode = snapshot.Run.EffectiveDispatchMode,
+            isolationGuarantee = snapshot.Run.IsolationGuarantee,
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedDelegatedCurrentPromptPayload(snapshot),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
+            descendants = snapshot.Descendants.Select(BuildSanitizedRunSummary).ToList()
+        };
+    }
+
+    public static object BuildSanitizedDelegatedOperationPayload(DelegatedWorkflowOperationResult result)
+    {
+        if (result.Run is null || result.Graph is null)
+        {
+            return new
+            {
+                succeeded = result.Succeeded,
+                diagnostics = result.Diagnostics
+            };
+        }
+
+        DelegatedWorkflowRunSnapshot snapshot = new(
+            result.Run,
+            result.Graph,
+            result.Executions,
+            result.CurrentPrompt,
+            result.WorkspacePath,
+            result.DirtyWorkspaceWarning,
+            Descendants: []);
+
+        return new
+        {
+            succeeded = result.Succeeded,
+            runId = result.Run.RunId,
+            rootRunId = result.Run.RootRunId,
+            parentRunId = result.Run.ParentRunId,
+            delegationDepth = result.Run.DelegationDepth,
+            repoId = result.Run.RepoId,
+            workspacePath = result.WorkspacePath,
+            storageDirPath = result.Run.StorageDirPath,
+            artifactsDirectory = result.Run.StorageDirPath,
+            dirtyWorkspaceWarning = result.DirtyWorkspaceWarning,
+            effectiveDispatchMode = result.EffectiveDispatchMode ?? result.Run.EffectiveDispatchMode,
+            isolationGuarantee = result.IsolationGuarantee ?? result.Run.IsolationGuarantee,
+            cascadeCancelledRunIds = result.CascadeCancelledRunIds,
+            run = BuildSanitizedRunSummary(result.Run),
+            maxTotalSteps = result.Graph.MaxTotalSteps,
+            currentPrompt = result.Run.IsTerminal ? null : BuildSanitizedDelegatedCurrentPromptPayload(snapshot),
+            autoAdvancedSteps = result.AutoAdvancedExecutions.Select(BuildSanitizedExecutionSummary).ToList(),
+            executions = result.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
+            diagnostics = result.Diagnostics
         };
     }
 

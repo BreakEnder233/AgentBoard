@@ -56,8 +56,8 @@ internal static class CliHelpText
             Console.WriteLine("  msg list [taskId] [--unread] [--no-mark-read]        读取工单信箱消息");
             Console.WriteLine("  file list|import|upload|write|edit|read|download|delete|open-folder  管理工单存储文件");
             Console.WriteLine("  collab wait [taskId] [--targets ...] [--block]       进入等待并释放执行槽（--block 同进程阻塞）");
-            Console.WriteLine("  wf start|status|prompt|advance|cancel                运行与推进工作流状态机");
-            Console.WriteLine("  wait test <runId> | collab [id] | merge [id] | task <id> | wf-step <runId> <execId>");
+            Console.WriteLine("  wf start|status|prompt|advance|cancel|delegate|delegations|delegate-cancel  运行、推进与多级只读委派工作流");
+            Console.WriteLine("  wait test <runId> | collab [id] | merge [id] | task <id> | wf-step <runId> <execId> | wf-run <wfdId>");
             Console.WriteLine("  schema [topic] [--role worker|orchestrator|ops] [--example]  离线机器自省全量命令 Schema");
             Console.WriteLine();
         }
@@ -155,6 +155,9 @@ internal static class CliHelpText
 
             case "wf":
                 Console.WriteLine("用法:");
+                Console.WriteLine("  agentboard wf delegate [--repo <r>] --workflow <ref> [--parent-run <wfdId>] [--with k=v] [--budget-tokens N] [--budget-cost D] [--dispatch-mode managed|caller_driven] [--allow-dirty-inplace] [--wait] [--timeout S]");
+                Console.WriteLine("  agentboard wf delegations [--active] [--status S] [--root-run <wfdId>] [--limit N]");
+                Console.WriteLine("  agentboard wf delegate-cancel <wfdId> [--reason <r|@file>]");
                 Console.WriteLine("  agentboard wf start <workflowId> [--inputs <json>] [--adapter A] [--model M]");
                 Console.WriteLine("  agentboard wf status|prompt|advance|cancel <runId> ...");
                 Console.WriteLine("  agentboard wf bricks [--layer builtin|global|repo] [--tag T] [--phase P] [--capability C]");
@@ -180,6 +183,7 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard wait merge [taskId]");
                 Console.WriteLine("  agentboard wait task <taskId>");
                 Console.WriteLine("  agentboard wait wf-step <runId> <executionId>");
+                Console.WriteLine("  agentboard wait wf-run <wfdId> [--timeout S]");
                 break;
 
             case "sync-env":

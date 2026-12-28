@@ -6,12 +6,13 @@ using AgentBoard.Protocol;
 namespace AgentBoard.Cli;
 
 /// <summary>
-/// 复刻并统一 5 类服务端长轮询等待协议（无轮询阻塞 + 服务短暂重启自动重连）：
+/// 复刻并统一 6 类服务端长轮询等待协议（无轮询阻塞 + 服务短暂重启自动重连）：
 /// - wait test <runId> -> GET /api/tests/{runId}/wait
 /// - wait collab [taskId] -> GET /api/tasks/{taskId}/wait-collaboration
 /// - wait merge [taskId] -> GET /api/tasks/{taskId}/wait-merge
 /// - wait task <taskId> -> GET /api/tasks/{taskId}/wait-dispatch
 /// - wait wf-step <runId> <execId> -> GET /api/workflows/runs/{runId}/executions/{execId}/wait
+/// - wait wf-run <wfdId> [--timeout S] -> GET /api/workflows/runs/{runId}/wait
 /// </summary>
 internal static class WaitClient
 {
@@ -154,13 +155,72 @@ internal static class WaitClient
             cancellationToken);
     }
 
+    public static async Task<int> RunWorkflowRunWaitAsync(
+        ResolvedCliContext context,
+        string runId,
+        int? timeoutSeconds,
+        CancellationToken cancellationToken,
+        string? repoOverride = null)
+    {
+        if (timeoutSeconds is <= 0)
+        {
+            throw new CliUsageException($"--timeout 需要正整数秒数，实际收到：{timeoutSeconds}");
+        }
+
+        string trimmedRunId = runId.Trim();
+        string route = $"/api/workflows/runs/{Uri.EscapeDataString(trimmedRunId)}/wait";
+        IReadOnlyList<KeyValuePair<string, string>>? extraQuery = timeoutSeconds is > 0
+            ? [new KeyValuePair<string, string>("timeoutSeconds", timeoutSeconds.Value.ToString(CultureInfo.InvariantCulture))]
+            : null;
+
+        using CancellationTokenSource? timeoutCts = timeoutSeconds is > 0
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds!.Value));
+        }
+
+        CancellationToken effectiveCt = timeoutCts?.Token ?? cancellationToken;
+        try
+        {
+            return await RunLongPollAsync(
+                context,
+                route,
+                repoOverride,
+                notFoundLabel: $"委派工作流运行 {trimmedRunId}",
+                onSuccess: root =>
+                {
+                    if (!context.TextOutput)
+                    {
+                        Console.WriteLine(CliJson.SerializeElement(root, context.Pretty));
+                        return true;
+                    }
+
+                    PrintWorkflowRunWaitText(root, trimmedRunId);
+                    return true;
+                },
+                effectiveCt,
+                extraQuery: extraQuery,
+                treatRequestTimeoutAsFatal: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && timeoutSeconds is > 0)
+        {
+            throw new CliTimeoutException(
+                $"等待委派工作流运行 {trimmedRunId} 终结超时（>{timeoutSeconds.Value}s）。",
+                ex);
+        }
+    }
+
     private static async Task<int> RunLongPollAsync(
         ResolvedCliContext context,
         string route,
         string? repoOverride,
         string notFoundLabel,
         Func<JsonElement, bool> onSuccess,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IEnumerable<KeyValuePair<string, string>>? extraQuery = null,
+        bool treatRequestTimeoutAsFatal = false)
     {
         using SocketsHttpHandler handler = new() { UseProxy = false };
         using HttpClient httpClient = new(handler) { Timeout = Timeout.InfiniteTimeSpan };
@@ -170,7 +230,7 @@ internal static class WaitClient
         {
             try
             {
-                using HttpRequestMessage req = context.BuildContextRequest(HttpMethod.Get, route, effectiveRepo);
+                using HttpRequestMessage req = context.BuildContextRequest(HttpMethod.Get, route, effectiveRepo, extraQuery: extraQuery);
                 using HttpResponseMessage response = await httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
@@ -198,6 +258,11 @@ internal static class WaitClient
                     return CliExitCodes.Forbidden;
                 }
 
+                if (treatRequestTimeoutAsFatal && response.StatusCode == HttpStatusCode.RequestTimeout)
+                {
+                    throw new CliTimeoutException($"等待 {notFoundLabel} 超时（HTTP 408）：{body}");
+                }
+
                 if (!response.IsSuccessStatusCode)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
@@ -211,6 +276,10 @@ internal static class WaitClient
                 }
 
                 await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+            }
+            catch (CliTimeoutException)
+            {
+                throw;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -403,6 +472,34 @@ internal static class WaitClient
         if (!string.IsNullOrWhiteSpace(nextStepId))
         {
             Console.WriteLine($"[AgentBoard] 下一节点：{nextStepId}（ExecutionId={nextExecId ?? "-"}）");
+        }
+
+        if (!string.IsNullOrWhiteSpace(summary))
+        {
+            Console.WriteLine($"[AgentBoard] 摘要：{summary}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(error) && !string.Equals(error, summary, StringComparison.Ordinal))
+        {
+            Console.WriteLine($"[AgentBoard] 错误：{error}");
+        }
+    }
+
+    private static void PrintWorkflowRunWaitText(JsonElement root, string runId)
+    {
+        string outcome = GetString(root, "outcome") ?? string.Empty;
+        string runStatus = root.TryGetProperty("runStatus", out JsonElement rsEl) ? rsEl.ToString() : string.Empty;
+        string? dispatchMode = GetString(root, "effectiveDispatchMode");
+        string? isolation = GetString(root, "isolationGuarantee");
+        string? storageDir = GetString(root, "storageDirPath");
+        string? summary = GetString(root, "outcomeSummary");
+        string? error = GetString(root, "lastError");
+        bool dirtyWarn = root.TryGetProperty("dirtyWorkspaceWarning", out JsonElement dwEl) && dwEl.ValueKind == JsonValueKind.True;
+
+        Console.WriteLine($"[AgentBoard] 委派运行已结束（RunId={runId}, Outcome={outcome}, RunStatus={runStatus}, Mode={dispatchMode ?? "-"}, Isolation={isolation ?? "-"}{(dirtyWarn ? ", DirtyWorkspaceWarning=true" : string.Empty)}）");
+        if (!string.IsNullOrWhiteSpace(storageDir))
+        {
+            Console.WriteLine($"[AgentBoard] 产物目录：{storageDir}");
         }
 
         if (!string.IsNullOrWhiteSpace(summary))

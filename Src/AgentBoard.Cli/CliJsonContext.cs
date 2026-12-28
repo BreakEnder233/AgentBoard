@@ -43,6 +43,8 @@ internal sealed class VersionInfoDto
 [JsonSerializable(typeof(VersionInfoDto))]
 [JsonSerializable(typeof(CliInvokeRequest))]
 [JsonSerializable(typeof(CliRetryTaskRequest))]
+[JsonSerializable(typeof(CliWorkflowDelegateRequest))]
+[JsonSerializable(typeof(CliWorkflowDelegateCancelRequest))]
 [JsonSerializable(typeof(CliInvokeResponse))]
 [JsonSerializable(typeof(CliInvokeMeta))]
 [JsonSerializable(typeof(CliErrorPayload))]

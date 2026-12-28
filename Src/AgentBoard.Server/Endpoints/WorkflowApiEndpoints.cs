@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
@@ -10,16 +11,22 @@ using AgentBoard.Workflow.Storage;
 namespace AgentBoard.Server.Endpoints;
 
 /// <summary>
-/// 工作流库与 session_local 运行态/审批 HTTP API 端点（零仓库模式可用）。
+/// 工作流库与 session_local / delegated / task_bound 运行态与审批 HTTP API 端点（零仓库模式可用）。
 /// </summary>
 public static class WorkflowApiEndpoints
 {
     public static void MapWorkflowApi(this WebApplication app)
     {
+        DelegatedWorkflowService? delegatedService = app.Services.GetService<DelegatedWorkflowService>();
         WorkflowApplicationService workflowApp = app.Services.GetService<WorkflowApplicationService>()
             ?? new WorkflowApplicationService(
                 app.Services.GetRequiredService<BoardRepositoryManager>(),
-                app.Services.GetRequiredService<SessionLocalWorkflowService>());
+                app.Services.GetRequiredService<SessionLocalWorkflowService>(),
+                delegatedService);
+        if (delegatedService is not null)
+        {
+            workflowApp.AttachDelegatedWorkflowService(delegatedService);
+        }
 
         app.MapGet("/api/workflows", (
             string? layer,
@@ -527,6 +534,16 @@ public static class WorkflowApiEndpoints
                 }
 
                 string normalizedCarrier = (carrier ?? "session_local").Trim().ToLowerInvariant();
+                if (normalizedCarrier is "delegated" or "wfd")
+                {
+                    return Results.Ok(workflowApp.ListDelegations(
+                        status,
+                        activeOnly ?? false,
+                        rootRunId: httpContext.Request.Query["rootRunId"].FirstOrDefault(),
+                        limit: limit ?? 50,
+                        offset: offset ?? 0));
+                }
+
                 if (normalizedCarrier is "task_bound" or "taskbound")
                 {
                     BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
@@ -584,6 +601,55 @@ public static class WorkflowApiEndpoints
                 return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(started));
             }));
 
+        app.MapPost(ProtocolConsts.ROUTE_WF_DELEGATIONS, async (
+            CliWorkflowDelegateRequest request,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                DelegatedWorkflowStartRequest startReq = BuildDelegatedStartRequest(request);
+                object result = await workflowApp
+                    .StartDelegationAsync(startReq, repoSelector, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
+
+        app.MapGet(ProtocolConsts.ROUTE_WF_DELEGATIONS, (
+            string? status,
+            bool? activeOnly,
+            string? rootRunId,
+            int? limit,
+            int? offset) =>
+            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(
+                workflowApp.ListDelegations(status, activeOnly ?? false, rootRunId, limit ?? 100, offset ?? 0))));
+
+        app.MapGet($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}", (string runId) =>
+            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(workflowApp.GetDelegationSnapshot(runId.Trim()))));
+
+        app.MapPost($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}/cancel", async (
+            string runId,
+            CliWorkflowDelegateCancelRequest? request,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+                Results.Ok(await workflowApp
+                    .CancelDelegationAsync(runId.Trim(), request?.Reason, cancellationToken)
+                    .ConfigureAwait(false))).ConfigureAwait(false));
+
+        app.MapGet($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}/wait", (
+            string runId,
+            int? timeoutSeconds,
+            int? timeout,
+            HttpContext httpContext) =>
+            WaitDelegatedRunAsync(workflowApp, runId, timeoutSeconds ?? timeout, httpContext));
+
+        app.MapGet("/api/workflows/runs/{runId}/wait", (
+            string runId,
+            int? timeoutSeconds,
+            int? timeout,
+            HttpContext httpContext) =>
+            WaitDelegatedRunAsync(workflowApp, runId, timeoutSeconds ?? timeout, httpContext));
+
         app.MapGet("/api/workflows/runs/{runId}", (
             string runId,
             HttpContext httpContext,
@@ -608,6 +674,11 @@ public static class WorkflowApiEndpoints
                     }
 
                     return Results.Ok(WorkflowApplicationService.BuildHttpTaskBoundRunDetailPayload(snapshot, pending, ctx.RepoId, auditSource));
+                }
+
+                if (normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    return Results.Ok(workflowApp.GetDelegationSnapshot(normalizedRunId));
                 }
 
                 if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
@@ -650,6 +721,11 @@ public static class WorkflowApiEndpoints
                     WorkflowTaskRunSnapshot snapshot = ctx.WorkflowCoordinator.GetRunSnapshot(normalizedRunId)
                         ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
                     return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, ctx.RepoId));
+                }
+
+                if (normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    return Results.Ok(workflowApp.GetDelegationCurrentPrompt(normalizedRunId));
                 }
 
                 SessionLocalWorkflowRunSnapshot localSnapshot = workflowService.GetRunSnapshotRequired(normalizedRunId);
@@ -702,6 +778,31 @@ public static class WorkflowApiEndpoints
                     return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundOperationPayload(taskAdvanced, ctx.RepoId));
                 }
 
+                if (normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    object delegatedRes = await workflowApp.AdvanceDelegationAsync(
+                        normalizedRunId,
+                        new DelegatedWorkflowAdvanceRequest
+                        {
+                            StepToken = request.StepToken,
+                            ExpectedStepId = request.StepId,
+                            Succeeded = request.Succeeded ?? true,
+                            BranchName = request.BranchName,
+                            Verdict = request.Verdict,
+                            Summary = request.Summary,
+                            Output = request.Output,
+                            ArtifactPath = request.ArtifactPath,
+                            Artifacts = request.Artifacts,
+                            Fields = request.Fields,
+                            Error = request.Error,
+                            SessionId = request.SessionId,
+                            AdapterName = request.AdapterName,
+                            Model = request.Model
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                    return Results.Ok(delegatedRes);
+                }
+
                 SessionLocalWorkflowOperationResult advanced = workflowService.AdvanceFromAgent(
                     normalizedRunId,
                     new SessionLocalWorkflowAdvanceRequest
@@ -730,20 +831,30 @@ public static class WorkflowApiEndpoints
                 return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(advanced));
             }).ConfigureAwait(false));
 
-        app.MapPost("/api/workflows/runs/{runId}/cancel", (
+        app.MapPost("/api/workflows/runs/{runId}/cancel", async (
             string runId,
             CancelWorkflowRunApiRequest? request,
-            SessionLocalWorkflowService workflowService) =>
-            BoardApiEndpoints.ExecuteSafe(() =>
+            SessionLocalWorkflowService workflowService,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                SessionLocalWorkflowOperationResult cancelled = workflowService.CancelRun(runId.Trim(), request?.Reason);
+                string normalizedRunId = runId.Trim();
+                if (normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    object cancelledDelegation = await workflowApp
+                        .CancelDelegationAsync(normalizedRunId, request?.Reason, cancellationToken)
+                        .ConfigureAwait(false);
+                    return Results.Ok(cancelledDelegation);
+                }
+
+                SessionLocalWorkflowOperationResult cancelled = workflowService.CancelRun(normalizedRunId, request?.Reason);
                 if (!cancelled.Succeeded)
                 {
                     throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(cancelled.Diagnostics));
                 }
 
                 return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(cancelled));
-            }));
+            }).ConfigureAwait(false));
 
         app.MapGet("/api/workflows/runs/{runId}/approval", (
             string runId,
@@ -919,6 +1030,11 @@ public static class WorkflowApiEndpoints
                         : Results.Ok(signal);
                 }
 
+                if (normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+                {
+                    return Results.Ok(workflowApp.GetDelegationSnapshot(normalizedRunId));
+                }
+
                 if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
                 {
                     SessionLocalWorkflowRunSnapshot? snapshot = workflowService.GetRunSnapshot(normalizedRunId);
@@ -991,6 +1107,147 @@ public static class WorkflowApiEndpoints
                 return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
             }
         });
+    }
+
+    internal static DelegatedWorkflowStartRequest BuildDelegatedStartRequest(CliWorkflowDelegateRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string workflowRef = !string.IsNullOrWhiteSpace(request.Workflow)
+            ? request.Workflow.Trim()
+            : (request.WorkflowId?.Trim() ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(workflowRef))
+        {
+            throw new ArgumentException("缺少必填参数：workflow（或 workflowId）。");
+        }
+
+        string dispatchMode = string.IsNullOrWhiteSpace(request.DispatchMode)
+            ? "managed"
+            : request.DispatchMode.Trim().ToLowerInvariant();
+        if (dispatchMode is not ("managed" or "caller_driven"))
+        {
+            throw new ArgumentException($"不支持的 dispatchMode '{request.DispatchMode}'（仅支持 managed 或 caller_driven）。");
+        }
+
+        if (request.BudgetTokens is <= 0 || request.MaxTokens is <= 0)
+        {
+            throw new ArgumentException("budgetTokens / maxTokens 必须为正整数。");
+        }
+
+        if (request.BudgetCost is <= 0m || request.MaxCostUsd is <= 0m)
+        {
+            throw new ArgumentException("budgetCost / maxCostUsd 必须为正数。");
+        }
+
+        if (request.TimeoutSeconds is <= 0)
+        {
+            throw new ArgumentException("timeoutSeconds 必须为正整数。");
+        }
+
+        Dictionary<string, string>? mergedInputs = null;
+        if (request.Inputs is { Count: > 0 } || request.With is { Count: > 0 })
+        {
+            mergedInputs = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (request.Inputs is not null)
+            {
+                foreach ((string k, string v) in request.Inputs)
+                {
+                    mergedInputs[k] = v;
+                }
+            }
+            if (request.With is not null)
+            {
+                foreach ((string k, string v) in request.With)
+                {
+                    mergedInputs[k] = v;
+                }
+            }
+        }
+
+        bool forceCallerDriven = string.Equals(dispatchMode, "caller_driven", StringComparison.Ordinal);
+
+        return new DelegatedWorkflowStartRequest
+        {
+            WorkflowRef = workflowRef,
+            RepoId = string.IsNullOrWhiteSpace(request.RepoId) ? null : request.RepoId.Trim(),
+            ParentRunId = string.IsNullOrWhiteSpace(request.ParentRunId) ? null : request.ParentRunId.Trim(),
+            Inputs = mergedInputs,
+            MaxTokens = request.BudgetTokens ?? request.MaxTokens,
+            MaxCostUsd = request.BudgetCost ?? request.MaxCostUsd,
+            AllowDirtyInPlace = request.AllowDirtyInPlace,
+            ForceCallerDriven = forceCallerDriven,
+            CallerDrivenFallback = true,
+            AdapterName = string.IsNullOrWhiteSpace(request.AdapterName) ? null : request.AdapterName.Trim(),
+            Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
+            SessionId = string.IsNullOrWhiteSpace(request.SessionId) ? null : request.SessionId.Trim(),
+            HardTimeout = request.TimeoutSeconds is > 0 ? TimeSpan.FromSeconds(request.TimeoutSeconds.Value) : null
+        };
+    }
+
+    private static async Task<IResult> WaitDelegatedRunAsync(
+        WorkflowApplicationService workflowApp,
+        string runId,
+        int? timeoutSeconds,
+        HttpContext httpContext)
+    {
+        string normalizedRunId = runId.Trim();
+        if (!normalizedRunId.StartsWith(DelegatedWorkflowService.DelegatedRunIdPrefix, StringComparison.Ordinal))
+        {
+            return Results.BadRequest(new
+            {
+                error = $"wait wf-run 目前仅支持 delegated 运行（以 '{DelegatedWorkflowService.DelegatedRunIdPrefix}' 开头），实际收到：'{normalizedRunId}'。",
+                code = CliErrorCodes.INVALID_ARGUMENTS
+            });
+        }
+
+        if (timeoutSeconds is <= 0)
+        {
+            return Results.BadRequest(new
+            {
+                error = $"timeoutSeconds 必须为正整数，实际收到：{timeoutSeconds}",
+                code = CliErrorCodes.INVALID_ARGUMENTS
+            });
+        }
+
+        using CancellationTokenSource? timeoutCts = timeoutSeconds is > 0
+            ? CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted)
+            : null;
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds!.Value));
+        }
+
+        CancellationToken effectiveCt = timeoutCts?.Token ?? httpContext.RequestAborted;
+        try
+        {
+            DelegatedRunWaitSignal signal = await workflowApp
+                .WaitForDelegationTerminalAsync(normalizedRunId, effectiveCt)
+                .ConfigureAwait(false);
+            return Results.Ok(signal);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Results.NotFound(new { error = ex.Message, code = CliErrorCodes.NOT_FOUND });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message, code = CliErrorCodes.INVALID_ARGUMENTS });
+        }
+        catch (OperationCanceledException) when (!httpContext.RequestAborted.IsCancellationRequested && timeoutSeconds is > 0)
+        {
+            return Results.Json(
+                new
+                {
+                    error = $"等待委派运行 '{normalizedRunId}' 终结超时（>{timeoutSeconds.Value}s）。",
+                    code = "WAIT_TIMEOUT",
+                    runId = normalizedRunId,
+                    timeoutSeconds = timeoutSeconds.Value
+                },
+                statusCode: StatusCodes.Status408RequestTimeout);
+        }
+        catch (OperationCanceledException)
+        {
+            return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+        }
     }
 
     private static void LogHttpApprovalAudit(

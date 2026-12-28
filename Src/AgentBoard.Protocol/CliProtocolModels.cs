@@ -24,6 +24,31 @@ public sealed class CliRetryTaskRequest
     public long? IfRevision { get; set; }
 }
 
+public sealed class CliWorkflowDelegateRequest
+{
+    public string? Workflow { get; set; }
+    public string? WorkflowId { get; set; }
+    public string? RepoId { get; set; }
+    public string? ParentRunId { get; set; }
+    public Dictionary<string, string>? With { get; set; }
+    public Dictionary<string, string>? Inputs { get; set; }
+    public long? BudgetTokens { get; set; }
+    public long? MaxTokens { get; set; }
+    public decimal? BudgetCost { get; set; }
+    public decimal? MaxCostUsd { get; set; }
+    public string? DispatchMode { get; set; }
+    public bool AllowDirtyInPlace { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public string? SessionId { get; set; }
+    public int? TimeoutSeconds { get; set; }
+}
+
+public sealed class CliWorkflowDelegateCancelRequest
+{
+    public string? Reason { get; set; }
+}
+
 public sealed class CliInvokeMeta
 {
     public string? Protocol { get; set; }
@@ -140,6 +165,8 @@ public class SystemStatusLiteDto
     PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(CliInvokeRequest))]
 [JsonSerializable(typeof(CliRetryTaskRequest))]
+[JsonSerializable(typeof(CliWorkflowDelegateRequest))]
+[JsonSerializable(typeof(CliWorkflowDelegateCancelRequest))]
 [JsonSerializable(typeof(CliInvokeMeta))]
 [JsonSerializable(typeof(CliErrorPayload))]
 [JsonSerializable(typeof(CliInvokeResponse))]

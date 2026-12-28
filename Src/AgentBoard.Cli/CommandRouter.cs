@@ -355,8 +355,20 @@ internal static class CommandRouter
                 return await WaitClient.RunWorkflowStepWaitAsync(context, runId, execId, ct).ConfigureAwait(false);
             }
 
+            case "wf-run":
+            {
+                string? runId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                if (string.IsNullOrWhiteSpace(runId))
+                {
+                    throw new CliUsageException("用法：agentboard wait wf-run <wfdId> [--timeout S]");
+                }
+
+                int? timeoutSeconds = args.GetInt("timeout", "timeout-seconds");
+                return await WaitClient.RunWorkflowRunWaitAsync(context, runId, timeoutSeconds, ct).ConfigureAwait(false);
+            }
+
             default:
-                throw new CliUsageException($"不支持的 wait 子类型：'{kind}'（支持 test | collab | merge | task | wf-step）。");
+                throw new CliUsageException($"不支持的 wait 子类型：'{kind}'（支持 test | collab | merge | task | wf-step | wf-run）。");
         }
     }
 
@@ -1037,11 +1049,131 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|splice|bricks|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
+            throw new CliUsageException("用法：agentboard wf <delegate|delegations|delegate-cancel|start|status|prompt|advance|cancel|splice|bricks|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
         JsonObject payload = args.CreateArgsBuilder();
+
+        // 只读委派（wfd_*）：delegate / delegations / delegate-cancel
+        if (sub == "delegate")
+        {
+            string? workflowRef = args.GetRawString("workflow", "workflow-id")
+                ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            if (string.IsNullOrWhiteSpace(workflowRef))
+            {
+                throw new CliUsageException("用法：agentboard wf delegate [--repo <r>] --workflow <ref> [--parent-run <wfdId>] [--with k=v] [--budget-tokens N] [--budget-cost D] [--dispatch-mode managed|caller_driven] [--allow-dirty-inplace] [--wait] [--timeout S]");
+            }
+
+            string? dispatchMode = args.GetRawString("dispatch-mode");
+            if (!string.IsNullOrWhiteSpace(dispatchMode))
+            {
+                string normMode = dispatchMode.Trim().ToLowerInvariant();
+                if (normMode is not ("managed" or "caller_driven"))
+                {
+                    throw new CliUsageException($"--dispatch-mode 仅支持 managed 或 caller_driven，实际收到：{dispatchMode}");
+                }
+                dispatchMode = normMode;
+            }
+
+            JsonObject? withObj = args.GetKeyValueObject("with", "inputs");
+            Dictionary<string, string>? withDict = null;
+            if (withObj is not null && withObj.Count > 0)
+            {
+                withDict = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, JsonNode?> kv in withObj)
+                {
+                    withDict[kv.Key] = kv.Value?.ToString() ?? string.Empty;
+                }
+            }
+
+            int? timeoutSeconds = args.GetInt("timeout", "timeout-seconds");
+            if (timeoutSeconds is <= 0)
+            {
+                throw new CliUsageException($"--timeout 需要正整数秒数，实际收到：{timeoutSeconds}");
+            }
+
+            CliWorkflowDelegateRequest delegateReq = new()
+            {
+                Workflow = workflowRef.Trim(),
+                RepoId = context.RepoId,
+                ParentRunId = args.GetRawString("parent-run", "parent-run-id"),
+                With = withDict,
+                BudgetTokens = args.GetLong("budget-tokens", "max-tokens"),
+                BudgetCost = args.GetDecimal("budget-cost", "max-cost-usd"),
+                DispatchMode = dispatchMode,
+                AllowDirtyInPlace = args.GetBool("allow-dirty-inplace") ?? false,
+                AdapterName = args.GetRawString("adapter", "adapter-name"),
+                Model = args.GetRawString("model"),
+                SessionId = args.GetRawString("session-id"),
+                TimeoutSeconds = timeoutSeconds
+            };
+
+            bool wait = args.GetBool("wait") ?? false;
+            CliInvokeCallResult delegateRes = await client
+                .StartWorkflowDelegationAsync(delegateReq, ct, context.RepoId)
+                .ConfigureAwait(false);
+            if (!wait || delegateRes.ExitCode != CliExitCodes.Success || delegateRes.Response?.Ok != true)
+            {
+                return PrintInvokeResult(delegateRes, context);
+            }
+
+            if (delegateRes.Response.Data is JsonElement dData && dData.ValueKind == JsonValueKind.Object)
+            {
+                bool alreadyTerminal = dData.TryGetProperty("run", out JsonElement runEl)
+                    && runEl.ValueKind == JsonValueKind.Object
+                    && runEl.TryGetProperty("isTerminal", out JsonElement termEl)
+                    && termEl.ValueKind == JsonValueKind.True;
+                if (alreadyTerminal)
+                {
+                    return PrintInvokeResult(delegateRes, context);
+                }
+
+                string? runId = dData.TryGetProperty("runId", out JsonElement ridEl) && ridEl.ValueKind == JsonValueKind.String
+                    ? ridEl.GetString()
+                    : null;
+                if (!string.IsNullOrWhiteSpace(runId))
+                {
+                    int depth = dData.TryGetProperty("delegationDepth", out JsonElement depthEl) && depthEl.TryGetInt32(out int d) ? d : 1;
+                    string mode = dData.TryGetProperty("effectiveDispatchMode", out JsonElement modeEl) && modeEl.ValueKind == JsonValueKind.String
+                        ? (modeEl.GetString() ?? "managed")
+                        : "managed";
+                    Console.Out.WriteLine($"[AgentBoard] delegated runId={runId} depth={depth} mode={mode} (re-attach: agentboard wait wf-run {runId})");
+                    Console.Out.Flush();
+                    return await WaitClient
+                        .RunWorkflowRunWaitAsync(context, runId, timeoutSeconds, ct, delegateRes.Response.Meta?.RepoId)
+                        .ConfigureAwait(false);
+                }
+            }
+
+            return PrintInvokeResult(delegateRes, context);
+        }
+
+        if (sub == "delegations")
+        {
+            CliInvokeCallResult listRes = await client.ListWorkflowDelegationsAsync(
+                activeOnly: args.GetBool("active", "active-only") ?? false,
+                status: args.GetRawString("status"),
+                rootRunId: args.GetRawString("root-run", "root-run-id"),
+                limit: args.GetInt("limit"),
+                offset: args.GetInt("offset"),
+                cancellationToken: ct).ConfigureAwait(false);
+            return PrintInvokeResult(listRes, context);
+        }
+
+        if (sub is "delegate-cancel" or "delegate_cancel")
+        {
+            string? runId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            if (string.IsNullOrWhiteSpace(runId))
+            {
+                throw new CliUsageException("用法：agentboard wf delegate-cancel <wfdId> [--reason <r|@file>]");
+            }
+
+            CliInvokeCallResult cancelRes = await client
+                .CancelWorkflowDelegationAsync(runId, args.GetText("reason"), ct)
+                .ConfigureAwait(false);
+            return PrintInvokeResult(cancelRes, context);
+        }
 
         // 运行期热插桩 -> board_workflow_run(action: "splice")
         if (sub == "splice")

@@ -1,0 +1,129 @@
+schemaVersion: 1
+id: bricks/adversarial-design-critic
+name: 独立对抗设计评审员（Depth 2）
+description: 面向 Depth 2 嵌套委派的独立只读对抗评审积木：零修改代码，专攻架构边界与模块解耦、并发安全与状态一致性、性能开销与资源生命周期以及测试盲区与防作弊缺口，输出结构化裁决与阻塞项清单。
+kind: subflow
+entry: adversarial_critique
+maxTotalSteps: 12
+brick:
+  enabled: true
+  phase: review
+  tags:
+    - design
+    - review
+    - adversarial
+    - critic
+    - delegation
+  capabilities:
+    - adversarial_critique
+  compatibleCarriers:
+    - delegated
+    - session_local
+    - task_bound
+  workspaceRequirement: read_only
+  defaultExitMap:
+    passed: $next
+    needs_changes: $escalate
+inputs:
+  designPath:
+    type: string
+    required: false
+    default: detailed-design.md
+    description: 待对抗评审的详细设计文档路径
+  focus:
+    type: string
+    required: false
+    default: 架构边界与契约一致性、并发安全与锁序死锁、性能开销与资源泄漏、测试盲区与回归风险
+    description: 本轮对抗评审的重点攻击维度
+  round:
+    type: string
+    required: false
+    default: "1"
+    description: 当前对抗评审轮次编号（1, 2, ...）
+  criticModel:
+    type: string
+    required: false
+    default: pro
+    description: 对抗评审员模型或档位（建议与设计作者异构）
+exits:
+  - passed
+  - needs_changes
+steps:
+  - id: adversarial_critique
+    title: Depth 2 独立只读对抗审查
+    kind: agent
+    workspace: read_only
+    session: fresh
+    sessionLocalFallback: subagent
+    model: "{{inputs.criticModel}}"
+    skills:
+      - builtin:code-review
+    evidenceKind: review
+    outputs:
+      - path: critic-report-r{{inputs.round}}.md
+        required: true
+        role: review
+        description: Depth 2 对抗评审结构化报告（须含 Verdict 与 blockingFindings）
+    exitConditions:
+      match: all
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 必须落盘非空的对抗评审报告 critic-report-r{{inputs.round}}.md
+        - kind: artifact_exists
+          artifactPath: critic-report-r{{inputs.round}}.md
+          nonEmpty: true
+          containsRegex: '(?i)verdict\s*[:=]\s*(pass|passed|consensus|approved|fail|failed|needs_changes|rejected)'
+          description: 对抗评审报告必须包含明确的 Verdict 字段
+        - kind: artifact_exists
+          artifactPath: critic-report-r{{inputs.round}}.md
+          nonEmpty: true
+          containsRegex: '(?i)blockingFindings\s*[:=]\s*\d+'
+          description: 对抗评审报告必须包含整数形式的 blockingFindings 计数
+    prompt: |
+      你正在执行 Depth 2【独立只读对抗设计评审】（第 {{inputs.round}} 轮，子流程实例：`{{subflow.instanceId}}`）。
+      待评审设计：`{{inputs.designPath}}`
+      重点攻击维度：{{inputs.focus}}
+
+      你的职责是充当严格、客观、不盲信作者假设的对抗评审员，逐文件核对设计中引用的真实代码，重点排查以下四类高危缺陷：
+      1. **架构边界与契约一致性**：模块依赖方向、只读/写隔离边界、全 5 Harness 与全 6-VCS 模式覆盖、NativeAOT / JSON 契约与既有测试兼容性；
+      2. **并发安全与状态一致性**：全局锁序与 AB-BA 死锁、TOCTOU 竞态、CAS/幂等表与崩溃重启恢复、异常路径资源释放与级联取消；
+      3. **性能开销与资源生命周期**：大仓热路径 I/O 或快照膨胀、临时 worktree / 句柄 / 内存泄漏、无界队列或循环放大；
+      4. **测试盲区与防作弊缺口**：缺失的负向/越权/并发用例、CI 跨环境确定性隐患（UTF-8 / 默认分支 / 冷启动超时）、弱化断言或未覆盖模式。
+
+      强制执行约束：
+      - 严格只读模式，严禁修改任何仓库文件，亦禁止再次向下发起 Depth 3 委派（系统强制 MaxDelegationDepth=2）；
+      - 将完整结构化报告写入当前委派产物目录的 `critic-report-r{{inputs.round}}.md`；
+      - 报告顶部必须提供可供确定性门禁解析的单行字段：
+        `Verdict: PASS`（零 `[P0]`/`[P1]` 阻塞项）或 `Verdict: NEEDS_CHANGES`（存在未收敛阻塞项）
+        `blockingFindings: 0`（或实际阻塞项整数数量）
+      - 每条发现须标注严重级（`[P0]` / `[P1]` / `[P2]`）、精确文件路径与符号锚点、失效复现场景及最小可行修复方案。
+    next: critic_verdict_gate
+
+  - id: critic_verdict_gate
+    title: 对抗评审裁决与阻塞项门禁
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: artifact_exists
+        artifactPath: critic-report-r{{inputs.round}}.md
+        nonEmpty: true
+        description: 对抗评审报告必须存在且非空
+      - kind: verdict
+        artifactPath: critic-report-r{{inputs.round}}.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+        maxBlockingFindings: 0
+        description: 仅当 Verdict 为 PASS 且 blockingFindings <= 0 时通过
+    onPass: passed
+    onFail: needs_changes

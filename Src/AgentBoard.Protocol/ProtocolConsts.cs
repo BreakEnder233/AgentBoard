@@ -42,6 +42,10 @@ public static class ProtocolConsts
     public const string ROUTE_CLI_SCHEMA = "/api/cli/schema";
     public const string ROUTE_CLI_TASKS_PREFIX = "/api/cli/tasks";
     public const string ROUTE_CLI_TASK_RETRY_TEMPLATE = "/api/cli/tasks/{taskId:long}/retry";
+    public const string ROUTE_CLI_WF_DELEGATIONS = "/api/cli/workflows/delegations";
+    public const string ROUTE_CLI_WF_DELEGATION_CANCEL_TEMPLATE = "/api/cli/workflows/delegations/{runId}/cancel";
+    public const string ROUTE_WF_DELEGATIONS = "/api/workflows/delegations";
+    public const string ROUTE_WF_RUNS_PREFIX = "/api/workflows/runs";
     public const string ROUTE_MCP = "/mcp";
     public const string ROUTE_SYSTEM_STATUS = "/api/system/status";
     public const string ROUTE_ATTACHMENTS = "/api/attachments";

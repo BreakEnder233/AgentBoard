@@ -422,6 +422,41 @@ public static class CliCapabilitiesCatalog
             ExitCode = CliExitCodes.ConflictOrGovernanceGate,
             Retryable = false,
             Description = "No active repository selected or requested repository unavailable."
+        },
+        [CliErrorCodes.INPLACE_WORKSPACE_BUSY] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = true,
+            Description = "InPlaceBackup repository is currently busy with an active write task; wait or pass --allow-dirty-inplace explicitly."
+        },
+        [CliErrorCodes.DELEGATION_DEPTH_EXCEEDED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Delegation nesting exceeded MaxDelegationDepth=2 (Depth 0 -> 1 -> 2)."
+        },
+        [CliErrorCodes.DELEGATION_CONCURRENCY_LIMIT_REACHED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = true,
+            Description = "Global concurrent delegation limit reached."
+        },
+        [CliErrorCodes.DELEGATION_DEPTH1_SLOT_LIMIT_REACHED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = true,
+            Description = "Depth 1 delegation concurrency tier reached (Depth 2 slots remain reserved to prevent nested wait deadlocks)."
+        },
+        [CliErrorCodes.DELEGATION_BUDGET_EXCEEDED] = new()
+        {
+            HttpStatus = 409,
+            ExitCode = CliExitCodes.ConflictOrGovernanceGate,
+            Retryable = false,
+            Description = "Delegation token or cost slice exceeds remaining root delegation budget."
         }
     };
 
@@ -841,6 +876,46 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard wf bricks --tag perf"),
 
+        Cmd("wf", "wf delegate", null, RolesWorkerAll, true, false, "none", false,
+            "Start a headless read-only delegated workflow run (wfd_*) with stratified concurrency, budget slicing, and optional --wait",
+            Schema(["workflow"], new()
+            {
+                ["workflow"] = Prop("string", "--workflow|--workflow-id|positional[2]", description: "Canonical workflow or Brick ref (e.g. builtin:bricks/explore-and-adversarial-design)"),
+                ["repo"] = Prop("string", "--repo", description: "Optional target repository selector"),
+                ["parentRunId"] = Prop("string", "--parent-run|--parent-run-id", description: "Optional parent wfd_* run ID for Depth 2 nested delegation"),
+                ["with"] = Prop("object", "--with", description: "Repeatable key=value input bindings or JSON object"),
+                ["budgetTokens"] = Prop("integer", "--budget-tokens", description: "Token budget cap or child slice (<= remaining root budget)"),
+                ["budgetCost"] = Prop("number", "--budget-cost", description: "Estimated USD cost cap or child slice"),
+                ["dispatchMode"] = Prop("string", "--dispatch-mode", enumVals: ["managed", "caller_driven"], defaultVal: "managed", description: "Managed harness dispatch or explicit caller_driven degraded fallback"),
+                ["allowDirtyInPlace"] = Prop("boolean", "--allow-dirty-inplace", defaultVal: "false", description: "Explicitly allow reading a busy InPlaceBackup repository with dirtyWorkspaceWarning=true"),
+                ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Optional preferred harness adapter"),
+                ["model"] = Prop("string", "--model", description: "Optional model override"),
+                ["wait"] = Prop("boolean", "--wait", defaultVal: "false", description: "Block until the delegated run reaches a terminal state"),
+                ["timeoutSeconds"] = Prop("integer", "--timeout|--timeout-seconds", description: "Optional wait/run timeout in seconds")
+            }),
+            "agentboard wf delegate --workflow builtin:bricks/explore-and-adversarial-design --with conceptPath=concept.md --budget-tokens 80000 --wait"),
+
+        Cmd("wf", "wf delegations", null, RolesWorkerAll, false, true, "none", false,
+            "List delegated workflow runs (wfd_*) with optional --active, --status, or --root-run filters",
+            Schema([], new()
+            {
+                ["activeOnly"] = Prop("boolean", "--active|--active-only", defaultVal: "false"),
+                ["status"] = Prop("string", "--status"),
+                ["rootRunId"] = Prop("string", "--root-run|--root-run-id"),
+                ["limit"] = Prop("integer", "--limit"),
+                ["offset"] = Prop("integer", "--offset")
+            }),
+            "agentboard wf delegations --active"),
+
+        Cmd("wf", "wf delegate-cancel <wfdId>", null, RolesWorkerAll, true, true, "none", false,
+            "Cancel a delegated workflow run (wfd_*) and atomically cascade-cancel all active descendants",
+            Schema(["runId"], new()
+            {
+                ["runId"] = Prop("string", "positional[2]|--run-id"),
+                ["reason"] = Prop("string", "--reason|-r")
+            }),
+            "agentboard wf delegate-cancel wfd_123456 --reason \"Superseded\""),
+
         Cmd("wf", "wf splice <runId>", "board_workflow_run", RolesOrchOps, true, true, "optional", false,
             "Monotonically splice a Brick or approved Draft into an active task_bound workflow run with graph_version CAS and crash-safe idempotency",
             Schema(["runId", "ifGraphVersion", "op", "anchorStepId", "reason", "idempotencyKey"], new()
@@ -1138,13 +1213,14 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard analytics timeline"),
 
-        Cmd("wait", "wait test|collab|merge|task|wf-step", null, RolesWorkerAll, false, true, "none", false,
-            "Block until async test, collaboration, merge, task, or workflow step event completes",
+        Cmd("wait", "wait test|collab|merge|task|wf-step|wf-run", null, RolesWorkerAll, false, true, "none", false,
+            "Block until async test, collaboration, merge, task, workflow step, or delegated workflow run completes",
             Schema(["kind"], new()
             {
-                ["kind"] = Prop("string", "positional[1]", enumVals: ["test", "collab", "merge", "task", "wf-step"])
+                ["kind"] = Prop("string", "positional[1]", enumVals: ["test", "collab", "merge", "task", "wf-step", "wf-run"]),
+                ["timeoutSeconds"] = Prop("integer", "--timeout|--timeout-seconds", description: "Optional wait timeout in seconds (supported by wf-run)")
             }),
-            "agentboard wait merge 61"),
+            "agentboard wait wf-run wfd_123456 --timeout 300"),
 
         Cmd("open", "open", "open_agent_board", RolesWorkerAll, false, true, "none", false,
             "Open AgentBoard web UI or return board snapshot URL",

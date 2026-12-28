@@ -52,7 +52,13 @@ public static class CliExitCodes
                 or CliErrorCodes.IDEMPOTENCY_KEY_CONFLICT
                 or CliErrorCodes.WORKSPACE_DIVERGED
                 or CliErrorCodes.STEERING_REJECTED
-                or CliErrorCodes.EXTENSION_PLAN_EXPIRED)
+                or CliErrorCodes.EXTENSION_PLAN_EXPIRED
+                or CliErrorCodes.INPLACE_WORKSPACE_BUSY
+                or CliErrorCodes.DELEGATION_DEPTH_EXCEEDED
+                or CliErrorCodes.DELEGATION_CONCURRENCY_LIMIT_REACHED
+                or CliErrorCodes.DELEGATION_DEPTH1_SLOT_LIMIT_REACHED
+                or CliErrorCodes.DELEGATION_BUDGET_EXCEEDED
+                or CliErrorCodes.DELEGATED_ADAPTER_UNAVAILABLE)
             {
                 return ConflictOrGovernanceGate;
             }
@@ -112,5 +118,11 @@ public static class CliErrorCodes
     public const string EXTENSION_FORBIDDEN = "EXTENSION_FORBIDDEN";
     public const string EXTENSION_INVALID_INPUT = "EXTENSION_INVALID_INPUT";
     public const string EXTENSION_PLAN_EXPIRED = "EXTENSION_PLAN_EXPIRED";
+    public const string INPLACE_WORKSPACE_BUSY = "INPLACE_WORKSPACE_BUSY";
+    public const string DELEGATION_DEPTH_EXCEEDED = "DELEGATION_DEPTH_EXCEEDED";
+    public const string DELEGATION_CONCURRENCY_LIMIT_REACHED = "DELEGATION_CONCURRENCY_LIMIT_REACHED";
+    public const string DELEGATION_DEPTH1_SLOT_LIMIT_REACHED = "DELEGATION_DEPTH1_SLOT_LIMIT_REACHED";
+    public const string DELEGATION_BUDGET_EXCEEDED = "DELEGATION_BUDGET_EXCEEDED";
+    public const string DELEGATED_ADAPTER_UNAVAILABLE = "DELEGATED_ADAPTER_UNAVAILABLE";
     public const string INTERNAL_ERROR = "INTERNAL_ERROR";
 }

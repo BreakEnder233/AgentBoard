@@ -286,7 +286,7 @@ internal sealed class ParsedCommandArgs
                 or "auto-complete-on-idle-push" or "allow-unbounded" or "write-walkthrough-skeleton"
                 or "write-file" or "include-hidden" or "include-shadowed" or "include-disabled" or "include-rounds" or "create-directory"
                 or "initialize-git" or "create-initial-commit" or "activate" or "allow-agent-self-expand-scope"
-                or "allow-excluded-override"
+                or "allow-excluded-override" or "allow-dirty-inplace"
                 or "clear-parent-task-id" or "clear-workflow-id" or "clear-workflow-inputs" or "clear-workflow-recipe"
                 or "clear-walkthrough-doc-path" or "clear-base-branch-override" or "use-default-model"
                 or "clear-parent-id" or "clear-default-model" or "clear-default-verify-preset"
@@ -473,6 +473,22 @@ internal sealed class ParsedCommandArgs
         if (!int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int val))
         {
             throw new CliUsageException($"参数 --{names[0]} 需要整数，实际收到：{raw}");
+        }
+
+        return val;
+    }
+
+    public decimal? GetDecimal(params string[] names)
+    {
+        string? raw = GetRawString(names);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        if (!decimal.TryParse(raw.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal val))
+        {
+            throw new CliUsageException($"参数 --{names[0]} 需要十进制数字，实际收到：{raw}");
         }
 
         return val;

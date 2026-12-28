@@ -24,6 +24,10 @@ param(
     [string]$DefaultAdapter = '',
     [string]$AntigravityPluginDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
     [string]$DshProfileDir = (Join-Path $HOME '.dsh/profiles/desktop'),
+    [string]$ClaudeSkillsDir = (Join-Path $HOME '.claude/skills'),
+    [string]$CodexSkillsDir = (Join-Path $HOME '.codex/skills'),
+    [string]$PaseoSkillsDir = (Join-Path $HOME '.paseo/skills'),
+    [string]$DshSkillsDir = '',
     [switch]$SkipUiBuild,
     [switch]$SkipRestart,
     [switch]$ForceDuringMerge,
@@ -581,6 +585,141 @@ function Resolve-TargetHarnesses {
     return $detected
 }
 
+$script:ManagedSkillWhitelistPrefixes = @('agent-board-*', 'desk-*')
+
+function Test-IsManagedSkillName {
+    param([string]$SkillName)
+    if ([string]::IsNullOrWhiteSpace($SkillName)) { return $false }
+    foreach ($pattern in $script:ManagedSkillWhitelistPrefixes)
+    {
+        if ($SkillName -ilike $pattern)
+        {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-ManagedSourceSkillDirectories {
+    param([string]$SourceSkillsDir)
+    if ([string]::IsNullOrWhiteSpace($SourceSkillsDir) -or -not (Test-Path -LiteralPath $SourceSkillsDir -PathType Container))
+    {
+        return @()
+    }
+    return @(Get-ChildItem -LiteralPath $SourceSkillsDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-IsManagedSkillName -SkillName $_.Name } |
+        Sort-Object -Property Name)
+}
+
+function Sync-ManagedSkillSubdirectories {
+    param(
+        [string]$SourceSkillsDir,
+        [string]$TargetSkillsDir,
+        [string]$Label = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($SourceSkillsDir) -or [string]::IsNullOrWhiteSpace($TargetSkillsDir))
+    {
+        return @()
+    }
+    if (-not (Test-Path -LiteralPath $SourceSkillsDir -PathType Container))
+    {
+        Write-Warning "源 Skill 目录不存在，跳过受管技能同步：$SourceSkillsDir"
+        return @()
+    }
+
+    $managedSources = @(Get-ManagedSourceSkillDirectories -SourceSkillsDir $SourceSkillsDir)
+    if ($managedSources.Count -eq 0)
+    {
+        return @()
+    }
+
+    # 严禁整体覆盖用户自有父目录：若目标父目录自身是旧版整目录联接，仅解绑该联接并改建真实父目录承载白名单子目录
+    $existingTarget = Get-Item -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingTarget)
+    {
+        if ($existingTarget.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        {
+            Remove-JunctionSafely -JunctionPath $TargetSkillsDir
+            New-Item -ItemType Directory -Force -Path $TargetSkillsDir | Out-Null
+        }
+        elseif (-not $existingTarget.PSIsContainer)
+        {
+            throw "目标技能路径 $TargetSkillsDir 已存在但不是目录，已中止以避免破坏用户文件。"
+        }
+    }
+    else
+    {
+        New-Item -ItemType Directory -Force -Path $TargetSkillsDir | Out-Null
+    }
+
+    $expectedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($src in $managedSources)
+    {
+        [void]$expectedNames.Add($src.Name)
+    }
+
+    # 清理目标父目录中已过期的受管白名单子目录（仅限 agent-board-* / desk-*，绝不触碰用户自有技能）
+    foreach ($existingChild in @(Get-ChildItem -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue))
+    {
+        if ((Test-IsManagedSkillName -SkillName $existingChild.Name) -and (-not $expectedNames.Contains($existingChild.Name)))
+        {
+            Remove-PathSafely -TargetPath $existingChild.FullName
+        }
+    }
+
+    $syncedNames = @()
+    foreach ($src in $managedSources)
+    {
+        $destSkillPath = Join-Path $TargetSkillsDir $src.Name
+        Set-DirectoryJunction -LinkPath $destSkillPath -TargetPath $src.FullName -ReplaceExistingDirectory -FallbackToCopyOnLock
+        $syncedNames += $src.Name
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Label) -and $syncedNames.Count -gt 0)
+    {
+        Write-Host "  [$Label] 已按白名单（agent-board-*, desk-*）精准同步 $($syncedNames.Count) 项受管技能（$($syncedNames -join ', ')）=> $TargetSkillsDir" -ForegroundColor Green
+    }
+
+    return $syncedNames
+}
+
+function Remove-ManagedSkillSubdirectories {
+    param(
+        [string]$TargetSkillsDir,
+        [string]$Label = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetSkillsDir)) { return @() }
+    $existingTarget = Get-Item -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $existingTarget -or -not $existingTarget.PSIsContainer)
+    {
+        return @()
+    }
+    if ($existingTarget.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    {
+        # 不直接穿透重解析点删除源内容
+        return @()
+    }
+
+    $removedNames = @()
+    foreach ($child in @(Get-ChildItem -LiteralPath $TargetSkillsDir -Force -ErrorAction SilentlyContinue))
+    {
+        if (Test-IsManagedSkillName -SkillName $child.Name)
+        {
+            Remove-PathSafely -TargetPath $child.FullName
+            $removedNames += $child.Name
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Label) -and $removedNames.Count -gt 0)
+    {
+        Write-Host "  [$Label] 已精确卸载 $($removedNames.Count) 项受管技能（$($removedNames -join ', ')），保留用户自有目录：$TargetSkillsDir" -ForegroundColor Green
+    }
+
+    return $removedNames
+}
+
+$effectiveDshSkillsDir = if (-not [string]::IsNullOrWhiteSpace($DshSkillsDir)) { $DshSkillsDir } else { Join-Path $DshProfileDir 'skills' }
+
 # --- 卸载模式 ---
 if ($Uninstall)
 {
@@ -589,9 +728,15 @@ if ($Uninstall)
 
     if (Test-Path -LiteralPath $AntigravityPluginDir)
     {
+        Remove-ManagedSkillSubdirectories -TargetSkillsDir (Join-Path $AntigravityPluginDir 'skills') -Label 'Antigravity' | Out-Null
         Remove-PathSafely -TargetPath $AntigravityPluginDir
         Write-Host "  已移除 Antigravity 插件目录：$AntigravityPluginDir" -ForegroundColor Green
     }
+
+    Remove-ManagedSkillSubdirectories -TargetSkillsDir $ClaudeSkillsDir -Label 'Claude Code' | Out-Null
+    Remove-ManagedSkillSubdirectories -TargetSkillsDir $CodexSkillsDir -Label 'Codex' | Out-Null
+    Remove-ManagedSkillSubdirectories -TargetSkillsDir $PaseoSkillsDir -Label 'Paseo' | Out-Null
+    Remove-ManagedSkillSubdirectories -TargetSkillsDir $effectiveDshSkillsDir -Label 'DeepSeek Harness' | Out-Null
 
     $binLinkUninstall = Join-Path $UserHome 'bin'
     if (-not $SkipPathUpdate)
@@ -964,6 +1109,7 @@ try
     Write-Utf8NoBomFile -Path $mcpSnippetPath -Content (($mcpSnippetObj | ConvertTo-Json -Depth 10) + "`n")
 
     # 按探测结果或显式参数接入各 Harness（绝不强装 Antigravity）
+    $pluginSkillsSource = Join-Path $agentBoardRoot 'plugin\skills'
     $targetHarnesses = @(Resolve-TargetHarnesses -HarnessSpec $Harness -AgPluginDir $AntigravityPluginDir -DshDir $DshProfileDir)
     Write-Host "  目标 Harness 接入列表：$(if ($targetHarnesses.Count -gt 0) { $targetHarnesses -join ', ' } else { '仅核心服务（通用 Web + MCP）' })" -ForegroundColor DarkGray
 
@@ -984,7 +1130,11 @@ try
                 {
                     if ($item.Name -eq 'mcp_config.template.json' -or $item.Name -eq 'mcp_config.json') { continue }
                     $destItemPath = Join-Path $AntigravityPluginDir $item.Name
-                    if ($item.PSIsContainer)
+                    if ($item.PSIsContainer -and $item.Name -eq 'skills')
+                    {
+                        Sync-ManagedSkillSubdirectories -SourceSkillsDir $item.FullName -TargetSkillsDir $destItemPath -Label 'Antigravity' | Out-Null
+                    }
+                    elseif ($item.PSIsContainer)
                     {
                         Set-DirectoryJunction -LinkPath $destItemPath -TargetPath $item.FullName -ReplaceExistingDirectory -FallbackToCopyOnLock
                     }
@@ -1018,14 +1168,19 @@ try
                     }
                 }
                 Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content (($agMcpObj | ConvertTo-Json -Depth 10) + "`n")
-                Write-Host "  [Antigravity] 已同步双 Skill、hooks.json 并生成 UI-Only mcp_config.json（Eager 工具：$($eagerTools.Keys -join ', ')）=> $AntigravityPluginDir" -ForegroundColor Green
+                Write-Host "  [Antigravity] 已同步受管 Skill（agent-board-*, desk-*）、hooks.json 并生成 UI-Only mcp_config.json（Eager 工具：$($eagerTools.Keys -join ', ')）=> $AntigravityPluginDir" -ForegroundColor Green
             }
             'dsh' {
                 $dshInstallScript = Join-Path $agentBoardRoot 'dsh-agent-board\InstallLocal.ps1'
                 if ((Test-Path -LiteralPath $dshInstallScript) -and (Test-Path -LiteralPath (Join-Path $DshProfileDir 'package.json')))
                 {
                     & $dshInstallScript -Action install -ProfileDir $DshProfileDir
-                    Write-Host "  [DeepSeek Harness] 已完成本地插件接入 => $DshProfileDir" -ForegroundColor Green
+                    Sync-ManagedSkillSubdirectories -SourceSkillsDir $pluginSkillsSource -TargetSkillsDir $effectiveDshSkillsDir -Label 'DeepSeek Harness' | Out-Null
+                    Write-Host "  [DeepSeek Harness] 已完成本地插件接入与受管技能同步 => $DshProfileDir" -ForegroundColor Green
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($DshSkillsDir))
+                {
+                    Sync-ManagedSkillSubdirectories -SourceSkillsDir $pluginSkillsSource -TargetSkillsDir $effectiveDshSkillsDir -Label 'DeepSeek Harness' | Out-Null
                 }
                 else
                 {
@@ -1033,6 +1188,7 @@ try
                 }
             }
             'paseo' {
+                Sync-ManagedSkillSubdirectories -SourceSkillsDir $pluginSkillsSource -TargetSkillsDir $PaseoSkillsDir -Label 'Paseo' | Out-Null
                 $paseoPluginDir = Join-Path $agentBoardRoot 'paseo-agent-board'
                 $paseoExe = Resolve-PaseoCommandPath
                 $reloadedPaseoPlugin = $false
@@ -1065,6 +1221,7 @@ try
                 }
             }
             'claude-code' {
+                Sync-ManagedSkillSubdirectories -SourceSkillsDir $pluginSkillsSource -TargetSkillsDir $ClaudeSkillsDir -Label 'Claude Code' | Out-Null
                 if ($EnableLegacyMcp)
                 {
                     if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))
@@ -1101,6 +1258,7 @@ try
                 }
             }
             'codex' {
+                Sync-ManagedSkillSubdirectories -SourceSkillsDir $pluginSkillsSource -TargetSkillsDir $CodexSkillsDir -Label 'Codex' | Out-Null
                 if ($EnableLegacyMcp)
                 {
                     if ($null -ne (Get-Command 'codex' -ErrorAction SilentlyContinue))

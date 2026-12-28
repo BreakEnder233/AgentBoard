@@ -1,0 +1,173 @@
+schemaVersion: 1
+id: bricks/explore-and-adversarial-design
+name: 代码探索与多级对抗详细设计
+description: 面向复杂需求与架构演进的 Depth 1 只读探索与多级对抗详细设计积木：在严格只读工作区深入研读现有代码与约束，产出详细设计后通过 agentboard wf delegate 内部拉起 Depth 2 独立对抗评审员（builtin:bricks/adversarial-design-critic）收敛架构边界、并发安全、性能开销与测试盲区，最终输出严格受退出门禁校验的 decision-brief.json 与 decision-brief.md（<= 4 KB）。
+kind: subflow
+entry: explore_and_design
+maxTotalSteps: 20
+brick:
+  enabled: true
+  phase: design
+  tags:
+    - design
+    - explore
+    - adversarial
+    - delegation
+    - decision-brief
+  capabilities:
+    - adversarial_design
+    - decision_brief
+  compatibleCarriers:
+    - delegated
+    - session_local
+    - task_bound
+  workspaceRequirement: read_only
+  defaultExitMap:
+    converged: $next
+    escalated: $escalate
+inputs:
+  conceptPath:
+    type: string
+    required: false
+    default: concept.md
+    description: 概念对齐文档路径（默认 concept.md，来自 Phase 1 组长与用户对齐产物）
+  goal:
+    type: string
+    required: false
+    default: 基于现有代码架构完成详细设计、多轮异构对抗收敛，并输出面向人类拍板的 Decision Brief
+    description: 本轮探索与对抗设计的明确目标
+  criticWorkflow:
+    type: string
+    required: false
+    default: builtin:bricks/adversarial-design-critic
+    description: Depth 2 独立只读对抗评审员工作流引用
+  criticModel:
+    type: string
+    required: false
+    default: pro
+    description: Depth 2 对抗评审员模型或档位（建议与主设计模型异构）
+  criticBudgetTokens:
+    type: string
+    required: false
+    default: ""
+    description: 可选 Depth 2 子额度切片（不得超过根剩余预算）
+  maxAdversarialRounds:
+    type: string
+    required: false
+    default: "2"
+    description: 建议最多执行的 Depth 2 对抗评审轮数
+  designerModel:
+    type: string
+    required: false
+    default: pro
+    description: Depth 1 探索与详细设计模型或档位
+exits:
+  - converged
+  - escalated
+steps:
+  - id: explore_and_design
+    title: 代码探索、详设编写与 Depth 2 对抗收敛
+    kind: agent
+    workspace: read_only
+    session: reuse
+    model: "{{inputs.designerModel}}"
+    skills:
+      - builtin:plan-architect
+    evidenceKind: plan
+    outputs:
+      - path: decision-brief.json
+        required: true
+        role: plan
+        description: 结构化决策简报（必须包含 consensusSummary / openDecisions / testStrategy / proposedBatchFile）
+      - path: decision-brief.md
+        required: true
+        role: plan
+        description: 面向日常会话组长与人类的精炼决策摘要（严格 <= 4096 字节）
+    exitConditions:
+      match: all
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 必须落盘非空的 decision-brief.json 与 decision-brief.md
+        - kind: artifact_exists
+          artifactPath: decision-brief.json
+          nonEmpty: true
+          containsRegex: '"consensusSummary"\s*:'
+          description: decision-brief.json 必须包含 consensusSummary 字段
+        - kind: artifact_exists
+          artifactPath: decision-brief.json
+          nonEmpty: true
+          containsRegex: '"openDecisions"\s*:'
+          description: decision-brief.json 必须包含 openDecisions 字段
+        - kind: artifact_exists
+          artifactPath: decision-brief.json
+          nonEmpty: true
+          containsRegex: '"testStrategy"\s*:'
+          description: decision-brief.json 必须包含 testStrategy 字段
+        - kind: artifact_exists
+          artifactPath: decision-brief.json
+          nonEmpty: true
+          containsRegex: '"proposedBatchFile"\s*:'
+          description: decision-brief.json 必须包含 proposedBatchFile 字段
+        - kind: artifact_exists
+          artifactPath: decision-brief.md
+          nonEmpty: true
+          maxBytes: 4096
+          description: decision-brief.md 必须存在、非空且严格 <= 4096 字节（4 KB）
+    prompt: |
+      你正在执行 Depth 1【代码探索与多级对抗详细设计】步骤（第 {{step.globalAttempt}} 轮，子流程实例：`{{subflow.instanceId}}`）。
+      设计目标：{{inputs.goal}}
+      概念文档：`{{inputs.conceptPath}}`
+
+      严格执行契约：
+      1. **绝对只读工作区**：严禁修改任何仓库代码、配置或 `.agentboard/` 下的受保护文件；全部中间详设与最终产物均写入当前委派运行的产物目录（`StorageDirPath`）。
+      2. **代码探索与详设**：逐文件核验与需求相关的真实代码符号、并发锁序、6-VCS / 多 Harness 边界及既有测试契约，将完整详细设计写入产物目录中的 `detailed-design.md`，并按需起草批量拆单草案文件（如 `batch-draft.json`）。
+      3. **Depth 2 异构对抗评审**：
+         - 调用 CLI 拉起 Depth 2 只读对抗评审员（最多 {{inputs.maxAdversarialRounds}} 轮，直到阻塞项清零）：
+           `agentboard wf delegate --workflow {{inputs.criticWorkflow}} --parent-run <当前AGENTBOARD_WORKFLOW_RUN_ID> --with designPath=<detailed-design.md路径> --with round=1 --model {{inputs.criticModel}} --wait`
+           （如传入了 `criticBudgetTokens={{inputs.criticBudgetTokens}}`，同步附加 `--budget-tokens` 切片参数）。
+         - 逐条吸收 Depth 2 对抗评审员给出的 `[P0]`/`[P1]` 架构边界、并发安全、性能开销与测试盲区发现，修订 `detailed-design.md` 并记录无法自动裁决、需要人类拍板的分歧点。
+      4. **收敛输出 Decision Brief（退出门禁强校验）**：
+         - 必须落盘 `decision-brief.json`，且顶层 JSON 对象必须包含以下 4 个必填键：
+           * `consensusSummary`：已收敛的架构共识与关键不变量摘要；
+           * `openDecisions`：待人类拍板的决策项数组（无分歧时可为空数组 `[]`）；
+           * `testStrategy`：端到端与回归验证策略（含单测、并发/边界/多模式覆盖）；
+           * `proposedBatchFile`：建议拆单的批量配方文件路径（如 `batch-draft.json`）。
+         - 必须落盘 `decision-brief.md`，严格控制在 **<= 4096 字节（4 KB）**，仅浓缩共识结论、待拍板选项、测试策略与建议拆单入口，避免污染日常组长会话上下文。
+    next: decision_brief_gate
+
+  - id: decision_brief_gate
+    title: Decision Brief 完整性与体积门禁
+    kind: verify
+    mode: check
+    match: all
+    checks:
+      - kind: artifact_exists
+        artifactPath: decision-brief.json
+        nonEmpty: true
+        containsRegex: '"consensusSummary"\s*:'
+        description: decision-brief.json 必须存在且包含 consensusSummary
+      - kind: artifact_exists
+        artifactPath: decision-brief.json
+        nonEmpty: true
+        containsRegex: '"openDecisions"\s*:'
+        description: decision-brief.json 必须存在且包含 openDecisions
+      - kind: artifact_exists
+        artifactPath: decision-brief.json
+        nonEmpty: true
+        containsRegex: '"testStrategy"\s*:'
+        description: decision-brief.json 必须存在且包含 testStrategy
+      - kind: artifact_exists
+        artifactPath: decision-brief.json
+        nonEmpty: true
+        containsRegex: '"proposedBatchFile"\s*:'
+        description: decision-brief.json 必须存在且包含 proposedBatchFile
+      - kind: artifact_exists
+        artifactPath: decision-brief.md
+        nonEmpty: true
+        maxBytes: 4096
+        description: decision-brief.md 必须存在、非空且严格 <= 4096 字节
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: converged
+    onFail: explore_and_design

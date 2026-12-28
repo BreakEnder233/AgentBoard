@@ -180,6 +180,123 @@ internal sealed class BoardApiClient : IDisposable
         return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
     }
 
+    public async Task<CliInvokeCallResult> StartWorkflowDelegationAsync(
+        CliWorkflowDelegateRequest payload,
+        CancellationToken cancellationToken,
+        string? repoOverride = null)
+    {
+        string requestBody = CliJson.Serialize(payload, CliProtocolJsonContext.Default.CliWorkflowDelegateRequest, pretty: false);
+        using HttpResponseMessage response = await SendWithAutoStartAsync(
+            () =>
+            {
+                HttpRequestMessage req = _context.BuildContextRequest(
+                    HttpMethod.Post,
+                    ProtocolConsts.ROUTE_CLI_WF_DELEGATIONS,
+                    repoOverride);
+                req.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
+                return req;
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return await ParseCliEnvelopeResponseAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<CliInvokeCallResult> ListWorkflowDelegationsAsync(
+        bool activeOnly,
+        string? status,
+        string? rootRunId,
+        int? limit,
+        int? offset,
+        CancellationToken cancellationToken)
+    {
+        List<KeyValuePair<string, string>> query = [];
+        if (activeOnly)
+        {
+            query.Add(new KeyValuePair<string, string>("activeOnly", "true"));
+        }
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            query.Add(new KeyValuePair<string, string>("status", status.Trim()));
+        }
+        if (!string.IsNullOrWhiteSpace(rootRunId))
+        {
+            query.Add(new KeyValuePair<string, string>("rootRunId", rootRunId.Trim()));
+        }
+        if (limit.HasValue)
+        {
+            query.Add(new KeyValuePair<string, string>("limit", limit.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+        if (offset.HasValue)
+        {
+            query.Add(new KeyValuePair<string, string>("offset", offset.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        using HttpResponseMessage response = await SendWithAutoStartAsync(
+            () => _context.BuildContextRequest(
+                HttpMethod.Get,
+                ProtocolConsts.ROUTE_CLI_WF_DELEGATIONS,
+                extraQuery: query),
+            cancellationToken).ConfigureAwait(false);
+
+        return await ParseCliEnvelopeResponseAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<CliInvokeCallResult> CancelWorkflowDelegationAsync(
+        string runId,
+        string? reason,
+        CancellationToken cancellationToken)
+    {
+        CliWorkflowDelegateCancelRequest payload = new()
+        {
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim()
+        };
+        string requestBody = CliJson.Serialize(payload, CliProtocolJsonContext.Default.CliWorkflowDelegateCancelRequest, pretty: false);
+        string route = $"{ProtocolConsts.ROUTE_CLI_WF_DELEGATIONS}/{Uri.EscapeDataString(runId.Trim())}/cancel";
+
+        using HttpResponseMessage response = await SendWithAutoStartAsync(
+            () =>
+            {
+                HttpRequestMessage req = _context.BuildContextRequest(HttpMethod.Post, route);
+                req.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
+                return req;
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return await ParseCliEnvelopeResponseAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<CliInvokeCallResult> ParseCliEnvelopeResponseAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        string rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        string? bootId = AntigravityEnvSync.TryReadBootIdHeader(response);
+
+        await AntigravityEnvSync
+            .TryPiggybackSyncAsync(_httpClient, _context, bootId, cancellationToken)
+            .ConfigureAwait(false);
+
+        CliInvokeResponse? parsed = null;
+        if (!string.IsNullOrWhiteSpace(rawBody))
+        {
+            try
+            {
+                parsed = JsonSerializer.Deserialize(rawBody, CliProtocolJsonContext.Default.CliInvokeResponse);
+            }
+            catch
+            {
+                // 非标准错误体
+            }
+        }
+
+        int statusCode = (int)response.StatusCode;
+        int exitCode = parsed is not null && parsed.Ok && statusCode is >= 200 and < 300
+            ? CliExitCodes.Success
+            : CliExitCodes.FromHttpStatusAndErrorCode(statusCode, parsed?.Error?.Code);
+
+        return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
+    }
+
     public async Task<(int ExitCode, string RawBody, int StatusCode)> GetSystemStatusAsync(CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await SendWithAutoStartAsync(
