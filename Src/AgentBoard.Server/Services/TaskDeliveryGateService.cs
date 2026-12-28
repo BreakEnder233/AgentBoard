@@ -775,7 +775,8 @@ public sealed class TaskDeliveryGateService
         string? baselineRefOverride = null,
         WorkflowRunRecord? activeRunOverride = null,
         CompiledWorkflowGraph? activeGraphOverride = null,
-        bool deferAutoImplementVerificationLedger = false)
+        bool deferAutoImplementVerificationLedger = false,
+        bool mergeVerificationPassedInPipeline = false)
     {
         ArgumentNullException.ThrowIfNull(detail);
         if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
@@ -841,8 +842,9 @@ public sealed class TaskDeliveryGateService
                 return;
             }
 
-            bool hasPassedTest = false;
-            if (_testQueueService is not null)
+            bool hasPassedTest = mergeVerificationPassedInPipeline
+                && !IsSkipOrDocsOnlyVerifyPreset(task.VerifyPreset);
+            if (!hasPassedTest && _testQueueService is not null)
             {
                 SubmitTestVerificationCheckResult testCheck = await _testQueueService
                     .CheckTaskVerifiedForSubmitAsync(task, cancellationToken)
@@ -915,21 +917,40 @@ public sealed class TaskDeliveryGateService
             return false;
         }
 
-        string reviewer = review.Reviewer?.Trim() ?? string.Empty;
         string role = review.ReviewerRole?.Trim() ?? string.Empty;
 
-        // 显式拒绝一切自审/提交内联自审（含 TaskGovernanceService 实际写入的 "agent-submit-inline" 与默认 "agent"）
-        if (string.Equals(reviewer, "agent-submit-inline", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(reviewer, "agent:self-inline", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(reviewer, "agent", StringComparison.OrdinalIgnoreCase))
+        // 严格依据不可由外部 CLI/MCP 伪造的特权 ReviewerRole 判定（外部 record_review 始终被钳制为 "agent"），
+        // 彻底封死通过伪造 reviewer 字符串绕过独立 Diff 审查与 Stage 3 Policy 终验的攻击路径。
+        return string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "independent_subagent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "independent_diff_reviewer", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "workflow_reviewer", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsReservedSystemReviewerIdentity(string reviewer)
+    {
+        if (string.IsNullOrWhiteSpace(reviewer))
         {
             return false;
         }
 
-        return string.Equals(reviewer, "independent-diff-reviewer", StringComparison.OrdinalIgnoreCase)
-            || reviewer.StartsWith("workflow:", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(role, "independent_subagent", StringComparison.OrdinalIgnoreCase);
+        string trimmed = reviewer.Trim();
+        return string.Equals(trimmed, "independent-diff-reviewer", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "agent-submit-inline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "agent:self-inline", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("workflow:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSkipOrDocsOnlyVerifyPreset(string? verifyPreset)
+    {
+        if (string.IsNullOrWhiteSpace(verifyPreset))
+        {
+            return false;
+        }
+
+        string trimmed = verifyPreset.Trim();
+        return string.Equals(trimmed, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "docs-only", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task EnsurePolicyTestAntiCheatValidAsync(
@@ -1557,7 +1578,7 @@ public sealed class TaskDeliveryGateService
                 reportContent: null,
                 findings: aggregatedFindings.Count > 0 ? aggregatedFindings : null,
                 reviewer: reviewerId,
-                reviewerRole: "agent");
+                reviewerRole: "workflow_reviewer");
         }
 
         return new WorkflowGovernanceBridgeOutcome(
@@ -1773,7 +1794,7 @@ public sealed class TaskDeliveryGateService
                 reportContent: null,
                 findings: findings,
                 reviewer: $"workflow:{step.Id}:{execution.ExecutionId}",
-                reviewerRole: "agent");
+                reviewerRole: "workflow_reviewer");
         }
 
         return new WorkflowGovernanceBridgeOutcome(

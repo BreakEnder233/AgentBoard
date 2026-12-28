@@ -630,13 +630,16 @@ public sealed class TaskMergeOrchestrator
                 {
                     TaskDeliveryGateService policyGate = _deliveryGateService
                         ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                    bool deferAutoImplementLedger = asyncSubmitEligible
+                        && detail.Task.ExecutionMode == Enum_ExecutionMode.AutoImplement
+                        && _vcsProvider.Capabilities.SupportsLocalCommit;
                     await policyGate
                         .EnsureWorkflowPolicyComplianceForDeliveryAsync(
                             detail,
                             changedForScope,
                             candidate.Fingerprint,
                             cancellationToken,
-                            deferAutoImplementVerificationLedger: asyncSubmitEligible && detail.Task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+                            deferAutoImplementVerificationLedger: deferAutoImplementLedger)
                         .ConfigureAwait(false);
                 }
                 if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
@@ -815,34 +818,7 @@ public sealed class TaskMergeOrchestrator
         Dictionary<string, VcsFileEntry> result = new(candidate.Files, StringComparer.OrdinalIgnoreCase);
         foreach (string dirtyLine in candidate.DirtyFiles)
         {
-            if (string.IsNullOrWhiteSpace(dirtyLine))
-            {
-                continue;
-            }
-
-            VcsFileChangeKind kind = VcsFileChangeKind.Modified;
-            string relRaw = dirtyLine;
-            if (dirtyLine.Length > 3 && dirtyLine[2] == ' ')
-            {
-                string code = dirtyLine[..2];
-                relRaw = dirtyLine[3..].Trim();
-                if (code == "??" || code.Contains('A'))
-                {
-                    kind = VcsFileChangeKind.Added;
-                }
-                else if (code.Contains('D'))
-                {
-                    kind = VcsFileChangeKind.Deleted;
-                }
-            }
-
-            int arrowIdx = relRaw.IndexOf(" -> ", StringComparison.Ordinal);
-            if (arrowIdx >= 0)
-            {
-                relRaw = relRaw[(arrowIdx + 4)..];
-            }
-
-            string norm = ScopePathMatcher.NormalizePath(relRaw.Trim('"'), allowTrailingSlash: false);
+            (string norm, VcsFileChangeKind kind) = ParseDirtyEntryPathAndKind(dirtyLine);
             if (!string.IsNullOrWhiteSpace(norm) &&
                 (!result.TryGetValue(norm, out VcsFileEntry? existing) ||
                  (kind != VcsFileChangeKind.Modified && existing.ChangeKind == VcsFileChangeKind.Modified)))
@@ -870,6 +846,50 @@ public sealed class TaskMergeOrchestrator
 
         return result;
     }
+
+    /// <summary>
+    /// 将 Git <c>status --porcelain</c> 原始脏行（如 <c>" M Src/Auth/Login.cs"</c>、<c>"?? New.cs"</c>、<c>"R  a.cs -&gt; b.cs"</c>）
+    /// 与非 Git VCS 的纯相对路径统一归一化为干净相对路径及变更类型。
+    /// </summary>
+    public static (string NormalizedPath, VcsFileChangeKind ChangeKind) ParseDirtyEntryPathAndKind(string? dirtyLine)
+    {
+        if (string.IsNullOrWhiteSpace(dirtyLine))
+        {
+            return (string.Empty, VcsFileChangeKind.Modified);
+        }
+
+        VcsFileChangeKind kind = VcsFileChangeKind.Modified;
+        string relRaw = dirtyLine;
+        if (dirtyLine.Length > 3
+            && dirtyLine[2] == ' '
+            && IsGitPorcelainStatusChar(dirtyLine[0])
+            && IsGitPorcelainStatusChar(dirtyLine[1])
+            && !(dirtyLine[0] == ' ' && dirtyLine[1] == ' '))
+        {
+            string code = dirtyLine[..2];
+            relRaw = dirtyLine[3..].Trim();
+            if (code == "??" || code.Contains('A'))
+            {
+                kind = VcsFileChangeKind.Added;
+            }
+            else if (code.Contains('D'))
+            {
+                kind = VcsFileChangeKind.Deleted;
+            }
+        }
+
+        int arrowIdx = relRaw.IndexOf(" -> ", StringComparison.Ordinal);
+        if (arrowIdx >= 0)
+        {
+            relRaw = relRaw[(arrowIdx + 4)..];
+        }
+
+        string norm = ScopePathMatcher.NormalizePath(relRaw.Trim().Trim('"'), allowTrailingSlash: false);
+        return (norm, kind);
+    }
+
+    private static bool IsGitPorcelainStatusChar(char c) =>
+        c is ' ' or 'M' or 'T' or 'A' or 'D' or 'R' or 'C' or 'U' or '?' or '!';
 
     private static VcsCandidateSnapshot? BuildExpectedCandidateSnapshot(TaskItem task, TaskRoundRecord? submittedRound)
     {
@@ -949,7 +969,8 @@ public sealed class TaskMergeOrchestrator
                             expectedSubmitted?.Fingerprint,
                             cancellationToken,
                             candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
-                            baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
+                            baselineRefOverride: ctx.BaselineRefOverride,
+                            mergeVerificationPassedInPipeline: ctx.MergeVerificationPassed).ConfigureAwait(false);
                     }
                     catch (GovernanceGateException gex)
                     {
@@ -1004,7 +1025,7 @@ public sealed class TaskMergeOrchestrator
         }
 
         TaskReviewRecord? latest = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
-        if (latest is null || latest.Verdict != Enum_ReviewVerdict.Passed)
+        if (latest is null || !TaskDeliveryGateService.IsIndependentReviewRecord(latest))
         {
             return false;
         }

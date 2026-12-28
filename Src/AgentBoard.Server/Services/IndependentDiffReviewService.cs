@@ -317,7 +317,7 @@ public sealed class IndependentDiffReviewService
                     reportContent: reportMd.ToString(),
                     findings: parsed.Findings,
                     reviewer: "independent-diff-reviewer",
-                    reviewerRole: "agent");
+                    reviewerRole: "independent_diff_reviewer");
             }
 
             bool passed = parsed.Verdict == Enum_ReviewVerdict.Passed;

@@ -845,7 +845,6 @@ public sealed class RuntimeSpliceEngine
         {
             case WorkflowStepKind.Agent:
             case WorkflowStepKind.Parallel:
-            case WorkflowStepKind.Publish:
             {
                 CompiledWorkflowEdge? nextEdge = anchorStep.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.Next);
                 if (nextEdge is null || string.IsNullOrWhiteSpace(anchorStep.Next))
@@ -862,11 +861,12 @@ public sealed class RuntimeSpliceEngine
             }
 
             case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
             {
                 CompiledWorkflowEdge? passEdge = anchorStep.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.OnPass);
                 if (passEdge is null || string.IsNullOrWhiteSpace(anchorStep.OnPass))
                 {
-                    return (null, new WorkflowDiagnostic("SPLICE_ANCHOR_NO_ON_PASS", $"verify 锚点步骤 '{anchorStep.Id}' 缺少 onPass 正常出边。", anchorStep.Id));
+                    return (null, new WorkflowDiagnostic("SPLICE_ANCHOR_NO_ON_PASS", $"{anchorStep.Kind.ToString().ToLowerInvariant()} 锚点步骤 '{anchorStep.Id}' 缺少 onPass 正常出边。", anchorStep.Id));
                 }
 
                 if (passEdge.IsLoopEdge || passEdge.StartsNewRound)
@@ -951,7 +951,6 @@ public sealed class RuntimeSpliceEngine
         {
             case WorkflowStepKind.Agent:
             case WorkflowStepKind.Parallel:
-            case WorkflowStepKind.Publish:
                 anchorStep.Next = newTargetStepId;
                 foreach (CompiledWorkflowEdge edge in anchorStep.OutgoingEdges)
                 {
@@ -963,6 +962,7 @@ public sealed class RuntimeSpliceEngine
                 break;
 
             case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
                 anchorStep.OnPass = newTargetStepId;
                 foreach (CompiledWorkflowEdge edge in anchorStep.OutgoingEdges)
                 {

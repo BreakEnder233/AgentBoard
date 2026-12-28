@@ -237,8 +237,22 @@ internal sealed class BoardMcpGovernanceHandler
                 IReadOnlyList<string>? findings = McpJsonArgReader.HasProperty(args, "findings")
                     ? McpJsonArgReader.GetStringList(args, "findings")
                     : null;
-                string reviewer = McpJsonArgReader.GetString(args, "reviewer") ?? "agent";
-                // 安全约束：CLI/MCP 通道始终钳制 reviewerRole 为 "agent"，人工审阅仅由看板 UI 签发。
+                string reviewer = (McpJsonArgReader.GetString(args, "reviewer") ?? "agent").Trim();
+                if (string.IsNullOrWhiteSpace(reviewer))
+                {
+                    reviewer = "agent";
+                }
+
+                // 安全约束：严禁外部 CLI/MCP 调用方冒充服务端内部受信任评审人标识（防绕过独立 Diff 审查与 Stage 3 Policy）。
+                if (TaskDeliveryGateService.IsReservedSystemReviewerIdentity(reviewer))
+                {
+                    throw new GovernanceGateException(
+                        "REVIEWER_IDENTITY_RESERVED",
+                        taskId,
+                        $"安全门禁拦截：外部 record_review 禁止冒用保留系统评审人标识 '{reviewer}'（独立审查由服务端自动签发）。");
+                }
+
+                // 安全约束：CLI/MCP 通道始终钳制 reviewerRole 为 "agent"，人工与独立审阅由服务端/看板 UI 签发。
                 string? reportContent = McpJsonArgReader.GetString(args, "reportContent")
                     ?? McpJsonArgReader.GetString(args, "summary");
                 return _governanceService.RecordReview(

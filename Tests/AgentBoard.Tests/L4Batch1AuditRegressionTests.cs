@@ -485,9 +485,10 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
         Assert.Contains(publishStep.OutgoingEdges, e => e.Kind == WorkflowEdgeKind.OnPass && e.ToStepId.StartsWith("post_publish_verify/", StringComparison.Ordinal));
     }
 
-    // 行为: Stage 3 AutoImplement 独立评审校验拒绝 "agent-submit-inline" 与默认 "agent" 自审，仅放行受信任独立评审来源。
+    // 行为: Stage 3 AutoImplement 独立评审校验严格依据特权 ReviewerRole，拒绝一切 role="agent" 自审/伪造 reviewer，
+    // 且外部 record_review 显式拦截保留系统评审人标识。
     [Fact]
-    public void Stage3AutoImplement_IndependentReviewWhitelist_RejectsSelfReviews()
+    public void Stage3AutoImplement_IndependentReviewWhitelist_RejectsSelfAndSpoofedReviews()
     {
         TaskReviewRecord inlineSelf = new()
         {
@@ -495,10 +496,16 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
             Reviewer = "agent-submit-inline",
             ReviewerRole = "agent"
         };
-        TaskReviewRecord legacySelf = new()
+        TaskReviewRecord spoofedIndependent = new()
         {
             Verdict = Enum_ReviewVerdict.Passed,
-            Reviewer = "agent:self-inline",
+            Reviewer = "independent-diff-reviewer",
+            ReviewerRole = "agent"
+        };
+        TaskReviewRecord spoofedWorkflow = new()
+        {
+            Verdict = Enum_ReviewVerdict.Passed,
+            Reviewer = "workflow:bypass",
             ReviewerRole = "agent"
         };
         TaskReviewRecord manualSelf = new()
@@ -511,7 +518,7 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
         {
             Verdict = Enum_ReviewVerdict.Passed,
             Reviewer = "independent-diff-reviewer",
-            ReviewerRole = "agent"
+            ReviewerRole = "independent_diff_reviewer"
         };
         TaskReviewRecord humanReview = new()
         {
@@ -523,15 +530,199 @@ public sealed class L4Batch1AuditRegressionTests : IDisposable
         {
             Verdict = Enum_ReviewVerdict.Passed,
             Reviewer = "workflow:dual_review/reviewer_a",
-            ReviewerRole = "agent"
+            ReviewerRole = "workflow_reviewer"
+        };
+        TaskReviewRecord subagentReview = new()
+        {
+            Verdict = Enum_ReviewVerdict.Passed,
+            Reviewer = "audit-subagent-1",
+            ReviewerRole = "independent_subagent"
         };
 
         Assert.False(TaskDeliveryGateService.IsIndependentReviewRecord(inlineSelf));
-        Assert.False(TaskDeliveryGateService.IsIndependentReviewRecord(legacySelf));
+        Assert.False(TaskDeliveryGateService.IsIndependentReviewRecord(spoofedIndependent));
+        Assert.False(TaskDeliveryGateService.IsIndependentReviewRecord(spoofedWorkflow));
         Assert.False(TaskDeliveryGateService.IsIndependentReviewRecord(manualSelf));
         Assert.True(TaskDeliveryGateService.IsIndependentReviewRecord(independentDiff));
         Assert.True(TaskDeliveryGateService.IsIndependentReviewRecord(humanReview));
         Assert.True(TaskDeliveryGateService.IsIndependentReviewRecord(workflowReview));
+        Assert.True(TaskDeliveryGateService.IsIndependentReviewRecord(subagentReview));
+
+        // 外部 record_review 保留系统标识检测
+        Assert.True(TaskDeliveryGateService.IsReservedSystemReviewerIdentity("independent-diff-reviewer"));
+        Assert.True(TaskDeliveryGateService.IsReservedSystemReviewerIdentity("workflow:fake"));
+        Assert.True(TaskDeliveryGateService.IsReservedSystemReviewerIdentity("agent-submit-inline"));
+        Assert.False(TaskDeliveryGateService.IsReservedSystemReviewerIdentity("agent"));
+        Assert.False(TaskDeliveryGateService.IsReservedSystemReviewerIdentity("self-agent"));
+    }
+
+    // 行为: ParseDirtyEntryPathAndKind 正确剥离 Git porcelain 状态前缀、重命名箭头与引号，且不误切普通含空格相对路径。
+    [Fact]
+    public void ParseDirtyEntryPathAndKind_StripsGitPorcelainPrefixesAndPreservesNonGitPaths()
+    {
+        (string p1, VcsFileChangeKind k1) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind(" M Src/Auth/Login.cs");
+        Assert.Equal("Src/Auth/Login.cs", p1);
+        Assert.Equal(VcsFileChangeKind.Modified, k1);
+
+        (string p2, VcsFileChangeKind k2) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind("?? Src/Auth/NewFile.cs");
+        Assert.Equal("Src/Auth/NewFile.cs", p2);
+        Assert.Equal(VcsFileChangeKind.Added, k2);
+
+        (string p3, VcsFileChangeKind k3) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind("R  Src/Old.cs -> \"Src/Auth/Renamed.cs\"");
+        Assert.Equal("Src/Auth/Renamed.cs", p3);
+        Assert.Equal(VcsFileChangeKind.Modified, k3);
+
+        (string p4, VcsFileChangeKind k4) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind("D  Src/Auth/Deleted.cs");
+        Assert.Equal("Src/Auth/Deleted.cs", p4);
+        Assert.Equal(VcsFileChangeKind.Deleted, k4);
+
+        // 非 Git 相对路径（即使第 3 字符为空格，如 "my file.cs"）绝不被误裁切
+        (string p5, _) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind("my file.cs");
+        Assert.Equal("my file.cs", p5);
+    }
+
+    // 行为: RuntimeSpliceEngine 支持对顶层 publish 节点执行 insert_after（正确读取并重连 OnPass 出边）。
+    [Fact]
+    public void RuntimeSpliceEngine_SupportsInsertAfterOnPublishStepViaOnPass()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "repo-splice-publish");
+        string globalRoot = Path.Combine(_tempRoot, "global-splice-publish");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(globalRoot);
+
+        WorkflowLibraryStore library = new(globalRoot, repoRoot);
+        WorkflowCompileResult compiled = library.LoadAndCompile("builtin:staged-branch-delivery");
+        Assert.True(compiled.Succeeded, string.Join("; ", compiled.Diagnostics.Select(d => d.Message)));
+
+        WorkflowRunRecord run = new()
+        {
+            RunId = "wft_pub_splice",
+            TaskId = 101,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            WorkflowId = "builtin:staged-branch-delivery",
+            Status = WorkflowRunStatus.Running,
+            CurrentStepId = "implement",
+            GraphVersion = 1,
+            CompiledGraphJson = JsonSerializer.Serialize(compiled.Graph!)
+        };
+
+        RuntimeSpliceEngine engine = new(library);
+        WorkflowSpliceResult res = engine.ApplySplice(
+            run,
+            compiled.Graph!,
+            [],
+            new WorkflowSpliceRequest
+            {
+                Operation = "insert_after",
+                AnchorStepId = "publish_stage",
+                BrickRef = "builtin:test-verify-loop",
+                With = new Dictionary<string, string> { ["verifyPreset"] = "default" },
+                Reason = "Insert extra test gate after publish",
+                IdempotencyKey = "splice-pub-1"
+            });
+
+        Assert.True(res.Succeeded, string.Join("; ", res.Diagnostics.Select(d => d.Message)));
+        CompiledWorkflowStep pubStep = res.MutatedGraph!.FindStep("publish_stage")!;
+        Assert.Contains(pubStep.OutgoingEdges, e => e.Kind == WorkflowEdgeKind.OnPass && e.ToStepId == res.InsertedEntryStepId);
+    }
+
+    // 行为: 异步交卷 AutoImplement 经合并验证后 mergeVerificationPassedInPipeline=true 可通过 Stage 3 code_verify，
+    // 但 verifyPreset=skip 或伪造 agent 自审仍严格拦截 POLICY_DELIVERY_VIOLATION。
+    [Fact]
+    public async Task Stage3AutoImplement_MergeVerificationPassedInPipeline_PassesWithIndependentReview_BlocksSkipAndSpoofedReview()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "repo-async-merge-policy");
+        string dataDir = Path.Combine(_tempRoot, "data-async-merge-policy");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-async-merge",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            RequireTestBeforeSubmit = true,
+            IndependentDiffReview = new IndependentDiffReviewConfig { Enabled = true },
+            WorkflowPolicies =
+            [
+                new WorkflowPolicyRule
+                {
+                    Id = "auto-impl-policy",
+                    Match = new WorkflowPolicyMatch { PathGlobs = ["Src/Core/**"] },
+                    RequireCapabilities = ["code_verify", "independent_review"],
+                    ForbidSkipPreset = true
+                }
+            ]
+        };
+
+        SqliteTaskRepository taskRepo = new(Path.Combine(dataDir, "board.db"));
+        taskRepo.Initialize();
+        BoardChangeNotifier notifier = new();
+        TaskStorageService storageService = new(taskRepo, cfg, notifier);
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storageService, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, storageService: storageService, governanceService: gov);
+        IVcsWorkspaceProvider dirVcs = new AgentBoard.Git.Vcs.DirectorySnapshotWorkspaceProvider(cfg);
+        TaskDeliveryGateService gate = new(board, dirVcs, gov);
+
+        TaskItem task = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Async AutoImplement",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AllowedScopes = ["Src/Core/**"],
+            VerifyPreset = "default"
+        });
+        const string fp = "fp-async-verified-1";
+
+        // 1) 伪造 role="agent" 评审（即使 mergeVerificationPassedInPipeline=true）仍被拦截
+        gov.RecordReview(task.Id, Enum_ReviewVerdict.Passed, "base-1", fp, null, null, "spoof", null, "independent-diff-reviewer", reviewerRole: "agent");
+        TaskDetailSnapshot detail1 = board.GetTaskDetail(task.Id)!;
+        GovernanceGateException spoofEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            gate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                detail1,
+                ["Src/Core/Engine.cs"],
+                fp,
+                CancellationToken.None,
+                mergeVerificationPassedInPipeline: true));
+        Assert.Equal("POLICY_DELIVERY_VIOLATION", spoofEx.Code);
+
+        // 2) 真实特权角色 independent_diff_reviewer 落库 + mergeVerificationPassedInPipeline=true -> 放行
+        gov.RecordReview(task.Id, Enum_ReviewVerdict.Passed, "base-1", fp, null, null, "real independent review", null, "independent-diff-reviewer", reviewerRole: "independent_diff_reviewer");
+        TaskDetailSnapshot detail2 = board.GetTaskDetail(task.Id)!;
+        await gate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+            detail2,
+            ["Src/Core/Engine.cs"],
+            fp,
+            CancellationToken.None,
+            mergeVerificationPassedInPipeline: true);
+
+        // 3) verifyPreset="skip" 即使 mergeVerificationPassedInPipeline=true 仍阻断
+        TaskItem skipTask = new()
+        {
+            Id = task.Id,
+            Title = task.Title,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AllowedScopes = task.AllowedScopes,
+            VerifyPreset = "skip"
+        };
+        TaskDetailSnapshot detailSkip = new()
+        {
+            Task = skipTask,
+            Events = detail2.Events,
+            StageSpans = detail2.StageSpans,
+            Tags = detail2.Tags,
+            Subtasks = detail2.Subtasks,
+            Prerequisites = detail2.Prerequisites,
+            Dependents = detail2.Dependents
+        };
+        GovernanceGateException skipEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            gate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                detailSkip,
+                ["Src/Core/Engine.cs"],
+                fp,
+                CancellationToken.None,
+                mergeVerificationPassedInPipeline: true));
+        Assert.Equal("POLICY_DELIVERY_VIOLATION", skipEx.Code);
     }
 
     // 行为: DRAFT_BRICK_UNAPPROVED 映射为 HTTP 403，与 CliCapabilitiesCatalog 契约一致；

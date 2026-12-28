@@ -11,6 +11,10 @@ public sealed class VcsPreCommitGuardContext
     public bool IsGitRebase { get; init; }
     public string? CandidateWorkspacePath { get; init; }
     public string? BaselineRefOverride { get; init; }
+    /// <summary>
+    /// 指示合并管线是否在当前变基/合入候选树上真实执行（或合法复用非 docs-only 的代码验证）并通过了合并前验证测试。
+    /// </summary>
+    public bool MergeVerificationPassed { get; init; }
 }
 
 public interface IVcsWorkspaceProvider

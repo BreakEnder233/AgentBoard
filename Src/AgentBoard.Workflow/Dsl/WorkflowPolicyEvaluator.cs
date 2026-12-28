@@ -697,9 +697,12 @@ public static class WorkflowPolicyEvaluator
             {
                 if (!verifiedCapabilities.Contains(requiredCap))
                 {
+                    string message = preImplDomainCapabilities.Contains(requiredCap)
+                        ? $"交付期账本终验失败：最终候选指纹 '{finalFingerprint ?? "-"}' 在交付前缺少真实已通过的 pre_impl 能力 '{requiredCap}' 步骤执行证据。"
+                        : $"交付期账本终验失败：最终候选指纹 '{finalFingerprint ?? "-"}' 在最后一次代码写入（seq={lastWriteSeq}）之后缺少真实已通过的 '{requiredCap}' 步骤执行证据。";
                     violations.Add(new WorkflowPolicyViolation(
                         Code: "POLICY_DELIVERY_EVIDENCE_MISSING",
-                        Message: $"交付期账本终验失败：最终候选指纹 '{finalFingerprint ?? "-"}' 在最后一次代码写入（seq={lastWriteSeq}）之后缺少真实已通过的 '{requiredCap}' 步骤执行证据。",
+                        Message: message,
                         MissingCapability: requiredCap));
                 }
             }

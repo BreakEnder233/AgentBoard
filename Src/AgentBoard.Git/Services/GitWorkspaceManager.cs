@@ -1305,7 +1305,7 @@ public sealed class GitWorkspaceManager
         }
     }
 
-    private async Task<MergeExecutionResult?> VerifyOrReuseMergedResultAsync(
+    private async Task<(MergeExecutionResult? Failure, bool VerifiedCode)> VerifyOrReuseMergedResultAsync(
         TaskItem task,
         string mergeWorktreePath,
         string baseRef,
@@ -1320,8 +1320,12 @@ public sealed class GitWorkspaceManager
             .ToList();
         if (verifyCommands.Count == 0)
         {
-            return null;
+            return (null, false);
         }
+
+        bool isSkipOrDocsOnlyPreset = !string.IsNullOrWhiteSpace(task.VerifyPreset)
+            && (string.Equals(task.VerifyPreset.Trim(), BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(task.VerifyPreset.Trim(), "docs-only", StringComparison.OrdinalIgnoreCase));
 
         _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingReuse, "校验已通过的托管测试结果");
         string mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
@@ -1373,15 +1377,15 @@ public sealed class GitWorkspaceManager
             {
                 logBuilder.AppendLine($"{GitConsts.REUSABLE_MERGE_LOG_TAG} 仅非代码文档变更（净代码未变且与上游无代码交叉），复用历史测试结果 #{reuseDecision.ReusedRunId}（预设：{task.VerifyPreset}），跳过重复验证。");
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingReuse, $"仅非代码文档变更，复用历史测试结果 {reuseDecision.ReusedRunId}", reusedVerifiedRunId: reuseDecision.ReusedRunId);
+                return (null, false);
             }
             else
             {
                 string shortTree = taskTreeHash[..Math.Min(12, taskTreeHash.Length)];
                 logBuilder.AppendLine($"{GitConsts.REUSABLE_MERGE_LOG_TAG} 任务分支代码树 {shortTree} 已通过托管测试 #{reuseDecision.ReusedRunId}（预设：{task.VerifyPreset}），且变基到 {baseRef} 无代码文件冲突，跳过重复验证。");
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingReuse, $"命中已验证结果 {reuseDecision.ReusedRunId}，跳过重跑", reusedVerifiedRunId: reuseDecision.ReusedRunId);
+                return (null, !isSkipOrDocsOnlyPreset);
             }
-
-            return null;
         }
 
         _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.WaitingVerifySlot, $"申请验证槽位（共 {verifyCommands.Count} 步）");
@@ -1515,7 +1519,7 @@ public sealed class GitWorkspaceManager
             return null;
         }
 
-        return _testSlotCoordinator is not null
+        MergeExecutionResult? runFailure = _testSlotCoordinator is not null
             ? await _testSlotCoordinator.RunWithMergeVerifySlotAsync(
                 task.Id,
                 task.Title,
@@ -1523,6 +1527,7 @@ public sealed class GitWorkspaceManager
                 (ct, reportProgress) => RunVerifyCommandsAsync(ct, reportProgress),
                 cancellationToken).ConfigureAwait(false)
             : await RunVerifyCommandsAsync(cancellationToken, null).ConfigureAwait(false);
+        return (runFailure, runFailure is null && !isSkipOrDocsOnlyPreset);
     }
 
     public Task<TaskCommitInspection> InspectTaskCommitsAsync(
@@ -2404,9 +2409,10 @@ public sealed class GitWorkspaceManager
                     baseHeadHash);
             }
 
+            bool mergeVerificationPassed = false;
             if (options.RunVerifyStep)
             {
-                MergeExecutionResult? verifyFailure = await VerifyOrReuseMergedResultAsync(
+                (MergeExecutionResult? verifyFailure, bool verifiedCode) = await VerifyOrReuseMergedResultAsync(
                     options.Task,
                     options.WorkingDirectory,
                     options.BaseRef,
@@ -2419,6 +2425,8 @@ public sealed class GitWorkspaceManager
                     await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
                     return RebasePushPipelineOutcome.FromDirectVerifyFailure(verifyFailure, baseHeadHash);
                 }
+
+                mergeVerificationPassed = verifiedCode;
             }
 
             mergedCommitHash = await RequireGitOutputAsync(
@@ -2453,7 +2461,8 @@ public sealed class GitWorkspaceManager
                     UpstreamChangedPaths = upstreamChanged,
                     IsGitRebase = true,
                     CandidateWorkspacePath = options.WorkingDirectory,
-                    BaselineRefOverride = baseHeadHash
+                    BaselineRefOverride = baseHeadHash,
+                    MergeVerificationPassed = mergeVerificationPassed
                 };
                 string? guardError = await options.PreCommitGuard(guardCtx).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(guardError))

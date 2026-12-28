@@ -659,7 +659,11 @@ public sealed class WorkflowPublishDeliverExecutor
                 {
                     foreach (string dirty in snap.DirtyFiles)
                     {
-                        changedForPolicy.Add(dirty);
+                        (string normalizedDirtyPath, _) = TaskMergeOrchestrator.ParseDirtyEntryPathAndKind(dirty);
+                        if (!string.IsNullOrWhiteSpace(normalizedDirtyPath))
+                        {
+                            changedForPolicy.Add(normalizedDirtyPath);
+                        }
                     }
                 }
             }
