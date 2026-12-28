@@ -1313,12 +1313,6 @@ public sealed class DelegatedWorkflowService
                 continue;
             }
 
-            // 本进程内存已跟踪的存活运行不得被重复恢复误杀（如多仓库并行恢复或监控服务并发启动）
-            if (_runtimeStates.ContainsKey(latest.RunId))
-            {
-                continue;
-            }
-
             // 1) 父已终结的孤儿子委派立即级联取消
             if (!string.IsNullOrWhiteSpace(latest.ParentRunId))
             {

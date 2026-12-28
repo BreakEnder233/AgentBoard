@@ -776,8 +776,8 @@ public sealed class TransientRetriesUsageAuditAndOrphanTests : IDisposable
             "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"inputTokens\":800,\"outputTokens\":120,\"cachedTokens\":200}}}\n{\"type\":\"assistant\",\"message\":{\"id\":\"m3\",\"usage\":{\"inputTokens\":400,\"outputTokens\":80,\"cachedTokens\":100}}}\n",
             string.Empty));
         // 3) ArchiveSessionAsync -> workspace archive 返回非零退出码，记录 Warning 日志而非静默吞掉
-        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_u1","workspaceId":"wks_task_71"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_u1","workspaceId":"wks_task_71","archived":true}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_71","name":"[#71][Dev] 测试"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(1, string.Empty, "daemon busy cannot archive workspace"));
 

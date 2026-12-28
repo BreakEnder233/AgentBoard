@@ -937,19 +937,20 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
     {
         return ExecuteInTransaction(() => ExecuteWithScopedConnection((conn, tx) =>
         {
-            List<(string RunId, DateTimeOffset CompletedOrUpdated)> terminalRuns = [];
+            List<(string RunId, DateTimeOffset CompletedOrUpdated, bool HasActiveTreeSibling)> terminalRuns = [];
             using (SqliteCommand selectCmd = CreateCommand(conn, tx, """
-                SELECT RunId, COALESCE(CompletedAtUtc, UpdatedAtUtc)
+                SELECT RunId,
+                       COALESCE(CompletedAtUtc, UpdatedAtUtc),
+                       EXISTS (
+                           SELECT 1
+                           FROM WorkflowRuns active
+                           WHERE active.CarrierKind = $carrierKind
+                             AND active.Status NOT IN (4, 5, 6, 7)
+                             AND COALESCE(NULLIF(active.RootRunId, ''), active.RunId) = COALESCE(NULLIF(WorkflowRuns.RootRunId, ''), WorkflowRuns.RunId)
+                       )
                 FROM WorkflowRuns
                 WHERE CarrierKind = $carrierKind
                   AND Status IN (4, 5, 6, 7)
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM WorkflowRuns active
-                      WHERE active.CarrierKind = $carrierKind
-                        AND active.Status NOT IN (4, 5, 6, 7)
-                        AND COALESCE(NULLIF(active.RootRunId, ''), active.RunId) = COALESCE(NULLIF(WorkflowRuns.RootRunId, ''), WorkflowRuns.RunId)
-                  )
                 ORDER BY COALESCE(CompletedAtUtc, UpdatedAtUtc) DESC, RunId DESC;
                 """))
             {
@@ -959,7 +960,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                 {
                     string id = reader.GetString(0);
                     DateTimeOffset ts = DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-                    terminalRuns.Add((id, ts));
+                    bool hasActiveTreeSibling = reader.GetInt64(2) != 0;
+                    terminalRuns.Add((id, ts, hasActiveTreeSibling));
                 }
             }
 
@@ -968,7 +970,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             List<string> toDelete = [];
             for (int i = 0; i < terminalRuns.Count; i++)
             {
-                if (i >= keepLimit || terminalRuns[i].CompletedOrUpdated < cutoff)
+                bool expired = terminalRuns[i].CompletedOrUpdated < cutoff;
+                bool overCount = i >= keepLimit && !terminalRuns[i].HasActiveTreeSibling;
+                if (expired || overCount)
                 {
                     toDelete.Add(terminalRuns[i].RunId);
                 }

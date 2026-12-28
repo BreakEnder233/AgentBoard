@@ -85,14 +85,14 @@ public static class WorkflowSchemaDescriber
 
         Dictionary<string, string> stepKinds = new(StringComparer.Ordinal)
         {
-            ["agent"] = "AI单向步骤：next(必填), startsNewRound?, when?(仅inputs.*), workspace, session, adapter, model, prompt/promptFile, skills[](支持{{inputs.*}}), knowledge{}, checkpoint, includeDiff, resourceLock, evidenceKind, governanceBridge, outputs[], exitConditions{}",
-            ["parallel"] = "只读并发扇出：parallelBranches[](read_only+fresh,1..6), joinMode(all|fail_fast), next",
-            ["approval"] = "人工审批门禁：onApprove, onReject, when?(仅inputs.*), artifactPaths[], requireNoteOnReject, maxIterations/onMaxIterations",
-            ["verify"] = "服务端托管验证：mode(test_queue|check|check_preset|command), onPass, onFail, verifyPreset/checkPreset/checks[], match(all|any), maxIterations/onMaxIterations",
-            ["decision"] = "结构化分支决策（入边须来自verify/review/全review parallel）：branches[{name,target,role,countsTowardLoop,startsNewRound}], maxIterations/onMaxIterations",
-            ["publish"] = "非终态分阶段分支交付（仅task_bound）：mode(push_branch|merge_branch), targetBranch, remoteBranch, onPass, onFail",
-            ["deliver"] = "唯一正常终态交付：mode(auto|merge_queue|branch_only|complete), targetBranch, pushBranch, remoteBranch, summaryTemplate, walkthroughPath, onMergeFail",
-            ["subflow"] = "子流程嵌套调用：uses, with{}, exits{}"
+            ["agent"] = "AI步骤:next*,startsNewRound?,when?,workspace,session,adapter,model,prompt/promptFile,skills[],knowledge{},checkpoint,includeDiff,resourceLock,evidenceKind,governanceBridge,outputs[],exitConditions{}",
+            ["parallel"] = "只读扇出:parallelBranches[](read_only+fresh,1..6),joinMode(all|fail_fast),next",
+            ["approval"] = "人工审批:onApprove,onReject,when?,artifactPaths[],requireNoteOnReject,maxIterations/onMaxIterations",
+            ["verify"] = "托管验证:mode(test_queue|check|check_preset|command),onPass,onFail,verifyPreset/checkPreset/checks[],match,maxIterations/onMaxIterations",
+            ["decision"] = "分支决策:branches[{name,target,role,countsTowardLoop,startsNewRound}],maxIterations/onMaxIterations",
+            ["publish"] = "分支交付(task_bound):mode(push_branch|merge_branch),targetBranch,remoteBranch,onPass,onFail",
+            ["deliver"] = "终态交付:mode(auto|merge_queue|branch_only|complete),targetBranch,pushBranch,remoteBranch,summaryTemplate,walkthroughPath,onMergeFail",
+            ["subflow"] = "子流程:uses,with{},exits{}"
         };
 
         Dictionary<string, IReadOnlyList<string>> enums = new(StringComparer.Ordinal)
@@ -118,15 +118,15 @@ public static class WorkflowSchemaDescriber
 
         Dictionary<string, string> exitPrimitives = new(StringComparer.Ordinal)
         {
-            ["artifact_exists"] = "artifactPath, pathScope?(storage|workspace|auto), nonEmpty?, minBytes?, maxBytes?, containsRegex?, notContainsRegex?, requiredJsonKeys[]?, requiredJsonArrayKeys[]?",
-            ["required_outputs"] = "检查本步全部 outputs[].required=true 产物存在且非空",
-            ["verdict"] = "artifactPath?, verdictField?(默认verdict), passValues[], failValues[], maxBlockingFindings?",
-            ["reviewer_independent"] = "againstStepId?, stepIds[]?, requireDistinctReviewers?(默认true), requireCandidateMatchMode?(true|false|auto)",
-            ["test_passed"] = "verifyPreset?(默认default)",
-            ["workspace_clean"] = "要求当前工作区无未提交脏改动",
-            ["has_changes"] = "要求相对基线存在有效提交或改动",
-            ["scope_compliant"] = "要求改动严格满足 AllowedScopes/ExcludedScopes",
-            ["expression"] = "expression(受限安全布尔表达式)"
+            ["artifact_exists"] = "artifactPath,pathScope?,nonEmpty?,minBytes?,maxBytes?,containsRegex?,notContainsRegex?,requiredJsonKeys[]?,requiredJsonArrayKeys[]?",
+            ["required_outputs"] = "required outputs[] exist & non-empty",
+            ["verdict"] = "artifactPath?,verdictField?,passValues[],failValues[],maxBlockingFindings?",
+            ["reviewer_independent"] = "againstStepId?,stepIds[]?,requireDistinctReviewers?,requireCandidateMatchMode?",
+            ["test_passed"] = "verifyPreset?(default)",
+            ["workspace_clean"] = "no uncommitted changes",
+            ["has_changes"] = "has commits/changes vs baseline",
+            ["scope_compliant"] = "within AllowedScopes & not ExcludedScopes",
+            ["expression"] = "safe boolean expression"
         };
 
         List<string> templateVars =
@@ -156,8 +156,11 @@ public static class WorkflowSchemaDescriber
             Dictionary<string, string> inputSigs = new(StringComparer.Ordinal);
             foreach ((string key, WorkflowInputSpec spec) in parsed.Definition.Inputs)
             {
-                string sig = spec.Default is not null
-                    ? $"{spec.Type}={spec.Default}"
+                string? compactDefault = spec.Default is not null && spec.Default.Length > 18
+                    ? spec.Default[..18] + "…"
+                    : spec.Default;
+                string sig = compactDefault is not null
+                    ? $"{spec.Type}={compactDefault}"
                     : (spec.Required ? $"{spec.Type}*" : spec.Type);
                 inputSigs[key] = sig;
             }

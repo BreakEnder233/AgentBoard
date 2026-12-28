@@ -842,11 +842,11 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
 
         // 场景 B: 共享工作区有 ag_step1 和 ag_step2 两个未归档会话 -> 归档首个会话时不归档共享工作区
         FakePaseoRunner runnerArchiveFirst = new();
+        runnerArchiveFirst.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         runnerArchiveFirst.Enqueue(new PaseoCliResult(
             0,
-            """[{"id":"ag_step1","workspaceId":"wks_shared_88","archived":false},{"id":"ag_step2","workspaceId":"wks_shared_88","archived":false}]""",
+            """[{"id":"ag_step1","workspaceId":"wks_shared_88","archived":true},{"id":"ag_step2","workspaceId":"wks_shared_88","archived":false}]""",
             string.Empty));
-        runnerArchiveFirst.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
 
         PaseoHarnessAdapter adapterB = new(runnerArchiveFirst, repoRoot);
         Assert.True(await adapterB.ArchiveSessionAsync("ag_step1", archived: true, CancellationToken.None));
@@ -854,11 +854,11 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
 
         // 场景 C: 其余会话均已归档，仅剩 ag_step2 -> 归档最后会话后清理共享工作区
         FakePaseoRunner runnerArchiveLast = new();
+        runnerArchiveLast.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         runnerArchiveLast.Enqueue(new PaseoCliResult(
             0,
-            """[{"id":"ag_step1","workspaceId":"wks_shared_88","archived":true},{"id":"ag_step2","workspaceId":"wks_shared_88","archived":false}]""",
+            """[{"id":"ag_step1","workspaceId":"wks_shared_88","archived":true},{"id":"ag_step2","workspaceId":"wks_shared_88","archived":true}]""",
             string.Empty));
-        runnerArchiveLast.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         runnerArchiveLast.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_shared_88","title":"[#88][Flow:explore] 多步骤工作流"}]""", string.Empty));
         runnerArchiveLast.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
 

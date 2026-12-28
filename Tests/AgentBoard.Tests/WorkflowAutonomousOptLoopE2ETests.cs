@@ -153,7 +153,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Library = library,
             RepoId = "repo-e2e"
         });
-        Assert.Equal(13, schema.BuiltinTemplates.Count);
+        Assert.Equal(15, schema.BuiltinTemplates.Count);
         Assert.Contains(schema.BuiltinTemplates, t => t.Ref == "builtin:dual-review-loop");
         Assert.Contains(schema.BuiltinTemplates, t => t.Ref == "builtin:autonomous-opt-loop");
         int schemaBytes = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(schema, BoardJsonOptions.McpCompact));

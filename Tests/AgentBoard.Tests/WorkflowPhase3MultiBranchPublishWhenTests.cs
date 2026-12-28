@@ -735,7 +735,7 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
     {
         WorkflowLibraryStore store = new(Path.Combine(_tempRoot, "lib-all11"));
         IReadOnlyList<WorkflowLibrarySummary> builtins = store.List(WorkflowSourceLayer.Builtin);
-        Assert.Equal(13, builtins.Count);
+        Assert.Equal(15, builtins.Count);
 
         string[] expectedIds =
         [
@@ -745,6 +745,8 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
             "dual-code-verify-review-loop",
             "code-verify-review-loop",
             "bricks/bug-repro-gate",
+            "bricks/explore-and-adversarial-design",
+            "bricks/adversarial-design-critic",
             "plan-review-implement",
             "quick-bugfix",
             "parent-wrapup-audit",

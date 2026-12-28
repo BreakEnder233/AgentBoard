@@ -55,7 +55,7 @@ public sealed class WorkflowPhase5SerializerAndStudioContractTests : IDisposable
         string globalRoot = Path.Combine(_tempRoot, "global-wf");
         WorkflowLibraryStore library = new(globalRoot);
         IReadOnlyList<WorkflowLibrarySummary> builtins = library.List(WorkflowSourceLayer.Builtin, includeShadowed: true);
-        Assert.Equal(13, builtins.Count);
+        Assert.Equal(15, builtins.Count);
 
         foreach (WorkflowLibrarySummary summary in builtins)
         {
