@@ -577,7 +577,7 @@ public sealed partial class WorkflowDraftService
 
     private void EnsureMirrorPathOutsideTaskWorktrees(string mirrorBaseDir, long taskId)
     {
-        if (string.IsNullOrWhiteSpace(_config.WorktreeRoot) || string.IsNullOrWhiteSpace(_config.RepositoryRoot))
+        if (string.IsNullOrWhiteSpace(_config.RepositoryRoot))
         {
             return;
         }
@@ -585,13 +585,36 @@ public sealed partial class WorkflowDraftService
         try
         {
             string fullMirror = Path.GetFullPath(mirrorBaseDir);
-            string worktreeRoot = _config.ResolveWorktreeRootPath();
-            if (IsPathEqualOrUnder(fullMirror, worktreeRoot))
+            if (!string.IsNullOrWhiteSpace(_config.WorktreeRoot))
             {
-                throw new GovernanceGateException(
-                    "DRAFT_MIRROR_INSIDE_WORKTREE",
-                    taskId,
-                    $"安全门禁拦截：草稿审阅镜像严禁写入任务 Worktree 目录（{fullMirror}）。");
+                string worktreeRoot = _config.ResolveWorktreeRootPath();
+                if (IsPathEqualOrUnder(fullMirror, worktreeRoot))
+                {
+                    throw new GovernanceGateException(
+                        "DRAFT_MIRROR_INSIDE_WORKTREE",
+                        taskId,
+                        $"安全门禁拦截：草稿审阅镜像严禁写入任务 Worktree 目录（{fullMirror}）。");
+                }
+            }
+
+            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+            if (IsPathEqualOrUnder(fullMirror, repoRoot))
+            {
+                // 仓内仅允许落入非受保护的数据目录（例如 .agentboard/task-storage/...），
+                // 严禁写入源码工作树（亦是 InPlaceBackup 工作区）或 .agentboard/workflows|skills|extensions 受保护配置目录。
+                string dataDir = _config.ResolveDataDirectoryPath();
+                bool insideDataDir = !string.IsNullOrWhiteSpace(dataDir) && IsPathEqualOrUnder(fullMirror, dataDir);
+                bool insideProtectedConfig =
+                    IsPathEqualOrUnder(fullMirror, Path.Combine(repoRoot, ".agentboard", "workflows"))
+                    || IsPathEqualOrUnder(fullMirror, Path.Combine(repoRoot, ".agentboard", "skills"))
+                    || IsPathEqualOrUnder(fullMirror, Path.Combine(repoRoot, ".agentboard", "extensions"));
+                if (!insideDataDir || insideProtectedConfig)
+                {
+                    throw new GovernanceGateException(
+                        "DRAFT_MIRROR_INSIDE_REPO",
+                        taskId,
+                        $"安全门禁拦截：草稿审阅镜像严禁写入主仓库源码目录或受保护配置目录（{fullMirror}）。");
+                }
             }
         }
         catch (GovernanceGateException)

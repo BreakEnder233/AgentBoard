@@ -2715,6 +2715,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             WorkflowRunRecord latestRun = _workflowRepository.GetRun(runId)
                 ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+            if (latestRun.IsTerminal)
+            {
+                throw new GovernanceGateException(
+                    "RUN_ALREADY_TERMINAL",
+                    taskId,
+                    $"工作流运行 '{runId}' 已终结（{latestRun.Status}），禁止热插桩。",
+                    suggestedActions: [$"agentboard wf status {runId}"]);
+            }
+
             if (latestRun.GraphVersion != graphVersionBefore
                 || !string.Equals(latestRun.CurrentExecutionId, expectedExecId, StringComparison.Ordinal))
             {
@@ -2912,8 +2921,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     ErrorMessage: check.Reason ?? "草稿 Brick 未通过独立审批。");
             }
 
+            // 未晋升的 TrialApproved 草稿必须始终以 draft:<draftId> 标识，严禁伪装为受信任 repo: 前缀，
+            // 既防止绕过 WorkflowPolicyEvaluator.IsTrustedBrickSubflowRef 授予策略能力，也防止 DraftOverlaySourceResolver 遮蔽同 Recipe 内真实 repo: Brick。
+            string canonicalRef = $"draft:{check.Draft.DraftId}";
             WorkflowSourceDocument doc = new(
-                CanonicalRef: $"repo:{check.Draft.BareId}",
+                CanonicalRef: canonicalRef,
                 BareId: check.Draft.BareId,
                 Layer: WorkflowSourceLayer.Repo,
                 YamlContent: check.Draft.ContentText,

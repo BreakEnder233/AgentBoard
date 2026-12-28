@@ -62,7 +62,9 @@ public static class BoardExceptionClassifier
 
             GovernanceGateException gex => new BoardClassifiedException(
                 Code: string.IsNullOrWhiteSpace(gex.Code) ? CliErrorCodes.GOVERNANCE_GATE : gex.Code,
-                HttpStatusCode: StatusCodes.Status409Conflict,
+                HttpStatusCode: string.Equals(gex.Code, CliErrorCodes.DRAFT_BRICK_UNAPPROVED, StringComparison.OrdinalIgnoreCase)
+                    ? StatusCodes.Status403Forbidden
+                    : StatusCodes.Status409Conflict,
                 Message: gex.Message,
                 Payload: gex.ToPayload(),
                 IsKnownException: true,

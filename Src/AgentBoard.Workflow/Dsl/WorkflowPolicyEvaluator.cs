@@ -269,6 +269,7 @@ public static class WorkflowPolicyEvaluator
 
         HashSet<string> derivedCapabilities = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, List<string>> counterexamples = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> preImplDomainCapabilities = ComputePreImplDomainCapabilities(graph);
 
         foreach (string capability in candidateCaps)
         {
@@ -278,13 +279,20 @@ public static class WorkflowPolicyEvaluator
                 continue;
             }
 
-            List<string>? counterexamplePath = FindUncoveredPostLastWritePath(
-                capability,
-                dominanceStarts,
-                writeSteps,
-                deliveryTerminals,
-                cfg,
-                edgeCapabilities);
+            List<string>? counterexamplePath = preImplDomainCapabilities.Contains(capability)
+                ? FindUncoveredEntryToDeliveryPath(
+                    capability,
+                    graph.EntryStepId,
+                    deliveryTerminals,
+                    cfg,
+                    edgeCapabilities)
+                : FindUncoveredPostLastWritePath(
+                    capability,
+                    dominanceStarts,
+                    writeSteps,
+                    deliveryTerminals,
+                    cfg,
+                    edgeCapabilities);
 
             if (counterexamplePath is null)
             {
@@ -616,6 +624,8 @@ public static class WorkflowPolicyEvaluator
                 .OrderBy(e => e.Sequence)
                 .ToList();
 
+            HashSet<string> preImplDomainCapabilities = ComputePreImplDomainCapabilities(graph);
+
             // 定位最后一次实际执行（非 Skipped）的写节点 Sequence
             int lastWriteSeq = 0;
             foreach (WorkflowStepExecutionRecord exec in orderedExecs)
@@ -633,18 +643,7 @@ public static class WorkflowPolicyEvaluator
 
             foreach (WorkflowStepExecutionRecord exec in orderedExecs)
             {
-                if (exec.Sequence <= lastWriteSeq)
-                {
-                    continue;
-                }
-
                 if (exec.Status != WorkflowStepExecutionStatus.Completed)
-                {
-                    continue;
-                }
-
-                if (!string.IsNullOrWhiteSpace(finalFingerprint)
-                    && !string.Equals(exec.CandidateFingerprint?.Trim(), finalFingerprint, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -653,6 +652,10 @@ public static class WorkflowPolicyEvaluator
                 {
                     continue;
                 }
+
+                bool isAfterLastWrite = exec.Sequence > lastWriteSeq;
+                bool matchesFinalFingerprint = string.IsNullOrWhiteSpace(finalFingerprint)
+                    || string.Equals(exec.CandidateFingerprint?.Trim(), finalFingerprint, StringComparison.OrdinalIgnoreCase);
 
                 // 核验该完成执行记录走过的真实出边是否授予对应能力
                 foreach (KeyValuePair<CfgEdge, HashSet<string>> kv in edgeCaps)
@@ -670,6 +673,12 @@ public static class WorkflowPolicyEvaluator
 
                     foreach (string cap in kv.Value)
                     {
+                        bool isPreImplCap = preImplDomainCapabilities.Contains(cap);
+                        if (!isPreImplCap && (!isAfterLastWrite || !matchesFinalFingerprint))
+                        {
+                            continue;
+                        }
+
                         if (string.Equals(cap, WorkflowPolicyCapabilities.IndependentReview, StringComparison.OrdinalIgnoreCase))
                         {
                             // 额外强验：上游确有对应同一 CandidateFingerprint 的真实已完成只读独立审查执行记录
@@ -1290,6 +1299,15 @@ public static class WorkflowPolicyEvaluator
             return false;
         }
 
+        // 写节点之前的方案/设计评审（必须经过后续写节点才能到达交付节点）不属于 Post-Last-Write 代码独立审查门禁，
+        // 直接返回 false，避免对 plan_review 等写前评审误报 POLICY_INDEPENDENT_REVIEW_WEAKENED 或 POLICY_REVIEW_MODEL_TIER_TOO_LOW。
+        bool isPostLastWriteGate = writeSteps.Count == 0
+            || CanReachDeliveryWithoutWrite(checkStep.Id, writeSteps, deliveryTerminals, cfg, excludeStepId: string.Empty);
+        if (!isPostLastWriteGate)
+        {
+            return false;
+        }
+
         foreach (CompiledWorkflowCheckItem item in reviewerItems)
         {
             if (!item.RequireCandidateMatch)
@@ -1792,6 +1810,123 @@ public static class WorkflowPolicyEvaluator
         return null;
     }
 
+    /// <summary>
+    /// 收集仅由受信任 pre_impl 阶段 Brick 授予的非核心领域能力（例如 builtin:bricks/bug-repro-gate 授予的 bug_repro）。
+    /// 此类能力在实现写入前执行，静态图须校验 Entry-to-Delivery 全路径支配而非 Post-Last-Write 支配。
+    /// </summary>
+    private static HashSet<string> ComputePreImplDomainCapabilities(CompiledWorkflowGraph graph)
+    {
+        HashSet<string> preImplCaps = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> nonPreImplCaps = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (CompiledSubflowDomain domain in graph.SubflowDomains.Values)
+        {
+            if (domain.Brick?.Capabilities is not { Count: > 0 }
+                || !IsTrustedBrickSubflowRef(domain.SubflowRef))
+            {
+                continue;
+            }
+
+            bool isPreImpl = string.Equals(domain.Brick.Phase?.Trim(), "pre_impl", StringComparison.OrdinalIgnoreCase);
+            foreach (string rawCap in domain.Brick.Capabilities)
+            {
+                if (string.IsNullOrWhiteSpace(rawCap))
+                {
+                    continue;
+                }
+
+                string cap = rawCap.Trim();
+                if (WorkflowPolicyCapabilities.IsStrictlyDerivedCoreCapability(cap))
+                {
+                    continue;
+                }
+
+                if (isPreImpl)
+                {
+                    preImplCaps.Add(cap);
+                }
+                else
+                {
+                    nonPreImplCaps.Add(cap);
+                }
+            }
+        }
+
+        preImplCaps.ExceptWith(nonPreImplCaps);
+        return preImplCaps;
+    }
+
+    /// <summary>
+    /// Entry-to-Delivery 支配检测（面向 pre_impl 领域能力）：
+    /// 若存在任一从 EntryStepId 出发、未经过任何授予 capability 的受信任出口边直达交付终结集 D 的路径，
+    /// 返回该反例路径；否则返回 null。
+    /// </summary>
+    private static List<string>? FindUncoveredEntryToDeliveryPath(
+        string capability,
+        string entryStepId,
+        HashSet<string> deliveryTerminals,
+        Dictionary<string, List<CfgEdge>> cfg,
+        Dictionary<CfgEdge, HashSet<string>> edgeCapabilities)
+    {
+        if (string.IsNullOrWhiteSpace(entryStepId) || !cfg.ContainsKey(entryStepId))
+        {
+            return [entryStepId];
+        }
+
+        if (deliveryTerminals.Contains(entryStepId))
+        {
+            return [entryStepId];
+        }
+
+        Dictionary<string, string?> parent = new(StringComparer.Ordinal) { [entryStepId] = null };
+        Queue<string> queue = new();
+        queue.Enqueue(entryStepId);
+
+        while (queue.Count > 0)
+        {
+            string cur = queue.Dequeue();
+            if (!cfg.TryGetValue(cur, out List<CfgEdge>? edges))
+            {
+                continue;
+            }
+
+            foreach (CfgEdge edge in edges)
+            {
+                if (edgeCapabilities.TryGetValue(edge, out HashSet<string>? granted)
+                    && granted.Contains(capability))
+                {
+                    continue;
+                }
+
+                if (WorkflowTargets.IsBuiltinTerminal(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                if (deliveryTerminals.Contains(edge.ToStepId))
+                {
+                    List<string> path = [edge.ToStepId];
+                    string? p = cur;
+                    while (p is not null)
+                    {
+                        path.Add(p);
+                        parent.TryGetValue(p, out p);
+                    }
+
+                    path.Reverse();
+                    return path;
+                }
+
+                if (parent.TryAdd(edge.ToStepId, cur))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return null;
+    }
+
     private static HashSet<string> ComputeReachableNodes(string entryStepId, Dictionary<string, List<CfgEdge>> cfg)
     {
         HashSet<string> visited = new(StringComparer.Ordinal);
@@ -2017,16 +2152,12 @@ public static class WorkflowPolicyEvaluator
                 return true;
             }
 
-            bool allowedIsConcreteFile = !HasWildcard(allowedNorm) && !allowedNorm.EndsWith('/');
-            if (allowedIsConcreteFile)
+            if (policyRuleSet.IsMatch(allowedNorm))
             {
-                if (policyRuleSet.IsMatch(allowedNorm))
-                {
-                    return true;
-                }
-
-                continue;
+                return true;
             }
+
+            bool allowedNoWildcardNoSlash = !HasWildcard(allowedNorm) && !allowedNorm.EndsWith('/');
 
             foreach (string rawPolicy in policyGlobs)
             {
@@ -2046,18 +2177,38 @@ public static class WorkflowPolicyEvaluator
                     return true;
                 }
 
-                bool policyIsConcreteFile = !HasWildcard(policyNorm) && !policyNorm.EndsWith('/');
-                if (policyIsConcreteFile)
+                if (allowedRuleSet.IsMatch(policyNorm))
                 {
-                    if (allowedRuleSet.IsMatch(policyNorm))
-                    {
-                        return true;
-                    }
+                    return true;
+                }
 
+                bool policyNoWildcardNoSlash = !HasWildcard(policyNorm) && !policyNorm.EndsWith('/');
+
+                // 双侧均无通配符且无尾斜杠时，ScopePathMatcher 的双向 IsMatch 已精确覆盖相等与父子目录包含关系（避免同目录不同具体文件假阳性）。
+                if (allowedNoWildcardNoSlash && policyNoWildcardNoSlash)
+                {
                     continue;
                 }
 
-                if (TwoGlobPatternsCouldIntersect(allowedNorm, policyNorm))
+                // ScopePathMatcher.Compile 会将无通配符路径（如裸目录 "Src/Auth" 或 "Src/AgentBoard.Core"）同时注册为目录前缀树，
+                // 因此不能直接当成单文件早退跳过；若其可能代表目录（无已知具体文件扩展名，或另一侧静态目录前缀位于其下），按目录 glob 参与保守交集判定。
+                string effectiveAllowed = allowedNoWildcardNoSlash
+                    ? ExpandBarePathForConservativeIntersection(allowedNorm, policyNorm)
+                    : allowedNorm;
+                if (string.IsNullOrEmpty(effectiveAllowed))
+                {
+                    continue;
+                }
+
+                string effectivePolicy = policyNoWildcardNoSlash
+                    ? ExpandBarePathForConservativeIntersection(policyNorm, allowedNorm)
+                    : policyNorm;
+                if (string.IsNullOrEmpty(effectivePolicy))
+                {
+                    continue;
+                }
+
+                if (TwoGlobPatternsCouldIntersect(effectiveAllowed, effectivePolicy))
                 {
                     return true;
                 }
@@ -2065,6 +2216,40 @@ public static class WorkflowPolicyEvaluator
         }
 
         return false;
+    }
+
+    private static readonly HashSet<string> KnownConcreteFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".fs", ".vb", ".csproj", ".fsproj", ".vbproj", ".sln", ".props", ".targets",
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte",
+        ".py", ".pyi", ".go", ".rs", ".java", ".kt", ".kts", ".scala", ".swift",
+        ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+        ".md", ".txt", ".rst", ".adoc", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf",
+        ".html", ".htm", ".css", ".scss", ".sass", ".less", ".svg", ".sql", ".graphql", ".proto",
+        ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".cmd", ".bat", ".dockerfile", ".lock"
+    };
+
+    private static string ExpandBarePathForConservativeIntersection(string barePath, string otherPattern)
+    {
+        string asDirPrefix = barePath + "/";
+        string otherPrefix = ExtractStaticDirectoryPrefix(otherPattern);
+
+        // 若对方静态目录前缀明确位于 barePath 之下（如 barePath="Src/AgentBoard.Core", other="Src/AgentBoard.Core/**"），一定按目录展开。
+        if (otherPrefix.Length > 0 && otherPrefix.StartsWith(asDirPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return asDirPrefix + "**";
+        }
+
+        // 若 barePath 尾部带有明确源码/文档文件后缀（如 "Src/Readme.md"、"Src/Auth/Login.cs"），
+        // 且已通过双侧 IsMatch 判定未命中对方规则，则不再伪装成目录，避免 "Src/Readme.md" vs "Src/**/*.cs" 假阳性。
+        string? ext = ExtractTrailingLiteralExtension(barePath);
+        if (ext is not null && KnownConcreteFileExtensions.Contains(ext))
+        {
+            return string.Empty;
+        }
+
+        // 无后缀或非已知文件后缀（如 "Src/Auth"、"Src/AgentBoard.Core"）保守视为目录前缀，防止裸目录绕过策略。
+        return asDirPrefix + "**";
     }
 
     private static bool TwoGlobPatternsCouldIntersect(string a, string b)

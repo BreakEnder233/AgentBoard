@@ -1180,11 +1180,12 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         Assert.True(wfSchema.ErrorCodes.ContainsKey(CliErrorCodes.DRAFT_BRICK_UNAPPROVED));
 
         CliCapabilitiesSchemaResponse brickSchema = CliCapabilitiesCatalog.BuildSchema(topic: "brick", role: "orchestrator", includeExamples: true);
-        Assert.Equal(4, brickSchema.CommandCount);
+        Assert.Equal(5, brickSchema.CommandCount);
         Assert.Contains(brickSchema.Commands, c => c.Command == "brick list");
         Assert.Contains(brickSchema.Commands, c => c.Command == "brick get <brickRef>");
         Assert.Contains(brickSchema.Commands, c => c.Command == "brick draft <bareId>");
         Assert.Contains(brickSchema.Commands, c => c.Command == "brick drafts");
+        Assert.Contains(brickSchema.Commands, c => c.Command == "brick draft-get <draftId>");
 
         CliCapabilitiesSchemaResponse taskSchema = CliCapabilitiesCatalog.BuildSchema(topic: "task", role: "orchestrator", includeExamples: true);
         CliCommandSchemaDescriptor createCmd = Assert.Single(taskSchema.Commands, c => c.Command == "task create");
@@ -1478,6 +1479,53 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             Assert.Equal(
                 CliExitCodes.ConflictOrGovernanceGate,
                 CliExitCodes.FromHttpStatusAndErrorCode((int)staleSpliceResp.StatusCode, CliErrorCodes.STALE_GRAPH_VERSION));
+        }
+
+        // 2f) 直连 MCP 通道（toolProfile=worker）调 board_workflow_run(action=splice) 同样被 MultiRepoMcpDispatcher 拦截返回 403 CLI_ROLE_FORBIDDEN
+        MultiRepoMcpDispatcher dispatcher = host.Services.GetRequiredService<MultiRepoMcpDispatcher>();
+        JsonElement directWorkerSpliceArgs = JsonSerializer.SerializeToElement(new
+        {
+            action = "splice",
+            runId,
+            ifGraphVersion = 2,
+            op = "insert_before",
+            anchorStepId = "deliver",
+            brickRef = "repo:bricks/cli-ro-gate",
+            reason = "direct mcp worker should be denied"
+        });
+        ToolInvocationResult directWorkerRes = await dispatcher.InvokeToolAsync(
+            "board_workflow_run",
+            directWorkerSpliceArgs,
+            new ToolInvocationContext(
+                Channel: ToolInvocationChannel.Mcp,
+                Session: null,
+                RequestContext: null,
+                ExplicitRepoId: repo.Id,
+                Role: ProtocolConsts.ROLE_WORKER),
+            CancellationToken.None);
+        Assert.False(directWorkerRes.Ok);
+        Assert.Equal(CliErrorCodes.CLI_ROLE_FORBIDDEN, directWorkerRes.ErrorCode);
+        Assert.Equal(403, directWorkerRes.SuggestedHttpStatusCode);
+
+        // 2g) 未登记工作区 cwd 下调用 brick get repo:bricks/...（不传 repoId）不得静默漂移至其他激活仓，必须返回 409 UNREGISTERED_WORKSPACE_REPO
+        string unregisteredDir = Path.Combine(_tempRoot, "unregistered-cwd-dir");
+        Directory.CreateDirectory(unregisteredDir);
+        (HttpResponseMessage unregBrickResp, JsonElement unregBrickBody) = await PostCliInvokeAsync(
+            host.Client,
+            new
+            {
+                tool = "board_manage_workflows",
+                args = new
+                {
+                    action = "get_brick",
+                    brickRef = "repo:bricks/cli-ro-gate"
+                }
+            },
+            headers: new Dictionary<string, string> { [ProtocolConsts.HEADER_CWD] = unregisteredDir });
+        using (unregBrickResp)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, unregBrickResp.StatusCode);
+            Assert.Equal(CliErrorCodes.UNREGISTERED_WORKSPACE_REPO, unregBrickBody.GetProperty("error").GetProperty("code").GetString());
         }
     }
 
@@ -2105,6 +2153,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         public BoardRepositoryManager Manager => manager;
         public HttpClient Client => client;
         public HarnessAdapterRegistry Registry => registry;
+        public IServiceProvider Services => app.Services;
 
         public async ValueTask DisposeAsync()
         {

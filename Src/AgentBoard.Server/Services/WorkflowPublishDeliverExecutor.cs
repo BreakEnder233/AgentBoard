@@ -631,17 +631,37 @@ public sealed class WorkflowPublishDeliverExecutor
         // Stage 3 Fail-Closed 交付期策略终验（封堵 W 非空时通过 deliver(complete) 绕过治理策略与测试反作弊门禁）
         if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
         {
-            IReadOnlyCollection<string> changedForPolicy = [];
+            HashSet<string> changedForPolicy = new(StringComparer.OrdinalIgnoreCase);
             string? policyCandidateFingerprint = null;
-            if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath)
-                && await _vcsProvider.HasActiveWorkspaceAsync(detail.Task, cancellationToken).ConfigureAwait(false))
+            bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (hasActiveWorkspace || !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
             {
                 VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
                 policyCandidateFingerprint = string.IsNullOrWhiteSpace(snap.Fingerprint) ? null : snap.Fingerprint;
-                changedForPolicy = snap.ChangedPaths.Count > 0
-                    ? snap.ChangedPaths
-                    : (await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false)
-                        ?? (IReadOnlyCollection<string>)[]);
+                foreach (string p in snap.ChangedPaths)
+                {
+                    changedForPolicy.Add(p);
+                }
+
+                if (changedForPolicy.Count == 0)
+                {
+                    IReadOnlySet<string>? listed = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                    if (listed is not null)
+                    {
+                        foreach (string p in listed)
+                        {
+                            changedForPolicy.Add(p);
+                        }
+                    }
+                }
+
+                if (!snap.IsClean && snap.DirtyFiles is { Count: > 0 })
+                {
+                    foreach (string dirty in snap.DirtyFiles)
+                    {
+                        changedForPolicy.Add(dirty);
+                    }
+                }
             }
 
             TaskDeliveryGateService policyGate = _deliveryGateService
@@ -663,9 +683,12 @@ public sealed class WorkflowPublishDeliverExecutor
         _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
             WorkflowRunRecord latestRun = _workflowRepository.GetRun(run.RunId) ?? run;
+            int expectedGraphVersion = latestRun.GraphVersion;
+            string? expectedExecId = latestRun.CurrentExecutionId;
+            CompiledWorkflowGraph latestGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(latestRun);
             WorkflowStepExecutionRecord latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId) ?? exec;
 
-            WorkflowAdvanceResult adv = _engine.Advance(latestRun, latestExec, graph, new WorkflowAdvanceRequest
+            WorkflowAdvanceResult adv = _engine.Advance(latestRun, latestExec, latestGraph, new WorkflowAdvanceRequest
             {
                 StepToken = latestRun.CurrentStepToken!,
                 Succeeded = true,
@@ -683,7 +706,11 @@ public sealed class WorkflowPublishDeliverExecutor
                 _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
             }
 
-            _workflowRepository.UpdateRun(latestRun);
+            _workflowRepository.UpdateRunWithCasOrThrow(
+                latestRun,
+                expectedGraphVersion,
+                expectedExecId,
+                checkCurrentExecutionId: true);
 
             IReadOnlyList<TaskItem> allTasks = repo.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(t => t.Id);

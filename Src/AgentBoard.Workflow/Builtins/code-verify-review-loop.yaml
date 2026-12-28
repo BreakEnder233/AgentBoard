@@ -79,7 +79,7 @@ steps:
   - id: review
     title: 独立代码审查（Candidate）
     kind: agent
-    workspace: isolated
+    workspace: read_only
     session: fresh
     sessionLocalFallback: subagent
     model: "{{inputs.reviewModel}}"

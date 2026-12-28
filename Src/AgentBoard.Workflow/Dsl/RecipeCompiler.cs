@@ -81,10 +81,11 @@ public sealed class RecipeCompiler
         }
 
         Dictionary<string, WorkflowSourceDocument> overlayDraftDocuments = new(StringComparer.Ordinal);
+        WorkflowSourceDocument? baseDoc = null;
         WorkflowDefinition? definition = mode switch
         {
             WorkflowRecipeMode.Chain => BuildChainDefinition(recipe, overlayDraftDocuments, diagnostics),
-            WorkflowRecipeMode.Extend => BuildExtendDefinition(recipe, overlayDraftDocuments, diagnostics),
+            WorkflowRecipeMode.Extend => BuildExtendDefinition(recipe, overlayDraftDocuments, diagnostics, out baseDoc),
             _ => null
         };
 
@@ -104,10 +105,10 @@ public sealed class RecipeCompiler
         WorkflowSourceDocument syntheticDoc = new(
             CanonicalRef: $"repo:{bareId}",
             BareId: bareId,
-            Layer: WorkflowSourceLayer.Repo,
+            Layer: baseDoc?.Layer ?? WorkflowSourceLayer.Repo,
             YamlContent: serializedYaml,
             SourceSha256: WorkflowCompiler.ComputeSha256(serializedYaml),
-            RootDirectory: null,
+            RootDirectory: baseDoc?.RootDirectory,
             FilePath: null,
             IsReadOnly: true);
 
@@ -238,8 +239,10 @@ public sealed class RecipeCompiler
     private WorkflowDefinition? BuildExtendDefinition(
         WorkflowRecipeSpec recipe,
         Dictionary<string, WorkflowSourceDocument> overlayDraftDocuments,
-        List<WorkflowDiagnostic> diagnostics)
+        List<WorkflowDiagnostic> diagnostics,
+        out WorkflowSourceDocument? resolvedBaseDoc)
     {
+        resolvedBaseDoc = null;
         if (string.IsNullOrWhiteSpace(recipe.Extends))
         {
             diagnostics.Add(new WorkflowDiagnostic("RECIPE_EXTENDS_REQUIRED", "mode=extend 的 Recipe 必须声明 extends 基座模板引用。"));
@@ -254,6 +257,8 @@ public sealed class RecipeCompiler
                 $"Recipe extends 引用的基座工作流 '{recipe.Extends}' 不存在。"));
             return null;
         }
+
+        resolvedBaseDoc = baseDoc;
 
         WorkflowParseResult parsedBase = WorkflowYamlParser.Parse(baseDoc.YamlContent);
         if (!parsedBase.Succeeded || parsedBase.Definition is null)
@@ -996,6 +1001,7 @@ public sealed class RecipeCompiler
                 return anchorStep.Next;
 
             case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
                 return anchorStep.OnPass;
 
             case WorkflowStepKind.Approval:
@@ -1053,6 +1059,7 @@ public sealed class RecipeCompiler
                 break;
 
             case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
                 anchorStep.OnPass = newTargetId;
                 break;
 
@@ -1106,7 +1113,7 @@ public sealed class RecipeCompiler
                 step.Next = newTargetId;
             }
 
-            if (step.Kind == WorkflowStepKind.Verify
+            if (step.Kind is WorkflowStepKind.Verify or WorkflowStepKind.Publish
                 && string.Equals(step.OnPass, anchorStepId, StringComparison.Ordinal))
             {
                 step.OnPass = newTargetId;

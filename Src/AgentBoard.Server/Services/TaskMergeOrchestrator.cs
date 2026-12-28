@@ -149,6 +149,15 @@ public sealed class TaskMergeOrchestrator
                 IndependentDiffReviewResult? completedReviewInGuard = null;
                 Func<VcsPreCommitGuardContext, Task<string?>> effectiveGuard = async ctx =>
                 {
+                    // 先等待并行独立 Diff 审查完成并落库 RecordReview，再执行 preCommitGuard（含 Stage 3 策略账本终验），
+                    // 避免在独立审查尚未写库前就误判缺失 independent_review。
+                    IndependentDiffReviewResult reviewRes = await parallelReviewTask.ConfigureAwait(false);
+                    completedReviewInGuard = reviewRes;
+                    if (!reviewRes.Passed)
+                    {
+                        return FormatDiffReviewFailure(reviewRes);
+                    }
+
                     if (preCommitGuard is not null)
                     {
                         string? baseErr = await preCommitGuard(ctx).ConfigureAwait(false);
@@ -158,9 +167,7 @@ public sealed class TaskMergeOrchestrator
                         }
                     }
 
-                    IndependentDiffReviewResult reviewRes = await parallelReviewTask.ConfigureAwait(false);
-                    completedReviewInGuard = reviewRes;
-                    return reviewRes.Passed ? null : FormatDiffReviewFailure(reviewRes);
+                    return null;
                 };
 
                 try
@@ -624,7 +631,12 @@ public sealed class TaskMergeOrchestrator
                     TaskDeliveryGateService policyGate = _deliveryGateService
                         ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
                     await policyGate
-                        .EnsureWorkflowPolicyComplianceForDeliveryAsync(detail, changedForScope, candidate.Fingerprint, cancellationToken)
+                        .EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                            detail,
+                            changedForScope,
+                            candidate.Fingerprint,
+                            cancellationToken,
+                            deferAutoImplementVerificationLedger: asyncSubmitEligible && detail.Task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
                         .ConfigureAwait(false);
                 }
                 if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))

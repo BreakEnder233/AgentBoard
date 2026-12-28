@@ -19,9 +19,6 @@ brick:
     - task_bound
     - delegated
   workspaceRequirement: read_only
-  lockedInputs:
-    - requireCandidateMatchMode
-    - recordReviewOnPass
   defaultExitMap:
     consensus: $next
     escalated: $escalate

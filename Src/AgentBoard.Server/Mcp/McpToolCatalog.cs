@@ -1664,15 +1664,19 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "action", "runId" },
+                    required = new[] { "action" },
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "get", "resolve" } },
+                        action = new { type = "string", @enum = new[] { "get", "resolve", "approve_draft_trial", "promote_draft", "reject_draft" } },
                         runId = new { type = "string" },
                         approved = new { type = "boolean" },
                         approvalNonce = new { type = "string" },
                         note = new { type = "string" },
-                        approvedScopes = new { type = "array", items = new { type = "string" } }
+                        approvedScopes = new { type = "array", items = new { type = "string" } },
+                        draftId = new { type = "string" },
+                        expectedContentSha256 = new { type = "string" },
+                        targetLayer = new { type = "string" },
+                        reviewer = new { type = "string" }
                     }
                 },
                 _meta = appOnlyMeta

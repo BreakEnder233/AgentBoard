@@ -774,7 +774,8 @@ public sealed class TaskDeliveryGateService
         string? candidateWorkspacePathOverride = null,
         string? baselineRefOverride = null,
         WorkflowRunRecord? activeRunOverride = null,
-        CompiledWorkflowGraph? activeGraphOverride = null)
+        CompiledWorkflowGraph? activeGraphOverride = null,
+        bool deferAutoImplementVerificationLedger = false)
     {
         ArgumentNullException.ThrowIfNull(detail);
         if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
@@ -783,7 +784,7 @@ public sealed class TaskDeliveryGateService
         }
 
         TaskItem task = detail.Task;
-        if (task.ExecutionMode is Enum_ExecutionMode.PlanOnly or Enum_ExecutionMode.Manual)
+        if (task.ExecutionMode is Enum_ExecutionMode.PlanOnly or Enum_ExecutionMode.Manual or Enum_ExecutionMode.ExternalSession)
         {
             return;
         }
@@ -833,6 +834,13 @@ public sealed class TaskDeliveryGateService
         WorkflowDeliveryLedgerContext ledgerContext;
         if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
         {
+            if (deferAutoImplementVerificationLedger)
+            {
+                // 异步合入队列模式下，测试与独立 Diff 审查将在 ProcessMergeAsync 串行/并行完成后再执行 Stage 3 账本终验；
+                // 此处仅保留上述 enforceNewTestAntiCheat 即时拦截，避免在独立审查尚未启动前误阻交卷。
+                return;
+            }
+
             bool hasPassedTest = false;
             if (_testQueueService is not null)
             {
@@ -847,9 +855,8 @@ public sealed class TaskDeliveryGateService
             {
                 TaskReviewRecord? latestReview = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
                 if (latestReview is not null
-                    && latestReview.Verdict == Enum_ReviewVerdict.Passed
                     && string.Equals(latestReview.CandidateFingerprint?.Trim(), candidateFingerprint.Trim(), StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(latestReview.Reviewer?.Trim(), "agent:self-inline", StringComparison.OrdinalIgnoreCase))
+                    && IsIndependentReviewRecord(latestReview))
                 {
                     hasPassedIndependentReview = true;
                 }
@@ -899,6 +906,30 @@ public sealed class TaskDeliveryGateService
                 candidateFingerprint: candidateFingerprint,
                 suggestedActions: BuildPolicySuggestedActions(task, deliveryResult, requireSpliceCode: false));
         }
+    }
+
+    public static bool IsIndependentReviewRecord(TaskReviewRecord review)
+    {
+        if (review.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            return false;
+        }
+
+        string reviewer = review.Reviewer?.Trim() ?? string.Empty;
+        string role = review.ReviewerRole?.Trim() ?? string.Empty;
+
+        // 显式拒绝一切自审/提交内联自审（含 TaskGovernanceService 实际写入的 "agent-submit-inline" 与默认 "agent"）
+        if (string.Equals(reviewer, "agent-submit-inline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(reviewer, "agent:self-inline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(reviewer, "agent", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.Equals(reviewer, "independent-diff-reviewer", StringComparison.OrdinalIgnoreCase)
+            || reviewer.StartsWith("workflow:", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "independent_subagent", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task EnsurePolicyTestAntiCheatValidAsync(

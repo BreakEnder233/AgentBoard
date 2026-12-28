@@ -336,7 +336,7 @@ steps:
     title: 独占宿主原子基准采集（可选）
     kind: agent
     when: "{{inputs.enableBenchmarkStep}}"
-    workspace: inherit
+    workspace: read_only
     session: fresh
     model: "{{inputs.fastModel}}"
     skills:
@@ -433,6 +433,7 @@ steps:
   - id: pareto_decide
     title: Pareto 多轮收益与收敛决策
     kind: decision
+    workspace: read_only
     model: "{{inputs.proModel}}"
     prompt: |
       请基于第 R{{run.round}} 轮归档产物 `HANDOFF_STATE.md`、`OPTIMIZATION_LOG.md` 与基准报告 `rounds/r{{run.round}}/benchmark.md` 做出结构化 Pareto 决策：

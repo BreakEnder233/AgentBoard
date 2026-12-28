@@ -862,6 +862,33 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
             {
+                string? runAction = McpJsonArgReader.GetString(args, "action")?.Trim();
+                if (string.Equals(context.Role, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(runAction, "splice", StringComparison.OrdinalIgnoreCase))
+                {
+                    sw.Stop();
+                    const string forbiddenMsg = "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。";
+                    return new ToolInvocationResult(
+                        Ok: false,
+                        ToolName: toolName,
+                        Data: null,
+                        Text: $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] {forbiddenMsg}",
+                        ResolvedRepoId: null,
+                        BoundTaskId: null,
+                        ElapsedMs: sw.ElapsedMilliseconds,
+                        ErrorCode: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                        ErrorMessage: forbiddenMsg,
+                        ErrorDetails: new
+                        {
+                            code = CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                            tool = toolName,
+                            action = "splice",
+                            role = context.Role,
+                            error = forbiddenMsg
+                        },
+                        SuggestedHttpStatusCode: StatusCodes.Status403Forbidden);
+                }
+
                 string? runRepoSelector = softRepoSelector;
                 if (RequiresRegisteredRepoForWorkflowRun(args))
                 {
@@ -1650,6 +1677,8 @@ public sealed class MultiRepoMcpDispatcher
         string? layer = McpJsonArgReader.GetString(args, "layer")?.Trim().ToLowerInvariant();
         string? carrier = McpJsonArgReader.GetString(args, "carrier")?.Trim().ToLowerInvariant();
         string? workflowId = McpJsonArgReader.GetString(args, "workflowId")?.Trim();
+        string? brickRef = McpJsonArgReader.GetString(args, "brickRef")?.Trim();
+        string? brick = McpJsonArgReader.GetString(args, "brick")?.Trim();
         string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
         long? taskId = McpJsonArgReader.GetLong(args, "taskId");
 
@@ -1678,8 +1707,9 @@ public sealed class MultiRepoMcpDispatcher
             return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(workflowId) &&
-            workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+        if ((!string.IsNullOrWhiteSpace(workflowId) && workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(brickRef) && brickRef.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(brick) && brick.StartsWith("repo:", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }
@@ -1720,8 +1750,11 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         string? workflowId = McpJsonArgReader.GetString(args, "workflowId")?.Trim();
-        if (!string.IsNullOrWhiteSpace(workflowId) &&
-            workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+        string? brickRef = McpJsonArgReader.GetString(args, "brickRef")?.Trim();
+        string? brick = McpJsonArgReader.GetString(args, "brick")?.Trim();
+        if ((!string.IsNullOrWhiteSpace(workflowId) && workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(brickRef) && brickRef.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(brick) && brick.StartsWith("repo:", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }

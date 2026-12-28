@@ -443,12 +443,13 @@ public sealed class ReadOnlyWorkspaceGuardService
             }
         }
 
-        if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        string? effectiveDataDir = ResolveEffectiveDataDirectory();
+        if (string.IsNullOrWhiteSpace(effectiveDataDir))
         {
             return;
         }
 
-        string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+        string dir = Path.Combine(effectiveDataDir, "readonly-baselines");
         if (!Directory.Exists(dir))
         {
             return;
@@ -518,9 +519,10 @@ public sealed class ReadOnlyWorkspaceGuardService
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(_config.DataDirectory))
+        string? effectiveDataDirForRefresh = ResolveEffectiveDataDirectory();
+        if (!string.IsNullOrWhiteSpace(effectiveDataDirForRefresh))
         {
-            string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+            string dir = Path.Combine(effectiveDataDirForRefresh, "readonly-baselines");
             if (Directory.Exists(dir))
             {
                 try
@@ -601,7 +603,7 @@ public sealed class ReadOnlyWorkspaceGuardService
             ignorePatterns.AddRange(_config.VcsIgnorePatterns);
         }
 
-        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.DataDirectory);
+        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, ResolveEffectiveDataDirectory());
         AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.WorktreeRoot);
         ScopePathMatcher.ScopeRuleSet ignoreRules = ScopePathMatcher.Compile(ignorePatterns);
 
@@ -1205,9 +1207,25 @@ public sealed class ReadOnlyWorkspaceGuardService
         }
     }
 
-    private string? ResolveReadOnlyBaselineFilePath(string scopeKey)
+    private string? ResolveEffectiveDataDirectory()
     {
         if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.RepositoryRoot))
+        {
+            return _config.ResolveDataDirectoryPath();
+        }
+
+        return _config.DataDirectory;
+    }
+
+    private string? ResolveReadOnlyBaselineFilePath(string scopeKey)
+    {
+        string? effectiveDataDir = ResolveEffectiveDataDirectory();
+        if (string.IsNullOrWhiteSpace(effectiveDataDir))
         {
             return null;
         }
@@ -1218,6 +1236,6 @@ public sealed class ReadOnlyWorkspaceGuardService
             safeName = $"{safeName[..64]}_{TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(scopeKey))[..12]}";
         }
 
-        return Path.Combine(_config.DataDirectory, "readonly-baselines", $"{safeName}.json");
+        return Path.Combine(effectiveDataDir, "readonly-baselines", $"{safeName}.json");
     }
 }

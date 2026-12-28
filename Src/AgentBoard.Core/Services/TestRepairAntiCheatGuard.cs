@@ -225,7 +225,8 @@ public static partial class TestRepairAntiCheatGuard
                 CandidateRealAssertionCount: candRealAsserts);
         }
 
-        if (candMethods < 1)
+        bool isSupportHelperFile = IsTestSupportOrFixtureFile(relativePath);
+        if (candMethods < 1 && !isSupportHelperFile)
         {
             return new TestRepairAntiCheatResult(
                 Passed: false,
@@ -1153,4 +1154,61 @@ public static partial class TestRepairAntiCheatGuard
 
     [GeneratedRegex(@"Assert\s*\.\s*True\s*\(\s*true\s*[,)]|Assert\s*\.\s*False\s*\(\s*false\s*[,)]|Assert\s*\.\s*Equal\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*\)|Assert\s*\.\s*Pass\s*\(|expect\s*\(\s*true\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*true\s*\)|expect\s*\(\s*1\s*\)\s*\.\s*to(?:Be|Equal)\s*\(\s*1\s*\)|^\s*assert\s+(?:True\b|1\s*==\s*1|0\s*==\s*0)|assert!\s*\(\s*true\s*\)|assert_eq!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*\)", RegexOptions.Multiline)]
     private static partial Regex TautologicalAssertionRegex();
+
+    private static bool IsTestSupportOrFixtureFile(string? relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            return false;
+        }
+
+        string norm = relativePath.Replace('\\', '/').Trim();
+        string fileName = Path.GetFileNameWithoutExtension(norm);
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        // 若文件名本身明显是测试类/测试套件（如 FooTests.cs、foo.spec.ts、test_foo.py、foo_test.go），绝不豁免 NEW_TEST_NO_METHODS。
+        if (fileName.EndsWith("Test", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Tests", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Spec", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Specs", StringComparison.OrdinalIgnoreCase)
+            || fileName.StartsWith("test_", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("_test", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".test", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".spec", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string[] segments = norm.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length - 1; i++)
+        {
+            string seg = segments[i];
+            if (seg.Equals("TestHelpers", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("Helpers", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("Fixtures", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("Mocks", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("Fakes", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("Stubs", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("TestSupport", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return fileName.EndsWith("Helper", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Helpers", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Fixture", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Fixtures", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Mock", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Mocks", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Fake", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Fakes", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Stub", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Stubs", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Builder", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith("Harness", StringComparison.OrdinalIgnoreCase);
+    }
 }

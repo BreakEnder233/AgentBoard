@@ -842,8 +842,8 @@ public static class CliCapabilitiesCatalog
             "agentboard wf bricks --tag perf"),
 
         Cmd("wf", "wf splice <runId>", "board_workflow_run", RolesOrchOps, true, true, "optional", false,
-            "Monotonically splice a Brick into an active task_bound workflow run with graph_version CAS and crash-safe idempotency",
-            Schema(["runId", "ifGraphVersion", "op", "anchorStepId", "brickRef", "reason", "idempotencyKey"], new()
+            "Monotonically splice a Brick or approved Draft into an active task_bound workflow run with graph_version CAS and crash-safe idempotency",
+            Schema(["runId", "ifGraphVersion", "op", "anchorStepId", "reason", "idempotencyKey"], new()
             {
                 ["runId"] = Prop("string", "positional[2]|--run-id"),
                 ["ifGraphVersion"] = Prop("integer", "--if-graph-version", description: "Required optimistic graph_version lock (409 STALE_GRAPH_VERSION on mismatch)"),
@@ -852,8 +852,10 @@ public static class CliCapabilitiesCatalog
                 ["anchorStepId"] = Prop("string", "--anchor-step", description: "Target future top-level step ID or top-level SubflowDomain ID"),
                 ["anchorExit"] = Prop("string", "--exit", description: "Required when insert_after targets a top-level SubflowDomain outer boundary"),
                 ["anchorBranch"] = Prop("string", "--branch", description: "Required when insert_after targets a Decision step (must have Role=Pass)"),
-                ["brickRef"] = Prop("string", "--brick", description: "Canonical Brick subflow ref (builtin:/global:/repo:)"),
+                ["brickRef"] = Prop("string", "--brick", description: "Canonical Brick subflow ref (builtin:/global:/repo:; mutually exclusive with draftRef)"),
+                ["draftRef"] = Prop("object", "--draft-id + --draft-sha256", description: "Approved out-of-repo Draft ref { draftId, sha256 } (mutually exclusive with brickRef)"),
                 ["with"] = Prop("object", "--with", description: "Repeatable key=value bindings or JSON object"),
+                ["exits"] = Prop("object", "--exits", description: "Repeatable exit=target overrides or JSON object"),
                 ["reason"] = Prop("string", "--reason|-r"),
                 ["idempotencyKey"] = Prop("string", "--key|--idempotency-key")
             }),
@@ -904,6 +906,14 @@ public static class CliCapabilitiesCatalog
                 ["offset"] = Prop("integer", "--offset")
             }),
             "agentboard brick drafts --status pending"),
+
+        Cmd("brick", "brick draft-get <draftId>", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
+            "Inspect a single out-of-repo workflow draft asset by draftId",
+            Schema(["draftId"], new()
+            {
+                ["draftId"] = Prop("string", "positional[2]|--draft-id|--id")
+            }),
+            "agentboard brick draft-get wfd_abc123"),
 
         Cmd("wf", "wf lesson-lifecycle", "board_manage_workflows", RolesOrchOps, false, true, "none", false,
             "Evaluate repository lesson lifecycle promotion and retirement candidates",
