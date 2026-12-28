@@ -81,6 +81,17 @@ public sealed class WorkflowApplicationService
             : repoSelector;
         BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(effectiveSelector);
 
+        string? defaultRepoAdapter = !string.IsNullOrWhiteSpace(ctx?.Config.DefaultAdapter)
+            && !string.Equals(ctx.Config.DefaultAdapter, "auto", StringComparison.OrdinalIgnoreCase)
+            ? ctx.Config.DefaultAdapter.Trim()
+            : null;
+        string? effectiveAdapterName = !string.IsNullOrWhiteSpace(request.AdapterName)
+            ? request.AdapterName.Trim()
+            : defaultRepoAdapter;
+        string? effectiveModel = !string.IsNullOrWhiteSpace(request.Model)
+            ? request.Model.Trim()
+            : (!string.IsNullOrWhiteSpace(ctx?.Config.DefaultModel) ? ctx.Config.DefaultModel.Trim() : null);
+
         DelegatedWorkflowStartRequest effectiveRequest = new()
         {
             WorkflowRef = request.WorkflowRef,
@@ -88,8 +99,8 @@ public sealed class WorkflowApplicationService
             RepoRoot = ctx?.Config.RepositoryRoot ?? request.RepoRoot,
             ParentRunId = request.ParentRunId,
             Inputs = request.Inputs,
-            AdapterName = request.AdapterName,
-            Model = request.Model,
+            AdapterName = effectiveAdapterName,
+            Model = effectiveModel,
             SessionId = request.SessionId,
             MaxTokens = request.MaxTokens,
             MaxCostUsd = request.MaxCostUsd,

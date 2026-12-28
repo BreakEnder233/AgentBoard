@@ -2263,12 +2263,37 @@ public sealed class DelegatedWorkflowService
                     ]
                 };
 
+                string? requestedModel = exec.Model ?? run.Model;
                 AdapterLaunchDegradedException? lastDegradedEx = null;
                 foreach (IHarnessAdapter candidate in candidates)
                 {
+                    string? candidateModel = requestedModel;
+                    if (!string.IsNullOrWhiteSpace(candidateModel)
+                        && UserModelTiersConfig.TryNormalizeTierKey(candidateModel, out string normalizedTierKey))
+                    {
+                        candidateModel = candidate.ResolveUnconfiguredTierFallback(normalizedTierKey, candidateModel);
+                    }
+
+                    AdapterLaunchRequest candidateLaunchReq = new()
+                    {
+                        OwnerKind = launchReq.OwnerKind,
+                        Task = launchReq.Task,
+                        Delegation = launchReq.Delegation,
+                        SessionTitle = launchReq.SessionTitle,
+                        Prompt = launchReq.Prompt,
+                        ExecutionMode = launchReq.ExecutionMode,
+                        RepositoryRoot = launchReq.RepositoryRoot,
+                        WorktreePath = launchReq.WorktreePath,
+                        ModelOverride = candidateModel,
+                        ReadOnlyModeKind = launchReq.ReadOnlyModeKind,
+                        PromptTempDirectory = launchReq.PromptTempDirectory,
+                        RepositoryId = launchReq.RepositoryId,
+                        Tags = launchReq.Tags
+                    };
+
                     try
                     {
-                        launched = await candidate.LaunchSessionAsync(launchReq, cancellationToken).ConfigureAwait(false);
+                        launched = await candidate.LaunchSessionAsync(candidateLaunchReq, cancellationToken).ConfigureAwait(false);
                         effectiveAdapterName = candidate.Name;
                         break;
                     }
