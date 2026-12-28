@@ -18,6 +18,16 @@ public sealed record CompiledTaskWorkflowRecipe(
 
 public delegate CompiledTaskWorkflowRecipe TaskWorkflowRecipeCompiler(string recipeJson, TaskItem? existingTask);
 
+public sealed record TaskPolicyValidationContext(
+    TaskItem CandidateTask,
+    TaskItem? ExistingTask,
+    CompiledTaskWorkflowRecipe? IncomingCompiledRecipe,
+    IReadOnlyList<string> ResolvedTagNames,
+    bool IsCreate,
+    bool IsScopeOrTagExpansionOnActiveTask);
+
+public delegate void TaskPolicyValidator(TaskPolicyValidationContext context);
+
 public sealed class TaskBoardService
 {
     private readonly ITaskRepository _repository;
@@ -34,6 +44,7 @@ public sealed class TaskBoardService
     private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
     private volatile RepoKnowledgeService? _knowledgeService;
     private volatile TaskWorkflowRecipeCompiler? _workflowRecipeCompiler;
+    private volatile TaskPolicyValidator? _taskPolicyValidator;
     private readonly ConcurrentDictionary<long, (string SessionId, bool IsReadOnly)> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
     private readonly List<TaskItem> _pendingHumanActionNotifications = [];
@@ -81,6 +92,7 @@ public sealed class TaskBoardService
         }
     }
 
+    public ITaskRepository Repository => _repository;
     public BoardProjectConfig Config => _config;
     public BoardChangeNotifier Notifier => _notifier;
     public BoardRuntimeController Runtime => _runtimeController;
@@ -101,6 +113,33 @@ public sealed class TaskBoardService
     public void AttachWorkflowRecipeCompiler(TaskWorkflowRecipeCompiler? compiler)
     {
         _workflowRecipeCompiler = compiler;
+    }
+
+    public void AttachTaskPolicyValidator(TaskPolicyValidator? validator)
+    {
+        _taskPolicyValidator = validator;
+    }
+
+    private List<string> ResolveTagNames(IReadOnlyCollection<long> tagIds)
+    {
+        if (_tagService is null || tagIds is null || tagIds.Count == 0)
+        {
+            return [];
+        }
+
+        Dictionary<long, string> tagMap = _tagService.GetAllTags()
+            .Where(t => !string.IsNullOrWhiteSpace(t.Name))
+            .ToDictionary(t => t.Id, t => t.Name.Trim());
+        List<string> names = [];
+        foreach (long id in tagIds)
+        {
+            if (tagMap.TryGetValue(id, out string? name))
+            {
+                names.Add(name);
+            }
+        }
+
+        return names;
     }
 
     public TaskWorkflowRecipeRecord? GetTaskWorkflowRecipe(long taskId)
@@ -685,6 +724,22 @@ public sealed class TaskBoardService
                 throw new InvalidOperationException($"工单 #{taskId} 已处于终态 {task.Status}，不能再编辑。");
             }
 
+            TaskItem existingTaskSnapshot = new()
+            {
+                Id = task.Id,
+                Title = task.Title,
+                Status = task.Status,
+                ExecutionMode = task.ExecutionMode,
+                WorkflowId = task.WorkflowId,
+                WorkflowRunId = task.WorkflowRunId,
+                HasWorkflowRecipe = task.HasWorkflowRecipe,
+                CompiledRecipeSha256 = task.CompiledRecipeSha256,
+                VerifyPreset = task.VerifyPreset,
+                Model = task.Model,
+                TagIds = [.. task.TagIds],
+                AllowedScopes = [.. task.AllowedScopes]
+            };
+
             if (request.Title is not null)
             {
                 ValidateTitleAndPriority(request.Title, request.Priority ?? task.Priority);
@@ -919,6 +974,20 @@ public sealed class TaskBoardService
             else if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
             {
                 ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+            }
+
+            if (_config.WorkflowPolicies is { Count: > 0 } && _taskPolicyValidator is not null)
+            {
+                bool isActiveOrFrozen = !string.IsNullOrWhiteSpace(existingTaskSnapshot.WorkflowRunId)
+                    || existingTaskSnapshot.Status is not (Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued);
+                bool tagsOrScopesUpdated = request.TagIds is not null || request.AllowedScopes is not null;
+                _taskPolicyValidator(new TaskPolicyValidationContext(
+                    CandidateTask: task,
+                    ExistingTask: existingTaskSnapshot,
+                    IncomingCompiledRecipe: compiledUpdatedRecipe,
+                    ResolvedTagNames: ResolveTagNames(task.TagIds),
+                    IsCreate: false,
+                    IsScopeOrTagExpansionOnActiveTask: isActiveOrFrozen && tagsOrScopesUpdated));
             }
 
             task.UpdatedAtUtc = now;
@@ -1322,6 +1391,18 @@ public sealed class TaskBoardService
                     else if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
                     {
                         ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                    }
+
+                    if (_config.WorkflowPolicies is { Count: > 0 } && _taskPolicyValidator is not null)
+                    {
+                        bool isActiveOrFrozen = !string.IsNullOrWhiteSpace(task.WorkflowRunId) || !preExecution;
+                        _taskPolicyValidator(new TaskPolicyValidationContext(
+                            CandidateTask: task,
+                            ExistingTask: null,
+                            IncomingCompiledRecipe: null,
+                            ResolvedTagNames: ResolveTagNames(task.TagIds),
+                            IsCreate: false,
+                            IsScopeOrTagExpansionOnActiveTask: isActiveOrFrozen && (tagsChanged || allowedScopesChanged)));
                     }
 
                     task.UpdatedAtUtc = now;
@@ -4385,6 +4466,17 @@ public sealed class TaskBoardService
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
+
+        if (_config.WorkflowPolicies is { Count: > 0 } && _taskPolicyValidator is not null)
+        {
+            _taskPolicyValidator(new TaskPolicyValidationContext(
+                CandidateTask: item,
+                ExistingTask: null,
+                IncomingCompiledRecipe: compiledRecipe,
+                ResolvedTagNames: ResolveTagNames(distinctTags),
+                IsCreate: true,
+                IsScopeOrTagExpansionOnActiveTask: false));
+        }
 
         _repository.ExecuteInTransaction(() =>
         {

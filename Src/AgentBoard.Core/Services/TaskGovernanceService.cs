@@ -12,6 +12,13 @@ using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Core.Services;
 
+public sealed record ScopeExpansionPolicyValidationContext(
+    TaskItem Task,
+    IReadOnlyList<string> ProposedCumulativeAllowedScopes,
+    IReadOnlyList<string> NewlyRequestedPaths);
+
+public delegate void ScopeExpansionPolicyValidator(ScopeExpansionPolicyValidationContext context);
+
 /// <summary>
 /// 研发过程治理账本与三大门禁核心服务：
 /// 负责方案指纹版本、批准修改范围累计与扩范围审批、评审与候选树绑定、交付字节校验与轮次记录。
@@ -86,6 +93,7 @@ public sealed partial class TaskGovernanceService
     private volatile ITestFailureEvidenceProvider? _testFailureEvidenceProvider;
     private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _testProjectRootsResolver;
     private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _nonTestProjectRootsResolver;
+    private volatile ScopeExpansionPolicyValidator? _scopePolicyValidator;
 
     /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
     public event Action<ParentEscalationEvent>? ParentEscalationRaised;
@@ -156,6 +164,11 @@ public sealed partial class TaskGovernanceService
     public void AttachKnowledgeService(RepoKnowledgeService? service)
     {
         _knowledgeService = service;
+    }
+
+    public void AttachScopePolicyValidator(ScopeExpansionPolicyValidator? validator)
+    {
+        _scopePolicyValidator = validator;
     }
 
     public void AttachTestFailureEvidenceProvider(
@@ -618,6 +631,16 @@ public sealed partial class TaskGovernanceService
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
+        // Stage 2 Fail-Closed Policy 检查：若扩范围触发新增 Policy 且当前冻结图/配置未满足，阻断扩权并返回 409 POLICY_REQUIRES_SPLICE。
+        if (_config.WorkflowPolicies is { Count: > 0 } && _scopePolicyValidator is not null)
+        {
+            List<string> projectedCumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out _);
+            _scopePolicyValidator(new ScopeExpansionPolicyValidationContext(
+                Task: task,
+                ProposedCumulativeAllowedScopes: projectedCumulative,
+                NewlyRequestedPaths: normalizedNew));
+        }
+
         string? evidenceRepairRejectReason = null;
         if (_config.EnableEvidenceBackedTestRepair &&
             _testAutoExpandEvaluator.TryEvaluateEvidenceBackedTestRepair(
@@ -851,6 +874,14 @@ public sealed partial class TaskGovernanceService
             }
 
             List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, pathsToAdd, out addedPaths);
+            if (_config.WorkflowPolicies is { Count: > 0 } && _scopePolicyValidator is not null)
+            {
+                _scopePolicyValidator(new ScopeExpansionPolicyValidationContext(
+                    Task: task,
+                    ProposedCumulativeAllowedScopes: cumulative,
+                    NewlyRequestedPaths: pathsToAdd));
+            }
+
             nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
 
             task.AllowedScopes = cumulative;

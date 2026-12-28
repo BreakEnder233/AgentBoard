@@ -33,6 +33,9 @@ public sealed class TaskDeliveryGateService
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly TaskStorageService? _storageService;
     private readonly RepoKnowledgeService? _knowledgeService;
+    private volatile IWorkflowRunRepository? _workflowRunRepository;
+    private volatile IWorkflowGraphResolver? _graphResolver;
+    private volatile TagService? _tagService;
 
     public TaskDeliveryGateService(
         TaskBoardService boardService,
@@ -48,6 +51,19 @@ public sealed class TaskDeliveryGateService
         _testQueueService = testQueueService;
         _storageService = storageService;
         _knowledgeService = knowledgeService;
+    }
+
+    public void AttachWorkflowPolicyRuntime(
+        IWorkflowRunRepository? workflowRunRepository,
+        IWorkflowGraphResolver? graphResolver,
+        TagService? tagService = null)
+    {
+        _workflowRunRepository = workflowRunRepository;
+        _graphResolver = graphResolver;
+        if (tagService is not null)
+        {
+            _tagService = tagService;
+        }
     }
 
     public Task<SubmitTestVerificationCheckResult> CheckSubmitTestVerificationAsync(
@@ -569,7 +585,530 @@ public sealed class TaskDeliveryGateService
             }
         }
 
+        // 3) L4 WorkflowPolicyEvaluator 治理不变量校验
+        if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
+        {
+            List<string> tagNames = detail.Tags is { Count: > 0 }
+                ? detail.Tags.Select(t => t.Name).Where(n => !string.IsNullOrWhiteSpace(n)).ToList()
+                : ResolveTagNames(task.TagIds);
+            WorkflowPolicyContext policyCtx = new()
+            {
+                Config = _boardService.Config,
+                Stage = WorkflowPolicyEvaluationStage.CreateOrUpdate,
+                AllowedScopes = task.AllowedScopes,
+                TaskTags = tagNames,
+                WorkflowInputs = effectiveInputs,
+                TaskVerifyPreset = task.VerifyPreset,
+                ExecutionMode = task.ExecutionMode,
+                DefaultModel = task.Model
+            };
+            WorkflowPolicyEvaluationResult policyEval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx);
+            if (!policyEval.Passed)
+            {
+                diagnostics.AddRange(policyEval.ToDiagnostics());
+            }
+        }
+
         return diagnostics;
+    }
+
+    /// <summary>
+    /// Stage 1 / Stage 2 Fail-Closed Policy 校验入口（供 TaskBoardService CreateTask / CreateTaskBatch / UpdateTask / BatchUpdateTasks 调用）：
+    /// - 空/宽泛 AllowedScopes 或 WarnOnly 下按最坏并集激活命中策略（excludeDocsOnlyAtDelivery 建单期不豁免）；
+    /// - 同步校验静态 WorkflowId、Dynamic Recipe 与 AutoImplement（forbidAutoImplementDowngrade 直接拦截，否则强求 RequireTestBeforeSubmit + IndependentDiffReview）；
+    /// - 运行中/已冻结工单改标签触发新增 Policy 未被当前图满足时返回 409 POLICY_REQUIRES_SPLICE。
+    /// </summary>
+    public void ValidateTaskPolicyForCreateOrUpdate(TaskPolicyValidationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
+        {
+            return;
+        }
+
+        TaskItem task = context.CandidateTask;
+        if (task.ExecutionMode is Enum_ExecutionMode.PlanOnly or Enum_ExecutionMode.Manual or Enum_ExecutionMode.ExternalSession)
+        {
+            return;
+        }
+
+        WorkflowPolicyEvaluationStage stage = context.IsScopeOrTagExpansionOnActiveTask
+            ? WorkflowPolicyEvaluationStage.ScopeOrTagExpansion
+            : WorkflowPolicyEvaluationStage.CreateOrUpdate;
+
+        WorkflowPolicyContext policyCtx = new()
+        {
+            Config = _boardService.Config,
+            Stage = stage,
+            AllowedScopes = task.AllowedScopes,
+            TaskTags = context.ResolvedTagNames,
+            WorkflowInputs = task.WorkflowInputs,
+            TaskVerifyPreset = task.VerifyPreset,
+            ExecutionMode = task.ExecutionMode,
+            DefaultModel = task.Model
+        };
+
+        EffectiveWorkflowPolicy effectivePolicy = WorkflowPolicyEvaluator.ResolveEffectivePolicy(policyCtx);
+        if (!effectivePolicy.HasActivePolicies)
+        {
+            return;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+        {
+            WorkflowPolicyEvaluationResult autoRes = WorkflowPolicyEvaluator.EvaluateAutoImplement(policyCtx, effectivePolicy);
+            if (!autoRes.Passed)
+            {
+                ThrowPolicyViolationException(task, autoRes, requireSpliceCode: context.IsScopeOrTagExpansionOnActiveTask);
+            }
+
+            return;
+        }
+
+        CompiledWorkflowGraph? graph = ResolveGraphForPolicyCheck(task, context.IncomingCompiledRecipe);
+        if (graph is null)
+        {
+            string code = context.IsScopeOrTagExpansionOnActiveTask ? "POLICY_REQUIRES_SPLICE" : "POLICY_WORKFLOW_UNRESOLVABLE";
+            throw new GovernanceGateException(
+                code,
+                task.Id,
+                $"策略校验失败（Fail-Closed）：工单 #{task.Id} 命中了 {effectivePolicy.MatchedRules.Count} 条治理策略，但无法解析其工作流图（WorkflowId='{task.WorkflowId ?? "-"}'）。",
+                suggestedActions: ["请指定有效的静态 WorkflowId 或通过校验的 Dynamic Recipe"]);
+        }
+
+        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx, effectivePolicy);
+        if (!eval.Passed)
+        {
+            ThrowPolicyViolationException(task, eval, requireSpliceCode: context.IsScopeOrTagExpansionOnActiveTask);
+        }
+    }
+
+    /// <summary>
+    /// Stage 2 Fail-Closed Policy 校验入口（供 TaskGovernanceService.RequestExpandScope / ApproveExpandScope 调用）：
+    /// 扩范围触发新增 Policy 且当前冻结图/模式未满足时，阻断扩权并返回结构化 409 POLICY_REQUIRES_SPLICE（附缺失能力清单）。
+    /// </summary>
+    public void ValidateScopeExpansionPolicy(ScopeExpansionPolicyValidationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
+        {
+            return;
+        }
+
+        TaskItem task = context.Task;
+        if (task.ExecutionMode is Enum_ExecutionMode.PlanOnly or Enum_ExecutionMode.Manual or Enum_ExecutionMode.ExternalSession)
+        {
+            return;
+        }
+
+        List<string> tagNames = ResolveTagNames(task.TagIds);
+        WorkflowPolicyContext policyCtx = new()
+        {
+            Config = _boardService.Config,
+            Stage = WorkflowPolicyEvaluationStage.ScopeOrTagExpansion,
+            AllowedScopes = context.ProposedCumulativeAllowedScopes,
+            TaskTags = tagNames,
+            WorkflowInputs = task.WorkflowInputs,
+            TaskVerifyPreset = task.VerifyPreset,
+            ExecutionMode = task.ExecutionMode,
+            DefaultModel = task.Model
+        };
+
+        EffectiveWorkflowPolicy effectivePolicy = WorkflowPolicyEvaluator.ResolveEffectivePolicy(policyCtx);
+        if (!effectivePolicy.HasActivePolicies)
+        {
+            return;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+        {
+            WorkflowPolicyEvaluationResult autoRes = WorkflowPolicyEvaluator.EvaluateAutoImplement(policyCtx, effectivePolicy);
+            if (!autoRes.Passed)
+            {
+                ThrowPolicyViolationException(
+                    task,
+                    autoRes,
+                    requireSpliceCode: true,
+                    requestedPaths: context.NewlyRequestedPaths);
+            }
+
+            return;
+        }
+
+        CompiledWorkflowGraph? graph = ResolveGraphForPolicyCheck(task, incomingRecipe: null);
+        if (graph is null)
+        {
+            string missingList = effectivePolicy.RequiredCapabilities.Count > 0
+                ? string.Join(", ", effectivePolicy.RequiredCapabilities.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+                : "(unknown)";
+            throw new GovernanceGateException(
+                "POLICY_REQUIRES_SPLICE",
+                task.Id,
+                $"扩大修改范围触发新增治理策略，但无法加载工单 #{task.Id} 当前冻结工作流图，已阻断扩权（缺失能力清单：[{missingList}]）。",
+                outOfScopeFiles: context.NewlyRequestedPaths,
+                suggestedActions: [$"缺失能力清单: {missingList}", "请先为工单配置或热插桩满足策略能力的 Verified Brick 后再申请扩范围"]);
+        }
+
+        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx, effectivePolicy);
+        if (!eval.Passed)
+        {
+            ThrowPolicyViolationException(
+                task,
+                eval,
+                requireSpliceCode: true,
+                requestedPaths: context.NewlyRequestedPaths);
+        }
+    }
+
+    /// <summary>
+    /// Stage 3 交付/合入前 Fail-Closed 终验：
+    /// 1) 基于 6-VCS 真实 changedPaths 重新评估命中策略（此时生效 excludeDocsOnlyAtDelivery）；
+    /// 2) 命中 enforceNewTestAntiCheat 时，对全量已改既有测试调用 EvaluateExistingTestModification，对新建测试资产调用 EvaluateNewTestAsset；
+    /// 3) 核验对应最终 CandidateFingerprint 的真实已通过步骤账本（Workflow 步骤执行记录或 AutoImplement 测试+独立评审证据）。
+    /// </summary>
+    public async Task EnsureWorkflowPolicyComplianceForDeliveryAsync(
+        TaskDetailSnapshot detail,
+        IReadOnlyCollection<string> changedPaths,
+        string? candidateFingerprint,
+        CancellationToken cancellationToken,
+        string? candidateWorkspacePathOverride = null,
+        string? baselineRefOverride = null,
+        WorkflowRunRecord? activeRunOverride = null,
+        CompiledWorkflowGraph? activeGraphOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(detail);
+        if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
+        {
+            return;
+        }
+
+        TaskItem task = detail.Task;
+        if (task.ExecutionMode is Enum_ExecutionMode.PlanOnly or Enum_ExecutionMode.Manual)
+        {
+            return;
+        }
+
+        List<string> normalizedChanged = (changedPaths ?? [])
+            .Select(p => ScopePathMatcher.NormalizePath(p, allowTrailingSlash: false))
+            .Where(p => !string.IsNullOrEmpty(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        List<string> tagNames = detail.Tags is { Count: > 0 }
+            ? detail.Tags.Select(t => t.Name).Where(n => !string.IsNullOrWhiteSpace(n)).ToList()
+            : ResolveTagNames(task.TagIds);
+
+        WorkflowPolicyContext deliveryCtx = new()
+        {
+            Config = _boardService.Config,
+            Stage = WorkflowPolicyEvaluationStage.Delivery,
+            AllowedScopes = task.AllowedScopes,
+            ChangedPaths = normalizedChanged,
+            TaskTags = tagNames,
+            WorkflowInputs = task.WorkflowInputs,
+            TaskVerifyPreset = task.VerifyPreset,
+            ExecutionMode = task.ExecutionMode,
+            DefaultModel = task.Model
+        };
+
+        EffectiveWorkflowPolicy effectivePolicy = WorkflowPolicyEvaluator.ResolveEffectivePolicy(deliveryCtx);
+        if (!effectivePolicy.HasActivePolicies)
+        {
+            return;
+        }
+
+        // 1) enforceNewTestAntiCheat：策略开启时覆盖全量已改旧测（EvaluateExistingTestModification）与新建测试资产（EvaluateNewTestAsset）
+        if (effectivePolicy.EnforceNewTestAntiCheat && normalizedChanged.Count > 0)
+        {
+            await EnsurePolicyTestAntiCheatValidAsync(
+                task,
+                normalizedChanged,
+                cancellationToken,
+                candidateFingerprint,
+                candidateWorkspacePathOverride,
+                baselineRefOverride).ConfigureAwait(false);
+        }
+
+        // 2) 真实已通过步骤账本终验（绑定最终 CandidateFingerprint）
+        WorkflowDeliveryLedgerContext ledgerContext;
+        if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+        {
+            bool hasPassedTest = false;
+            if (_testQueueService is not null)
+            {
+                SubmitTestVerificationCheckResult testCheck = await _testQueueService
+                    .CheckTaskVerifiedForSubmitAsync(task, cancellationToken)
+                    .ConfigureAwait(false);
+                hasPassedTest = testCheck.IsAllowed;
+            }
+
+            bool hasPassedIndependentReview = false;
+            if (_governanceService is not null && !string.IsNullOrWhiteSpace(candidateFingerprint))
+            {
+                TaskReviewRecord? latestReview = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
+                if (latestReview is not null
+                    && latestReview.Verdict == Enum_ReviewVerdict.Passed
+                    && string.Equals(latestReview.CandidateFingerprint?.Trim(), candidateFingerprint.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(latestReview.Reviewer?.Trim(), "agent:self-inline", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasPassedIndependentReview = true;
+                }
+            }
+
+            ledgerContext = new WorkflowDeliveryLedgerContext
+            {
+                FinalCandidateFingerprint = candidateFingerprint,
+                HasPassedManagedTestForCandidate = hasPassedTest,
+                HasPassedIndependentReviewForCandidate = hasPassedIndependentReview
+            };
+        }
+        else
+        {
+            WorkflowRunRecord? run = activeRunOverride
+                ?? (!string.IsNullOrWhiteSpace(task.WorkflowRunId)
+                    ? _workflowRunRepository?.GetRun(task.WorkflowRunId)
+                    : _workflowRunRepository?.GetActiveRunByTaskId(task.Id));
+            CompiledWorkflowGraph? graph = activeGraphOverride
+                ?? (run is not null
+                    ? WorkflowRuntimeEngine.DeserializeCompiledGraph(run)
+                    : ResolveGraphForPolicyCheck(task, incomingRecipe: null));
+            IReadOnlyList<WorkflowStepExecutionRecord> executions = run is not null && _workflowRunRepository is not null
+                ? _workflowRunRepository.GetStepExecutions(run.RunId)
+                : [];
+
+            ledgerContext = new WorkflowDeliveryLedgerContext
+            {
+                Graph = graph,
+                Run = run,
+                StepExecutions = executions,
+                FinalCandidateFingerprint = candidateFingerprint
+            };
+        }
+
+        WorkflowPolicyEvaluationResult deliveryResult = WorkflowPolicyEvaluator.EvaluateDeliveryLedger(deliveryCtx, ledgerContext);
+        if (!deliveryResult.Passed)
+        {
+            string missingList = deliveryResult.MissingCapabilities.Count > 0
+                ? string.Join(", ", deliveryResult.MissingCapabilities)
+                : "-";
+            string details = string.Join("；", deliveryResult.Violations.Select(v => $"[{v.Code}] {v.Message}"));
+            throw new GovernanceGateException(
+                "POLICY_DELIVERY_VIOLATION",
+                task.Id,
+                $"Stage 3 交付期治理策略终验拦截（缺失能力：[{missingList}]）：{details}",
+                candidateFingerprint: candidateFingerprint,
+                suggestedActions: BuildPolicySuggestedActions(task, deliveryResult, requireSpliceCode: false));
+        }
+    }
+
+    private async Task EnsurePolicyTestAntiCheatValidAsync(
+        TaskItem task,
+        IReadOnlyList<string> normalizedChangedPaths,
+        CancellationToken cancellationToken,
+        string? candidateFingerprint,
+        string? candidateWorkspacePathOverride,
+        string? baselineRefOverride)
+    {
+        List<string> testPatterns = [];
+        if (_boardService.Config.VerifyScalePolicy?.TestPathPatterns is { Count: > 0 } scalePatterns)
+        {
+            testPatterns.AddRange(scalePatterns);
+        }
+        if (_boardService.Config.GuardedTestAutoExpandPatterns is { Count: > 0 } guardPatterns)
+        {
+            testPatterns.AddRange(guardPatterns);
+        }
+
+        List<string> changedTestFiles = normalizedChangedPaths
+            .Where(path => TestAssetClassifier.IsPureTestSourceFile(
+                path,
+                testProjectRoots: [],
+                extraTestPatterns: testPatterns,
+                repoRoot: _boardService.Config.RepositoryRoot,
+                worktreePath: candidateWorkspacePathOverride ?? task.WorktreePath))
+            .ToList();
+        if (changedTestFiles.Count == 0)
+        {
+            return;
+        }
+
+        int maxChangedLines = _boardService.Config.EvidenceBackedTestRepairMaxChangedLinesPerFile > 0
+            ? _boardService.Config.EvidenceBackedTestRepairMaxChangedLinesPerFile
+            : TestRepairAntiCheatGuard.DEFAULT_MAX_CHANGED_LINES;
+        VerifyScalePolicyConfig? scalePolicy = _boardService.Config.VerifyScalePolicy;
+
+        TaskItem candidateTask = !string.IsNullOrWhiteSpace(candidateWorkspacePathOverride)
+            ? new TaskItem
+            {
+                Id = task.Id,
+                Title = task.Title,
+                WorktreePath = candidateWorkspacePathOverride,
+                BranchName = task.BranchName,
+                BaselineCommitHash = !string.IsNullOrWhiteSpace(baselineRefOverride) ? baselineRefOverride : task.BaselineCommitHash,
+                BaseBranchOverride = task.BaseBranchOverride
+            }
+            : task;
+
+        List<string> violations = [];
+        foreach (string relPath in changedTestFiles)
+        {
+            byte[]? baselineBytes;
+            try
+            {
+                baselineBytes = await _vcsProvider
+                    .ExportBaselineBytesAsync(task, relPath, baselineRefOverride, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                violations.Add($"{relPath}: {ex.Message}");
+                continue;
+            }
+
+            byte[]? candidateBytes = await _vcsProvider
+                .ExportBytesAsync(candidateTask, relPath, cancellationToken)
+                .ConfigureAwait(false);
+
+            string? baselineText = baselineBytes is null ? null : Encoding.UTF8.GetString(baselineBytes);
+            string? candidateText = candidateBytes is null ? null : Encoding.UTF8.GetString(candidateBytes);
+
+            TestRepairAntiCheatResult guardResult = baselineText is null
+                ? TestRepairAntiCheatGuard.EvaluateNewTestAsset(relPath, candidateText, scalePolicy)
+                : TestRepairAntiCheatGuard.EvaluateExistingTestModification(relPath, baselineText, candidateText, maxChangedLines);
+            if (!guardResult.Passed)
+            {
+                violations.Add(guardResult.Reason ?? $"{relPath}: {guardResult.ViolationCode}");
+            }
+        }
+
+        if (violations.Count > 0)
+        {
+            throw new GovernanceGateException(
+                "POLICY_TEST_ANTI_CHEAT_VIOLATION",
+                task.Id,
+                $"策略测试防作弊门禁拦截（enforceNewTestAntiCheat=true）：{string.Join("；", violations)}",
+                candidateFingerprint: candidateFingerprint,
+                suggestedActions:
+                [
+                    "严禁删除/跳过既有测试或提交空壳/恒真断言测试资产",
+                    "请补齐有效测试方法与真实断言后重新运行托管测试再交付"
+                ]);
+        }
+    }
+
+    private CompiledWorkflowGraph? ResolveGraphForPolicyCheck(
+        TaskItem task,
+        CompiledTaskWorkflowRecipe? incomingRecipe)
+    {
+        if (incomingRecipe is not null && !string.IsNullOrWhiteSpace(incomingRecipe.CompiledGraphJson))
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<CompiledWorkflowGraph>(incomingRecipe.CompiledGraphJson, BoardJsonOptions.McpCompact);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.WorkflowRunId) && _workflowRunRepository is not null)
+        {
+            WorkflowRunRecord? activeRun = _workflowRunRepository.GetRun(task.WorkflowRunId);
+            if (activeRun is not null && !string.IsNullOrWhiteSpace(activeRun.CompiledGraphJson))
+            {
+                try
+                {
+                    return WorkflowRuntimeEngine.DeserializeCompiledGraph(activeRun);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        if (_graphResolver is not null)
+        {
+            WorkflowGraphResolveResult resolved = _graphResolver.ResolveForTask(task);
+            if (resolved.Succeeded && resolved.Graph is not null)
+            {
+                return resolved.Graph;
+            }
+        }
+
+        return null;
+    }
+
+    private List<string> ResolveTagNames(IReadOnlyCollection<long> tagIds)
+    {
+        if (_tagService is null || tagIds is null || tagIds.Count == 0)
+        {
+            return [];
+        }
+
+        Dictionary<long, string> tagMap = _tagService.GetAllTags()
+            .Where(t => !string.IsNullOrWhiteSpace(t.Name))
+            .ToDictionary(t => t.Id, t => t.Name.Trim());
+        List<string> names = [];
+        foreach (long id in tagIds)
+        {
+            if (tagMap.TryGetValue(id, out string? name))
+            {
+                names.Add(name);
+            }
+        }
+
+        return names;
+    }
+
+    private static void ThrowPolicyViolationException(
+        TaskItem task,
+        WorkflowPolicyEvaluationResult eval,
+        bool requireSpliceCode,
+        IReadOnlyList<string>? requestedPaths = null)
+    {
+        string primaryCode = requireSpliceCode
+            ? "POLICY_REQUIRES_SPLICE"
+            : (eval.Violations.FirstOrDefault()?.Code ?? "POLICY_VIOLATION");
+        string missingSummary = eval.MissingCapabilities.Count > 0
+            ? $"缺失能力清单：[{string.Join(", ", eval.MissingCapabilities)}]。"
+            : string.Empty;
+        string violationDetails = string.Join("；", eval.Violations.Select(v => $"[{v.Code}] {v.Message}"));
+        string prefix = requireSpliceCode
+            ? $"扩范围或变更标签触发新增治理策略，工单 #{task.Id} 当前冻结图/模式不满足策略要求（409 POLICY_REQUIRES_SPLICE）。"
+            : $"工单 #{task.Id} 未通过工作流治理策略不变量校验。";
+
+        throw new GovernanceGateException(
+            primaryCode,
+            task.Id,
+            $"{prefix}{missingSummary}{violationDetails}",
+            outOfScopeFiles: requestedPaths,
+            suggestedActions: BuildPolicySuggestedActions(task, eval, requireSpliceCode));
+    }
+
+    private static List<string> BuildPolicySuggestedActions(
+        TaskItem task,
+        WorkflowPolicyEvaluationResult eval,
+        bool requireSpliceCode)
+    {
+        List<string> actions = [];
+        if (eval.MissingCapabilities.Count > 0)
+        {
+            actions.Add($"缺失能力清单: {string.Join(", ", eval.MissingCapabilities)}");
+        }
+
+        if (requireSpliceCode)
+        {
+            string runHint = string.IsNullOrWhiteSpace(task.WorkflowRunId) ? "<runId>" : task.WorkflowRunId;
+            actions.Add($"请先通过 `agentboard wf splice {runHint} --op insert_before --anchor-step deliver --brick <verifiedBrickRef>` 单调补插缺失能力后再重试扩权。");
+        }
+        else
+        {
+            actions.Add("请选用包含缺失能力的受信任 Workflow / Dynamic Recipe（如 builtin:dual-code-verify-review-loop）后重试。");
+        }
+
+        return actions;
     }
 
     /// <summary>

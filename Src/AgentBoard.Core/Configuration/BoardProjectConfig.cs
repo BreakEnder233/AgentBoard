@@ -188,6 +188,7 @@ public sealed class BoardProjectConfig
             ? new Dictionary<string, WorkflowCheckPresetConfig>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, WorkflowCheckPresetConfig>(value, StringComparer.OrdinalIgnoreCase);
     }
+    public List<WorkflowPolicyRule> WorkflowPolicies { get; set; } = [];
     public Dictionary<string, List<ConfiguredModelOption>> AdapterModels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public string ResolveWorktreeRootPath()
@@ -433,4 +434,35 @@ public sealed class WorkflowCheckPresetConfig
     public string? WorkingDirectory { get; set; }
     public int? TimeoutSeconds { get; set; }
     public string? Description { get; set; }
+    /// <summary>
+    /// 管理员显式授予的策略能力白名单（默认空；check_preset 永不自动授予 code_verify 或 independent_review）。
+    /// </summary>
+    public List<string> GrantsCapabilities { get; set; } = [];
+}
+
+/// <summary>
+/// 工作流治理策略匹配条件：支持路径 Glob、工单标签与交付期纯文档豁免（建单/扩范围期永不豁免）。
+/// </summary>
+public sealed class WorkflowPolicyMatch
+{
+    public List<string> PathGlobs { get; set; } = [];
+    public List<string> Tags { get; set; } = [];
+    public bool ExcludeDocsOnlyAtDelivery { get; set; } = false;
+}
+
+/// <summary>
+/// L4 三阶段 Fail-Closed 工作流治理不变量规则（仅从主仓 .agentboard.json 加载）。
+/// </summary>
+public sealed class WorkflowPolicyRule
+{
+    public string Id { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public bool Enabled { get; set; } = true;
+    public WorkflowPolicyMatch Match { get; set; } = new();
+    public List<string> RequireCapabilities { get; set; } = [];
+    public bool ForbidVerifyFilter { get; set; } = false;
+    public bool ForbidSkipPreset { get; set; } = false;
+    public string? MinReviewModelTier { get; set; }
+    public bool ForbidAutoImplementDowngrade { get; set; } = false;
+    public bool EnforceNewTestAntiCheat { get; set; } = false;
 }

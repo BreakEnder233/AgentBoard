@@ -619,6 +619,14 @@ public sealed class TaskMergeOrchestrator
                         .EnsureEvidenceBackedTestRepairsValidAsync(detail.Task, changedForScope, cancellationToken, candidate.Fingerprint)
                         .ConfigureAwait(false);
                 }
+                if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
+                {
+                    TaskDeliveryGateService policyGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                    await policyGate
+                        .EnsureWorkflowPolicyComplianceForDeliveryAsync(detail, changedForScope, candidate.Fingerprint, cancellationToken)
+                        .ConfigureAwait(false);
+                }
                 if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
                 {
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
@@ -911,6 +919,30 @@ public sealed class TaskMergeOrchestrator
                 catch (GovernanceGateException gex)
                 {
                     return $"推送前门禁拦截（{gex.Code}）：{gex.Message}";
+                }
+            }
+
+            if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
+            {
+                TaskDetailSnapshot? latestDetail = _boardService.GetTaskDetail(task.Id);
+                if (latestDetail is not null)
+                {
+                    TaskDeliveryGateService policyGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                    try
+                    {
+                        await policyGate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                            latestDetail,
+                            ctx.CandidateFiles.Keys.ToList(),
+                            expectedSubmitted?.Fingerprint,
+                            cancellationToken,
+                            candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
+                            baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
+                    }
+                    catch (GovernanceGateException gex)
+                    {
+                        return $"推送前策略门禁拦截（{gex.Code}）：{gex.Message}";
+                    }
                 }
             }
 

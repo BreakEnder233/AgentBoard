@@ -138,8 +138,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _steeringService = steeringService;
         _resourceLockManager = resourceLockManager ?? new WorkflowResourceLockManager();
 
-        StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore, _resourceLockManager);
+        GraphResolver = new WorkflowGraphResolver(_boardService.Repository, CreateLibraryStore);
+        StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore, _resourceLockManager, GraphResolver);
         _boardService.AttachWorkflowRuntimeStateProbe(StateProbe);
+        _deliveryGateService.AttachWorkflowPolicyRuntime(_workflowRepository, GraphResolver, _tagService);
+        _boardService.AttachWorkflowRecipeCompiler(CompileTaskWorkflowRecipe);
+        _boardService.AttachTaskPolicyValidator(_deliveryGateService.ValidateTaskPolicyForCreateOrUpdate);
+        _governanceService?.AttachScopePolicyValidator(_deliveryGateService.ValidateScopeExpansionPolicy);
 
         _usageBackfillService = new WorkflowStepUsageBackfillService(
             _boardService,
@@ -206,10 +211,37 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _testQueueService?.SetWorkflowTestCancelHandler(HandleManagedTestCancelled);
     }
 
+    public IWorkflowGraphResolver GraphResolver { get; }
     public WorkflowRuntimeStateProbe StateProbe { get; }
     public WorkflowWaitHub WaitHub { get; }
     public WorkflowResourceLockManager ResourceLockManager => _resourceLockManager;
     public IWorkflowRunRepository RunRepository => _workflowRepository;
+
+    private CompiledTaskWorkflowRecipe CompileTaskWorkflowRecipe(string recipeJson, TaskItem? existingTask)
+    {
+        RecipeCompiler compiler = new(CreateLibraryStore(), CreateSkillStore());
+        RecipeCompileResult compiled = compiler.CompileFromJson(recipeJson);
+        if (!compiled.Succeeded || compiled.Graph is null
+            || string.IsNullOrWhiteSpace(compiled.CanonicalRecipeJson)
+            || string.IsNullOrWhiteSpace(compiled.CompiledGraphJson)
+            || string.IsNullOrWhiteSpace(compiled.CompiledSha256))
+        {
+            throw new InvalidOperationException(
+                $"Dynamic Recipe 编译校验失败：{FormatDiagnostics(compiled.Diagnostics)}");
+        }
+
+        return new CompiledTaskWorkflowRecipe(
+            compiled.CanonicalRecipeJson,
+            compiled.CompiledGraphJson,
+            compiled.CompiledSha256,
+            compiled.Graph.WorkflowId);
+    }
+
+    private static bool ShouldEnforceReadOnlyBaselineGuard(CompiledWorkflowStep step)
+    {
+        return step.Workspace == WorkflowWorkspaceMode.ReadOnly
+            || step.Kind == WorkflowStepKind.Decision;
+    }
 
     public void AttachTaskCoordinator(TaskExecutionCoordinator taskCoordinator)
     {
@@ -348,7 +380,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             return [];
         }
 
-        if (string.IsNullOrWhiteSpace(task.WorkflowId))
+        if (!task.HasWorkflowRecipe && string.IsNullOrWhiteSpace(task.WorkflowId))
         {
             requiresAdapter = false;
             return [];
@@ -356,50 +388,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         try
         {
-            WorkflowCompileResult compiled = CreateLibraryStore().LoadAndCompile(task.WorkflowId.Trim());
-            if (!compiled.Succeeded || compiled.Graph is null)
+            WorkflowEntryMetadata? entryMeta = GraphResolver.ResolveEntryMetadata(task);
+            if (entryMeta is null || entryMeta.EntryAdapters.Count == 0)
             {
-                // 让派发阶段显式报告编译诊断错误，避免工单静默卡死在 Queued。
                 requiresAdapter = false;
                 return [];
             }
 
-            CompiledWorkflowStep? entry = WorkflowRuntimeStateProbe.ResolveEffectiveEntryStep(compiled.Graph, task.WorkflowInputs);
-            if (entry is not null && entry.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
+            List<string> adapters = [];
+            foreach (WorkflowEntryAdapterSpec spec in entryMeta.EntryAdapters)
             {
-                requiresAdapter = true;
-                (string? entryAdapter, string? entryModel) =
-                    WorkflowPromptComposer.RenderStepRoutingFromInputs(compiled.Graph, entry, task.WorkflowInputs);
-                return [ResolveStepAdapterAndModel(task, entryAdapter, entryModel).AdapterName];
-            }
-
-            if (entry is not null && entry.Kind == WorkflowStepKind.Parallel)
-            {
-                List<string> adapters = [];
-                foreach (CompiledWorkflowParallelBranch branch in entry.ParallelBranches)
+                string resolved = ResolveStepAdapterAndModel(task, spec.Adapter, spec.Model).AdapterName;
+                if (!adapters.Contains(resolved, StringComparer.OrdinalIgnoreCase))
                 {
-                    CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(entry.Next);
-                    if (!string.IsNullOrWhiteSpace(branch.When)
-                        && !WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(compiled.Graph, synthetic, task.WorkflowInputs))
-                    {
-                        continue;
-                    }
-
-                    (string? bAdapter, string? bModel) =
-                        WorkflowPromptComposer.RenderStepRoutingFromInputs(compiled.Graph, synthetic, task.WorkflowInputs);
-                    string resolved = ResolveStepAdapterAndModel(task, bAdapter, bModel).AdapterName;
-                    if (!adapters.Contains(resolved, StringComparer.OrdinalIgnoreCase))
-                    {
-                        adapters.Add(resolved);
-                    }
+                    adapters.Add(resolved);
                 }
-
-                requiresAdapter = adapters.Count > 0;
-                return adapters;
             }
 
-            requiresAdapter = false;
-            return [];
+            requiresAdapter = adapters.Count > 0;
+            return adapters;
         }
         catch
         {
@@ -625,23 +632,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (activeRun is null || activeRun.IsTerminal)
             {
-                string? workflowRef = detail.Task.WorkflowId?.Trim();
-                if (string.IsNullOrWhiteSpace(workflowRef))
+                if (!detail.Task.HasWorkflowRecipe && string.IsNullOrWhiteSpace(detail.Task.WorkflowId))
                 {
-                    string err = $"工单 #{detail.Task.Id} 为 Workflow 模式但未配置 WorkflowId。";
+                    string err = $"工单 #{detail.Task.Id} 为 Workflow 模式但未配置 WorkflowId 或 WorkflowRecipe。";
                     _boardService.MarkBlockedOrFailed(detail.Task.Id, err, isBlockedReport: false);
                     return FailureResult([new WorkflowDiagnostic("WORKFLOW_ID_MISSING", err)]);
                 }
 
-                WorkflowCompileResult compileResult = CreateLibraryStore().LoadAndCompile(workflowRef);
-                if (!compileResult.Succeeded || compileResult.Graph is null)
+                WorkflowGraphResolveResult resolved = GraphResolver.ResolveForTask(detail.Task);
+                if (!resolved.Succeeded || resolved.Graph is null)
                 {
-                    string err = $"工作流 '{workflowRef}' 编译校验失败：{FormatDiagnostics(compileResult.Diagnostics)}";
+                    string workflowLabel = detail.Task.HasWorkflowRecipe
+                        ? $"recipe:{detail.Task.CompiledRecipeSha256 ?? detail.Task.WorkflowId ?? detail.Task.Id.ToString()}"
+                        : (detail.Task.WorkflowId?.Trim() ?? "-");
+                    string err = $"工作流 '{workflowLabel}' 解析/编译校验失败：{FormatDiagnostics(resolved.Diagnostics)}";
                     _boardService.MarkBlockedOrFailed(detail.Task.Id, err, isBlockedReport: false);
-                    return FailureResult(compileResult.Diagnostics);
+                    return FailureResult(resolved.Diagnostics);
                 }
 
-                CompiledWorkflowGraph graph = compileResult.Graph;
+                CompiledWorkflowGraph graph = resolved.Graph;
                 IReadOnlyList<WorkflowDiagnostic> govDiagnostics =
                     _deliveryGateService.ValidateWorkflowGovernanceCompatibility(detail, graph);
                 if (govDiagnostics.Any(d => !d.IsWarning))
@@ -875,8 +884,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ?? currentExecSnapshot.Model
                 ?? detail.Task.Model;
 
-            // 6-VCS InteractiveCli 只读步骤零篡改强校验：严禁在 read_only 步骤改动源码树。
-            if (currentStep.Workspace == WorkflowWorkspaceMode.ReadOnly && _governanceService is not null)
+            // 6-VCS InteractiveCli 只读步骤（含 kind: decision 默认只读防线）零篡改强校验：严禁在 read_only / decision 步骤改动源码树。
+            if (ShouldEnforceReadOnlyBaselineGuard(currentStep) && _governanceService is not null)
             {
                 string roScopeKey = $"wf:{initialRun.RunId}:{initialRun.CurrentExecutionId}";
                 ReadOnlyWorkspaceVerificationResult roCheck = _governanceService.VerifyReadOnlyWorkspaceUntampered(
@@ -2823,7 +2832,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _ => hasActiveIsolatedWorkspace ? worktreePath! : _boardService.Config.RepositoryRoot
             };
 
-            if (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
+            if (ShouldEnforceReadOnlyBaselineGuard(step))
             {
                 _governanceService?.RecordReadOnlyWorkspaceBaseline(
                     task.Id,

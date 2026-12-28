@@ -271,6 +271,24 @@ public sealed class WorkflowPublishDeliverExecutor
                                             candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
                                             baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
                                     }
+                                    if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
+                                    {
+                                        TaskDetailSnapshot? latestDetail = _boardService.GetTaskDetail(task.Id);
+                                        if (latestDetail is not null)
+                                        {
+                                            TaskDeliveryGateService policyGate = _deliveryGateService
+                                                ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                                            await policyGate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                                                latestDetail,
+                                                ctx.CandidateFiles.Keys.ToList(),
+                                                candidate.Fingerprint,
+                                                cancellationToken,
+                                                candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
+                                                baselineRefOverride: ctx.BaselineRefOverride,
+                                                activeRunOverride: run,
+                                                activeGraphOverride: graph).ConfigureAwait(false);
+                                        }
+                                    }
                                     return null;
                                 }
                                 catch (Exception ex)
@@ -564,6 +582,33 @@ public sealed class WorkflowPublishDeliverExecutor
             }
 
             _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentFingerprint);
+        }
+
+        // Stage 3 Fail-Closed 交付期策略终验（封堵 W 非空时通过 deliver(complete) 绕过治理策略与测试反作弊门禁）
+        if (_boardService.Config.WorkflowPolicies is { Count: > 0 })
+        {
+            IReadOnlyCollection<string> changedForPolicy = [];
+            string? policyCandidateFingerprint = null;
+            if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath)
+                && await _vcsProvider.HasActiveWorkspaceAsync(detail.Task, cancellationToken).ConfigureAwait(false))
+            {
+                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                policyCandidateFingerprint = string.IsNullOrWhiteSpace(snap.Fingerprint) ? null : snap.Fingerprint;
+                changedForPolicy = snap.ChangedPaths.Count > 0
+                    ? snap.ChangedPaths
+                    : (await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false)
+                        ?? (IReadOnlyCollection<string>)[]);
+            }
+
+            TaskDeliveryGateService policyGate = _deliveryGateService
+                ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+            await policyGate.EnsureWorkflowPolicyComplianceForDeliveryAsync(
+                detail,
+                changedForPolicy,
+                policyCandidateFingerprint,
+                cancellationToken,
+                activeRunOverride: run,
+                activeGraphOverride: graph).ConfigureAwait(false);
         }
 
         string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, null);
