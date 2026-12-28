@@ -10,7 +10,9 @@
    - **同模块/公共配置冲突风险**：优先挂为旧单后置依赖串行执行；拿不准时先向用户说明冲突工单编号与原因，由用户拍板后再发布。
    - **需求高度重复**：不要重复建单，确认是否直接复用或用 `agentboard task update` 更新原工单。
 
-## 二、父子工单编排 6 步法（禁止直接平铺）
+## 二、父子工单编排 5 步法（禁止直接平铺）
+
+> **隐式父子依赖规则**：后端已自动确保**全部类型父单隐式依赖其名下所有未归档直接子单**。AI 拆单与后续追加子单（需求变更/扩范围）均**不再需要**调用 `agentboard task update <parentId> --dependency-ids C1,C2`（且子单严禁反向依赖父单以防环死锁）；仅当父单本身需要等待**外部非子单工单**时，才为父单显式设置 `dependencyIds`。
 
 讨论完多子任务需求或由当前设计会话统筹派单时，按以下顺序编排：
 
@@ -26,10 +28,9 @@
      - `ScopePathMatcher` 会自动将已存在目录归一化补 `/**`，并自动将严格位于当前仓库或 Worktree 内的绝对路径转为相对路径（仓库外路径与 `..` 穿越仍严格拦截）。
    - **拆单粒度与模型分级**：共享同一批核心文件、强串行的小改动优先合并；按复杂度分级指定 `model`（核心架构用高阶档位，常规/文档/小改动用 `flash` 或更轻档位）。
    - **旧测试影响面**：改既有行为/接口的子单须在 `description` 注明受影响旧测试目录或 `// 行为:` 标注；大跨度重构可在末尾单拆“跨模块回归测试修复与全量验证”子单。
-3. **父单前置依赖设为全部子单**：调 `agentboard task update <parentId> --dependency-ids <C1,C2,...>`（含父单自身外部前置依赖）。
-4. **登记原设计师会话**：调 `agentboard session bind-wait <parentId> --session-id <当前会话ID> [--adapter <适配器>]`（默认 `wakeExistingSession=false`），显式记录原会话适配器（如 `antigravity`/`paseo`/`claude-code`）防跨适配器错投并便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
-5. **发布全部子单与父单**：先逐一 `agentboard task publish <C>` 发布所有子单，再 `agentboard task publish <parentId>` 发布父单（自动进入 `Blocked` 不占槽）；除非用户明确要求存草稿或存在待拍板冲突，不要停留在草稿状态。
-6. **直接汇报并结束本轮**：无需长挂等待进程。全部子单终结后看板自动拉起干净的 `[#P][收尾]` 会话并注入所有子单提交与交付摘要。
+3. **登记原设计师会话**：调 `agentboard session bind-wait <parentId> --session-id <当前会话ID> [--adapter <适配器>]`（默认 `wakeExistingSession=false`），显式记录原会话适配器（如 `antigravity`/`paseo`/`claude-code`）防跨适配器错投并便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
+4. **发布全部子单与父单**：先逐一 `agentboard task publish <C>` 发布所有子单，再 `agentboard task publish <parentId>` 发布父单（因隐式依赖全部未归档直接子单自动进入 `Blocked` 不占槽）；后续若向 `Blocked`/`Queued`/`Waiting(HumanAction)`/`Done` 父单追加子单，系统自动联动回退或重开父单至 `Blocked`，零触碰父单 `dependencyIds`。除非用户明确要求存草稿或存在待拍板冲突，不要停留在草稿状态。
+5. **直接汇报并结束本轮**：无需长挂等待进程。全部子单终结后看板自动拉起干净的 `[#P][收尾]` 会话并注入所有子单提交与交付摘要。
 
 ## 三、父单收尾前独立审计轮次（`RequireParentAuditRound`）
 

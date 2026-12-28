@@ -35,7 +35,7 @@ description: 需求组组长技能：在日常 Harness 会话中通过三阶段�
    - 严禁在普通施工步骤静默篡改 `.agentboard.json` 或主仓工作流；
    - 通过 `agentboard brick draft <bareId> --yaml-file <path> [--kind brick|check_preset_proposal]` 落仓外草稿库，提示用户在看板轻量独立审批界面完成试用（`TrialApproved`）或晋升（`Promoted`），试用配方强绑定 `draftRef: { draftId, sha256 }`。
 3. 核对并修订 `proposedBatchFile`（支持 Dynamic Recipe `mode: "chain"` / `mode: "extend"`，按需挂载 `builtin:bricks/bug-repro-gate`、`builtin:test-verify-loop`、`builtin:dual-code-verify-review-loop` 等积木与精准 `allowedScopes` / `excludedScopes` / `contextRefs`）。
-4. 排冲突并原子拆单：
+4. 排冲突并原子拆单（系统已内置**父单自动隐式依赖名下全部未归档直接子单**，拆单与后续追加子单均无需调用 `task update <parentId> --dependency-ids`，仅父单依赖外部非子单工单时才设父单 `dependencyIds`）：
    ```powershell
    agentboard task list --active --brief
    agentboard task create-batch --input <proposedBatchFile> --key <idempotencyKey>

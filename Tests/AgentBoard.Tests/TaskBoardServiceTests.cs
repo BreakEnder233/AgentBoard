@@ -169,7 +169,6 @@ public sealed class TaskBoardServiceTests : IDisposable
         TaskItem subActive = _service.CreateTask(new CreateTaskRequest { Title = "活跃子单", ParentTaskId = parent1.Id, PublishImmediately = true });
         TaskItem grandChildActive = _service.CreateTask(new CreateTaskRequest { Title = "活跃孙单", ParentTaskId = subActive.Id, PublishImmediately = true });
         TaskItem subDone = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单", ParentTaskId = parent1.Id, PublishImmediately = true });
-        TaskItem grandChildUnderDone = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单下的活跃孙单", ParentTaskId = subDone.Id, PublishImmediately = true });
         TaskItem externalBlocked = _service.CreateTask(new CreateTaskRequest
         {
             Title = "依赖子单的外部工单",
@@ -177,8 +176,11 @@ public sealed class TaskBoardServiceTests : IDisposable
             PublishImmediately = true
         });
 
+        // 先让 subDone 进入 Running，再在其下派发活跃孙单（运行中父单不强制打断），随后手动标记 subDone 为 Done，
+        // 精准构造“已终结中间层下存在活跃孙单”的夹具状态。
         TaskItem? claimedDone = _service.TryClaimNextQueuedTask(t => t.Id == subDone.Id);
         Assert.Equal(subDone.Id, claimedDone!.Id);
+        TaskItem grandChildUnderDone = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单下的活跃孙单", ParentTaskId = subDone.Id, PublishImmediately = true });
         // 本用例专注测试父单级联撤销对跨已终结中间层孙单的处理，跳过中层夹具节点的父单审计门禁
         _service.MarkCompletedManually(subDone.Id, "done-hash", "已完成", autoDetected: false, skipParentAuditValidation: true);
 

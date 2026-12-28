@@ -618,6 +618,21 @@ public sealed class TaskBoardService
                         createdItems.Add(created);
                         createdPairs.Add((created, spec));
                     }
+
+                    // 批量建单中后创建的子单可能联动将同批已创建的父单自动回退至 Blocked，
+                    // 事务提交前同步刷新返回列表中的快照状态。
+                    if (createdItems.Count > 1)
+                    {
+                        Dictionary<long, TaskItem> refreshedById = _repository.GetAllTasks().ToDictionary(item => item.Id);
+                        for (int i = 0; i < createdItems.Count; i++)
+                        {
+                            if (refreshedById.TryGetValue(createdItems[i].Id, out TaskItem? latest))
+                            {
+                                createdItems[i] = latest;
+                                createdPairs[i] = (latest, createdPairs[i].Spec);
+                            }
+                        }
+                    }
                 });
                 readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
             }
@@ -892,6 +907,7 @@ public sealed class TaskBoardService
                 task.VerifyPreset = request.VerifyPreset.Trim();
             }
 
+            long? previousParentId = task.ParentTaskId;
             if (request.ClearParentTaskId)
             {
                 task.ParentTaskId = null;
@@ -972,17 +988,37 @@ public sealed class TaskBoardService
 
                 List<long> distinctDeps = request.DependencyIds.Distinct().ToList();
                 EnsureDependenciesExist(distinctDeps, taskById);
-                DependencyGraphValidator.EnsureNoCycle(allTasks, taskId, distinctDeps);
+                DependencyGraphValidator.EnsureNoCycle(
+                    allTasks,
+                    taskId,
+                    distinctDeps,
+                    candidateParentTaskId: task.ParentTaskId,
+                    hasParentOverride: true,
+                    targetIsArchived: task.IsArchived);
                 task.DependencyIds = distinctDeps;
 
                 if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued || IsManualHumanActionWaiting(task))
                 {
-                    ApplyPublishedStatusUnderLock(task, AreAllDependenciesDone(distinctDeps, taskById), now);
+                    ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
                 }
             }
-            else if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
+            else
             {
-                ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                if (task.ParentTaskId != previousParentId && task.ParentTaskId.HasValue)
+                {
+                    DependencyGraphValidator.EnsureNoCycle(
+                        allTasks,
+                        taskId,
+                        task.DependencyIds,
+                        candidateParentTaskId: task.ParentTaskId,
+                        hasParentOverride: true,
+                        targetIsArchived: task.IsArchived);
+                }
+
+                if (task.ExecutionMode == Enum_ExecutionMode.Manual && task.Status == Enum_TaskStatus.Queued)
+                {
+                    ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                }
             }
 
             if (_config.WorkflowPolicies is { Count: > 0 } && _taskPolicyValidator is not null)
@@ -1036,6 +1072,29 @@ public sealed class TaskBoardService
                     _repository.RecordStageTransition(task.Id, task.Status, now, reason);
                 }
                 _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, "工单信息已更新。");
+
+                if (previousParentId != task.ParentTaskId)
+                {
+                    List<long> affectedParentIds = [];
+                    if (previousParentId.HasValue)
+                    {
+                        affectedParentIds.Add(previousParentId.Value);
+                    }
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        affectedParentIds.Add(task.ParentTaskId.Value);
+                    }
+                    if (affectedParentIds.Count > 0)
+                    {
+                        ReconcileParentPrerequisiteStatesUnderLock(
+                            affectedParentIds,
+                            allTasks,
+                            taskById,
+                            now,
+                            triggerChildTaskId: task.Id,
+                            triggerAction: task.ParentTaskId.HasValue ? "挂载/迁移" : "解除父子关系");
+                    }
+                }
             });
 
             updated = task;
@@ -1166,6 +1225,7 @@ public sealed class TaskBoardService
             DateTimeOffset now = DateTimeOffset.UtcNow;
 
             List<(TaskItem Task, bool TagsChanged, bool DepsChanged, Enum_TaskStatus PreviousStatus, bool AllowedScopesChanged)> pendingCommits = [];
+            List<(long ParentId, long ChildId, string Action)> affectedParentReconciles = [];
 
             foreach (long taskId in distinctIds)
             {
@@ -1206,6 +1266,7 @@ public sealed class TaskBoardService
                         : task.WorkflowInputs;
 
                     // 先校验所有可能失败的约束，确保单个工单要么全部成功要么完全回滚
+                    long? previousParentId = task.ParentTaskId;
                     long? nextParentId = task.ParentTaskId;
                     bool parentChanged = false;
                     if (request.ClearParentTaskId)
@@ -1288,8 +1349,24 @@ public sealed class TaskBoardService
                         }
 
                         EnsureDependenciesExist(computedDeps, taskById);
-                        DependencyGraphValidator.EnsureNoCycle(allTasks, taskId, computedDeps);
+                        DependencyGraphValidator.EnsureNoCycle(
+                            allTasks,
+                            taskId,
+                            computedDeps,
+                            candidateParentTaskId: nextParentId,
+                            hasParentOverride: true,
+                            targetIsArchived: task.IsArchived);
                         nextDeps = computedDeps;
+                    }
+                    else if (parentChanged && nextParentId != previousParentId && nextParentId.HasValue)
+                    {
+                        DependencyGraphValidator.EnsureNoCycle(
+                            allTasks,
+                            taskId,
+                            task.DependencyIds,
+                            candidateParentTaskId: nextParentId,
+                            hasParentOverride: true,
+                            targetIsArchived: task.IsArchived);
                     }
 
                     // 所有校验通过后再落写到内存对象，未改动字段严格维持原样
@@ -1389,7 +1466,7 @@ public sealed class TaskBoardService
                         task.DependencyIds = nextDeps;
                         if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued || IsManualHumanActionWaiting(task))
                         {
-                            ApplyPublishedStatusUnderLock(task, AreAllDependenciesDone(nextDeps, taskById), now);
+                            ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
                         }
                     }
 
@@ -1416,6 +1493,17 @@ public sealed class TaskBoardService
 
                     task.UpdatedAtUtc = now;
                     pendingCommits.Add((task, tagsChanged, nextDeps is not null, previousStatus, allowedScopesChanged));
+                    if (parentChanged && previousParentId != nextParentId)
+                    {
+                        if (previousParentId.HasValue)
+                        {
+                            affectedParentReconciles.Add((previousParentId.Value, task.Id, "批量移出"));
+                        }
+                        if (nextParentId.HasValue)
+                        {
+                            affectedParentReconciles.Add((nextParentId.Value, task.Id, "批量挂载"));
+                        }
+                    }
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException)
                 {
@@ -1453,6 +1541,15 @@ public sealed class TaskBoardService
                         }
                         _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, "工单信息已通过批量操作更新。");
                         updatedTasks.Add(task);
+                    }
+
+                    if (affectedParentReconciles.Count > 0)
+                    {
+                        ReconcileParentPrerequisiteStatesUnderLock(
+                            affectedParentReconciles,
+                            allTasks,
+                            taskById,
+                            now);
                     }
                 });
             }
@@ -1790,6 +1887,16 @@ public sealed class TaskBoardService
                         }
                     }
                 }
+
+                // 被撤销子单进入终态 Cancelled 后，联动检查其未一起被撤销的父单是否可解除隐式阻塞。
+                List<(long ParentId, long ChildId, string Action)> affectedParents = cancelledTasks
+                    .Where(t => t.ParentTaskId.HasValue && !plannedCancelIds.Contains(t.ParentTaskId.Value))
+                    .Select(t => (t.ParentTaskId!.Value, t.Id, "撤销"))
+                    .ToList();
+                if (affectedParents.Count > 0)
+                {
+                    ReconcileParentPrerequisiteStatesUnderLock(affectedParents, allTasks, taskById, now);
+                }
             });
             readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
             }
@@ -1872,6 +1979,17 @@ public sealed class TaskBoardService
                             ? "人工参与工单已重新激活，进入待人工处理状态。"
                             : $"工单已重新激活，进入状态：{task.Status}";
                     _repository.AppendEvent(task.Id, Enum_EventKind.Retried, msg, eventDetail);
+
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        ReconcileParentPrerequisiteStatesUnderLock(
+                            [task.ParentTaskId.Value],
+                            allTasks,
+                            taskById,
+                            now,
+                            triggerChildTaskId: task.Id,
+                            triggerAction: "重激活");
+                    }
                 });
                 updated = task;
                 readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
@@ -4305,27 +4423,63 @@ public sealed class TaskBoardService
     public TaskItem ArchiveTask(long taskId, bool archived, string? note = null)
     {
         TaskItem updated;
+        List<TaskItem> readyManualTasks;
         lock (_mutationLock)
         {
-            TaskItem task = RequireTask(taskId);
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.IsArchived = archived;
-            task.ArchivedAtUtc = archived ? now : null;
-            task.UpdatedAtUtc = now;
-
-            string defaultMsg = archived ? "工单已归档。" : "工单已取消归档并重新显示在看板中。";
-            string eventMsg = string.IsNullOrWhiteSpace(note) ? defaultMsg : note.Trim();
-
-            _repository.ExecuteInTransaction(() =>
+            _pendingHumanActionNotifications.Clear();
+            try
             {
-                _repository.UpdateTask(task);
-                _repository.AppendEvent(
-                    task.Id,
-                    archived ? Enum_EventKind.Archived : Enum_EventKind.Unarchived,
-                    eventMsg);
-            });
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
 
-            updated = task;
+                if (!archived && task.ParentTaskId.HasValue)
+                {
+                    DependencyGraphValidator.EnsureNoCycle(
+                        allTasks,
+                        task.Id,
+                        task.DependencyIds,
+                        candidateParentTaskId: task.ParentTaskId,
+                        hasParentOverride: true,
+                        targetIsArchived: false);
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                task.IsArchived = archived;
+                task.ArchivedAtUtc = archived ? now : null;
+                task.UpdatedAtUtc = now;
+
+                string defaultMsg = archived ? "工单已归档。" : "工单已取消归档并重新显示在看板中。";
+                string eventMsg = string.IsNullOrWhiteSpace(note) ? defaultMsg : note.Trim();
+
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.AppendEvent(
+                        task.Id,
+                        archived ? Enum_EventKind.Archived : Enum_EventKind.Unarchived,
+                        eventMsg);
+
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        ReconcileParentPrerequisiteStatesUnderLock(
+                            [task.ParentTaskId.Value],
+                            allTasks,
+                            taskById,
+                            now,
+                            triggerChildTaskId: task.Id,
+                            triggerAction: archived ? "归档" : "取消归档");
+                    }
+                });
+
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
         }
 
         if (archived)
@@ -4333,6 +4487,7 @@ public sealed class TaskBoardService
             _messageService?.MarkAllMessagesRead(updated.Id);
         }
 
+        DispatchHumanActionReadyNotifications(readyManualTasks);
         PublishTaskActivity(
             updated,
             BoardActivityActorKinds.HUMAN,
@@ -4403,7 +4558,7 @@ public sealed class TaskBoardService
 
     private TaskItem CreateTaskUnderLock(CreateTaskRequest request)
     {
-        IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+        List<TaskItem> allTasks = _repository.GetAllTasks().ToList();
         Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
         List<long> distinctDeps = request.DependencyIds.Distinct().ToList();
         EnsureDependenciesExist(distinctDeps, taskById);
@@ -4416,6 +4571,14 @@ public sealed class TaskBoardService
                 request.ParentTaskId.Value,
                 _config.MaxSubtaskDepth,
                 _config.MaxSubtasksPerParent);
+
+            DependencyGraphValidator.EnsureNoCycle(
+                allTasks,
+                targetTaskId: 0,
+                distinctDeps,
+                candidateParentTaskId: request.ParentTaskId,
+                hasParentOverride: true,
+                targetIsArchived: false);
         }
 
         List<long> distinctTags = request.TagIds.Distinct().ToList();
@@ -4576,6 +4739,19 @@ public sealed class TaskBoardService
                     ? "【人工参与】工单已创建并发布，进入待人工处理状态。"
                     : $"工单已创建并发布，初始状态：{item.Status}";
             _repository.AppendEvent(item.Id, Enum_EventKind.Created, msg);
+
+            allTasks.Add(item);
+            taskById[item.Id] = item;
+            if (item.ParentTaskId.HasValue)
+            {
+                ReconcileParentPrerequisiteStatesUnderLock(
+                    [item.ParentTaskId.Value],
+                    allTasks,
+                    taskById,
+                    now,
+                    triggerChildTaskId: item.Id,
+                    triggerAction: "追加");
+            }
         });
 
         if (initialWaitKind == Enum_WaitKind.HumanAction)
@@ -4602,21 +4778,148 @@ public sealed class TaskBoardService
         {
             if (AreTaskPrerequisitesSatisfied(candidate, allTasks, taskById))
             {
-                ApplyPublishedStatusUnderLock(candidate, prerequisitesSatisfied: true, now);
-                candidate.UpdatedAtUtc = now;
-                _repository.UpdateTask(candidate);
-                bool isHumanReady = IsManualHumanActionWaiting(candidate);
-                _repository.RecordStageTransition(
-                    candidate.Id,
-                    candidate.Status,
-                    now,
-                    isHumanReady ? "前置全部完成进入待人工处理" : "前置全部完成自动解锁");
-                _repository.AppendEvent(
-                    candidate.Id,
-                    Enum_EventKind.StatusChanged,
-                    isHumanReady
-                        ? "所有前置工单已完成，已自动进入待人工处理状态。"
-                        : "所有前置工单已完成，自动解锁并进入排队就绪状态。");
+                UnlockBlockedTaskUnderLock(candidate, now);
+            }
+        }
+    }
+
+    private void UnlockBlockedTaskUnderLock(TaskItem candidate, DateTimeOffset now)
+    {
+        ApplyPublishedStatusUnderLock(candidate, prerequisitesSatisfied: true, now);
+        candidate.UpdatedAtUtc = now;
+        _repository.UpdateTask(candidate);
+        bool isHumanReady = IsManualHumanActionWaiting(candidate);
+        _repository.RecordStageTransition(
+            candidate.Id,
+            candidate.Status,
+            now,
+            isHumanReady ? "前置全部完成进入待人工处理" : "前置全部完成自动解锁");
+        _repository.AppendEvent(
+            candidate.Id,
+            Enum_EventKind.StatusChanged,
+            isHumanReady
+                ? "所有前置工单已完成，已自动进入待人工处理状态。"
+                : "所有前置工单已完成，自动解锁并进入排队就绪状态。");
+    }
+
+    private void ReconcileParentPrerequisiteStatesUnderLock(
+        IEnumerable<long> affectedParentIds,
+        IReadOnlyList<TaskItem> allTasks,
+        Dictionary<long, TaskItem> taskById,
+        DateTimeOffset now,
+        long? triggerChildTaskId = null,
+        string? triggerAction = null)
+    {
+        List<(long ParentId, long ChildId, string Action)> triggers = affectedParentIds
+            .Where(id => id > 0)
+            .Distinct()
+            .OrderBy(id => id)
+            .Select(id => (id, triggerChildTaskId ?? 0L, triggerAction ?? string.Empty))
+            .ToList();
+        ReconcileParentPrerequisiteStatesUnderLock(triggers, allTasks, taskById, now);
+    }
+
+    private void ReconcileParentPrerequisiteStatesUnderLock(
+        IEnumerable<(long ParentId, long ChildId, string Action)> triggers,
+        IReadOnlyList<TaskItem> allTasks,
+        Dictionary<long, TaskItem> taskById,
+        DateTimeOffset now)
+    {
+        Queue<(long ParentId, long ChildId, string Action)> queue = new();
+        HashSet<long> queued = [];
+        foreach ((long parentId, long childId, string action) in triggers.OrderBy(item => item.ParentId))
+        {
+            if (parentId > 0 && queued.Add(parentId))
+            {
+                queue.Enqueue((parentId, childId, action));
+            }
+        }
+
+        HashSet<long> processed = [];
+        while (queue.Count > 0)
+        {
+            (long parentId, long childId, string action) = queue.Dequeue();
+            if (!processed.Add(parentId) || !taskById.TryGetValue(parentId, out TaskItem? parent))
+            {
+                continue;
+            }
+
+            bool hasActiveChild = HasActiveUnarchivedDirectChild(parent.Id, allTasks);
+            bool prereqsSatisfied = AreTaskPrerequisitesSatisfied(parent, allTasks, taskById);
+            string childRef = childId > 0 ? $" #{childId}" : string.Empty;
+
+            switch (parent.Status)
+            {
+                case Enum_TaskStatus.Draft:
+                    // Draft 保持 Draft，发布时由 AreTaskPrerequisitesSatisfied 自动进入 Blocked/Queued
+                    break;
+
+                case Enum_TaskStatus.Blocked:
+                    if (prereqsSatisfied)
+                    {
+                        UnlockBlockedTaskUnderLock(parent, now);
+                    }
+                    break;
+
+                case Enum_TaskStatus.Queued:
+                    if (!prereqsSatisfied)
+                    {
+                        ApplyPublishedStatusUnderLock(parent, prerequisitesSatisfied: false, now);
+                        _pendingHumanActionNotifications.RemoveAll(t => t.Id == parent.Id);
+                        parent.UpdatedAtUtc = now;
+                        _repository.UpdateTask(parent);
+                        string actionLabel = string.IsNullOrWhiteSpace(action) ? "新增/重激活" : action;
+                        _repository.RecordStageTransition(parent.Id, parent.Status, now, "存在未终结子单回退阻塞");
+                        _repository.AppendEvent(
+                            parent.Id,
+                            Enum_EventKind.StatusChanged,
+                            $"因{actionLabel}子工单{childRef}，父单自动回退至阻塞状态并等待子单完成。");
+                    }
+                    break;
+
+                case Enum_TaskStatus.Waiting when IsManualHumanActionWaiting(parent):
+                    if (!prereqsSatisfied)
+                    {
+                        ApplyPublishedStatusUnderLock(parent, prerequisitesSatisfied: false, now);
+                        _pendingHumanActionNotifications.RemoveAll(t => t.Id == parent.Id);
+                        parent.UpdatedAtUtc = now;
+                        _repository.UpdateTask(parent);
+                        string actionLabel = string.IsNullOrWhiteSpace(action) ? "新增/重激活" : action;
+                        _repository.RecordStageTransition(parent.Id, parent.Status, now, "存在未终结子单回退阻塞");
+                        _repository.AppendEvent(
+                            parent.Id,
+                            Enum_EventKind.StatusChanged,
+                            $"因{actionLabel}子工单{childRef}，人工参与父单自动回退至阻塞状态并等待子单完成。");
+                    }
+                    break;
+
+                case Enum_TaskStatus.Done:
+                    if (!parent.IsArchived && hasActiveChild)
+                    {
+                        ClearWaitingFields(parent);
+                        parent.Status = Enum_TaskStatus.Blocked;
+                        parent.CompletedAtUtc = null;
+                        parent.UpdatedAtUtc = now;
+                        _repository.UpdateTask(parent);
+                        string actionLabel = string.IsNullOrWhiteSpace(action) ? "追加/重激活" : action;
+                        _repository.RecordStageTransition(parent.Id, parent.Status, now, "子单变更导致父单自动重开阻塞");
+                        _repository.AppendEvent(
+                            parent.Id,
+                            Enum_EventKind.StatusChanged,
+                            $"因{actionLabel}子工单{childRef}，父单自动重开并等待子单完成。");
+
+                        // 父单从终态 Done 重开为非终态 Blocked 后，若其自身仍有父单，继续向上联动
+                        if (parent.ParentTaskId.HasValue && queued.Add(parent.ParentTaskId.Value))
+                        {
+                            queue.Enqueue((parent.ParentTaskId.Value, parent.Id, "重开"));
+                        }
+                    }
+                    break;
+
+                default:
+                    // Planning / PlanReady / Running / MergeQueued / Waiting(Collaboration/WorkflowApproval/UserPaused) / Failed / Cancelled
+                    // 运行中不强制打断，Failed/Cancelled 不自动变更
+                    break;
             }
         }
     }
@@ -5200,20 +5503,22 @@ public sealed class TaskBoardService
             return false;
         }
 
-        // 统筹父单（WakeBoundSession 或名下挂有直接子单的 PlanOnly 父单）除了显式前置依赖外，
-        // 还必须等全部未归档直接子单均已终结，避免漏填某条前置依赖或后续新增子单时被提前放行。
-        if (IsPriorityWrapUpTask(task, allTasks))
+        // 全部父单类型（PlanOnly / Workflow / AutoImplement / Manual 等）自动隐式依赖名下所有未归档直接子单：
+        // 只要存在任一未归档且非终态（非 Done/Cancelled）的直接子单，即判定前置未满足。
+        return !HasActiveUnarchivedDirectChild(task.Id, allTasks);
+    }
+
+    private static bool HasActiveUnarchivedDirectChild(long parentTaskId, IReadOnlyList<TaskItem> allTasks)
+    {
+        foreach (TaskItem child in allTasks)
         {
-            foreach (TaskItem child in allTasks)
+            if (child.ParentTaskId == parentTaskId && !child.IsArchived && !TaskStateMachine.IsTerminal(child.Status))
             {
-                if (child.ParentTaskId == task.Id && !child.IsArchived && !TaskStateMachine.IsTerminal(child.Status))
-                {
-                    return false;
-                }
+                return true;
             }
         }
 
-        return true;
+        return false;
     }
 
     private static bool IsPriorityWrapUpTask(TaskItem task, IReadOnlyList<TaskItem> allTasks)
