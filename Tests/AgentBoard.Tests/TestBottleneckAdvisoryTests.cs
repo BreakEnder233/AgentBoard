@@ -151,6 +151,39 @@ public sealed class TestBottleneckAdvisoryTests : IDisposable
         Assert.True(
             bottleneck.Message.IndexOf("App.Tests.FirstSlow", StringComparison.Ordinal) <
             bottleneck.Message.IndexOf("App.Tests.SecondSlow", StringComparison.Ordinal));
+
+        // 4. 并行用例累计耗时大于挂钟耗时（或极短挂钟）时，展示挂钟占比必须封顶 100%，不得输出 >100% 误导文案。
+        TestRunProfileSummary overWall = profiler.RecordRunResults(new TestRunProfileInput
+        {
+            RunId = "run-over-wall",
+            TaskId = 4,
+            VerifyPreset = "default",
+            TotalWallDurationMs = 10,
+            DefaultAllocatedCores = 8,
+            Steps =
+            [
+                new TestRunStepResult
+                {
+                    Command = "dotnet test App.csproj -c Release --no-build",
+                    ExitCode = 0,
+                    Succeeded = true,
+                    DurationMs = 10,
+                    AllocatedCores = 8,
+                    CollectedReport = new ParsedTestReport
+                    {
+                        Format = "trx",
+                        Cases =
+                        [
+                            new ParsedTestCaseResult { SuiteKey = "App.Tests.ParallelHeavy", CaseName = "P1", DurationMs = 35_000, Outcome = "Passed" }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        TestDiagnosticItem clamped = Assert.Single(overWall.Diagnostics, d => d.Code == "SLOW_TEST_CLASS_BOTTLENECK");
+        Assert.Contains("占挂钟 100%", clamped.Title);
+        Assert.Contains("占挂钟 100%", clamped.Message);
     }
 
     [Fact]

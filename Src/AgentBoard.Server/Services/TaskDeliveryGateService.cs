@@ -2164,12 +2164,14 @@ public sealed class TaskDeliveryGateService
         CodeComplexityEvaluationResult? complexityResult = null;
         if (complexityPolicy.Enabled)
         {
+            // 显式传 baselineRefOverride: null，使 Git 模式统一按 git merge-base 解析任务分叉基线，
+            // 与 CaptureCandidateAsync 的三点 diff 保持一致，避免上游主分支推进后并行分支误报。
             complexityResult = await CodeComplexityGuardEvaluator.EvaluateAsync(
                 filesToEvaluate,
                 complexityPolicy,
                 _vcsProvider,
                 detail.Task,
-                baselineRefOverride: candidate.BaselineId,
+                baselineRefOverride: null,
                 extraTestPathPatterns: scalePolicy.TestPathPatterns,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 

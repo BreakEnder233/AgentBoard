@@ -649,7 +649,7 @@ public sealed class TestProfilerService
         {
             long safeWallMs = Math.Max(1, wallMs);
             List<(SlowTestUnitSummary Suite, double WallSharePct)> bottleneckSuites = orderedSlowSuites
-                .Select(s => (Suite: s, WallSharePct: s.LatestDurationMs * 100.0 / safeWallMs))
+                .Select(s => (Suite: s, WallSharePct: Math.Clamp(s.LatestDurationMs * 100.0 / safeWallMs, 0.0, 100.0)))
                 .Where(x => x.Suite.LatestDurationMs >= cfg.AdvisorySlowClassMs &&
                             x.WallSharePct >= cfg.SlowClassWallSharePercent)
                 .ToList();

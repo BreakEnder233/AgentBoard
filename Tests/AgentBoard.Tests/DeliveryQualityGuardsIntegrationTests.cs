@@ -445,6 +445,125 @@ public sealed class DeliveryQualityGuardsIntegrationTests : IDisposable
         }
     }
 
+    // 行为: Git 模式下上游 main 推进并简化旧复杂方法后，未变基并行分支仅新增简单方法时，交卷复杂度门禁按 git merge-base 对比真实分叉点且 Strict 模式不误阻断
+    [Fact]
+    public async Task SubmitDeliverable_GitMainAdvancesAndSimplifiesLegacyMethod_StrictModeUsesMergeBaseAndDoesNotFalsePositive()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-git-merge-base");
+        string repoPath = await CreateGitRepoAsync("repo-git-merge-base");
+
+        const string legacyFileRel = "Src/LegacyService.cs";
+        const string legacyHeavyC0 = """
+            namespace Demo;
+
+            public sealed class LegacyService
+            {
+                public int LegacyHeavy(int x, bool flag1, bool flag2)
+                {
+                    if (x > 0)
+                    {
+                        if (flag1)
+                        {
+                            if (flag2)
+                            {
+                                return x + 1;
+                            }
+                            return x + 2;
+                        }
+                        return x + 3;
+                    }
+                    return flag1 || flag2 ? -1 : 0;
+                }
+            }
+            """;
+        await WriteFileAndCommitAsync(repoPath, legacyFileRel, legacyHeavyC0, "seed legacy heavy method at C0");
+
+        (BoardRepositoryManager repoManager, _) = CreateManagerAndDispatcher(userHome);
+        BoardRepositorySummary repo = await repoManager.AddOrCreateRepositoryAsync(
+            repoPath,
+            name: "GitMergeBaseComplexityRepo",
+            vcsKind: Enum_VcsKind.Git,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+
+        BoardRepositoryContext ctx = repoManager.ResolveRequiredContext(repo.Id);
+        ctx.BoardService.Config.RequireTestBeforeSubmit = false;
+        ctx.BoardService.Config.ReviewPolicy = Enum_ReviewPolicy.None;
+        ctx.BoardService.Config.RequireParentAuditRound = false;
+        ctx.BoardService.Config.ScopeEnforcement = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
+        ctx.BoardService.Config.VerifyScalePolicy = new VerifyScalePolicyConfig { Enabled = false };
+        ctx.BoardService.Config.CodeComplexityPolicy = new CodeComplexityPolicyConfig
+        {
+            Enabled = true,
+            EnforcementMode = Enum_GuardEnforcementMode.Strict,
+            CheckMode = Enum_CodeComplexityCheckMode.IncrementalOnly,
+            MaxCyclomaticComplexity = 2,
+            MaxNestingDepth = 1,
+            MaxConstructorParameters = 8
+        };
+
+        TaskItem task = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "并行分支相对 merge-base 增量校验",
+            AutoMerge = false,
+            PublishImmediately = true,
+            AllowedScopes = ["Src/**"]
+        });
+        ctx.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id);
+        VcsWorkspaceLease lease = await ctx.VcsProvider.IsolateAsync(
+            ctx.BoardService.GetTaskDetail(task.Id)!.Task,
+            CancellationToken.None);
+        ctx.BoardService.BindExecutionContext(task.Id, "sess-mb", task.Title, lease.BranchName, lease.WorkspacePath);
+
+        // 上游 main 推进到 C1：将 LegacyHeavy 重构简化至阈值以下
+        const string simplifiedMainC1 = """
+            namespace Demo;
+
+            public sealed class LegacyService
+            {
+                public int LegacyHeavy(int x, bool flag1, bool flag2) => x;
+            }
+            """;
+        await WriteFileAndCommitAsync(repoPath, legacyFileRel, simplifiedMainC1, "simplify legacy method on main at C1");
+
+        // 并行分支仍基于 C0：保留 LegacyHeavy 未恶化，仅新增一个简单方法
+        const string branchUpdated = """
+            namespace Demo;
+
+            public sealed class LegacyService
+            {
+                public int LegacyHeavy(int x, bool flag1, bool flag2)
+                {
+                    if (x > 0)
+                    {
+                        if (flag1)
+                        {
+                            if (flag2)
+                            {
+                                return x + 1;
+                            }
+                            return x + 2;
+                        }
+                        return x + 3;
+                    }
+                    return flag1 || flag2 ? -1 : 0;
+                }
+
+                public int SimpleHelper(int y) => y + 1;
+            }
+            """;
+        await WriteFileAndCommitAsync(lease.WorkspacePath, legacyFileRel, branchUpdated, "add simple helper on task branch");
+
+        SubmitTaskDeliverableOutcome outcome = await ctx.Coordinator.SubmitTaskDeliverableWithOutcomeAsync(
+            task.Id,
+            completionSummary: "仅新增简单方法，未恶化基线旧方法",
+            skipTestCheck: true,
+            cancellationToken: CancellationToken.None);
+
+        Assert.Equal(Enum_TaskStatus.Done, outcome.Task.Status);
+        Assert.Empty(outcome.AdvisoryWarnings);
+    }
+
     private static void ConfigureAdvisoryGuards(BoardProjectConfig cfg)
     {
         cfg.RequireTestBeforeSubmit = false;

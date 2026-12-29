@@ -685,25 +685,11 @@ public sealed class TaskMergeOrchestrator
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
                 }
 
-                Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
-                if (filesToEvaluate.Count > 0)
-                {
-                    TaskDeliveryGateService qualityGate = _deliveryGateService
-                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
-                    DeliveryQualityGuardsEvaluationOutcome guardOutcome = await qualityGate
-                        .EvaluateDeliveryQualityGuardsAsync(
-                            detail,
-                            candidate,
-                            filesToEvaluate,
-                            _processRunner,
-                            _logger,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (guardOutcome.AdvisoryWarnings.Count > 0)
-                    {
-                        advisoryWarnings.AddRange(guardOutcome.AdvisoryWarnings);
-                    }
-                }
+                await EvaluateDeliveryQualityGuardsIfNeededAsync(
+                    detail,
+                    candidate,
+                    advisoryWarnings,
+                    cancellationToken).ConfigureAwait(false);
 
                 if (!asyncIndependentReviewEnabled)
                 {
@@ -728,25 +714,11 @@ public sealed class TaskMergeOrchestrator
             }
             else if (candidate is not null)
             {
-                Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
-                if (filesToEvaluate.Count > 0)
-                {
-                    TaskDeliveryGateService qualityGate = _deliveryGateService
-                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
-                    DeliveryQualityGuardsEvaluationOutcome guardOutcome = await qualityGate
-                        .EvaluateDeliveryQualityGuardsAsync(
-                            detail,
-                            candidate,
-                            filesToEvaluate,
-                            _processRunner,
-                            _logger,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (guardOutcome.AdvisoryWarnings.Count > 0)
-                    {
-                        advisoryWarnings.AddRange(guardOutcome.AdvisoryWarnings);
-                    }
-                }
+                await EvaluateDeliveryQualityGuardsIfNeededAsync(
+                    detail,
+                    candidate,
+                    advisoryWarnings,
+                    cancellationToken).ConfigureAwait(false);
             }
         }
         else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
@@ -1097,6 +1069,35 @@ public sealed class TaskMergeOrchestrator
         }
 
         return $"{reviewRes.Summary}\n" + string.Join("\n", reviewRes.Findings.Select(f => $"- {f}"));
+    }
+
+    private async Task EvaluateDeliveryQualityGuardsIfNeededAsync(
+        TaskDetailSnapshot detail,
+        VcsCandidateSnapshot candidate,
+        List<string> advisoryWarnings,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
+        if (filesToEvaluate.Count == 0)
+        {
+            return;
+        }
+
+        TaskDeliveryGateService qualityGate = _deliveryGateService
+            ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+        DeliveryQualityGuardsEvaluationOutcome guardOutcome = await qualityGate
+            .EvaluateDeliveryQualityGuardsAsync(
+                detail,
+                candidate,
+                filesToEvaluate,
+                _processRunner,
+                _logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (guardOutcome.AdvisoryWarnings.Count > 0)
+        {
+            advisoryWarnings.AddRange(guardOutcome.AdvisoryWarnings);
+        }
     }
 
     private string? TryPersistMergeFailureLog(TaskItem task, string? outputLog)

@@ -25,9 +25,18 @@ public static class BoardConfigHotReloader
     private const int MAX_CACHE_ENTRIES = 64;
     private static readonly Lock CacheLock = new();
     private static readonly Dictionary<string, CachedVerifyConfigEntry> Cache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConditionalWeakTable<BoardProjectConfig, Lock> LiveConfigLocks = new();
+    private static readonly ConditionalWeakTable<BoardProjectConfig, LiveConfigRefreshState> LiveConfigStates = new();
 
-    private static Lock GetLiveConfigLock(BoardProjectConfig config) => LiveConfigLocks.GetOrCreateValue(config);
+    private static LiveConfigRefreshState GetLiveConfigState(BoardProjectConfig config) =>
+        LiveConfigStates.GetOrCreateValue(config);
+
+    private static Lock GetLiveConfigLock(BoardProjectConfig config) => GetLiveConfigState(config).SyncLock;
+
+    private sealed class LiveConfigRefreshState
+    {
+        public Lock SyncLock { get; } = new();
+        public CachedVerifyConfigEntry? LastAppliedEntry { get; set; }
+    }
 
     public static HotReloadedVerifyConfigResult ResolveEffectiveVerifyConfig(
         BoardProjectConfig baseConfig,
@@ -220,11 +229,18 @@ public static class BoardConfigHotReloader
         try
         {
             CachedVerifyConfigEntry entry = LoadOrGetCached(configBaseDir, configFilePath);
-            lock (GetLiveConfigLock(liveConfig))
+            LiveConfigRefreshState state = GetLiveConfigState(liveConfig);
+            lock (state.SyncLock)
             {
+                if (ReferenceEquals(state.LastAppliedEntry, entry))
+                {
+                    return false;
+                }
+
                 string beforeFingerprint = ComputeVerifyFingerprintLocked(liveConfig);
                 CopyVerifyFieldsInPlace(liveConfig, entry.DiskConfig);
                 string afterFingerprint = ComputeVerifyFingerprintLocked(liveConfig);
+                state.LastAppliedEntry = entry;
                 return !string.Equals(beforeFingerprint, afterFingerprint, StringComparison.Ordinal);
             }
         }

@@ -382,6 +382,12 @@ public sealed class GuardEnforcementModeTests : IDisposable
         Assert.Equal(Enum_GuardEnforcementMode.Strict, liveConfig.VerifyScalePolicy.EnforcementMode);
         Assert.True(liveConfig.CodeComplexityPolicy.Enabled);
         Assert.Equal(0, liveConfig.CodeComplexityPolicy.MaxCyclomaticComplexity);
+
+        // 磁盘未变更时再次原地刷新应 O(1) 命中缓存短路，不重复覆写配置对象引用
+        CodeComplexityPolicyConfig policyRefBefore = liveConfig.CodeComplexityPolicy;
+        bool refreshedAgain = BoardConfigHotReloader.TryRefreshMainConfigInPlace(liveConfig);
+        Assert.False(refreshedAgain);
+        Assert.Same(policyRefBefore, liveConfig.CodeComplexityPolicy);
     }
 
     // 行为: TestDiffGuardResult 保持旧 7 参构造兼容，且在 Git 场景下按 Strict / Advisory 准确计算 Passed 与 ShouldBlock
