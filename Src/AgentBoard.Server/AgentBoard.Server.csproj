@@ -3,6 +3,7 @@
   <PropertyGroup>
     <RootNamespace>AgentBoard.Server</RootNamespace>
     <AssemblyName>AgentBoard.Server</AssemblyName>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
