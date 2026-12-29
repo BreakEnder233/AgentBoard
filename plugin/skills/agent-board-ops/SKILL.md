@@ -5,7 +5,7 @@ description: 使用 agentboard CLI 运维 AgentBoard：仓库、适配器、模�
 
 # AgentBoard 环境运维（Ops）
 
-> 环境运维统一走 `agentboard` CLI（`agentboard schema --role ops` 离线自省，遵循 `agentboard.collab/1`）；建单与研发编排查 `agent-board-orchestrator`。
+> 运维走 `agentboard` CLI（`agentboard schema --role ops`，`agentboard.collab/1`）；研发编排查 `agent-board-orchestrator`。
 
 ## 一、仓库、配置与目录
 - **仓库**：`agentboard repo list|switch|remove`、`repo add <path> [--vcs-kind Auto|Git|Svn|Directory] [--isolation Isolated|InPlaceBackup] [--activate true]`、`repo create <path> --create-directory true --initialize-git true`、`repo update <id> [--review-policy Agent|None|RequiredHuman] [--draft-approval-policy AutoPromote|AutoApproveTrial|RequireManualApproval] [--scope-enforcement ...] [--require-walkthrough true|false] [--require-parent-audit-round true|false] [--default-allowed-scopes ...]`。
@@ -19,5 +19,5 @@ description: 使用 agentboard CLI 运维 AgentBoard：仓库、适配器、模�
 ## 三、性能、扩展、热更新与 `appOnly` 边界
 - **性能与日志**：`agentboard test queue|profiler|smart-preview|smart-generate`、`analytics timeline`、`task commits`、`agentboard log recent|files|read`；支持 `--if-revision`/`--key`/`--brief`；`status`、`version`、`open`、`collab wake`、`raw`。
 - **受控扩展（`agentboard.extensions/1`）**：`agentboard ext list|describe|schema|plan|run|verify|jobs`（主仓/全局受信任 `CheckPresets`，禁 Worktree 扩展与 Shell）。
-- **部署热更新**：源码仓 `pwsh -File Install.ps1`（`HotUpdate.ps1` 兼容；发行包 `InstallRelease.ps1`），无锁腾挪 `Server`+`Cli`、建 `bin` Junction 与 `PATH`、落 `server-host.json`、同步 Skill/`hooks.json`。
+- **热更新**：源码 `pwsh -File Install.ps1`（`HotUpdate.ps1`；发行包 `InstallRelease.ps1`），无锁换 `Server`+`Cli`、建 `bin` Junction/`PATH`、写 `server-host.json`、同步 Skill/`hooks.json`。
 - **Worktree/更新/系统（`appOnly`）**：`board_manage_system`、`board_manage_update`、`board_manage_worktrees`、`board_manage_performance_plans` 在 CLI 返回 403，须经 `agentboard open` 或 `open_agent_board` 在 UI 操作。

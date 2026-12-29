@@ -313,11 +313,13 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.True(File.Exists(pluginJsonPath), $"缺少 plugin.json：{pluginJsonPath}");
         Assert.True(File.Exists(hooksJsonPath), $"缺少 hooks.json：{hooksJsonPath}");
 
-        // 1. AGENTS.md <= 1,200 B（T4b 后保持 <= 1,140 B，留足 >=60 B 缓冲）且全部切为 agentboard CLI 语法
+        // 1. AGENTS.md <= 1,200 B（T4b 后保持 <= 1,140 B，留足 >=60 B 缓冲；同时按 CRLF 最坏情况校验以防 Windows CI core.autocrlf=true 膨胀超限）
         byte[] agentsBytes = File.ReadAllBytes(agentsPath);
         string agentsText = Encoding.UTF8.GetString(agentsBytes);
+        int agentsCrlfBytes = GetWorstCaseCrlfByteCount(agentsText);
         Assert.True(agentsBytes.Length <= 1200, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 1200 bytes");
         Assert.True(agentsBytes.Length <= 1140, $"plugin/rules/AGENTS.md 缓冲不足（须 <= 1140 bytes，留足 >=60 B）：{agentsBytes.Length} bytes");
+        Assert.True(agentsCrlfBytes <= 1140, $"plugin/rules/AGENTS.md 在 CRLF 检出下缓冲不足（须 <= 1140 bytes）：{agentsCrlfBytes} bytes");
         Assert.Contains("agentboard", agentsText);
         Assert.Contains("agent-board-orchestrator", agentsText);
         Assert.Contains("agent-board-ops", agentsText);
@@ -334,10 +336,12 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.DoesNotContain("board_", agentsText);
         Assert.DoesNotContain("git commit", agentsText);
 
-        // 2. agent-board-orchestrator/SKILL.md <= 4,200 B 且 references 全部切为 CLI 语法
+        // 2. agent-board-orchestrator/SKILL.md <= 4,200 B（同时校验 CRLF 最坏情况）且 references 全部切为 CLI 语法
         byte[] orchBytes = File.ReadAllBytes(orchSkillPath);
         string orchText = Encoding.UTF8.GetString(orchBytes);
+        int orchCrlfBytes = GetWorstCaseCrlfByteCount(orchText);
         Assert.True(orchBytes.Length <= 4200, $"agent-board-orchestrator/SKILL.md 体积超限：{orchBytes.Length} bytes > 4200 bytes");
+        Assert.True(orchCrlfBytes <= 4200, $"agent-board-orchestrator/SKILL.md 在 CRLF 检出下体积超限：{orchCrlfBytes} bytes > 4200 bytes");
         Assert.Contains("name: agent-board-orchestrator", orchText);
         Assert.Contains("agentboard", orchText);
         Assert.Contains("audit run", orchText);
@@ -386,10 +390,12 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             }
         }
 
-        // 3. agent-board-ops/SKILL.md <= 2,800 B 且覆盖 10 大运维领域
+        // 3. agent-board-ops/SKILL.md <= 2,800 B（同时校验 CRLF 最坏情况）且覆盖 10 大运维领域
         byte[] opsBytes = File.ReadAllBytes(opsSkillPath);
         string opsText = Encoding.UTF8.GetString(opsBytes);
+        int opsCrlfBytes = GetWorstCaseCrlfByteCount(opsText);
         Assert.True(opsBytes.Length <= 2800, $"agent-board-ops/SKILL.md 体积超限：{opsBytes.Length} bytes > 2800 bytes");
+        Assert.True(opsCrlfBytes <= 2800, $"agent-board-ops/SKILL.md 在 CRLF 检出下体积超限：{opsCrlfBytes} bytes > 2800 bytes");
         Assert.Contains("name: agent-board-ops", opsText);
         foreach (string opsCmd in new[]
         {
@@ -1207,6 +1213,12 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
         pwshPath = string.Empty;
         return false;
+    }
+
+    private static int GetWorstCaseCrlfByteCount(string text)
+    {
+        string normalizedCrlf = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal);
+        return Encoding.UTF8.GetByteCount(normalizedCrlf);
     }
 
     private static string LocateRepoRoot()
