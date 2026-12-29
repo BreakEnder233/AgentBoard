@@ -107,8 +107,10 @@ internal sealed class BoardMcpGovernanceHandler
                 string? reason = McpJsonArgReader.GetString(args, "reason");
                 string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
                 bool allowExcludedOverride = McpJsonArgReader.GetBool(args, "allowExcludedOverride") ?? false;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
+                long? explicitFromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = defaultTaskId.HasValue && defaultTaskId.Value == taskId
+                    ? defaultTaskId.Value
+                    : (explicitFromTaskId ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null));
                 bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
                 string approvalSource = fromTaskId.HasValue
                     ? $"agent:parent_task:{fromTaskId.Value}"
@@ -153,8 +155,10 @@ internal sealed class BoardMcpGovernanceHandler
                 string reason = McpJsonArgReader.GetString(args, "reason")
                     ?? McpJsonArgReader.GetString(args, "approvalText")
                     ?? string.Empty;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
+                long? explicitFromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = defaultTaskId.HasValue && defaultTaskId.Value == taskId
+                    ? defaultTaskId.Value
+                    : (explicitFromTaskId ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null));
                 bool isHumanUiChannel = channel == ToolInvocationChannel.McpAppUi && !fromTaskId.HasValue;
                 string rejectionSource = fromTaskId.HasValue
                     ? $"agent:parent_task:{fromTaskId.Value}"
@@ -424,8 +428,10 @@ internal sealed class BoardMcpGovernanceHandler
                 int? maxAddedTestLines = McpJsonArgReader.GetInt(args, "maxAddedTestLines");
                 int? maxTotalAddedTestFiles = McpJsonArgReader.GetInt(args, "maxTotalAddedTestFiles");
                 bool allowUnbounded = McpJsonArgReader.GetBool(args, "allowUnbounded") ?? false;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
+                long? explicitFromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = defaultTaskId.HasValue && defaultTaskId.Value == taskId
+                    ? defaultTaskId.Value
+                    : (explicitFromTaskId ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null));
                 string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
                 string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : agentChannelSource;
                 TaskScaleWaiver waiver = _governanceService.GrantScaleWaiver(
@@ -453,8 +459,10 @@ internal sealed class BoardMcpGovernanceHandler
                 string? rawRetryMode = McpJsonArgReader.GetString(args, "retryMode")
                     ?? McpJsonArgReader.GetString(args, "workflowRetryMode");
                 Enum_WorkflowRetryMode retryMode = WorkflowRetryModeParser.ParseOrDefault(rawRetryMode, "retryMode");
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
-                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
+                long? explicitFromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = defaultTaskId.HasValue && defaultTaskId.Value == taskId
+                    ? defaultTaskId.Value
+                    : (explicitFromTaskId ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null));
                 long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);
 
                 ParentChildRetryOutcome outcome = await ParentChildRetryService.ExecuteAsync(

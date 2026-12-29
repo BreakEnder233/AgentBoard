@@ -1026,6 +1026,214 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
         Assert.Equal(CliExitCodes.Forbidden, workerDenied.ExitCode);
     }
 
+    // 行为: CLI gov approve-expand 不以目标 taskId 覆写调用方身份；已切至独立执行会话的 SourceDesign 会话可代用户审批，活动施工会话及伪造 fromTaskId 仍被阻断
+    [Fact]
+    public async Task Cli_GovApproveExpand_PreservesCallerIdentity_AndHandlesSupersededSourceDesign()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-gov-caller");
+        string repoRoot = Path.Combine(_tempRoot, "repo-gov-caller");
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Src"));
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Docs"));
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Tools"));
+        File.WriteAllText(Path.Combine(repoRoot, "Src", "A.cs"), "class A {}\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(repoRoot, "Src", "B.cs"), "class B {}\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(repoRoot, "Docs", "Guide.md"), "# Guide\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(repoRoot, "Tools", "Check.ps1"), "# check\n", new UTF8Encoding(false));
+
+        await using FullTestServerHost host = await StartFullTestHostAsync(userHome);
+        BoardRepositorySummary repo = await host.Manager.AddOrCreateRepositoryAsync(
+            repoRoot,
+            name: "GovCallerRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+        BoardRepositoryContext ctx = host.Manager.TryGetContext(repo.Id)!;
+        Assert.False(ctx.Config.AllowAgentSelfExpandScope);
+
+        // 1) 无绑定编排 CLI 审批顶层工单扩范围：不得因位置参数 taskId 被误判为自批
+        TaskItem root1 = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "RootUnboundApprove",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = true
+        });
+        (TaskScopeRevision rev1, _, _) = ctx.GovernanceService.RequestExpandScope(root1.Id, ["Docs/**"], "补充文档");
+        Assert.Equal(Enum_ScopeRevisionStatus.Pending, rev1.Status);
+
+        CliRunResult unboundApprove = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--repo", repo.Id,
+                "gov", "approve-expand", root1.Id.ToString(CultureInfo.InvariantCulture),
+                "--pending-revision-id", rev1.Id.ToString(CultureInfo.InvariantCulture),
+                "--approval-text", "用户已在终端确认批准 Docs/**"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = "",
+                [ProtocolConsts.ENV_SESSION_ID] = "",
+                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
+                [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
+            });
+        Assert.Equal(CliExitCodes.Success, unboundApprove.ExitCode);
+        using (JsonDocument doc1 = JsonDocument.Parse(unboundApprove.StdOut))
+        {
+            Assert.True(doc1.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(
+                ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI,
+                doc1.RootElement.GetProperty("data").GetProperty("revision").GetProperty("approvalSource").GetString());
+        }
+
+        // 2) 原设计会话（SourceDesign）：等待阶段仍绑定父单；一旦拉起独立收尾主会话后不再被误判为施工会话，可代用户审批
+        TaskItem root2 = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "RootSourceDesignApprove",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = false
+        });
+        ctx.BoardService.RegisterSourceSessionForWrapUp(root2.Id, "sess-design-origin", "DesignChat", AdapterConsts.ADAPTER_ANTIGRAVITY);
+        ctx.BoardService.PublishTask(root2.Id);
+        Assert.Equal(root2.Id, ctx.TryResolveTaskIdBySessionOrWorkspace("sess-design-origin", cwd: null));
+
+        // 拉起独立执行会话（模拟 [#P][收尾]）
+        Assert.NotNull(ctx.BoardService.TryClaimNextQueuedTask(t => t.Id == root2.Id));
+        ctx.BoardService.BindExecutionContext(root2.Id, "sess-wrapup-worker", "[收尾]", null, null, null, AdapterConsts.ADAPTER_PASEO);
+        Assert.Null(ctx.TryResolveTaskIdBySessionOrWorkspace("sess-design-origin", cwd: null));
+        Assert.Equal(root2.Id, ctx.TryResolveTaskIdBySessionOrWorkspace("sess-wrapup-worker", cwd: null));
+
+        (TaskScopeRevision rev2, _, _) = ctx.GovernanceService.RequestExpandScope(root2.Id, ["Tools/**"], "R1 审计整改");
+        CliRunResult sourceDesignApprove = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--repo", repo.Id,
+                "gov", "approve-expand", root2.Id.ToString(CultureInfo.InvariantCulture),
+                "--pending-revision-id", rev2.Id.ToString(CultureInfo.InvariantCulture),
+                "--approval-text", "原设计会话经用户授权批准 R1 审计整改范围"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = "",
+                [ProtocolConsts.ENV_SESSION_ID] = "sess-design-origin",
+                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
+                [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
+            });
+        Assert.Equal(CliExitCodes.Success, sourceDesignApprove.ExitCode);
+        using (JsonDocument doc2 = JsonDocument.Parse(sourceDesignApprove.StdOut))
+        {
+            Assert.True(doc2.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(
+                ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI,
+                doc2.RootElement.GetProperty("data").GetProperty("revision").GetProperty("approvalSource").GetString());
+        }
+
+        // 3) 活动施工主会话（sess-wrapup-worker）试图自批（即使伪造 --from-task-id 99999）必须仍被严禁拦截
+        (TaskScopeRevision rev3, _, _) = ctx.GovernanceService.RequestExpandScope(root2.Id, ["Src/B.cs"], "worker self-expand attempt");
+        CliRunResult workerSelfApprove = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--repo", repo.Id,
+                "gov", "approve-expand", root2.Id.ToString(CultureInfo.InvariantCulture),
+                "--pending-revision-id", rev3.Id.ToString(CultureInfo.InvariantCulture),
+                "--from-task-id", "99999",
+                "--approval-text", "spoofed self approval"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = "",
+                [ProtocolConsts.ENV_SESSION_ID] = "sess-wrapup-worker",
+                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
+                [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
+            });
+        Assert.NotEqual(CliExitCodes.Success, workerSelfApprove.ExitCode);
+        Assert.Contains("AllowAgentSelfExpandScope=false", workerSelfApprove.StdOut + workerSelfApprove.StdErr, StringComparison.Ordinal);
+
+        // 4) 绑定父单的 CLI 审批子单时省略 --from-task-id，必须保留父单绑定身份而非被子单 ID 覆盖
+        TaskItem parentTask = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "ParentOrchestrator",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            PublishImmediately = true
+        });
+        TaskItem childTask = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "ChildWorker",
+            ParentTaskId = parentTask.Id,
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = true
+        });
+        (TaskScopeRevision revChild, _, _) = ctx.GovernanceService.RequestExpandScope(childTask.Id, ["Src/B.cs"], "需要联动修改 B.cs");
+        CliRunResult parentApproveChild = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--repo", repo.Id,
+                "gov", "approve-expand", childTask.Id.ToString(CultureInfo.InvariantCulture),
+                "--pending-revision-id", revChild.Id.ToString(CultureInfo.InvariantCulture),
+                "--approval-text", "父单裁决批准修改 Src/B.cs"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = parentTask.Id.ToString(CultureInfo.InvariantCulture),
+                [ProtocolConsts.ENV_SESSION_ID] = "",
+                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
+                [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
+            });
+        Assert.Equal(CliExitCodes.Success, parentApproveChild.ExitCode);
+        using (JsonDocument docChild = JsonDocument.Parse(parentApproveChild.StdOut))
+        {
+            Assert.True(docChild.RootElement.GetProperty("ok").GetBoolean());
+            JsonElement revEl = docChild.RootElement.GetProperty("data").GetProperty("revision");
+            Assert.Equal($"agent:parent_task:{parentTask.Id}", revEl.GetProperty("approvalSource").GetString());
+            Assert.Equal($"task:#{parentTask.Id}", revEl.GetProperty("approvedBy").GetString());
+        }
+
+        // 5) WakeBoundSession 模式下原会话直接作为主会话运行时（task.SessionId == sessionId），仍严禁自批
+        TaskItem wakeTask = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "WakeBoundSelfTask",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = false
+        });
+        ctx.BoardService.BindWaitingSession(wakeTask.Id, "sess-wake-primary", "WakeChat", AdapterConsts.ADAPTER_ANTIGRAVITY);
+        ctx.BoardService.PublishTask(wakeTask.Id);
+        Assert.Equal(wakeTask.Id, ctx.TryResolveTaskIdBySessionOrWorkspace("sess-wake-primary", cwd: null));
+        (TaskScopeRevision revWake, _, _) = ctx.GovernanceService.RequestExpandScope(wakeTask.Id, ["Src/B.cs"], "wake self attempt");
+        CliRunResult wakeSelfApprove = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--repo", repo.Id,
+                "gov", "approve-expand", wakeTask.Id.ToString(CultureInfo.InvariantCulture),
+                "--pending-revision-id", revWake.Id.ToString(CultureInfo.InvariantCulture),
+                "--approval-text", "wake primary self approve"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = "",
+                [ProtocolConsts.ENV_SESSION_ID] = "sess-wake-primary",
+                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
+                [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
+            });
+        Assert.NotEqual(CliExitCodes.Success, wakeSelfApprove.ExitCode);
+        Assert.Contains("AllowAgentSelfExpandScope=false", wakeSelfApprove.StdOut + wakeSelfApprove.StdErr, StringComparison.Ordinal);
+    }
+
     private static async Task<FullTestServerHost> StartFullTestHostAsync(string userHome)
     {
         UserBoardConfigStore userConfigStore = new(userHome);

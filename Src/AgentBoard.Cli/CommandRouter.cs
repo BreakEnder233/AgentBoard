@@ -696,7 +696,13 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "outputPath", args.GetRawString("output-path", "out"));
         ParsedCommandArgs.SetIfNotNull(payload, "writeWalkthroughSkeleton", args.GetBool("write-walkthrough-skeleton"));
 
-        CliInvokeCallResult res = await client.InvokeToolAsync("board_manage_governance", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        // 跨工单仲裁类治理动作（approve_expand / reject_expand / grant_scale_waiver / retry_child）中，
+        // 位置参数 taskId 是“被审批/被重试的目标工单”，绝不可作为 taskIdOverride 覆写 X-AgentBoard-Task / 信封 TaskId，
+        // 否则会导致无绑定编排会话被误判为目标工单自批，或覆盖父单会话自身的绑定工单 ID。
+        long? envelopeTaskIdOverride = action is "approve_expand" or "reject_expand" or "grant_scale_waiver" or "retry_child"
+            ? null
+            : taskId;
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_manage_governance", payload, ct, taskIdOverride: envelopeTaskIdOverride).ConfigureAwait(false);
         return PrintInvokeResult(res, context);
     }
 

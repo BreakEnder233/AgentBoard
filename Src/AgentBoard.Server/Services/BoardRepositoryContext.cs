@@ -524,6 +524,22 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                     continue;
                 }
 
+                // 若会话仅作为 SourceDesign（原设计会话）登记用于归档联动，且工单已拉起独立的执行主会话，
+                // 说明该设计会话并非当前施工会话，不应继续隐式绑定为目标工单自身（防阻断原设计会话代用户审批父单）。
+                bool isSupersededSourceDesign =
+                    !string.IsNullOrWhiteSpace(task.SessionId) &&
+                    !string.Equals(task.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase) &&
+                    task.SessionRecords.Any(r =>
+                        string.Equals(r.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(r.Purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase)) &&
+                    !task.SessionRecords.Any(r =>
+                        string.Equals(r.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(r.Purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase));
+                if (isSupersededSourceDesign)
+                {
+                    continue;
+                }
+
                 bool isAssociated =
                     task.SessionIds.Any(id => string.Equals(id, trimmedSession, StringComparison.OrdinalIgnoreCase)) ||
                     task.SessionRecords.Any(r => string.Equals(r.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase));
