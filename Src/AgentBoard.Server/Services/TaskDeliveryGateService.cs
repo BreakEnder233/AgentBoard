@@ -2117,12 +2117,12 @@ public sealed class TaskDeliveryGateService
 
         List<string> advisoryWarnings = [];
         VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
-        TestDiffGuardResult? testGuardResult = null;
+        TestDiffGuardResult? scaleGuardResult = null;
         if (scalePolicy.Enabled &&
             (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) || !_vcsProvider.Capabilities.SupportsLocalCommit))
         {
             TaskScaleWaiver? activeWaiver = _governanceService?.GetActiveScaleWaiver(detail.Task.Id, candidate.Fingerprint);
-            testGuardResult = await TestDiffGuardEvaluator.EvaluateAsync(
+            scaleGuardResult = await TestDiffGuardEvaluator.EvaluateAsync(
                 detail.Task.WorktreePath ?? string.Empty,
                 candidate.BaselineId,
                 filesToEvaluate,
@@ -2134,13 +2134,13 @@ public sealed class TaskDeliveryGateService
                 task: detail.Task,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            if (!testGuardResult.Passed)
+            if (!scaleGuardResult.Passed)
             {
-                string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", testGuardResult.Violations)}";
-                if (testGuardResult.ShouldBlock)
+                string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", scaleGuardResult.Violations)}";
+                if (scaleGuardResult.ShouldBlock)
                 {
                     List<string> suggestions = detail.Task.ParentTaskId.HasValue
-                        ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", testGuardResult.Violations)}\""]
+                        ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", scaleGuardResult.Violations)}\""]
                         : [$"请通过 CLI（agentboard gov grant-scale-waiver {detail.Task.Id}）或 REST（POST /api/tasks/{detail.Task.Id}/governance/grant-scale-waiver）授予定量豁免，或精简/拆分新增测试规模。"];
                     throw new GovernanceGateException(
                         "TEST_SCALE_POLICY_VIOLATION",
@@ -2243,7 +2243,7 @@ public sealed class TaskDeliveryGateService
 
         return new DeliveryQualityGuardsEvaluationOutcome(
             AdvisoryWarnings: advisoryWarnings,
-            TestDiffGuardResult: testGuardResult,
+            TestDiffGuardResult: scaleGuardResult,
             CodeComplexityResult: complexityResult);
     }
 
