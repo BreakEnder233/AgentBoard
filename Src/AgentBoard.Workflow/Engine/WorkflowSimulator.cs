@@ -441,7 +441,7 @@ public static class WorkflowSimulator
                 {
                     loopTriggers.Add(new WorkflowSimulationLoopTrigger(
                         step.Id,
-                        step.MaxIterations ?? 0,
+                        WorkflowRuntimeEngine.ResolveEffectiveMaxIterations(run, graph, step) ?? 0,
                         completed.Sequence,
                         completed.NextStepId));
                 }

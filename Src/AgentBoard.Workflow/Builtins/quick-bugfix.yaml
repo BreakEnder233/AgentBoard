@@ -37,6 +37,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: artifact
     prompt: |
@@ -57,6 +58,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     prompt: |
@@ -84,6 +86,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.reviewModel}}"
     evidenceKind: review
     governanceBridge: record_review
@@ -106,6 +109,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     prompt: |

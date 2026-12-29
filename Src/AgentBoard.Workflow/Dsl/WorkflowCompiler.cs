@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Workflow.Dsl;
@@ -157,6 +158,8 @@ public sealed partial class WorkflowCompiler
             SubflowDomains = domains,
             Skills = compiledSkills
         };
+
+        ResolveAndValidateDefaultTemplates(graph, diagnostics);
 
         if (runValidator)
         {
@@ -382,6 +385,13 @@ public sealed partial class WorkflowCompiler
         string? validatedDefaultModel = def.Defaults?.Model is not null
             ? ValidateRoutingTemplate(def.Defaults.Model, def, "defaults.model", scopeLabel, diagnostics)
             : null;
+        if (def.Defaults?.MaxSlotReuseTurns is int defaultMaxTurns
+            && (defaultMaxTurns < WorkflowLimits.MinMaxSlotReuseTurns || defaultMaxTurns > WorkflowLimits.MaxMaxSlotReuseTurns))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_SLOT_REUSE_TURNS",
+                $"工作流 '{scopeLabel}' 的 defaults.maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间，当前值：{defaultMaxTurns}。"));
+        }
 
         if (def.Kind == WorkflowKind.Subflow)
         {
@@ -523,7 +533,7 @@ public sealed partial class WorkflowCompiler
         string? domainId = instancePrefix ?? (def.Kind == WorkflowKind.Subflow ? document.BareId : null);
 
         string? rawPrompt = ResolveStepPromptContent(document, step.Prompt, step.PromptFile, compiledId, "步骤", hashParts, diagnostics);
-        StepLoopBoundsCompilation loopBounds = CompileStepLoopBounds(step, compiledId, resolveTarget, diagnostics);
+        StepLoopBoundsCompilation loopBounds = CompileStepLoopBounds(step, def, compiledId, resolveTarget, diagnostics);
         StepModeCompilation stepModes = ParseStepMode(step, compiledId, diagnostics);
         string? validatedWhen = ValidateStepWhen(step, def, compiledId, diagnostics);
         StepBranchFieldsCompilation branchFields = ValidateStepBranchFields(step, def, compiledId, diagnostics);
@@ -617,6 +627,55 @@ public sealed partial class WorkflowCompiler
                 diagnostics)
             : null;
 
+        string? compiledSessionKey = CompileSessionKey(step.SessionKey, def, instancePrefix ?? document.BareId, compiledId, diagnostics);
+        int? compiledMaxSlotReuseTurns = step.MaxSlotReuseTurns ?? def.Defaults?.MaxSlotReuseTurns;
+        if (step.MaxSlotReuseTurns.HasValue
+            && (step.MaxSlotReuseTurns.Value < WorkflowLimits.MinMaxSlotReuseTurns || step.MaxSlotReuseTurns.Value > WorkflowLimits.MaxMaxSlotReuseTurns))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_SLOT_REUSE_TURNS",
+                $"步骤 '{compiledId}' 的 maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间，当前值：{step.MaxSlotReuseTurns.Value}。",
+                compiledId));
+        }
+
+        (bool compiledSkipPassed, string? compiledSkipPassedTemplate) = CompileOptionalBoolOrTemplate(
+            step.SkipPassedBranches,
+            step.SkipPassedBranchesTemplate,
+            def,
+            "skipPassedBranches",
+            "INVALID_SKIP_PASSED_BRANCHES",
+            compiledId,
+            diagnostics);
+        if ((compiledSkipPassed || !string.IsNullOrWhiteSpace(compiledSkipPassedTemplate))
+            && step.Kind != WorkflowStepKind.Parallel)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKIP_PASSED_BRANCHES_ONLY_FOR_PARALLEL",
+                $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 skipPassedBranches（仅 parallel 步骤支持）。",
+                compiledId));
+        }
+
+        (bool compiledAutoConverge, string? compiledAutoConvergeTemplate) = CompileOptionalBoolOrTemplate(
+            step.AutoConvergeAtMaxIterations,
+            step.AutoConvergeAtMaxIterationsTemplate,
+            def,
+            "autoConvergeAtMaxIterations",
+            "INVALID_AUTO_CONVERGE_VALUE",
+            compiledId,
+            diagnostics);
+        if (compiledAutoConverge || !string.IsNullOrWhiteSpace(compiledAutoConvergeTemplate))
+        {
+            if (step.Kind != WorkflowStepKind.Verify
+                || stepModes.VerifyMode != WorkflowVerifyMode.Check
+                || !loopBounds.HasBoundedLoopConfig)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "AUTO_CONVERGE_REQUIRES_BOUNDED_CHECK_VERIFY",
+                    $"步骤 '{compiledId}' 声明了 autoConvergeAtMaxIterations，但该字段仅允许用于配置了有界循环（maxIterations + onMaxIterations）的 verify(mode: check) 步骤。",
+                    compiledId));
+            }
+        }
+
         CompiledWorkflowStep compiled = new()
         {
             Id = compiledId,
@@ -629,9 +688,12 @@ public sealed partial class WorkflowCompiler
             SubflowInstanceId = instancePrefix,
             SubflowDomainId = domainId,
             SubflowStack = [.. subflowStack],
-            MaxIterations = step.MaxIterations,
+            MaxIterations = loopBounds.ResolvedMaxIterations,
+            MaxIterationsTemplate = loopBounds.ValidatedMaxIterationsTemplate,
             OnMaxIterations = loopBounds.ResolvedOnMaxIterations,
             IsSyntheticRetryGate = step.IsSyntheticRetryGate,
+            AutoConvergeAtMaxIterations = compiledAutoConverge,
+            AutoConvergeAtMaxIterationsTemplate = compiledAutoConvergeTemplate,
             Checkpoint = compiledCheckpoint,
             CheckpointLabel = rewrittenCheckpointLabel,
             IncludeDiff = compiledIncludeDiff,
@@ -639,8 +701,12 @@ public sealed partial class WorkflowCompiler
             DiffMaxBytes = Math.Clamp(compiledDiffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes),
             ResourceLock = validatedResourceLock,
             JoinMode = step.JoinMode ?? WorkflowParallelJoinMode.All,
+            SkipPassedBranches = compiledSkipPassed,
+            SkipPassedBranchesTemplate = compiledSkipPassedTemplate,
             Workspace = step.Workspace ?? def.Defaults?.Workspace ?? WorkflowWorkspaceMode.Inherit,
             Session = step.Session ?? def.Defaults?.Session ?? WorkflowSessionMode.Reuse,
+            SessionKey = compiledSessionKey,
+            MaxSlotReuseTurns = compiledMaxSlotReuseTurns,
             SessionLocalFallback = step.SessionLocalFallback ?? def.Defaults?.SessionLocalFallback ?? WorkflowSessionLocalFallback.SameSession,
             Adapter = validatedStepAdapter,
             Model = validatedStepModel,
@@ -794,11 +860,324 @@ public sealed partial class WorkflowCompiler
             return (WorkflowDiffMode.Cumulative, null);
         }
 
+        if (string.Equals(trimmed, "since_last_review", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "sincelastreview", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "since-last-review", StringComparison.OrdinalIgnoreCase))
+        {
+            return (WorkflowDiffMode.SinceLastReview, null);
+        }
+
         diagnostics.Add(new WorkflowDiagnostic(
             "INVALID_INCLUDE_DIFF",
-            $"步骤 '{ownerId}' 的 includeDiff 值 '{rawIncludeDiff}' 无效（允许值：none, round, cumulative 或 {{{{inputs.*}}}} 模板）。",
+            $"步骤 '{ownerId}' 的 includeDiff 值 '{rawIncludeDiff}' 无效（允许值：none, round, cumulative, since_last_review 或 {{{{inputs.*}}}} 模板）。",
             ownerId));
         return (WorkflowDiffMode.None, null);
+    }
+
+    private static string? CompileSessionKey(
+        string? rawSessionKey,
+        WorkflowDefinition definingDoc,
+        string resolvedSubflowInstanceId,
+        string ownerId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawSessionKey))
+        {
+            return null;
+        }
+
+        string trimmed = rawSessionKey.Trim();
+        if (!WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            return trimmed;
+        }
+
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+        if (tokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmed))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "TEMPLATE_UNMATCHED_CLOSE",
+                $"步骤 '{ownerId}' 的 sessionKey 存在未配对的闭合模板分隔符 '}}}}'。",
+                ownerId));
+        }
+
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerId}' 的 sessionKey 存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                    ownerId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerId}' 的 sessionKey 存在空的模板占位符 '{{{{}}}}'。",
+                    ownerId));
+                continue;
+            }
+
+            if (string.Equals(token.Expression, "subflow.instanceId", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_KEY_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{ownerId}' 的 sessionKey 严禁引用 '{{{{{token.Expression}}}}}'。",
+                    ownerId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string inputName = token.Expression["inputs.".Length..];
+                if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_INPUT",
+                        $"步骤 '{ownerId}' 的 sessionKey 引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'。",
+                        ownerId));
+                }
+                continue;
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SESSION_KEY_TEMPLATE_UNSUPPORTED_VARIABLE",
+                $"步骤 '{ownerId}' 的 sessionKey 仅允许静态值、'{{{{subflow.instanceId}}}}' 或 '{{{{inputs.*}}}}'，不支持 '{{{{{token.Expression}}}}}'。",
+                ownerId));
+        }
+
+        // 编译期直接展开 {{subflow.instanceId}}，确保同图多子流程实例槽位名天然隔离并可静态校验重复/越界
+        return WorkflowTemplateRenderer.Render(
+            trimmed,
+            new WorkflowTemplateContext
+            {
+                SubflowInstanceId = resolvedSubflowInstanceId,
+                KeepUnresolvedTokens = true
+            });
+    }
+
+    private static (bool Value, string? Template) CompileOptionalBoolOrTemplate(
+        bool rawBool,
+        string? rawTemplate,
+        WorkflowDefinition definingDoc,
+        string fieldName,
+        string invalidCode,
+        string ownerId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawTemplate))
+        {
+            return (rawBool, null);
+        }
+
+        string trimmed = rawTemplate.Trim();
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            string validated = ValidateInputsOnlyTemplate(
+                trimmed,
+                definingDoc,
+                fieldName,
+                invalidCode,
+                invalidCode,
+                ownerId,
+                diagnostics);
+            return (false, validated);
+        }
+
+        if (TryParseFlexibleBool(trimmed, out bool parsed))
+        {
+            return (parsed, null);
+        }
+
+        diagnostics.Add(new WorkflowDiagnostic(
+            invalidCode,
+            $"步骤 '{ownerId}' 的 {fieldName} 值 '{rawTemplate}' 无效（允许值：true, false 或 {{{{inputs.*}}}} 模板）。",
+            ownerId));
+        return (false, null);
+    }
+
+    internal static bool TryParseFlexibleBool(string? raw, out bool parsed)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            parsed = false;
+            return false;
+        }
+
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "true":
+            case "1":
+            case "yes":
+                parsed = true;
+                return true;
+            case "false":
+            case "0":
+            case "no":
+                parsed = false;
+                return true;
+            default:
+                parsed = false;
+                return false;
+        }
+    }
+
+    private static void ResolveAndValidateDefaultTemplates(
+        CompiledWorkflowGraph graph,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        Dictionary<string, string> rootDefaultInputs = new(StringComparer.Ordinal);
+        foreach ((string key, WorkflowInputSpec spec) in graph.Inputs)
+        {
+            if (spec.Default is not null)
+            {
+                rootDefaultInputs[key] = spec.Default;
+            }
+        }
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (!string.IsNullOrWhiteSpace(step.MaxIterationsTemplate))
+            {
+                WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootDefaultInputs);
+                string rendered = WorkflowTemplateRenderer.Render(step.MaxIterationsTemplate, ctx).Trim();
+                if (!int.TryParse(rendered, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMax)
+                    || parsedMax < WorkflowLimits.MinMaxIterations
+                    || parsedMax > WorkflowLimits.MaxMaxIterations)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_MAX_ITERATIONS_DEFAULT",
+                        $"步骤 '{step.Id}' 的 maxIterations 模板 '{step.MaxIterationsTemplate}' 按默认 inputs 展开为 '{rendered}'，必须是 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间的有效整数。",
+                        step.Id));
+                }
+                else
+                {
+                    step.MaxIterations = parsedMax;
+                    if (!HasRootInputDependency(graph, step, step.MaxIterationsTemplate))
+                    {
+                        step.MaxIterationsTemplate = null;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(step.SkipPassedBranchesTemplate))
+            {
+                WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootDefaultInputs);
+                string rendered = WorkflowTemplateRenderer.Render(step.SkipPassedBranchesTemplate, ctx).Trim();
+                if (!TryParseFlexibleBool(rendered, out bool parsedSkip))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_SKIP_PASSED_BRANCHES",
+                        $"步骤 '{step.Id}' 的 skipPassedBranches 模板 '{step.SkipPassedBranchesTemplate}' 按默认 inputs 展开为 '{rendered}'，必须为 true 或 false。",
+                        step.Id));
+                }
+                else
+                {
+                    step.SkipPassedBranches = parsedSkip;
+                    if (!HasRootInputDependency(graph, step, step.SkipPassedBranchesTemplate))
+                    {
+                        step.SkipPassedBranchesTemplate = null;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(step.AutoConvergeAtMaxIterationsTemplate))
+            {
+                WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootDefaultInputs);
+                string rendered = WorkflowTemplateRenderer.Render(step.AutoConvergeAtMaxIterationsTemplate, ctx).Trim();
+                if (!TryParseFlexibleBool(rendered, out bool parsedAuto))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_AUTO_CONVERGE_VALUE",
+                        $"步骤 '{step.Id}' 的 autoConvergeAtMaxIterations 模板 '{step.AutoConvergeAtMaxIterationsTemplate}' 按默认 inputs 展开为 '{rendered}'，必须为 true 或 false。",
+                        step.Id));
+                }
+                else
+                {
+                    step.AutoConvergeAtMaxIterations = parsedAuto;
+                    if (!HasRootInputDependency(graph, step, step.AutoConvergeAtMaxIterationsTemplate))
+                    {
+                        step.AutoConvergeAtMaxIterationsTemplate = null;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool HasRootInputDependency(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string template)
+    {
+        HashSet<string> trackedKeys = new(StringComparer.Ordinal);
+        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
+        {
+            if (token.IsClosed && token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string key = token.Expression["inputs.".Length..];
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    trackedKeys.Add(key);
+                }
+            }
+        }
+
+        if (trackedKeys.Count == 0)
+        {
+            return false;
+        }
+
+        if (step.SubflowStack.Count == 0)
+        {
+            return true;
+        }
+
+        for (int i = step.SubflowStack.Count - 1; i >= 0; i--)
+        {
+            string domainId = step.SubflowStack[i];
+            if (!graph.SubflowDomains.TryGetValue(domainId, out CompiledSubflowDomain? domain))
+            {
+                return false;
+            }
+
+            HashSet<string> nextKeys = new(StringComparer.Ordinal);
+            foreach (string key in trackedKeys)
+            {
+                if (!domain.InputBindings.TryGetValue(key, out string? expr) || string.IsNullOrWhiteSpace(expr))
+                {
+                    continue;
+                }
+
+                foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(expr))
+                {
+                    if (token.IsClosed && token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                    {
+                        string parentKey = token.Expression["inputs.".Length..];
+                        if (!string.IsNullOrWhiteSpace(parentKey))
+                        {
+                            nextKeys.Add(parentKey);
+                        }
+                    }
+                }
+            }
+
+            if (nextKeys.Count == 0)
+            {
+                return false;
+            }
+
+            trackedKeys = nextKeys;
+        }
+
+        return trackedKeys.Count > 0;
     }
 
     private sealed record CompiledSkillsPartition(
@@ -1359,6 +1738,21 @@ public sealed partial class WorkflowCompiler
             string? rewrittenArtifactPath = raw.ArtifactPath is not null
                 ? ValidateAndRewriteTemplate(raw.ArtifactPath, definingDoc, instancePrefix, localStepIds, ownerStepId, diagnostics)
                 : null;
+            string? validatedCheckWhen = null;
+            if (raw.When is not null)
+            {
+                if (string.IsNullOrWhiteSpace(raw.When))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_WHEN_EXPRESSION",
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].when 表达式不能为空白。",
+                        ownerStepId));
+                }
+                else
+                {
+                    validatedCheckWhen = ValidateWhenTemplate(raw.When.Trim(), definingDoc, ownerStepId, diagnostics);
+                }
+            }
             string? rewrittenExpression = raw.Expression is not null
                 ? ValidateAndRewriteTemplate(raw.Expression, definingDoc, instancePrefix, localStepIds, ownerStepId, diagnostics)
                 : null;
@@ -1433,6 +1827,7 @@ public sealed partial class WorkflowCompiler
             {
                 Kind = parsedKind,
                 Description = raw.Description,
+                When = validatedCheckWhen,
                 ArtifactPath = rewrittenArtifactPath,
                 PathScope = string.IsNullOrWhiteSpace(raw.PathScope) ? null : raw.PathScope.Trim().ToLowerInvariant(),
                 NonEmpty = raw.NonEmpty ?? true,

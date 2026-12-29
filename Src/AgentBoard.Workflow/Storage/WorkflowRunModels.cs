@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Enums;
 using AgentBoard.Workflow.Dsl;
 
@@ -56,6 +57,35 @@ public sealed class WorkflowActiveParallelBranch
         or WorkflowStepExecutionStatus.Cancelled;
 }
 
+public sealed class WorkflowSessionSlot
+{
+    public string SlotKey { get; set; } = string.Empty;
+    public string SessionId { get; set; } = string.Empty;
+    public string AdapterName { get; set; } = string.Empty;
+    public string WorkingDir { get; set; } = string.Empty;
+    public WorkflowWorkspaceMode WorkspaceMode { get; set; }
+    public string Model { get; set; } = string.Empty;
+    public int TurnCount { get; set; } = 1;
+    public string? StablePrefixSha256 { get; set; }
+    public bool IsReviewRole { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; }
+    public DateTimeOffset LastUsedAtUtc { get; set; }
+}
+
+public sealed class WorkflowReviewBranchState
+{
+    public string CompiledBranchId { get; set; } = string.Empty;
+    public string? SubflowDomainId { get; set; }
+    public int RoundIndex { get; set; } = 1;
+    public int LastGlobalAttempt { get; set; }
+    public int CarriedForwardInParallelAttempt { get; set; }
+    public bool Passed { get; set; }
+    public string? Verdict { get; set; }
+    public string? SessionId { get; set; }
+    public string? ArtifactPath { get; set; }
+    public string? CandidateFingerprint { get; set; }
+}
+
 public sealed class WorkflowRunRecord
 {
     public string RunId { get; set; } = string.Empty;
@@ -80,6 +110,15 @@ public sealed class WorkflowRunRecord
     public Dictionary<string, int> LoopDomainIterations { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, WorkflowStepOutput> StepOutputs { get; set; } = new(StringComparer.Ordinal);
     public List<WorkflowActiveParallelBranch> ActiveParallelBranches { get; set; } = [];
+    public Dictionary<string, WorkflowSessionSlot> SessionSlots { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> ReviewCheckpoints { get; set; } = new(StringComparer.Ordinal);
+    [JsonIgnore]
+    public Dictionary<string, string> ReviewDomainCheckpoints
+    {
+        get => ReviewCheckpoints;
+        set => ReviewCheckpoints = value ?? new Dictionary<string, string>(StringComparer.Ordinal);
+    }
+    public Dictionary<string, WorkflowReviewBranchState> ReviewBranchStates { get; set; } = new(StringComparer.Ordinal);
     public long TotalInputTokens { get; set; }
     public long TotalOutputTokens { get; set; }
     public long TotalCachedTokens { get; set; }

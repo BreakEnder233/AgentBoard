@@ -72,6 +72,8 @@ public static class WorkflowSchemaDescriber
             defaultMaxTotalSteps = WorkflowLimits.DefaultMaxTotalSteps,
             maxSubflowDepth = WorkflowLimits.MaxSubflowDepth,
             maxIterations = WorkflowLimits.MaxMaxIterations,
+            defaultMaxSlotReuseTurns = WorkflowLimits.DefaultMaxSlotReuseTurns,
+            maxSlotReuseTurns = WorkflowLimits.MaxMaxSlotReuseTurns,
             maxExitRejections = WorkflowLimits.MaxMaxExitConditionRejections,
             maxSkillBytes = WorkflowLimits.MaxSkillBytes,
             maxStepSkillsBytes = WorkflowLimits.MaxStepSkillsTotalBytes,
@@ -102,7 +104,7 @@ public static class WorkflowSchemaDescriber
             ["sessionLocalFallback"] = ["same_session", "subagent", "error"],
             ["parallelJoinMode"] = ["all", "fail_fast"],
             ["checkpointMode"] = ["none", "before", "after", "both"],
-            ["diffMode"] = ["none", "round", "cumulative"],
+            ["diffMode"] = ["none", "round", "cumulative", "since_last_review"],
             ["verifyMode"] = ["test_queue", "check", "check_preset", "command"],
             ["checkMatch"] = ["all", "any"],
             ["deliverMode"] = ["auto", "merge_queue", "branch_only", "complete"],
@@ -156,12 +158,20 @@ public static class WorkflowSchemaDescriber
             Dictionary<string, string> inputSigs = new(StringComparer.Ordinal);
             foreach ((string key, WorkflowInputSpec spec) in parsed.Definition.Inputs)
             {
-                string? compactDefault = spec.Default is not null && spec.Default.Length > 18
-                    ? spec.Default[..18] + "…"
-                    : spec.Default;
+                string shortType = spec.Type switch
+                {
+                    "string" => "str",
+                    "boolean" => "bool",
+                    "integer" => "int",
+                    "number" => "num",
+                    _ => spec.Type
+                };
+                string? compactDefault = !string.IsNullOrEmpty(spec.Default)
+                    ? (spec.Default.Length > 12 ? spec.Default[..12] + "…" : spec.Default)
+                    : null;
                 string sig = compactDefault is not null
-                    ? $"{spec.Type}={compactDefault}"
-                    : (spec.Required ? $"{spec.Type}*" : spec.Type);
+                    ? $"{shortType}={compactDefault}"
+                    : (spec.Required ? $"{shortType}*" : shortType);
                 inputSigs[key] = sig;
             }
 

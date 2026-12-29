@@ -34,7 +34,8 @@ description: 需求组组长技能：在日常 Harness 会话中通过三阶段�
 2. 若方案需要新增仓库级 Brick 或 `CheckPresetProposal`：
    - 严禁在普通施工步骤静默篡改 `.agentboard.json` 或主仓工作流；
    - 通过 `agentboard brick draft <bareId> --yaml-file <path> [--kind brick|check_preset_proposal]` 落仓外草稿库（仓库默认 `workflowDraftApprovalPolicy=AutoPromote` 自动批准并晋升，也可按仓库配置为 `AutoApproveTrial` 或 `RequireManualApproval` 经看板轻量独立审批），试用配方强绑定 `draftRef: { draftId, sha256 }`。
-3. 核对并修订 `proposedBatchFile`（支持 Dynamic Recipe `mode: "chain"` / `mode: "extend"`，按需挂载 `builtin:bricks/bug-repro-gate`、`builtin:test-verify-loop`、`builtin:dual-code-verify-review-loop` 等积木与精准 `allowedScopes` / `excludedScopes` / `contextRefs`）。
+3. 核对并修订 `proposedBatchFile`（支持 Dynamic Recipe `mode: "chain"` / `mode: "extend"`，按需挂载 `builtin:bricks/bug-repro-gate`、`builtin:test-verify-loop`、`builtin:dual-code-verify-review-loop` 等积木与精准 `allowedScopes` / `excludedScopes` / `contextRefs`）：
+   - **精简方案纪律与评审预算**：方案文档推荐 `<= 12 KB` / 300 行（硬上限 `32 KB`，禁贴大段逐行伪代码）；方案评审默认建议 `reviewMode: "single", maxReviewRounds: "2"`（高风险核心变更再切 `dual`），多步作者起草/实现共享 `session: "reuse", sessionKey: "author"` 以复用角色槽。
 4. 排冲突并原子拆单（系统已内置**父单自动隐式依赖名下全部未归档直接子单**，拆单与后续追加子单均无需调用 `task update <parentId> --dependency-ids`，仅父单依赖外部非子单工单时才设父单 `dependencyIds`）：
    ```powershell
    agentboard task list --active --brief

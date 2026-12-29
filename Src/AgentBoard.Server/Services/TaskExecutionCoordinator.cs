@@ -5,6 +5,7 @@ using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -672,7 +673,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 WorktreePath = worktreePath,
                 ModelOverride = effectiveLaunchModel,
                 ReadOnlyModeKind = readOnlyModeKind,
-                PromptTempDirectory = detail.StorageDirPath,
+                PromptTempDirectory = ResolveInternalPromptTempDirectory(detail.StorageDirPath),
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
                 Tags = tags
@@ -993,7 +994,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             WorktreePath = null,
             ModelOverride = effectiveLaunchModel,
             ReadOnlyModeKind = Enum_ReadOnlyModeKind.None,
-            PromptTempDirectory = detail.StorageDirPath,
+            PromptTempDirectory = ResolveInternalPromptTempDirectory(detail.StorageDirPath),
             RepositoryId = _boardService.Config.RepositoryId,
             ToolProfile = null,
             Tags =
@@ -1301,7 +1302,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         WorktreePath = lease.WorkspacePath,
                         ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
                         ReadOnlyMode = false,
-                        PromptTempDirectory = latestDetail.StorageDirPath,
+                        PromptTempDirectory = ResolveInternalPromptTempDirectory(latestDetail.StorageDirPath),
                         RepositoryId = _boardService.Config.RepositoryId,
                         ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0, updated.ParentTaskId.HasValue),
                         Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
@@ -1882,6 +1883,16 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     private static void EnsureTaskScopeConfigNotCorrupted(TaskItem task, string operationName)
         => TaskGovernanceService.EnsureTaskScopeConfigNotCorrupted(task, operationName);
+
+    private static string? ResolveInternalPromptTempDirectory(string? storageDirPath)
+    {
+        if (string.IsNullOrWhiteSpace(storageDirPath))
+        {
+            return null;
+        }
+
+        return Path.Combine(storageDirPath, BoardCoreConsts.INTERNAL_STORAGE_DIR_NAME);
+    }
 
     private string ResolveUnconfiguredTierFallbackForAdapter(string adapterName, string tierKey, string fallbackModel)
     {

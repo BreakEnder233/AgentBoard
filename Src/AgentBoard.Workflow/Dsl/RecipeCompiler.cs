@@ -289,6 +289,7 @@ public sealed class RecipeCompiler
                 if (overrideDefaults.Workspace.HasValue) baseDef.Defaults.Workspace = overrideDefaults.Workspace;
                 if (overrideDefaults.Session.HasValue) baseDef.Defaults.Session = overrideDefaults.Session;
                 if (overrideDefaults.SessionLocalFallback.HasValue) baseDef.Defaults.SessionLocalFallback = overrideDefaults.SessionLocalFallback;
+                if (overrideDefaults.MaxSlotReuseTurns.HasValue) baseDef.Defaults.MaxSlotReuseTurns = overrideDefaults.MaxSlotReuseTurns;
                 if (overrideDefaults.VerifyPreset is not null) baseDef.Defaults.VerifyPreset = overrideDefaults.VerifyPreset;
                 if (overrideDefaults.Skills.Count > 0) baseDef.Defaults.Skills = overrideDefaults.Skills;
                 if (overrideDefaults.Knowledge is not null) baseDef.Defaults.Knowledge = overrideDefaults.Knowledge;
@@ -312,6 +313,38 @@ public sealed class RecipeCompiler
             }
         }
 
+        if (recipe.OverrideInputs is not null)
+        {
+            HashSet<string> lockedInputs = baseDef.Brick?.LockedInputs is { Count: > 0 }
+                ? new HashSet<string>(baseDef.Brick.LockedInputs, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+
+            foreach ((string key, string val) in recipe.OverrideInputs)
+            {
+                string trimmedKey = key.Trim();
+                if (!baseDef.Inputs.TryGetValue(trimmedKey, out WorkflowInputSpec? inputSpec))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "RECIPE_OVERRIDE_UNKNOWN_INPUT",
+                        $"Recipe overrideInputs 引用了基座工作流 '{baseDoc.CanonicalRef}' 未声明的输入参数 '{trimmedKey}'。"));
+                    continue;
+                }
+
+                string suppliedVal = val ?? string.Empty;
+                if (lockedInputs.Contains(trimmedKey)
+                    && (inputSpec.Default is null
+                        || !string.Equals(suppliedVal.Trim(), inputSpec.Default.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "RECIPE_OVERRIDE_LOCKED_INPUT",
+                        $"Recipe overrideInputs 试图覆盖基座工作流 '{baseDoc.CanonicalRef}' 的锁定参数 '{trimmedKey}'，已拦截。"));
+                    continue;
+                }
+
+                inputSpec.Default = suppliedVal;
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(recipe.Id)) baseDef.Id = recipe.Id.Trim();
         if (!string.IsNullOrWhiteSpace(recipe.Name)) baseDef.Name = recipe.Name.Trim();
         if (!string.IsNullOrWhiteSpace(recipe.Description)) baseDef.Description = recipe.Description.Trim();
@@ -332,7 +365,7 @@ public sealed class RecipeCompiler
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "RECIPE_INVALID_PATCH_OP",
-                    $"不支持的 Recipe patch op '{patch.Op}'，仅允许 'insert_after' 或 'insert_before'。",
+                    $"不支持的 Recipe patch op '{patch.Op}'，仅允许 'insert_after'、'insert_before' 或 'replace_step'。",
                     patch.AnchorStepId));
                 continue;
             }
@@ -355,15 +388,6 @@ public sealed class RecipeCompiler
                 continue;
             }
 
-            if (existingStepIds.Contains(patch.Stage.Id))
-            {
-                diagnostics.Add(new WorkflowDiagnostic(
-                    "RECIPE_DUPLICATE_STAGE_ID",
-                    $"Recipe patch stage id '{patch.Stage.Id}' 与基座或前置补丁步骤冲突。",
-                    patch.Stage.Id));
-                continue;
-            }
-
             int anchorIndex = baseDef.Steps.FindIndex(s => string.Equals(s.Id, patch.AnchorStepId, StringComparison.Ordinal));
             if (anchorIndex < 0)
             {
@@ -375,6 +399,78 @@ public sealed class RecipeCompiler
             }
 
             WorkflowStepDefinition anchorStep = baseDef.Steps[anchorIndex];
+            bool isInPlaceReplace = patchOp == WorkflowRecipePatchOp.Replace
+                && string.Equals(patch.Stage.Id, anchorStep.Id, StringComparison.Ordinal);
+
+            if (!isInPlaceReplace && existingStepIds.Contains(patch.Stage.Id))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "RECIPE_DUPLICATE_STAGE_ID",
+                    $"Recipe patch stage id '{patch.Stage.Id}' 与基座或前置补丁步骤冲突。",
+                    patch.Stage.Id));
+                continue;
+            }
+
+            if (patchOp == WorkflowRecipePatchOp.Replace)
+            {
+                bool stageIsDeliver = string.Equals(patch.Stage.Kind?.Trim(), "deliver", StringComparison.OrdinalIgnoreCase)
+                    && string.IsNullOrWhiteSpace(patch.Stage.Uses)
+                    && patch.Stage.DraftRef is null;
+                if (anchorStep.Kind == WorkflowStepKind.Deliver && !stageIsDeliver)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "RECIPE_REPLACE_TERMINAL_FORBIDDEN",
+                        $"禁止用非 deliver 阶段替换终态 deliver 步骤 '{anchorStep.Id}'。",
+                        anchorStep.Id));
+                    continue;
+                }
+
+                if (!isInPlaceReplace)
+                {
+                    ValidateNoDanglingStepReferences(baseDef, anchorStep.Id, diagnostics);
+                }
+
+                string? passThroughTarget = ResolveReplacePassThroughTarget(anchorStep);
+                HashSet<string> allowedReverify = baseDef.Steps
+                    .Take(anchorIndex)
+                    .Select(s => s.Id)
+                    .Append(patch.Stage.Id)
+                    .ToHashSet(StringComparer.Ordinal);
+                HashSet<string> reservedForReplace = new(existingStepIds, StringComparer.Ordinal);
+                reservedForReplace.Remove(anchorStep.Id);
+                reservedForReplace.Add(patch.Stage.Id);
+
+                List<WorkflowStepDefinition> insertedSteps = BuildStageSteps(
+                    patch.Stage,
+                    nextTarget: passThroughTarget,
+                    allowedReverifyTargets: allowedReverify,
+                    reservedStepIds: reservedForReplace,
+                    overlayDraftDocuments,
+                    diagnostics);
+
+                if (insertedSteps.Count == 0)
+                {
+                    continue;
+                }
+
+                string insertedEntryId = insertedSteps[0].Id;
+                if (!string.Equals(insertedEntryId, anchorStep.Id, StringComparison.Ordinal))
+                {
+                    RewireAllIncomingEdges(baseDef, anchorStep.Id, insertedEntryId);
+                }
+
+                baseDef.Steps.RemoveAt(anchorIndex);
+                baseDef.Steps.InsertRange(anchorIndex, insertedSteps);
+
+                existingStepIds.Remove(anchorStep.Id);
+                foreach (WorkflowStepDefinition inserted in insertedSteps)
+                {
+                    existingStepIds.Add(inserted.Id);
+                }
+
+                continue;
+            }
+
             existingStepIds.Add(patch.Stage.Id);
 
             if (patchOp == WorkflowRecipePatchOp.InsertBefore)
@@ -647,7 +743,9 @@ public sealed class RecipeCompiler
             }
 
             if (string.Equals(retry.Exit.Trim(), "escalated", StringComparison.OrdinalIgnoreCase)
-                && brickDef.Steps.Any(s => s.MaxIterations.HasValue && s.MaxIterations.Value > 1))
+                && brickDef.Steps.Any(s =>
+                    (s.MaxIterations.HasValue && s.MaxIterations.Value > 1)
+                    || !string.IsNullOrWhiteSpace(s.MaxIterationsTemplate)))
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "NESTED_ESCALATED_RETRY_WARNING",
@@ -860,6 +958,8 @@ public sealed class RecipeCompiler
             When = stage.When,
             Workspace = workspace,
             Session = session,
+            SessionKey = stage.SessionKey,
+            MaxSlotReuseTurns = stage.MaxSlotReuseTurns,
             SessionLocalFallback = fallback,
             Adapter = stage.Adapter,
             Model = stage.Model,
@@ -889,7 +989,12 @@ public sealed class RecipeCompiler
             Match = stage.Match,
             Checks = stage.Checks is not null ? [.. stage.Checks] : [],
             MaxIterations = stage.MaxIterations,
+            MaxIterationsTemplate = stage.MaxIterationsTemplate,
             OnMaxIterations = stage.OnMaxIterations,
+            AutoConvergeAtMaxIterations = stage.AutoConvergeAtMaxIterations,
+            AutoConvergeAtMaxIterationsTemplate = stage.AutoConvergeAtMaxIterationsTemplate,
+            SkipPassedBranches = stage.SkipPassedBranches,
+            SkipPassedBranchesTemplate = stage.SkipPassedBranchesTemplate,
             ArtifactPaths = stage.ArtifactPaths is not null ? [.. stage.ArtifactPaths] : [],
             RequireNoteOnReject = stage.RequireNoteOnReject,
             TargetBranch = stage.TargetBranch,
@@ -971,6 +1076,7 @@ public sealed class RecipeCompiler
             Workspace = ws,
             Session = ParseOptionalEnum<WorkflowSessionMode>(rawDefaults.Session, "defaults.session", null, diagnostics),
             SessionLocalFallback = ParseOptionalEnum<WorkflowSessionLocalFallback>(rawDefaults.SessionLocalFallback, "defaults.sessionLocalFallback", null, diagnostics),
+            MaxSlotReuseTurns = rawDefaults.MaxSlotReuseTurns,
             VerifyPreset = rawDefaults.VerifyPreset,
             Skills = rawDefaults.Skills is not null ? [.. rawDefaults.Skills] : [],
             Knowledge = rawDefaults.Knowledge
@@ -1206,9 +1312,250 @@ public sealed class RecipeCompiler
             case "insertbefore":
                 op = WorkflowRecipePatchOp.InsertBefore;
                 return true;
+            case "replace":
+            case "replace_step":
+            case "replacestep":
+                op = WorkflowRecipePatchOp.Replace;
+                return true;
             default:
                 op = default;
                 return false;
+        }
+    }
+
+    private static string? ResolveReplacePassThroughTarget(WorkflowStepDefinition anchorStep)
+    {
+        switch (anchorStep.Kind)
+        {
+            case WorkflowStepKind.Agent:
+            case WorkflowStepKind.Parallel:
+                return anchorStep.Next;
+            case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
+                return anchorStep.OnPass;
+            case WorkflowStepKind.Approval:
+                return anchorStep.OnApprove;
+            case WorkflowStepKind.Decision:
+                return anchorStep.Branches.FirstOrDefault(b => b.Role == WorkflowDecisionRole.Pass)?.Target
+                    ?? anchorStep.Branches.FirstOrDefault()?.Target;
+            case WorkflowStepKind.Subflow:
+                foreach (string preferred in new[] { "passed", "pass", "consensus", "ok", "success" })
+                {
+                    if (anchorStep.Exits.TryGetValue(preferred, out string? target) && !string.IsNullOrWhiteSpace(target))
+                    {
+                        return target;
+                    }
+                }
+                return anchorStep.Exits.Values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v) && !WorkflowTargets.IsBuiltinTerminal(v));
+            case WorkflowStepKind.Deliver:
+                return null;
+            default:
+                return anchorStep.OnPass ?? anchorStep.Next;
+        }
+    }
+
+    private static void RewireAllIncomingEdges(
+        WorkflowDefinition def,
+        string anchorStepId,
+        string newTargetId)
+    {
+        if (string.Equals(def.Entry, anchorStepId, StringComparison.Ordinal))
+        {
+            def.Entry = newTargetId;
+        }
+
+        if (def.Budgets is not null
+            && string.Equals(def.Budgets.OnBudgetExceeded, anchorStepId, StringComparison.Ordinal))
+        {
+            def.Budgets.OnBudgetExceeded = newTargetId;
+        }
+
+        foreach (WorkflowStepDefinition step in def.Steps)
+        {
+            if (string.Equals(step.Id, anchorStepId, StringComparison.Ordinal)
+                || string.Equals(step.Id, newTargetId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (string.Equals(step.Next, anchorStepId, StringComparison.Ordinal))
+            {
+                step.Next = newTargetId;
+            }
+            if (string.Equals(step.OnPass, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnPass = newTargetId;
+            }
+            if (string.Equals(step.OnFail, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnFail = newTargetId;
+            }
+            if (string.Equals(step.OnApprove, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnApprove = newTargetId;
+            }
+            if (string.Equals(step.OnReject, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnReject = newTargetId;
+            }
+            if (string.Equals(step.OnMaxIterations, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnMaxIterations = newTargetId;
+            }
+            if (string.Equals(step.OnMergeFail, anchorStepId, StringComparison.Ordinal))
+            {
+                step.OnMergeFail = newTargetId;
+            }
+
+            foreach (WorkflowDecisionBranch branch in step.Branches)
+            {
+                if (string.Equals(branch.Target, anchorStepId, StringComparison.Ordinal))
+                {
+                    branch.Target = newTargetId;
+                }
+            }
+
+            if (step.Exits.Count > 0)
+            {
+                foreach (string exitKey in step.Exits.Keys.ToList())
+                {
+                    if (string.Equals(step.Exits[exitKey], anchorStepId, StringComparison.Ordinal))
+                    {
+                        step.Exits[exitKey] = newTargetId;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void ValidateNoDanglingStepReferences(
+        WorkflowDefinition def,
+        string removedStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string exactPrefix = $"steps.{removedStepId}.";
+        string subflowPrefix = $"steps.{removedStepId}/";
+
+        void InspectTemplate(string? template, string ownerStepId)
+        {
+            if (string.IsNullOrEmpty(template) || !WorkflowTemplateRenderer.ContainsTemplateToken(template))
+            {
+                return;
+            }
+
+            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
+            {
+                if (!token.IsClosed)
+                {
+                    continue;
+                }
+
+                if (token.Expression.StartsWith(exactPrefix, StringComparison.Ordinal)
+                    || token.Expression.StartsWith(subflowPrefix, StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "RECIPE_DANGLING_STEP_REF",
+                        $"replace_step 改名移除了步骤 '{removedStepId}'，但步骤 '{ownerStepId}' 仍引用了 '{{{{{token.Expression}}}}}'，将导致悬空引用；请原地保留原步骤 ID '{removedStepId}' 或先清理依赖。",
+                        ownerStepId));
+                }
+            }
+        }
+
+        void InspectCheckItems(IReadOnlyList<WorkflowCheckItemSpec>? items, string ownerStepId)
+        {
+            if (items is null)
+            {
+                return;
+            }
+
+            foreach (WorkflowCheckItemSpec item in items)
+            {
+                if (item is null)
+                {
+                    continue;
+                }
+
+                InspectTemplate(item.ArtifactPath, ownerStepId);
+                InspectTemplate(item.Expression, ownerStepId);
+                InspectTemplate(item.VerifyPreset, ownerStepId);
+                if (string.Equals(item.AgainstStepId, removedStepId, StringComparison.Ordinal)
+                    || (!string.IsNullOrEmpty(item.AgainstStepId) && item.AgainstStepId.StartsWith($"{removedStepId}/", StringComparison.Ordinal)))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "RECIPE_DANGLING_STEP_REF",
+                        $"replace_step 改名移除了步骤 '{removedStepId}'，但步骤 '{ownerStepId}' 的 againstStepId 仍引用 '{item.AgainstStepId}'。",
+                        ownerStepId));
+                }
+
+                foreach (string refId in item.StepIds)
+                {
+                    if (string.Equals(refId, removedStepId, StringComparison.Ordinal)
+                        || (!string.IsNullOrEmpty(refId) && refId.StartsWith($"{removedStepId}/", StringComparison.Ordinal)))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "RECIPE_DANGLING_STEP_REF",
+                            $"replace_step 改名移除了步骤 '{removedStepId}'，但步骤 '{ownerStepId}' 的 stepIds 仍引用 '{refId}'。",
+                            ownerStepId));
+                    }
+                }
+            }
+        }
+
+        foreach (WorkflowStepDefinition step in def.Steps)
+        {
+            if (string.Equals(step.Id, removedStepId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            InspectTemplate(step.Prompt, step.Id);
+            InspectTemplate(step.SummaryTemplate, step.Id);
+            InspectTemplate(step.WalkthroughPath, step.Id);
+            InspectTemplate(step.VerifyPreset, step.Id);
+            InspectTemplate(step.TestTarget, step.Id);
+            InspectTemplate(step.Filter, step.Id);
+            InspectTemplate(step.CheckpointLabel, step.Id);
+            InspectTemplate(step.GovernanceBridgeEnabled, step.Id);
+            InspectTemplate(step.Knowledge?.Query, step.Id);
+            InspectTemplate(step.Knowledge?.Category, step.Id);
+            foreach (WorkflowArtifactSpec output in step.Outputs)
+            {
+                InspectTemplate(output.Path, step.Id);
+            }
+            foreach (string path in step.ArtifactPaths)
+            {
+                InspectTemplate(path, step.Id);
+            }
+            if (step.Check is not null)
+            {
+                InspectTemplate(step.Check.ArtifactPath, step.Id);
+                InspectTemplate(step.Check.Expression, step.Id);
+                InspectCheckItems(step.Check.Checks, step.Id);
+            }
+            InspectCheckItems(step.Checks, step.Id);
+            InspectCheckItems(step.ExitConditions?.Checks, step.Id);
+            foreach (string withVal in step.With.Values)
+            {
+                InspectTemplate(withVal, step.Id);
+            }
+            foreach (WorkflowParallelBranchDefinition branch in step.ParallelBranches)
+            {
+                if (branch is null)
+                {
+                    continue;
+                }
+
+                string branchOwner = $"{step.Id}/{branch.Id}";
+                InspectTemplate(branch.Prompt, branchOwner);
+                InspectTemplate(branch.GovernanceBridgeEnabled, branchOwner);
+                InspectTemplate(branch.Knowledge?.Query, branchOwner);
+                InspectTemplate(branch.Knowledge?.Category, branchOwner);
+                foreach (WorkflowArtifactSpec output in branch.Outputs)
+                {
+                    InspectTemplate(output.Path, branchOwner);
+                }
+                InspectCheckItems(branch.ExitConditions?.Checks, branchOwner);
+            }
         }
     }
 

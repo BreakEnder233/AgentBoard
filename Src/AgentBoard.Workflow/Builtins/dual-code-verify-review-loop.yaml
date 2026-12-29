@@ -71,11 +71,36 @@ inputs:
     required: false
     default: ""
     description: 可选逗号分隔领域技能引用列表
+  testResourceLock:
+    type: string
+    required: false
+    default: ""
+    description: 可选托管测试步骤独占宿主资源锁名（空串不加锁）
   includeDiff:
     type: string
     required: false
-    default: round
-    description: 增量 Diff 审查模式（none / round / cumulative）
+    default: since_last_review
+    description: 增量 Diff 审查模式（since_last_review / round / cumulative / none）
+  reviewMode:
+    type: string
+    required: false
+    default: dual
+    description: 代码评审模式（dual 双独立并发评审 / single 仅评审员 A 单审）
+  maxReviewRounds:
+    type: string
+    required: false
+    default: "3"
+    description: 最大代码评审修订轮次（1..50，默认 3）
+  skipPassedBranches:
+    type: boolean
+    required: false
+    default: "false"
+    description: R2+ 复审是否跳过已通过分支（代码交付默认 false，靠角色槽复用+增量 Diff 确保零漏审）
+  autoConvergeAtMaxIterations:
+    type: boolean
+    required: false
+    default: "true"
+    description: 终轮无真实 [P0] 阻塞项时是否自动降级非阻塞项为 [Nit] 并放行
   recordReviewOnPass:
     type: boolean
     required: false
@@ -96,6 +121,7 @@ steps:
     mode: test_queue
     verifyPreset: "{{inputs.verifyPreset}}"
     requireCleanCandidate: true
+    resourceLock: "{{inputs.testResourceLock}}"
     maxIterations: 15
     onMaxIterations: escalated
     onPass: dual_review
@@ -106,6 +132,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     exitConditions:
@@ -124,11 +151,13 @@ steps:
     title: 代码候选双视角并发独立评审
     kind: parallel
     joinMode: all
+    skipPassedBranches: "{{inputs.skipPassedBranches}}"
     parallelBranches:
       - id: reviewer_a
         title: 独立评审 A（规范/类型/契约/范围边界）
         workspace: read_only
-        session: fresh
+        session: reuse
+        sessionKey: "{{subflow.instanceId}}:reviewer_a"
         sessionLocalFallback: subagent
         model: "{{inputs.reviewerAModel}}"
         skills:
@@ -138,32 +167,34 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`）。
-          {{harness.auditSubagentGuidance}}
+          你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`，模式：`{{inputs.reviewMode}}`）。
 
           待评审目标：`{{inputs.artifact}}`
           评审准则：{{inputs.criteria}}
+          增量 Diff 模式：`{{inputs.includeDiff}}`（R2+ 优先结合注入的增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归）。
 
           评审 A 专项维度：
           1. 规范一致性、类型/接口契约、边界条件与向后兼容性；
           2. 修改范围合规（AllowedScopes / ExcludedScopes）、测试覆盖缺口与断言完整性；
           3. 全 VCS / 多 Harness 契约一致性。
 
-          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
           - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
-          - **第 2~3 轮（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**把上轮未认定为阻塞的风格偏好、锦上添花或假想边界不断扩写为新阻塞项；
-          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可证实的编译/测试破坏、契约断裂、范围/安全越界或明确缺陷才计入 `blockingFindings`；其余建议**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
+          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**把上轮未认定为阻塞的风格偏好、锦上添花或假想边界不断扩写为新阻塞项；
+          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可证实的编译/测试破坏、契约断裂、范围/安全越界或明确缺陷才标 `[P0]` 并计入 `p0Findings`；其余建议**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
 
           强制执行约束：
           - 严格只读模式，严禁修改任何仓库文件；
-          - 将报告写入 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md`，包含：
-            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
-            `blockingFindings: 0`（或实际阻塞项整数个数）
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>` 将报告落盘，首部须含机器可解析键值对：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
+            `blockingFindings: 0`（实际阻塞项整数个数）
+            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
+          - 逐条发现须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），明确文件路径、符号锚点与修复建议。
         outputs:
           - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md
             required: true
             role: review
-            description: "评审员 A 代码评审报告（须含 Verdict 与 blockingFindings）"
+            description: "评审员 A 代码评审报告（须含 Verdict / blockingFindings / p0Findings）"
         exitConditions:
           maxRejections: 3
           checks:
@@ -172,8 +203,10 @@ steps:
 
       - id: reviewer_b
         title: 独立评审 B（并发/状态一致性/副作用重入）
+        when: "{{inputs.reviewMode}} == dual"
         workspace: read_only
-        session: fresh
+        session: reuse
+        sessionKey: "{{subflow.instanceId}}:reviewer_b"
         sessionLocalFallback: subagent
         model: "{{inputs.reviewerBModel}}"
         skills:
@@ -184,31 +217,33 @@ steps:
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
           你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【评审员 B】深度审查（子流程实例：`{{subflow.instanceId}}`）。
-          {{harness.auditSubagentGuidance}}
 
           待评审目标：`{{inputs.artifact}}`
           评审准则：{{inputs.criteria}}
+          增量 Diff 模式：`{{inputs.includeDiff}}`（R2+ 优先结合注入的增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归）。
 
           评审 B 专项维度：
           1. 并发可见性、锁序与死锁风险、状态持久化原子性；
           2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
           3. 性能退化隐患与隐藏逻辑回归。
 
-          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
           - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
-          - **第 2~3 轮（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**不断新增此前未认定为阻塞的纯理论边界、过度设计或风格偏好来拖延收敛；
-          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可复现的崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确逻辑回归才计入 `blockingFindings`；其余加固建议**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
+          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**不断新增此前未认定为阻塞的纯理论边界、过度设计或风格偏好来拖延收敛；
+          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可复现的崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确逻辑回归才标 `[P0]` 并计入 `p0Findings`；其余加固建议**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
 
           强制执行约束：
           - 严格只读模式，严禁修改任何仓库文件；
-          - 将报告写入 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md`，包含：
-            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES`）
-            `blockingFindings: 0`（或实际阻塞项整数个数）
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md --content <text|@file>` 将报告落盘，首部须含机器可解析键值对：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
+            `blockingFindings: 0`（实际阻塞项整数个数）
+            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
+          - 逐条发现须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），明确文件路径、失效场景与修复建议。
         outputs:
           - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md
             required: true
             role: review
-            description: "评审员 B 代码评审报告（须含 Verdict 与 blockingFindings）"
+            description: "评审员 B 代码评审报告（须含 Verdict / blockingFindings / p0Findings）"
         exitConditions:
           maxRejections: 3
           checks:
@@ -217,7 +252,7 @@ steps:
     next: verdict_gate
 
   - id: verdict_gate
-    title: 代码双审裁决与指纹一致性门禁
+    title: 代码评审裁决与指纹一致性门禁
     kind: verify
     mode: check
     match: all
@@ -235,9 +270,11 @@ steps:
           - failed
           - needs_changes
           - rejected
+          - blocked
         maxBlockingFindings: 0
         description: 评审员 A 裁决须为 PASS 且 blockingFindings <= 0
       - kind: verdict
+        when: "{{inputs.reviewMode}} == dual"
         artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md
         verdictField: verdict
         passValues:
@@ -250,27 +287,30 @@ steps:
           - failed
           - needs_changes
           - rejected
+          - blocked
         maxBlockingFindings: 0
         description: 评审员 B 裁决须为 PASS 且 blockingFindings <= 0
       - kind: workspace_clean
-        description: 双审后隔离工作区必须保持干净
+        description: 评审后隔离工作区必须保持干净
       - kind: reviewer_independent
         stepIds:
           - dual_review/reviewer_a
           - dual_review/reviewer_b
         requireDistinctReviewers: true
         requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
-        description: 两位评审员须彼此独立且独立于实现会话，并与已验证候选指纹一致
-    maxIterations: 10
+        description: 活跃评审员须彼此独立且独立于实现会话，并与已验证候选指纹一致
+    maxIterations: "{{inputs.maxReviewRounds}}"
+    autoConvergeAtMaxIterations: "{{inputs.autoConvergeAtMaxIterations}}"
     onMaxIterations: escalated
     onPass: passed
     onFail: revise
 
   - id: revise
-    title: 合并修订双审发现并强制重测
+    title: 合并修订评审发现并强制重测
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.reviseModel}}"
     skills:
       - "{{inputs.domainSkills}}"
@@ -281,15 +321,15 @@ steps:
         - kind: workspace_clean
           description: 修订代码后必须保持隔离工作区干净
     prompt: |
-      代码双独立评审未达成一致通过（裁决摘要：{{steps.verdict_gate.summary}}）。
-      请同时阅读两份独立评审报告并一次性合并修复：
+      代码独立评审未达成一致通过（模式：`{{inputs.reviewMode}}`，裁决摘要：{{steps.verdict_gate.summary}}）。
+      请阅读本轮独立评审报告并一次性合并修复：
       - 评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
-      - 评审员 B 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+      - 评审员 B 报告（若启用双审）：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
 
       修订目标：`{{inputs.artifact}}`
       修订指引：{{inputs.fixPrompt}}
 
       要求：
-      1. 完整修复 A/B 两份报告中的全部阻塞项与高危缺陷并保持工作区干净，同时在总结中逐条回溯响应各阻塞项处理结果；若某项高危改动反复引发回归风险，应主动缩窄或撤回该子项以促成收敛；
-      2. 修订完成后流程将强制回流托管测试队列 `run_tests` 重新验证后再进入下一轮双独立评审。
+      1. 完整修复评审报告中的全部阻塞项与高危缺陷并保持工作区干净，同时在总结中逐条回溯响应各阻塞项处理结果；若某项高危改动反复引发回归风险，应主动缩窄或撤回该子项以促成收敛；
+      2. 修订完成后流程将强制回流托管测试队列 `run_tests` 重新验证后再进入下一轮独立评审。
     next: run_tests

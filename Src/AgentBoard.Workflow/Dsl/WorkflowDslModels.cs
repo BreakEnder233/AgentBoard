@@ -2,8 +2,134 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using YamlDotNet.Serialization;
 
 namespace AgentBoard.Workflow.Dsl;
+
+/// <summary>
+/// 内部二态标量代理：用于 JSON 侧同时兼容整数字面量（3）与模板字符串（"{{inputs.maxReviewRounds}}"），
+/// 同时保持 C# 属性 MaxIterations 为 int? 零破坏兼容。
+/// </summary>
+internal readonly record struct FlexibleIntOrTemplate(int? IntValue, string? TemplateValue)
+{
+    public static FlexibleIntOrTemplate FromInt(int value) => new(value, null);
+    public static FlexibleIntOrTemplate FromTemplate(string template) => new(null, template);
+}
+
+internal sealed class FlexibleIntOrTemplateJsonConverter : JsonConverter<FlexibleIntOrTemplate?>
+{
+    public override FlexibleIntOrTemplate? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Null:
+                return null;
+            case JsonTokenType.Number:
+                if (reader.TryGetInt32(out int numVal))
+                {
+                    return FlexibleIntOrTemplate.FromInt(numVal);
+                }
+                throw new JsonException("maxIterations 数值必须为 32 位整数。");
+            case JsonTokenType.String:
+                string? raw = reader.GetString();
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    return null;
+                }
+                string trimmed = raw.Trim();
+                if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+                {
+                    return FlexibleIntOrTemplate.FromInt(parsed);
+                }
+                return FlexibleIntOrTemplate.FromTemplate(trimmed);
+            default:
+                throw new JsonException($"无法将 JSON 标记 {reader.TokenType} 转换为整数或模板字符串。");
+        }
+    }
+
+    public override void Write(Utf8JsonWriter writer, FlexibleIntOrTemplate? value, JsonSerializerOptions options)
+    {
+        if (!value.HasValue)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(value.Value.TemplateValue))
+        {
+            writer.WriteStringValue(value.Value.TemplateValue);
+        }
+        else if (value.Value.IntValue.HasValue)
+        {
+            writer.WriteNumberValue(value.Value.IntValue.Value);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+    }
+}
+
+/// <summary>
+/// 内部二态布尔代理：用于 JSON 侧同时兼容布尔字面量（true/false）与模板字符串（"{{inputs.*}}"）。
+/// </summary>
+internal readonly record struct FlexibleBoolOrTemplate(bool? BoolValue, string? TemplateValue)
+{
+    public static FlexibleBoolOrTemplate FromBool(bool value) => new(value, null);
+    public static FlexibleBoolOrTemplate FromTemplate(string template) => new(null, template);
+}
+
+internal sealed class FlexibleBoolOrTemplateJsonConverter : JsonConverter<FlexibleBoolOrTemplate?>
+{
+    public override FlexibleBoolOrTemplate? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Null:
+                return null;
+            case JsonTokenType.True:
+                return FlexibleBoolOrTemplate.FromBool(true);
+            case JsonTokenType.False:
+                return FlexibleBoolOrTemplate.FromBool(false);
+            case JsonTokenType.String:
+                string? raw = reader.GetString();
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    return null;
+                }
+                string trimmed = raw.Trim();
+                if (bool.TryParse(trimmed, out bool parsed))
+                {
+                    return FlexibleBoolOrTemplate.FromBool(parsed);
+                }
+                return FlexibleBoolOrTemplate.FromTemplate(trimmed);
+            default:
+                throw new JsonException($"无法将 JSON 标记 {reader.TokenType} 转换为布尔值或模板字符串。");
+        }
+    }
+
+    public override void Write(Utf8JsonWriter writer, FlexibleBoolOrTemplate? value, JsonSerializerOptions options)
+    {
+        if (!value.HasValue)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(value.Value.TemplateValue))
+        {
+            writer.WriteStringValue(value.Value.TemplateValue);
+        }
+        else if (value.Value.BoolValue.HasValue)
+        {
+            writer.WriteBooleanValue(value.Value.BoolValue.Value);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+    }
+}
 
 /// <summary>
 /// 宽松标量转字符串 JSON 转换器：兼容 JSON 数字、布尔值与字符串（如 budgets.maxTotalTokens: 100000 或 "{{inputs.maxTokens}}"）。
@@ -62,6 +188,9 @@ public static partial class WorkflowLimits
     public const int MaxSubflowDepth = 5;
     public const int MinMaxIterations = 1;
     public const int MaxMaxIterations = 50;
+    public const int DefaultMaxSlotReuseTurns = 4;
+    public const int MinMaxSlotReuseTurns = 1;
+    public const int MaxMaxSlotReuseTurns = 12;
     public const int DefaultMaxExitConditionRejections = 3;
     public const int MinMaxExitConditionRejections = 1;
     public const int MaxMaxExitConditionRejections = 10;
@@ -199,7 +328,8 @@ public enum WorkflowDiffMode
 {
     None = 0,
     Round = 1,
-    Cumulative = 2
+    Cumulative = 2,
+    SinceLastReview = 3
 }
 
 public enum WorkflowPublishMode
@@ -379,6 +509,7 @@ public sealed class WorkflowDefaultsSpec
     public WorkflowWorkspaceMode? Workspace { get; set; }
     public WorkflowSessionMode? Session { get; set; }
     public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
+    public int? MaxSlotReuseTurns { get; set; }
     public string? VerifyPreset { get; set; }
     public List<string> Skills { get; set; } = [];
     public WorkflowKnowledgeSpec? Knowledge { get; set; }
@@ -413,6 +544,7 @@ public sealed class WorkflowCheckItemSpec
     /// </summary>
     public string Kind { get; set; } = string.Empty;
     public string? Description { get; set; }
+    public string? When { get; set; }
 
     // artifact_exists & verdict
     public string? ArtifactPath { get; set; }
@@ -476,6 +608,8 @@ public sealed class WorkflowParallelBranchDefinition
     public string? When { get; set; }
     public WorkflowWorkspaceMode? Workspace { get; set; }
     public WorkflowSessionMode? Session { get; set; }
+    public string? SessionKey { get; set; }
+    public int? MaxSlotReuseTurns { get; set; }
     public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
     public string? Adapter { get; set; }
     public string? Model { get; set; }
@@ -502,9 +636,78 @@ public sealed class WorkflowStepDefinition
     public string? When { get; set; }
 
     // Loop bounds
+    [JsonIgnore]
     public int? MaxIterations { get; set; }
+    [JsonIgnore]
+    public string? MaxIterationsTemplate { get; set; }
+
+    [JsonInclude]
+    [JsonPropertyName("maxIterations")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(FlexibleIntOrTemplateJsonConverter))]
+    [YamlIgnore]
+    internal FlexibleIntOrTemplate? MaxIterationsJson
+    {
+        get => !string.IsNullOrWhiteSpace(MaxIterationsTemplate)
+            ? FlexibleIntOrTemplate.FromTemplate(MaxIterationsTemplate)
+            : (MaxIterations.HasValue ? FlexibleIntOrTemplate.FromInt(MaxIterations.Value) : null);
+        set
+        {
+            if (!value.HasValue)
+            {
+                MaxIterations = null;
+                MaxIterationsTemplate = null;
+            }
+            else if (value.Value.IntValue.HasValue)
+            {
+                MaxIterations = value.Value.IntValue.Value;
+                MaxIterationsTemplate = null;
+            }
+            else
+            {
+                MaxIterations = null;
+                MaxIterationsTemplate = value.Value.TemplateValue;
+            }
+        }
+    }
+
     public string? OnMaxIterations { get; set; }
     public bool IsSyntheticRetryGate { get; set; }
+
+    [JsonIgnore]
+    public bool AutoConvergeAtMaxIterations { get; set; }
+    [JsonIgnore]
+    public string? AutoConvergeAtMaxIterationsTemplate { get; set; }
+
+    [JsonInclude]
+    [JsonPropertyName("autoConvergeAtMaxIterations")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(FlexibleBoolOrTemplateJsonConverter))]
+    [YamlIgnore]
+    internal FlexibleBoolOrTemplate? AutoConvergeAtMaxIterationsJson
+    {
+        get => !string.IsNullOrWhiteSpace(AutoConvergeAtMaxIterationsTemplate)
+            ? FlexibleBoolOrTemplate.FromTemplate(AutoConvergeAtMaxIterationsTemplate)
+            : (AutoConvergeAtMaxIterations ? FlexibleBoolOrTemplate.FromBool(true) : null);
+        set
+        {
+            if (!value.HasValue)
+            {
+                AutoConvergeAtMaxIterations = false;
+                AutoConvergeAtMaxIterationsTemplate = null;
+            }
+            else if (value.Value.BoolValue.HasValue)
+            {
+                AutoConvergeAtMaxIterations = value.Value.BoolValue.Value;
+                AutoConvergeAtMaxIterationsTemplate = null;
+            }
+            else
+            {
+                AutoConvergeAtMaxIterations = false;
+                AutoConvergeAtMaxIterationsTemplate = value.Value.TemplateValue;
+            }
+        }
+    }
 
     // Checkpoints, diff injection & host resource lock
     public WorkflowCheckpointMode? Checkpoint { get; set; }
@@ -516,11 +719,49 @@ public sealed class WorkflowStepDefinition
 
     // Parallel fan-out fields
     public WorkflowParallelJoinMode? JoinMode { get; set; }
+
+    [JsonIgnore]
+    public bool SkipPassedBranches { get; set; }
+    [JsonIgnore]
+    public string? SkipPassedBranchesTemplate { get; set; }
+
+    [JsonInclude]
+    [JsonPropertyName("skipPassedBranches")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(FlexibleBoolOrTemplateJsonConverter))]
+    [YamlIgnore]
+    internal FlexibleBoolOrTemplate? SkipPassedBranchesJson
+    {
+        get => !string.IsNullOrWhiteSpace(SkipPassedBranchesTemplate)
+            ? FlexibleBoolOrTemplate.FromTemplate(SkipPassedBranchesTemplate)
+            : (SkipPassedBranches ? FlexibleBoolOrTemplate.FromBool(true) : null);
+        set
+        {
+            if (!value.HasValue)
+            {
+                SkipPassedBranches = false;
+                SkipPassedBranchesTemplate = null;
+            }
+            else if (value.Value.BoolValue.HasValue)
+            {
+                SkipPassedBranches = value.Value.BoolValue.Value;
+                SkipPassedBranchesTemplate = null;
+            }
+            else
+            {
+                SkipPassedBranches = false;
+                SkipPassedBranchesTemplate = value.Value.TemplateValue;
+            }
+        }
+    }
+
     public List<WorkflowParallelBranchDefinition> ParallelBranches { get; set; } = [];
 
     // Agent fields
     public WorkflowWorkspaceMode? Workspace { get; set; }
     public WorkflowSessionMode? Session { get; set; }
+    public string? SessionKey { get; set; }
+    public int? MaxSlotReuseTurns { get; set; }
     public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
     public string? Adapter { get; set; }
     public string? Model { get; set; }

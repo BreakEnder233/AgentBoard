@@ -22,6 +22,7 @@ public sealed class WorkflowPromptComposeOptions
 
     public string AuditSubagentGuidance { get; init; } = DefaultAuditSubagentGuidance;
     public string SubagentGuidance { get; init; } = string.Empty;
+    public string NoNestedSubagentReviewGuard { get; init; } = string.Empty;
     public long? TaskId { get; init; }
     public string? TaskTitle { get; init; }
     public string? TaskDescription { get; init; }
@@ -477,9 +478,13 @@ public static class WorkflowPromptComposer
 
         WorkflowSessionMode effectiveSession = autoUpgradeFresh ? WorkflowSessionMode.Fresh : step.Session;
         WorkflowSessionLocalFallback? appliedFallback = null;
+        bool requiresIsolatedRoleInSessionLocal = step.Session == WorkflowSessionMode.Fresh
+            || (!string.IsNullOrWhiteSpace(step.SessionKey)
+                && (step.EvidenceKind == WorkflowEvidenceKind.Review
+                    || step.SessionLocalFallback != WorkflowSessionLocalFallback.SameSession));
         if (run.CarrierKind == WorkflowCarrierKind.SessionLocal
             && step.Kind == WorkflowStepKind.Agent
-            && step.Session == WorkflowSessionMode.Fresh)
+            && requiresIsolatedRoleInSessionLocal)
         {
             appliedFallback = step.SessionLocalFallback;
             effectiveSession = WorkflowSessionMode.Reuse;
@@ -633,6 +638,15 @@ public static class WorkflowPromptComposer
                 volatileSb.AppendLine("### 独立会话降级指引（session_local -> same_session）");
                 volatileSb.AppendLine("当前运行在轻量单会话模式下，请以客观独立的视角重新核验本步骤目标，勿盲信前序结论。");
             }
+        }
+        else if (ShouldInjectNoNestedSubagentReviewGuard(run, graph, step))
+        {
+            string guardText = !string.IsNullOrWhiteSpace(options.NoNestedSubagentReviewGuard)
+                ? options.NoNestedSubagentReviewGuard.Trim()
+                : "当前已由引擎拉起独立只读评审会话，严禁再派发嵌套子代理重复读仓或二次委派审查；请直接读取相关文件与注入 Diff 完成客观审查。";
+            volatileSb.AppendLine();
+            volatileSb.AppendLine("### 独立评审会话防嵌套约束");
+            volatileSb.AppendLine(guardText);
         }
 
         if (!string.IsNullOrWhiteSpace(renderedPrompt))
@@ -940,6 +954,29 @@ public static class WorkflowPromptComposer
             parts.Add($"阻塞问题数 <= {check.MaxBlockingFindings.Value}");
         }
         return string.Join("，", parts);
+    }
+
+    internal static bool ShouldInjectNoNestedSubagentReviewGuard(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        if (run.CarrierKind is not (WorkflowCarrierKind.TaskBound or WorkflowCarrierKind.Delegated))
+        {
+            return false;
+        }
+
+        if (step.Kind != WorkflowStepKind.Agent
+            || step.Workspace != WorkflowWorkspaceMode.ReadOnly
+            || step.EvidenceKind != WorkflowEvidenceKind.Review)
+        {
+            return false;
+        }
+
+        bool isParallelBranch = graph.FindBranch(step.Id) is not null;
+        return isParallelBranch
+            || step.Session == WorkflowSessionMode.Fresh
+            || !string.IsNullOrWhiteSpace(step.SessionKey);
     }
 
     public static Dictionary<string, string> ResolveRootInputs(WorkflowRunRecord run, CompiledWorkflowGraph graph)

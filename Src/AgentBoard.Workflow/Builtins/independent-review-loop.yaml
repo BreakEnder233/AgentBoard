@@ -51,6 +51,16 @@ inputs:
     required: false
     default: ""
     description: 可选修订步骤模型或档位（如 pro / flash；留空继承工单默认模型）
+  maxReviewRounds:
+    type: string
+    required: false
+    default: "3"
+    description: 最大独立审查修订轮次（1..50，默认 3）
+  autoConvergeAtMaxIterations:
+    type: boolean
+    required: false
+    default: "true"
+    description: 终轮无真实 [P0] 阻塞项时是否自动降级非阻塞项为 [Nit] 并放行
 exits:
   - consensus
   - escalated
@@ -58,27 +68,31 @@ steps:
   - id: review
     title: 独立审查
     kind: agent
-    workspace: inherit
-    session: fresh
+    workspace: read_only
+    session: reuse
+    sessionKey: "{{subflow.instanceId}}:reviewer"
     sessionLocalFallback: subagent
     model: "{{inputs.reviewModel}}"
     evidenceKind: review
     prompt: |
-      你正在执行独立审查循环的第 {{step.globalAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`）。
-      {{harness.auditSubagentGuidance}}
+      你正在执行独立审查循环的第 {{step.globalAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
 
       待审查目标：`{{inputs.artifact}}`
       审查准则：{{inputs.criteria}}
 
       要求：
-      1. 严禁盲信作者结论，独立核对关键假设、接口契约、并发安全、错误处理与边界条件；
+      1. 严格只读，严禁盲信作者结论，独立核对关键假设、接口契约、并发安全、错误处理与边界条件；R2+ 仅复核历史阻塞项闭环与新改动回归，终轮仅真实 `[P0]` 阻断，非 `[P0]` 降级为 `[Nit]`；
       2. 将结构化审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
-      3. 报告首行或结尾必须包含明确裁决标记：`Verdict: PASS`（达成共识）或 `Verdict: NEEDS_CHANGES`（需修订），并逐条列出具体问题与修改建议。
+      3. 报告首部必须包含机器可解析单行键值对：
+         `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
+         `blockingFindings: 0`（实际阻塞项整数个数）
+         `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
+         并逐条以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`）。
     outputs:
       - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md
         required: true
         role: review
-        description: "本轮独立审查报告（须包含 Verdict: PASS 或 Verdict: NEEDS_CHANGES）"
+        description: "本轮独立审查报告（须包含 Verdict / blockingFindings / p0Findings）"
     exitConditions:
       maxRejections: 3
       checks:
@@ -103,7 +117,9 @@ steps:
         - failed
         - needs_changes
         - rejected
-    maxIterations: 3
+        - blocked
+    maxIterations: "{{inputs.maxReviewRounds}}"
+    autoConvergeAtMaxIterations: "{{inputs.autoConvergeAtMaxIterations}}"
     onMaxIterations: escalated
     onPass: consensus
     onFail: fix
@@ -113,6 +129,7 @@ steps:
     kind: agent
     workspace: inherit
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: plan
     governanceBridge: update_plan

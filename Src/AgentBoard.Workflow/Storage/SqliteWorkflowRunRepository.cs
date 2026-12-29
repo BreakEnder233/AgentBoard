@@ -71,6 +71,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     LoopDomainIterationsJson TEXT NOT NULL,
                     StepOutputsJson TEXT NOT NULL,
                     ActiveParallelBranchesJson TEXT NOT NULL DEFAULT '[]',
+                    SessionSlotsJson TEXT NOT NULL DEFAULT '{}',
+                    ReviewCheckpointsJson TEXT NOT NULL DEFAULT '{}',
+                    ReviewBranchStatesJson TEXT NOT NULL DEFAULT '{}',
                     TotalInputTokens INTEGER NOT NULL DEFAULT 0,
                     TotalOutputTokens INTEGER NOT NULL DEFAULT 0,
                     TotalCachedTokens INTEGER NOT NULL DEFAULT 0,
@@ -210,7 +213,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("AllocatedMaxTokens", "INTEGER NULL"),
             ("AllocatedMaxCostUsd", "REAL NULL"),
             ("EffectiveDispatchMode", "TEXT NULL"),
-            ("IsolationGuarantee", "TEXT NULL")
+            ("IsolationGuarantee", "TEXT NULL"),
+            ("SessionSlotsJson", "TEXT NOT NULL DEFAULT '{}'"),
+            ("ReviewCheckpointsJson", "TEXT NOT NULL DEFAULT '{}'"),
+            ("ReviewBranchStatesJson", "TEXT NOT NULL DEFAULT '{}'")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -341,7 +347,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
                     GraphVersion, SpliceHistoryJson,
                     ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
-                    EffectiveDispatchMode, IsolationGuarantee
+                    EffectiveDispatchMode, IsolationGuarantee,
+                    SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
@@ -352,7 +359,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $totalEstimatedCostUsd, $budgetExceededTriggered, $currentRound, $roundStartCheckpointId, $lastCheckpointId,
                     $graphVersion, $spliceHistoryJson,
                     $parentRunId, $rootRunId, $delegationDepth, $allocatedMaxTokens, $allocatedMaxCostUsd,
-                    $effectiveDispatchMode, $isolationGuarantee
+                    $effectiveDispatchMode, $isolationGuarantee,
+                    $sessionSlotsJson, $reviewCheckpointsJson, $reviewBranchStatesJson
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -412,7 +420,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     AllocatedMaxTokens = $allocatedMaxTokens,
                     AllocatedMaxCostUsd = $allocatedMaxCostUsd,
                     EffectiveDispatchMode = $effectiveDispatchMode,
-                    IsolationGuarantee = $isolationGuarantee
+                    IsolationGuarantee = $isolationGuarantee,
+                    SessionSlotsJson = $sessionSlotsJson,
+                    ReviewCheckpointsJson = $reviewCheckpointsJson,
+                    ReviewBranchStatesJson = $reviewBranchStatesJson
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -485,7 +496,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     AllocatedMaxTokens = $allocatedMaxTokens,
                     AllocatedMaxCostUsd = $allocatedMaxCostUsd,
                     EffectiveDispatchMode = $effectiveDispatchMode,
-                    IsolationGuarantee = $isolationGuarantee
+                    IsolationGuarantee = $isolationGuarantee,
+                    SessionSlotsJson = $sessionSlotsJson,
+                    ReviewCheckpointsJson = $reviewCheckpointsJson,
+                    ReviewBranchStatesJson = $reviewBranchStatesJson
                 {casCondition};
                 """);
             BindRunParameters(cmd, run);
@@ -1007,7 +1021,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId,
         GraphVersion, SpliceHistoryJson,
         ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
-        EffectiveDispatchMode, IsolationGuarantee
+        EffectiveDispatchMode, IsolationGuarantee,
+        SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson
         """;
 
     private const string ExecutionSelectColumns = """
@@ -1068,14 +1083,20 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$allocatedMaxCostUsd", run.AllocatedMaxCostUsd.HasValue ? (double)Math.Max(0m, run.AllocatedMaxCostUsd.Value) : DBNull.Value);
         cmd.Parameters.AddWithValue("$effectiveDispatchMode", (object?)run.EffectiveDispatchMode ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$isolationGuarantee", (object?)run.IsolationGuarantee ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$sessionSlotsJson", JsonSerializer.Serialize(run.SessionSlots ?? new Dictionary<string, WorkflowSessionSlot>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$reviewCheckpointsJson", JsonSerializer.Serialize(run.ReviewCheckpoints ?? new Dictionary<string, string>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$reviewBranchStatesJson", JsonSerializer.Serialize(run.ReviewBranchStates ?? new Dictionary<string, WorkflowReviewBranchState>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
     {
-        string attemptsJson = reader.GetString(16);
-        string loopsJson = reader.GetString(17);
-        string outputsJson = reader.GetString(18);
+        string attemptsJson = reader.IsDBNull(16) ? "{}" : reader.GetString(16);
+        string loopsJson = reader.IsDBNull(17) ? "{}" : reader.GetString(17);
+        string outputsJson = reader.IsDBNull(18) ? "{}" : reader.GetString(18);
         string parallelBranchesJson = reader.IsDBNull(28) ? "[]" : reader.GetString(28);
+        string? sessionSlotsJson = reader.IsDBNull(46) ? null : reader.GetString(46);
+        string? reviewCheckpointsJson = reader.IsDBNull(47) ? null : reader.GetString(47);
+        string? reviewBranchStatesJson = reader.IsDBNull(48) ? null : reader.GetString(48);
 
         return new WorkflowRunRecord
         {
@@ -1126,7 +1147,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             AllocatedMaxTokens = reader.IsDBNull(42) ? null : reader.GetInt64(42),
             AllocatedMaxCostUsd = reader.IsDBNull(43) ? null : Convert.ToDecimal(reader.GetDouble(43), CultureInfo.InvariantCulture),
             EffectiveDispatchMode = reader.IsDBNull(44) ? null : reader.GetString(44),
-            IsolationGuarantee = reader.IsDBNull(45) ? null : reader.GetString(45)
+            IsolationGuarantee = reader.IsDBNull(45) ? null : reader.GetString(45),
+            SessionSlots = DeserializeDict<WorkflowSessionSlot>(sessionSlotsJson),
+            ReviewCheckpoints = DeserializeDict<string>(reviewCheckpointsJson),
+            ReviewBranchStates = DeserializeDict<WorkflowReviewBranchState>(reviewBranchStatesJson)
         };
     }
 
@@ -1233,14 +1257,20 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         return JsonSerializer.Deserialize<List<TItem>>(json, BoardJsonOptions.McpCompact) ?? [];
     }
 
-    private static Dictionary<string, TValue> DeserializeDict<TValue>(string json)
+    private static Dictionary<string, TValue> DeserializeDict<TValue>(string? json)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
             return new Dictionary<string, TValue>(StringComparer.Ordinal);
         }
 
-        Dictionary<string, TValue>? raw = JsonSerializer.Deserialize<Dictionary<string, TValue>>(json, BoardJsonOptions.McpCompact);
+        string trimmed = json.Trim();
+        if (string.Equals(trimmed, "null", StringComparison.OrdinalIgnoreCase))
+        {
+            return new Dictionary<string, TValue>(StringComparer.Ordinal);
+        }
+
+        Dictionary<string, TValue>? raw = JsonSerializer.Deserialize<Dictionary<string, TValue>>(trimmed, BoardJsonOptions.McpCompact);
         return raw is null
             ? new Dictionary<string, TValue>(StringComparer.Ordinal)
             : new Dictionary<string, TValue>(raw, StringComparer.Ordinal);

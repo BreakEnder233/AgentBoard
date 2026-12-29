@@ -386,6 +386,7 @@ public static class WorkflowYamlSerializer
             Workspace = defaults.Workspace,
             Session = defaults.Session,
             SessionLocalFallback = defaults.SessionLocalFallback,
+            MaxSlotReuseTurns = defaults.MaxSlotReuseTurns,
             VerifyPreset = NullIfWhiteSpace(defaults.VerifyPreset),
             Skills = skills,
             Knowledge = knowledge
@@ -396,6 +397,7 @@ public static class WorkflowYamlSerializer
             || normalized.Workspace.HasValue
             || normalized.Session.HasValue
             || normalized.SessionLocalFallback.HasValue
+            || normalized.MaxSlotReuseTurns.HasValue
             || normalized.VerifyPreset is not null
             || normalized.Skills.Count > 0
             || normalized.Knowledge is not null;
@@ -457,6 +459,10 @@ public static class WorkflowYamlSerializer
 
         List<WorkflowCheckItemSpec> checks = NormalizeCheckItems(step.Checks);
 
+        string? normalizedMaxIterTemplate = NullIfWhiteSpace(step.MaxIterationsTemplate);
+        string? normalizedSkipPassedTemplate = NullIfWhiteSpace(step.SkipPassedBranchesTemplate);
+        string? normalizedAutoConvergeTemplate = NullIfWhiteSpace(step.AutoConvergeAtMaxIterationsTemplate);
+
         return new WorkflowStepDefinition
         {
             Id = step.Id?.Trim() ?? string.Empty,
@@ -464,9 +470,12 @@ public static class WorkflowYamlSerializer
             Kind = step.Kind,
             Description = NullIfWhiteSpace(NormalizeLineEndingsNullable(step.Description)),
             When = NullIfWhiteSpace(step.When),
-            MaxIterations = step.MaxIterations,
+            MaxIterations = normalizedMaxIterTemplate is not null ? null : step.MaxIterations,
+            MaxIterationsTemplate = normalizedMaxIterTemplate,
             OnMaxIterations = NullIfWhiteSpace(step.OnMaxIterations),
             IsSyntheticRetryGate = step.IsSyntheticRetryGate,
+            AutoConvergeAtMaxIterations = normalizedAutoConvergeTemplate is not null ? false : step.AutoConvergeAtMaxIterations,
+            AutoConvergeAtMaxIterationsTemplate = normalizedAutoConvergeTemplate,
             Checkpoint = step.Checkpoint == WorkflowCheckpointMode.None ? null : step.Checkpoint,
             CheckpointLabel = NullIfWhiteSpace(step.CheckpointLabel),
             IncludeDiff = NormalizeIncludeDiff(step.IncludeDiff),
@@ -475,12 +484,16 @@ public static class WorkflowYamlSerializer
             JoinMode = step.Kind == WorkflowStepKind.Parallel && step.JoinMode.HasValue && step.JoinMode.Value != WorkflowParallelJoinMode.All
                 ? step.JoinMode
                 : null,
+            SkipPassedBranches = normalizedSkipPassedTemplate is not null ? false : step.SkipPassedBranches,
+            SkipPassedBranchesTemplate = normalizedSkipPassedTemplate,
             ParallelBranches = step.ParallelBranches?
                 .Where(b => b is not null)
                 .Select(NormalizeParallelBranch)
                 .ToList() ?? [],
             Workspace = step.Workspace,
             Session = step.Session,
+            SessionKey = NullIfWhiteSpace(step.SessionKey),
+            MaxSlotReuseTurns = step.MaxSlotReuseTurns,
             SessionLocalFallback = step.SessionLocalFallback,
             Adapter = NullIfWhiteSpace(step.Adapter),
             Model = NullIfWhiteSpace(step.Model),
@@ -564,6 +577,8 @@ public static class WorkflowYamlSerializer
             When = NullIfWhiteSpace(branch.When),
             Workspace = branch.Workspace,
             Session = branch.Session,
+            SessionKey = NullIfWhiteSpace(branch.SessionKey),
+            MaxSlotReuseTurns = branch.MaxSlotReuseTurns,
             SessionLocalFallback = branch.SessionLocalFallback,
             Adapter = NullIfWhiteSpace(branch.Adapter),
             Model = NullIfWhiteSpace(branch.Model),
@@ -594,11 +609,24 @@ public static class WorkflowYamlSerializer
             return null;
         }
 
-        return trimmed.Equals("round", StringComparison.OrdinalIgnoreCase)
-            ? "round"
-            : trimmed.Equals("cumulative", StringComparison.OrdinalIgnoreCase)
-                ? "cumulative"
-                : trimmed;
+        if (trimmed.Equals("round", StringComparison.OrdinalIgnoreCase))
+        {
+            return "round";
+        }
+
+        if (trimmed.Equals("cumulative", StringComparison.OrdinalIgnoreCase))
+        {
+            return "cumulative";
+        }
+
+        if (trimmed.Equals("since_last_review", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("sincelastreview", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("since-last-review", StringComparison.OrdinalIgnoreCase))
+        {
+            return "since_last_review";
+        }
+
+        return trimmed;
     }
     private static WorkflowExitConditionsSpec? NormalizeExitConditions(WorkflowExitConditionsSpec? spec)
     {
@@ -668,6 +696,7 @@ public static class WorkflowYamlSerializer
             {
                 Kind = i.Kind?.Trim() ?? string.Empty,
                 Description = NullIfWhiteSpace(NormalizeLineEndingsNullable(i.Description)),
+                When = NullIfWhiteSpace(i.When),
                 ArtifactPath = NullIfWhiteSpace(i.ArtifactPath),
                 PathScope = NullIfWhiteSpace(i.PathScope),
                 NonEmpty = i.NonEmpty,
@@ -776,7 +805,7 @@ public static class WorkflowYamlSerializer
             ],
             [typeof(WorkflowDefaultsSpec)] =
             [
-                "adapter", "model", "workspace", "session", "sessionLocalFallback",
+                "adapter", "model", "workspace", "session", "sessionLocalFallback", "maxSlotReuseTurns",
                 "verifyPreset", "skills", "knowledge"
             ],
             [typeof(WorkflowKnowledgeSpec)] =
@@ -798,7 +827,7 @@ public static class WorkflowYamlSerializer
             ],
             [typeof(WorkflowCheckItemSpec)] =
             [
-                "kind", "description", "artifactPath", "pathScope", "nonEmpty", "minBytes", "maxBytes",
+                "kind", "description", "when", "artifactPath", "pathScope", "nonEmpty", "minBytes", "maxBytes",
                 "containsRegex", "notContainsRegex", "requiredJsonKeys", "requiredJsonArrayKeys", "verdictField", "passValues", "failValues",
                 "maxBlockingFindings", "againstStepId", "stepIds", "requireDistinctReviewers",
                 "requireCandidateMatch", "requireCandidateMatchMode", "verifyPreset", "expression"
@@ -810,7 +839,7 @@ public static class WorkflowYamlSerializer
             [typeof(WorkflowParallelBranchDefinition)] =
             [
                 "id", "title", "description", "when",
-                "workspace", "session", "sessionLocalFallback", "adapter", "model",
+                "workspace", "session", "sessionKey", "maxSlotReuseTurns", "sessionLocalFallback", "adapter", "model",
                 "skills", "knowledge", "evidenceKind", "governanceBridge", "governanceBridgeEnabled",
                 "includeDiff", "diffMaxBytes",
                 "promptFile", "prompt", "outputs", "exitConditions"
@@ -819,8 +848,8 @@ public static class WorkflowYamlSerializer
             [
                 "id", "title", "kind", "description", "when", "mode",
                 "checkpoint", "checkpointLabel", "includeDiff", "diffMaxBytes", "resourceLock",
-                "joinMode", "parallelBranches",
-                "workspace", "session", "sessionLocalFallback", "adapter", "model",
+                "joinMode", "skipPassedBranches", "skipPassedBranchesTemplate", "parallelBranches",
+                "workspace", "session", "sessionKey", "maxSlotReuseTurns", "sessionLocalFallback", "adapter", "model",
                 "skills", "knowledge", "evidenceKind", "governanceBridge", "governanceBridgeEnabled", "preserveProposedScopes",
                 "verifyPreset", "testTarget", "filter", "command", "executable", "args", "workingDirectory",
                 "timeoutSeconds", "requireCleanCandidate", "checkPreset", "check", "match", "checks",
@@ -829,7 +858,7 @@ public static class WorkflowYamlSerializer
                 "artifactPaths", "requireNoteOnReject",
                 "promptFile", "prompt", "outputs", "exitConditions",
                 "branches",
-                "maxIterations", "onMaxIterations", "next", "startsNewRound", "onApprove", "onReject", "onPass", "onFail", "onMergeFail"
+                "maxIterations", "maxIterationsTemplate", "onMaxIterations", "autoConvergeAtMaxIterations", "autoConvergeAtMaxIterationsTemplate", "next", "startsNewRound", "onApprove", "onReject", "onPass", "onFail", "onMergeFail"
             ]
         };
 
@@ -878,7 +907,33 @@ public static class WorkflowYamlSerializer
                     .Select(x => x.Prop);
             }
 
-            return props.Select(p => (IPropertyDescriptor)new OwnerAwarePropertyDescriptor(p, type));
+            return props.Select(p =>
+            {
+                string? outputName = type == typeof(WorkflowStepDefinition)
+                    ? ResolveCanonicalOutputName(p.Name)
+                    : null;
+                return (IPropertyDescriptor)new OwnerAwarePropertyDescriptor(p, type, outputName);
+            });
+        }
+
+        private static string? ResolveCanonicalOutputName(string propertyName)
+        {
+            if (string.Equals(propertyName, "maxIterationsTemplate", StringComparison.OrdinalIgnoreCase))
+            {
+                return "maxIterations";
+            }
+
+            if (string.Equals(propertyName, "skipPassedBranchesTemplate", StringComparison.OrdinalIgnoreCase))
+            {
+                return "skipPassedBranches";
+            }
+
+            if (string.Equals(propertyName, "autoConvergeAtMaxIterationsTemplate", StringComparison.OrdinalIgnoreCase))
+            {
+                return "autoConvergeAtMaxIterations";
+            }
+
+            return null;
         }
 
         public override string GetEnumName(Type enumType, string name) => _inner.GetEnumName(enumType, name);
@@ -890,15 +945,18 @@ public static class WorkflowYamlSerializer
     private sealed class OwnerAwarePropertyDescriptor : IPropertyDescriptor
     {
         private readonly IPropertyDescriptor _inner;
+        private readonly string? _overrideName;
 
-        public OwnerAwarePropertyDescriptor(IPropertyDescriptor inner, Type ownerType)
+        public OwnerAwarePropertyDescriptor(IPropertyDescriptor inner, Type ownerType, string? overrideName = null)
         {
             _inner = inner;
             OwnerType = ownerType;
+            _overrideName = overrideName;
         }
 
         public Type OwnerType { get; }
-        public string Name => _inner.Name;
+        public string Name => _overrideName ?? _inner.Name;
+        public string OriginalName => _inner.Name;
         public bool CanWrite => _inner.CanWrite;
         public Type Type => _inner.Type;
         public Type? TypeOverride { get => _inner.TypeOverride; set => _inner.TypeOverride = value; }
@@ -965,7 +1023,9 @@ public static class WorkflowYamlSerializer
                     && (string.Equals(key.Name, "preserveProposedScopes", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key.Name, "requireNoteOnReject", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key.Name, "startsNewRound", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(key.Name, "isSyntheticRetryGate", StringComparison.OrdinalIgnoreCase)))
+                        || string.Equals(key.Name, "isSyntheticRetryGate", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key.Name, "skipPassedBranches", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key.Name, "autoConvergeAtMaxIterations", StringComparison.OrdinalIgnoreCase)))
                 {
                     return false;
                 }

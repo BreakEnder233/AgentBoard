@@ -552,6 +552,11 @@ public sealed class TaskStorageService
         string? planRel,
         List<TaskStorageFileInfo> target)
     {
+        bool isRootDir = string.Equals(
+            Path.GetFullPath(currentDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
+
         foreach (string filePath in Directory.EnumerateFiles(currentDir))
         {
             FileInfo fi = new(filePath);
@@ -567,6 +572,11 @@ public sealed class TaskStorageService
                 continue;
             }
 
+            if (isRootDir && IsInternalDispatchRootFile(fi.Name))
+            {
+                continue;
+            }
+
             string relPath = Path.GetRelativePath(rootDir, filePath).Replace('\\', '/');
             target.Add(BuildFileInfoWithRoles(taskId, relPath, fi, attachmentByRelPath, walkthroughRel, planRel));
         }
@@ -578,8 +588,19 @@ public sealed class TaskStorageService
             {
                 continue;
             }
+            if (di.Name.Equals(BoardCoreConsts.INTERNAL_STORAGE_DIR_NAME, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             CollectFilesRecursive(taskId, rootDir, subDir, attachmentByRelPath, walkthroughRel, planRel, target);
         }
+    }
+
+    private static bool IsInternalDispatchRootFile(string fileName)
+    {
+        return fileName.Equals(BoardCoreConsts.DEFAULT_DISPATCH_CONTEXT_FILE_NAME, StringComparison.OrdinalIgnoreCase) ||
+               (fileName.StartsWith("dispatch-prompt-", StringComparison.OrdinalIgnoreCase) &&
+                fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
     }
 
     private TaskStorageFileInfo BuildWrittenFileInfo(

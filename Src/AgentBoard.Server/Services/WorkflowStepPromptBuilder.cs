@@ -1,6 +1,7 @@
 using System.Text;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
@@ -88,6 +89,7 @@ public sealed class WorkflowStepPromptBuilder
         {
             AuditSubagentGuidance = baseOptions.AuditSubagentGuidance,
             SubagentGuidance = baseOptions.SubagentGuidance,
+            NoNestedSubagentReviewGuard = baseOptions.NoNestedSubagentReviewGuard,
             TaskId = baseOptions.TaskId,
             TaskTitle = baseOptions.TaskTitle,
             TaskDescription = baseOptions.TaskDescription,
@@ -181,6 +183,7 @@ public sealed class WorkflowStepPromptBuilder
                 ? effectiveProfile.AuditSubagentGuidance
                 : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
             SubagentGuidance = effectiveProfile.SubagentGuidance ?? string.Empty,
+            NoNestedSubagentReviewGuard = effectiveProfile.NoNestedSubagentReviewGuard ?? string.Empty,
             TaskId = task?.Id,
             TaskTitle = task?.Title,
             TaskDescription = task?.Description,
@@ -359,12 +362,60 @@ public sealed class WorkflowStepPromptBuilder
         return $"wf:{step.LocalStepId}:r{Math.Max(1, run.CurrentRound)}:{phase}";
     }
 
+    public static string SanitizeDiffScopeFileSegment(string? scopeKey)
+    {
+        if (string.IsNullOrWhiteSpace(scopeKey))
+        {
+            return "root";
+        }
+
+        StringBuilder sb = new(scopeKey.Length);
+        foreach (char ch in scopeKey.Trim())
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '-' or '_')
+            {
+                sb.Append(ch);
+            }
+            else
+            {
+                sb.Append('_');
+            }
+        }
+
+        string cleaned = sb.ToString().Trim('_');
+        if (string.IsNullOrEmpty(cleaned))
+        {
+            return "root";
+        }
+
+        return cleaned.Length <= 48 ? cleaned : cleaned[..48];
+    }
+
+    public Task<string?> TryBuildStepDiffMarkdownAsync(
+        TaskItem task,
+        WorkflowRunRecord run,
+        WorkflowDiffMode diffMode,
+        int diffMaxBytes,
+        bool persistToPatchFile,
+        CancellationToken cancellationToken) =>
+        TryBuildStepDiffMarkdownAsync(
+            task,
+            run,
+            diffMode,
+            diffMaxBytes,
+            persistToPatchFile,
+            reviewScopeKey: null,
+            stepAttempt: null,
+            cancellationToken: cancellationToken);
+
     public async Task<string?> TryBuildStepDiffMarkdownAsync(
         TaskItem task,
         WorkflowRunRecord run,
         WorkflowDiffMode diffMode,
         int diffMaxBytes,
         bool persistToPatchFile,
+        string? reviewScopeKey,
+        int? stepAttempt,
         CancellationToken cancellationToken)
     {
         if (diffMode == WorkflowDiffMode.None)
@@ -377,35 +428,119 @@ public sealed class WorkflowStepPromptBuilder
             return null;
         }
 
-        string? fromCheckpointId = diffMode == WorkflowDiffMode.Round
-            ? (run.RoundStartCheckpointId ?? run.LastCheckpointId)
-            : null;
         int clampedMaxBytes = Math.Clamp(diffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes);
+        string effectiveScopeKey = string.IsNullOrWhiteSpace(reviewScopeKey) ? "__root__" : reviewScopeKey.Trim();
+        string? roundAnchorId = !string.IsNullOrWhiteSpace(run.RoundStartCheckpointId)
+            ? run.RoundStartCheckpointId.Trim()
+            : (!string.IsNullOrWhiteSpace(run.LastCheckpointId) ? run.LastCheckpointId.Trim() : null);
 
-        VcsCheckpointDiffResult diff;
-        try
+        List<(string? FromCheckpointId, string Level, string? FallbackNote)> candidates = [];
+        if (diffMode == WorkflowDiffMode.SinceLastReview)
         {
-            diff = await _vcsProvider
-                .DiffCheckpointAsync(task, fromCheckpointId, clampedMaxBytes, cancellationToken)
-                .ConfigureAwait(false);
+            string? prevReviewCpId = run.ReviewCheckpoints.TryGetValue(effectiveScopeKey, out string? savedCp)
+                && !string.IsNullOrWhiteSpace(savedCp)
+                ? savedCp.Trim()
+                : null;
+
+            if (!string.IsNullOrWhiteSpace(prevReviewCpId))
+            {
+                candidates.Add((prevReviewCpId, "since_last_review", null));
+                if (!string.IsNullOrWhiteSpace(roundAnchorId)
+                    && !string.Equals(roundAnchorId, prevReviewCpId, StringComparison.Ordinal))
+                {
+                    candidates.Add((roundAnchorId, "round",
+                        $"上轮评审检查点 `{prevReviewCpId}` 不可用或已淘汰，已安全降级为本轮全量 Diff（round）"));
+                }
+                candidates.Add((null, "cumulative",
+                    $"上轮评审检查点 `{prevReviewCpId}` 及本轮检查点均不可用，已安全降级为累计基线 Diff（cumulative）"));
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(roundAnchorId))
+                {
+                    candidates.Add((roundAnchorId, "round",
+                        "本轮首次评审尚无上轮评审检查点，已自动降级为本轮全量 Diff（round）"));
+                }
+                candidates.Add((null, "cumulative",
+                    "尚无上轮评审及本轮检查点，已自动降级为累计基线 Diff（cumulative）"));
+            }
         }
-        catch (NotSupportedException ex)
+        else if (diffMode == WorkflowDiffMode.Round)
         {
-            _logger.LogDebug(ex, "跳过 includeDiff={Mode}（当前 VCS 未实现检查点 Diff）", diffMode);
+            if (!string.IsNullOrWhiteSpace(roundAnchorId))
+            {
+                candidates.Add((roundAnchorId, "round", null));
+                candidates.Add((null, "cumulative",
+                    $"本轮起始检查点 `{roundAnchorId}` 不可用，已安全降级为累计基线 Diff（cumulative）"));
+            }
+            else
+            {
+                candidates.Add((null, "cumulative", null));
+            }
+        }
+        else
+        {
+            candidates.Add((null, "cumulative", null));
+        }
+
+        VcsCheckpointDiffResult? diff = null;
+        string effectiveLevel = candidates[0].Level;
+        string? effectiveFallbackNote = null;
+
+        foreach ((string? fromCheckpointId, string level, string? fallbackNote) in candidates)
+        {
+            try
+            {
+                diff = await _vcsProvider
+                    .DiffCheckpointAsync(task, fromCheckpointId, clampedMaxBytes, cancellationToken)
+                    .ConfigureAwait(false);
+                effectiveLevel = level;
+                effectiveFallbackNote = fallbackNote;
+                break;
+            }
+            catch (NotSupportedException ex)
+            {
+                _logger.LogDebug(ex, "跳过 includeDiff={Mode}（当前 VCS 未实现检查点 Diff）", diffMode);
+                return null;
+            }
+            catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "工作流检查点 Diff（requested={Mode}, level={Level}, from={From}）不可用，尝试下一级降级链",
+                    diffMode,
+                    level,
+                    fromCheckpointId ?? "baseline");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "采集工作流检查点 Diff（mode={Mode}, from={From}）失败，已安全降级跳过",
+                    diffMode,
+                    fromCheckpointId ?? "baseline");
+                return null;
+            }
+        }
+
+        if (diff is null)
+        {
             return null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "采集工作流检查点 Diff（mode={Mode}, from={From}）失败，已安全降级跳过", diffMode, fromCheckpointId ?? "baseline");
-            return null;
-        }
+
+        int unifiedDiffBytes = string.IsNullOrEmpty(diff.UnifiedDiff)
+            ? 0
+            : Encoding.UTF8.GetByteCount(diff.UnifiedDiff);
+        bool exceedsInlineLimit = unifiedDiffBytes > BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES;
 
         string? savedPatchRelPath = null;
-        if (persistToPatchFile
+        if ((persistToPatchFile || exceedsInlineLimit)
             && !string.IsNullOrWhiteSpace(run.StorageDirPath)
             && !string.IsNullOrWhiteSpace(diff.UnifiedDiff))
         {
-            string relPath = $"rounds/r{Math.Max(1, run.CurrentRound)}/diff.patch";
+            string relPath = !string.IsNullOrWhiteSpace(reviewScopeKey)
+                ? $"rounds/r{Math.Max(1, run.CurrentRound)}/review-{SanitizeDiffScopeFileSegment(reviewScopeKey)}-a{Math.Max(1, stepAttempt ?? 1)}.patch"
+                : $"rounds/r{Math.Max(1, run.CurrentRound)}/diff.patch";
             if (WorkflowLibraryStore.TryResolveSandboxedPath(run.StorageDirPath, relPath, out string? fullPatchPath, out _)
                 && fullPatchPath is not null
                 && WorkflowLibraryStore.EnsureNoSymlinkEscape(run.StorageDirPath, fullPatchPath, out _))
@@ -423,16 +558,27 @@ public sealed class WorkflowStepPromptBuilder
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.LogDebug(ex, "写入并行轮次补丁文件 {PatchPath} 失败（已忽略）", relPath);
+                    _logger.LogDebug(ex, "写入轮次补丁文件 {PatchPath} 失败（已忽略）", relPath);
                 }
             }
         }
 
+        string displayMode = diffMode == WorkflowDiffMode.SinceLastReview
+            ? (string.Equals(effectiveLevel, "since_last_review", StringComparison.Ordinal)
+                ? "since_last_review"
+                : $"since_last_review->{effectiveLevel}")
+            : diff.Mode;
+
         StringBuilder sb = new();
-        sb.Append("- Diff 模式：`").Append(diff.Mode).Append("` | 起点：`")
+        sb.Append("- Diff 模式：`").Append(displayMode).Append("` | 起点：`")
             .Append(string.IsNullOrWhiteSpace(diff.FromCheckpointId) ? $"baseline({diff.BaselineId})" : diff.FromCheckpointId)
             .Append("` | 变更文件：`").Append(diff.Files.Count)
             .Append("` | 行级统计：`+").Append(diff.TotalAddedLines).Append(" / -").Append(diff.TotalRemovedLines).AppendLine("`");
+        if (!string.IsNullOrWhiteSpace(effectiveFallbackNote))
+        {
+            sb.Append("- 降级说明：").AppendLine(effectiveFallbackNote);
+        }
+
         if (!string.IsNullOrWhiteSpace(savedPatchRelPath))
         {
             sb.Append("- 补丁落盘（位于 storageDir，未改动工作树）：`").Append(savedPatchRelPath).AppendLine("`");
@@ -449,17 +595,36 @@ public sealed class WorkflowStepPromptBuilder
                 sb.Append("- `").Append(file.RelativePath).Append("` [").Append(file.ChangeKind)
                     .Append($"] +{file.AddedLines}/-{file.RemovedLines}").AppendLine(ranges);
             }
+            if (diff.Files.Count > 40)
+            {
+                sb.AppendLine($"- *(其余 {diff.Files.Count - 40} 个变更文件已省略，详见补丁文件)*");
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(diff.UnifiedDiff))
         {
-            sb.AppendLine();
-            sb.AppendLine("```diff");
-            sb.AppendLine(diff.UnifiedDiff.TrimEnd());
-            sb.AppendLine("```");
-            if (diff.Truncated)
+            if (exceedsInlineLimit)
             {
-                sb.AppendLine($"*(Unified Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
+                sb.AppendLine();
+                string patchHint = !string.IsNullOrWhiteSpace(savedPatchRelPath)
+                    ? $"已跳过内联并落盘至 `{savedPatchRelPath}`，请结合上方 `diff --stat` 清单按需分段读取补丁文件。"
+                    : "已跳过内联大块补丁，请结合上方 `diff --stat` 清单直接读取变更文件。";
+                sb.AppendLine($"> *(Unified Diff 正文共 {unifiedDiffBytes} 字节，超过内联上限 {BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES} 字节；{patchHint})*");
+                if (diff.Truncated)
+                {
+                    sb.AppendLine($"> *(原始检查点 Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
+                }
+            }
+            else
+            {
+                sb.AppendLine();
+                sb.AppendLine("```diff");
+                sb.AppendLine(diff.UnifiedDiff.TrimEnd());
+                sb.AppendLine("```");
+                if (diff.Truncated)
+                {
+                    sb.AppendLine($"*(Unified Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
+                }
             }
         }
 

@@ -388,6 +388,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 string? resolvedNativeId = await TryResolveNativeSessionIdAsync(trimmedId, cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(resolvedNativeId))
                 {
+                    _logger.LogDebug(
+                        "CLI 适配器 {Adapter} 会话 {SessionId} 尚未捕获原生会话 ID，安全返回 false 以触发透明冷启动。",
+                        _profile.Name,
+                        trimmedId);
                     return false;
                 }
 
@@ -397,6 +401,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                      !string.IsNullOrWhiteSpace(mappedNativeId))
             {
                 effectiveResumeSessionId = mappedNativeId;
+            }
+
+            if (_profile.ResumeArgumentTemplates.Count == 0 && _profile.StdinResumeArgumentTemplates.Count == 0)
+            {
+                return false;
             }
 
             _sessionStore.TryFindSessionEntry(trimmedId, effectiveResumeSessionId, out entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? persistedEntry);

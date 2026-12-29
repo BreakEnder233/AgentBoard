@@ -1,8 +1,10 @@
+using System.Globalization;
 using System.Text;
 using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
+using YamlDotNet.Serialization.NodeDeserializers;
 
 namespace AgentBoard.Workflow.Dsl;
 
@@ -35,7 +37,10 @@ public static class WorkflowYamlParser
     {
         DeserializerBuilder builder = new DeserializerBuilder()
             .WithNamingConvention(CamelCaseNamingConvention.Instance)
-            .WithDuplicateKeyChecking();
+            .WithDuplicateKeyChecking()
+            .WithNodeDeserializer(
+                inner => new FlexibleWorkflowStepNodeDeserializer(inner),
+                s => s.InsteadOf<ObjectNodeDeserializer>());
         foreach (IYamlTypeConverter converter in EnumConverters)
         {
             builder.WithTypeConverter(converter);
@@ -406,4 +411,192 @@ public sealed record WorkflowParseResult(
 {
     public static WorkflowParseResult Success(WorkflowDefinition definition) => new(true, definition, null);
     public static WorkflowParseResult Fail(string code, string message) => new(false, null, new WorkflowDiagnostic(code, message));
+}
+
+/// <summary>
+/// 针对 <see cref="WorkflowStepDefinition"/> 的轻量事件流分流反序列化器：
+/// 将 YAML 中模板形式的 <c>maxIterations</c> / <c>skipPassedBranches</c> / <c>autoConvergeAtMaxIterations</c>
+/// 无损分流至对应的 <c>*Template</c> 字符串属性，同时 100% 保留 YamlDotNet 重复键检查与未知字段拒绝机制。
+/// </summary>
+internal sealed class FlexibleWorkflowStepNodeDeserializer(INodeDeserializer inner) : INodeDeserializer
+{
+    public bool Deserialize(
+        IParser reader,
+        Type expectedType,
+        Func<IParser, Type, object?> nestedObjectDeserializer,
+        out object? value,
+        ObjectDeserializer rootDeserializer)
+    {
+        if (expectedType != typeof(WorkflowStepDefinition) || reader.Current is not MappingStart)
+        {
+            return inner.Deserialize(reader, expectedType, nestedObjectDeserializer, out value, rootDeserializer);
+        }
+
+        List<ParsingEvent> rawEvents = CaptureCurrentMappingEvents(reader);
+        List<ParsingEvent> rewrittenEvents = RewriteFlexibleScalarKeys(rawEvents);
+        ReplayYamlParser replay = new(rewrittenEvents);
+        return inner.Deserialize(replay, expectedType, nestedObjectDeserializer, out value, rootDeserializer);
+    }
+
+    private static List<ParsingEvent> CaptureCurrentMappingEvents(IParser reader)
+    {
+        List<ParsingEvent> events = [];
+        int depth = 0;
+        do
+        {
+            ParsingEvent current = reader.Current
+                ?? throw new YamlException("YAML 事件流意外结束。");
+            events.Add(current);
+
+            if (current is MappingStart or SequenceStart)
+            {
+                depth++;
+            }
+            else if (current is MappingEnd or SequenceEnd)
+            {
+                depth--;
+            }
+
+            reader.MoveNext();
+        }
+        while (depth > 0);
+
+        return events;
+    }
+
+    private static List<ParsingEvent> RewriteFlexibleScalarKeys(List<ParsingEvent> rawEvents)
+    {
+        List<ParsingEvent> result = new(rawEvents.Count);
+        int depth = 0;
+        bool expectTopLevelKey = false;
+
+        for (int i = 0; i < rawEvents.Count; i++)
+        {
+            ParsingEvent ev = rawEvents[i];
+            if (ev is MappingStart)
+            {
+                if (depth == 1 && !expectTopLevelKey)
+                {
+                    expectTopLevelKey = true;
+                }
+                depth++;
+                if (depth == 1)
+                {
+                    expectTopLevelKey = true;
+                }
+                result.Add(ev);
+                continue;
+            }
+
+            if (ev is MappingEnd)
+            {
+                depth--;
+                result.Add(ev);
+                continue;
+            }
+
+            if (ev is SequenceStart)
+            {
+                if (depth == 1 && !expectTopLevelKey)
+                {
+                    expectTopLevelKey = true;
+                }
+                depth++;
+                result.Add(ev);
+                continue;
+            }
+
+            if (ev is SequenceEnd)
+            {
+                depth--;
+                result.Add(ev);
+                continue;
+            }
+
+            if (depth == 1 && expectTopLevelKey && ev is Scalar keyScalar)
+            {
+                expectTopLevelKey = false;
+                if (i + 1 < rawEvents.Count && rawEvents[i + 1] is Scalar valScalar)
+                {
+                    string? redirectedKey = ResolveRedirectedKey(keyScalar.Value, valScalar.Value);
+                    if (redirectedKey is not null)
+                    {
+                        result.Add(new Scalar(
+                            keyScalar.Anchor,
+                            keyScalar.Tag,
+                            redirectedKey,
+                            keyScalar.Style,
+                            keyScalar.IsPlainImplicit,
+                            keyScalar.IsQuotedImplicit,
+                            keyScalar.Start,
+                            keyScalar.End));
+                        continue;
+                    }
+                }
+
+                result.Add(ev);
+                continue;
+            }
+
+            if (depth == 1 && !expectTopLevelKey)
+            {
+                expectTopLevelKey = true;
+            }
+
+            result.Add(ev);
+        }
+
+        return result;
+    }
+
+    private static string? ResolveRedirectedKey(string? keyName, string? rawVal)
+    {
+        if (string.IsNullOrWhiteSpace(keyName) || string.IsNullOrWhiteSpace(rawVal))
+        {
+            return null;
+        }
+
+        string trimmedVal = rawVal.Trim();
+        if (string.Equals(keyName, "maxIterations", StringComparison.OrdinalIgnoreCase))
+        {
+            return int.TryParse(trimmedVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
+                ? null
+                : "maxIterationsTemplate";
+        }
+
+        if (string.Equals(keyName, "skipPassedBranches", StringComparison.OrdinalIgnoreCase))
+        {
+            return bool.TryParse(trimmedVal, out _)
+                ? null
+                : "skipPassedBranchesTemplate";
+        }
+
+        if (string.Equals(keyName, "autoConvergeAtMaxIterations", StringComparison.OrdinalIgnoreCase))
+        {
+            return bool.TryParse(trimmedVal, out _)
+                ? null
+                : "autoConvergeAtMaxIterationsTemplate";
+        }
+
+        return null;
+    }
+
+    private sealed class ReplayYamlParser(IReadOnlyList<ParsingEvent> events) : IParser
+    {
+        private int _index;
+
+        public ParsingEvent? Current => _index >= 0 && _index < events.Count ? events[_index] : null;
+
+        public bool MoveNext()
+        {
+            if (_index + 1 < events.Count)
+            {
+                _index++;
+                return true;
+            }
+
+            _index = events.Count;
+            return false;
+        }
+    }
 }

@@ -42,6 +42,16 @@ inputs:
     required: false
     default: ""
     description: 可选独立代码审查模型或档位（如 pro / flash；留空继承工单默认模型）
+  maxReviewRounds:
+    type: string
+    required: false
+    default: "3"
+    description: 最大代码审查修订轮次（1..50，默认 3）
+  autoConvergeAtMaxIterations:
+    type: boolean
+    required: false
+    default: "true"
+    description: 终轮无真实 [P0] 阻塞项时是否自动降级非阻塞项为 [Nit] 并放行
 exits:
   - passed
   - escalated
@@ -62,6 +72,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     exitConditions:
@@ -80,21 +91,26 @@ steps:
     title: 独立代码审查（Candidate）
     kind: agent
     workspace: read_only
-    session: fresh
+    session: reuse
+    sessionKey: "{{subflow.instanceId}}:reviewer"
     sessionLocalFallback: subagent
     model: "{{inputs.reviewModel}}"
     evidenceKind: review
     governanceBridge: record_review
+    includeDiff: since_last_review
     prompt: |
-      你正在对已通过托管测试的干净候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮独立代码审查。
-      {{harness.auditSubagentGuidance}}
+      你正在对已通过托管测试的干净候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮独立代码审查（上限 {{inputs.maxReviewRounds}} 轮）。
 
       审查准则：{{inputs.criteria}}
 
       要求：
-      1. 严禁在审查步骤修改代码文件（必须保持工作区干净且 Candidate 指纹不变）；
+      1. 严禁在审查步骤修改代码文件（必须保持工作区干净且 Candidate 指纹不变）；R2+ 优先结合注入的 `since_last_review` 增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归，终轮仅真实 `[P0]` 阻断，其余降级为 `[Nit]`；
       2. 将审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
-      3. 报告中必须包含明确裁决行：`Verdict: PASS` 或 `Verdict: NEEDS_CHANGES`。
+      3. 报告首部必须包含机器可解析单行键值对：
+         `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
+         `blockingFindings: 0`（实际阻塞项整数个数）
+         `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
+         并逐条以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`）。
     outputs:
       - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md
         required: true
@@ -128,10 +144,12 @@ steps:
           - failed
           - needs_changes
           - rejected
+          - blocked
       - kind: workspace_clean
       - kind: reviewer_independent
         requireCandidateMatch: true
-    maxIterations: 3
+    maxIterations: "{{inputs.maxReviewRounds}}"
+    autoConvergeAtMaxIterations: "{{inputs.autoConvergeAtMaxIterations}}"
     onMaxIterations: escalated
     onPass: passed
     onFail: fix_review
@@ -141,6 +159,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     exitConditions:

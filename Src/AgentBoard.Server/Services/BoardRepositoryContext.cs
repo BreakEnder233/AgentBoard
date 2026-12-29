@@ -268,7 +268,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             KnowledgeService,
             ResourceLockManager,
             SteeringService,
-            WorkflowDraftService);
+            WorkflowDraftService,
+            MessageService);
         WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
             BoardService,
             WorkflowRunRepository,

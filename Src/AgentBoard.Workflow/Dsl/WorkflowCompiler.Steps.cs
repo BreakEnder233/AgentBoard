@@ -1,9 +1,13 @@
+using System.Globalization;
+
 namespace AgentBoard.Workflow.Dsl;
 
 public sealed partial class WorkflowCompiler
 {
     private readonly record struct StepLoopBoundsCompilation(
         bool HasBoundedLoopConfig,
+        int? ResolvedMaxIterations,
+        string? ValidatedMaxIterationsTemplate,
         string? ResolvedOnMaxIterations,
         bool OnMaxCrossesExit,
         string? OnMaxExitName);
@@ -66,22 +70,72 @@ public sealed partial class WorkflowCompiler
 
     private static StepLoopBoundsCompilation CompileStepLoopBounds(
         WorkflowStepDefinition step,
+        WorkflowDefinition def,
         string compiledId,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         List<WorkflowDiagnostic> diagnostics)
     {
         bool hasBoundedLoopConfig = false;
+        int? resolvedMaxIterations = step.MaxIterations;
+        string? validatedTemplate = null;
         string? resolvedOnMaxIterations = null;
         bool onMaxCrossesExit = false;
         string? onMaxExitName = null;
 
-        if (step.MaxIterations.HasValue)
+        bool hasTemplate = !string.IsNullOrWhiteSpace(step.MaxIterationsTemplate);
+        if (hasTemplate)
         {
-            if (step.MaxIterations.Value < WorkflowLimits.MinMaxIterations || step.MaxIterations.Value > WorkflowLimits.MaxMaxIterations)
+            string trimmed = step.MaxIterationsTemplate!.Trim();
+            if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+            {
+                int beforeErrorCount = diagnostics.Count(d => !d.IsWarning);
+                validatedTemplate = ValidateInputsOnlyTemplate(
+                    trimmed,
+                    def,
+                    "maxIterations",
+                    "INVALID_MAX_ITERATIONS_TEMPLATE",
+                    "INVALID_MAX_ITERATIONS_TEMPLATE",
+                    compiledId,
+                    diagnostics);
+                bool templateValid = diagnostics.Count(d => !d.IsWarning) == beforeErrorCount;
+
+                if (string.IsNullOrWhiteSpace(step.OnMaxIterations))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "MISSING_ON_MAX_ITERATIONS",
+                        $"步骤 '{compiledId}' 声明了 maxIterations='{trimmed}'，必须同时声明合法的 onMaxIterations 目标。",
+                        compiledId));
+                }
+                else
+                {
+                    (resolvedOnMaxIterations, onMaxCrossesExit, onMaxExitName) = resolveTarget(step.OnMaxIterations, compiledId);
+                    if (templateValid && !string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
+                    {
+                        hasBoundedLoopConfig = true;
+                    }
+                }
+            }
+            else if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedStatic))
+            {
+                resolvedMaxIterations = parsedStatic;
+                hasTemplate = false;
+            }
+            else
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "INVALID_MAX_ITERATIONS",
-                    $"步骤 '{compiledId}' 的 maxIterations 必须在 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间，当前值：{step.MaxIterations.Value}。",
+                    $"步骤 '{compiledId}' 的 maxIterations 值 '{step.MaxIterationsTemplate}' 无效（须为 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 整数或 '{{{{inputs.*}}}}' 模板）。",
+                    compiledId));
+            }
+        }
+
+        if (!hasTemplate && resolvedMaxIterations.HasValue)
+        {
+            if (resolvedMaxIterations.Value < WorkflowLimits.MinMaxIterations || resolvedMaxIterations.Value > WorkflowLimits.MaxMaxIterations)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_MAX_ITERATIONS",
+                    $"步骤 '{compiledId}' 的 maxIterations 必须在 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间，当前值：{resolvedMaxIterations.Value}。",
                     compiledId));
             }
 
@@ -89,7 +143,7 @@ public sealed partial class WorkflowCompiler
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "MISSING_ON_MAX_ITERATIONS",
-                    $"步骤 '{compiledId}' 声明了 maxIterations={step.MaxIterations.Value}，必须同时声明合法的 onMaxIterations 目标。",
+                    $"步骤 '{compiledId}' 声明了 maxIterations={resolvedMaxIterations.Value}，必须同时声明合法的 onMaxIterations 目标。",
                     compiledId));
             }
             else
@@ -97,11 +151,11 @@ public sealed partial class WorkflowCompiler
                 (resolvedOnMaxIterations, onMaxCrossesExit, onMaxExitName) = resolveTarget(step.OnMaxIterations, compiledId);
                 if (!string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
                 {
-                    hasBoundedLoopConfig = step.MaxIterations.Value is >= WorkflowLimits.MinMaxIterations and <= WorkflowLimits.MaxMaxIterations;
+                    hasBoundedLoopConfig = resolvedMaxIterations.Value is >= WorkflowLimits.MinMaxIterations and <= WorkflowLimits.MaxMaxIterations;
                 }
             }
         }
-        else if (!string.IsNullOrWhiteSpace(step.OnMaxIterations))
+        else if (!hasTemplate && !resolvedMaxIterations.HasValue && !string.IsNullOrWhiteSpace(step.OnMaxIterations))
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "ORPHAN_ON_MAX_ITERATIONS",
@@ -109,7 +163,13 @@ public sealed partial class WorkflowCompiler
                 compiledId));
         }
 
-        return new StepLoopBoundsCompilation(hasBoundedLoopConfig, resolvedOnMaxIterations, onMaxCrossesExit, onMaxExitName);
+        return new StepLoopBoundsCompilation(
+            hasBoundedLoopConfig,
+            resolvedMaxIterations,
+            validatedTemplate,
+            resolvedOnMaxIterations,
+            onMaxCrossesExit,
+            onMaxExitName);
     }
 
     private static StepModeCompilation ParseStepMode(
@@ -788,6 +848,7 @@ public sealed partial class WorkflowCompiler
         }
 
         HashSet<string> seenBranchIds = new(StringComparer.Ordinal);
+        HashSet<string> seenSessionKeys = new(StringComparer.OrdinalIgnoreCase);
         foreach (WorkflowParallelBranchDefinition rawBranch in step.ParallelBranches)
         {
             if (rawBranch is null || !WorkflowLimits.IsValidStepId(rawBranch.Id))
@@ -823,6 +884,14 @@ public sealed partial class WorkflowCompiler
                 compiledSkills,
                 hashParts,
                 diagnostics);
+            if (!string.IsNullOrWhiteSpace(compiledBranch.SessionKey)
+                && !seenSessionKeys.Add(compiledBranch.SessionKey))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "PARALLEL_DUPLICATE_SESSION_KEY",
+                    $"parallel 步骤 '{compiledId}' 内多个并行分支声明了重复的 sessionKey '{compiledBranch.SessionKey}'。",
+                    compiledBranch.CompiledBranchId));
+            }
             compiled.ParallelBranches.Add(compiledBranch);
         }
 
@@ -966,11 +1035,29 @@ public sealed partial class WorkflowCompiler
                 compiledBranchId));
         }
 
-        if (branch.Session.HasValue && branch.Session.Value != WorkflowSessionMode.Fresh)
+        WorkflowSessionMode effectiveBranchSession = branch.Session ?? WorkflowSessionMode.Fresh;
+        string? compiledBranchSessionKey = CompileSessionKey(
+            branch.SessionKey,
+            def,
+            instancePrefix ?? document.BareId,
+            compiledBranchId,
+            diagnostics);
+
+        if (effectiveBranchSession != WorkflowSessionMode.Fresh && string.IsNullOrWhiteSpace(compiledBranchSessionKey))
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED",
-                $"parallel 分支 '{compiledBranchId}' 强制要求独立新会话（session: fresh），不允许 '{branch.Session.Value}'。",
+                $"parallel 分支 '{compiledBranchId}' 使用 session: reuse 时必须声明唯一的 sessionKey（否则强制要求 session: fresh）。",
+                compiledBranchId));
+        }
+
+        int? compiledBranchMaxTurns = branch.MaxSlotReuseTurns ?? parentStep.MaxSlotReuseTurns ?? def.Defaults?.MaxSlotReuseTurns;
+        if (branch.MaxSlotReuseTurns.HasValue
+            && (branch.MaxSlotReuseTurns.Value < WorkflowLimits.MinMaxSlotReuseTurns || branch.MaxSlotReuseTurns.Value > WorkflowLimits.MaxMaxSlotReuseTurns))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_SLOT_REUSE_TURNS",
+                $"parallel 分支 '{compiledBranchId}' 的 maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间。",
                 compiledBranchId));
         }
 
@@ -1125,7 +1212,9 @@ public sealed partial class WorkflowCompiler
             SubflowDomainId = domainId,
             SubflowStack = [.. subflowStack],
             Workspace = WorkflowWorkspaceMode.ReadOnly,
-            Session = WorkflowSessionMode.Fresh,
+            Session = effectiveBranchSession,
+            SessionKey = compiledBranchSessionKey,
+            MaxSlotReuseTurns = compiledBranchMaxTurns,
             SessionLocalFallback = branch.SessionLocalFallback ?? def.Defaults?.SessionLocalFallback ?? WorkflowSessionLocalFallback.Subagent,
             Adapter = validatedAdapter,
             Model = validatedModel,

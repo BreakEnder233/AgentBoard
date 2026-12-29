@@ -863,17 +863,33 @@ public sealed class WorkflowVerifyStepExecutor
             cancellationToken).ConfigureAwait(false);
         WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
 
+        UpdateReviewBranchStatesAfterCheckInTransaction(run, graph, step, checkCtx, checkResult);
+
+        bool effectiveSucceeded = checkResult.Passed;
+        string effectiveVerdict = checkResult.Verdict;
+        string effectiveSummary = checkResult.Summary;
+        string? effectiveError = checkResult.Passed ? null : (checkResult.FailureCode ?? checkResult.Summary);
+
+        if (!checkResult.Passed
+            && TryEvaluateTerminalP0Convergence(run, graph, step, checkCtx, checkResult, out string convergedSummary))
+        {
+            effectiveSucceeded = true;
+            effectiveVerdict = "pass_converged_no_p0";
+            effectiveSummary = convergedSummary;
+            effectiveError = null;
+        }
+
         return await _callbacks.AdvanceServerStepUnderGateAsync(
             taskId,
             run.RunId,
             exec.ExecutionId,
             run.CurrentStepToken!,
             graph,
-            succeeded: checkResult.Passed,
-            verdict: checkResult.Verdict,
-            summary: checkResult.Summary,
-            error: checkResult.Passed ? null : (checkResult.FailureCode ?? checkResult.Summary),
-            candidateFingerprint: checkResult.Passed ? checkCtx.CurrentCandidateFingerprint : null,
+            succeeded: effectiveSucceeded,
+            verdict: effectiveVerdict,
+            summary: effectiveSummary,
+            error: effectiveError,
+            candidateFingerprint: effectiveSucceeded ? checkCtx.CurrentCandidateFingerprint : null,
             testRunId: null,
             artifactPath: checkResult.ResolvedArtifactPath,
             gate).ConfigureAwait(false);
@@ -994,6 +1010,46 @@ public sealed class WorkflowVerifyStepExecutor
             ? (advanceRequest!.CandidateFingerprint ?? (candidateIsClean ? currentFingerprint : null))
             : (historyScan.LatestCompletedReview?.CandidateFingerprint ?? reviewedFingerprint);
 
+        Dictionary<string, string?> effectiveStepSessionIds = new(historyScan.StepSessionIds, StringComparer.Ordinal);
+        Dictionary<string, string?> effectiveStepCandidateFingerprints = historyScan.StepCandidateFingerprints is not null
+            ? new Dictionary<string, string?>(historyScan.StepCandidateFingerprints, StringComparer.Ordinal)
+            : new Dictionary<string, string?>(StringComparer.Ordinal);
+        HashSet<string> carriedForwardPassedBranchIds = new(StringComparer.Ordinal);
+
+        if (run.ReviewBranchStates.Count > 0)
+        {
+            foreach ((string compiledBranchId, WorkflowReviewBranchState priorState) in run.ReviewBranchStates)
+            {
+                if (priorState is null || string.IsNullOrWhiteSpace(compiledBranchId))
+                {
+                    continue;
+                }
+
+                CompiledWorkflowStep? parentParallel = graph.FindParentStepOfBranch(compiledBranchId);
+                if (parentParallel is not null
+                    && run.StepGlobalAttempts.TryGetValue(parentParallel.Id, out int parentParallelGlobalAttempt)
+                    && parentParallelGlobalAttempt >= 2
+                    && priorState.Passed
+                    && priorState.CarriedForwardInParallelAttempt == parentParallelGlobalAttempt)
+                {
+                    carriedForwardPassedBranchIds.Add(compiledBranchId);
+                    if (!string.IsNullOrWhiteSpace(priorState.SessionId)
+                        && (!effectiveStepSessionIds.TryGetValue(compiledBranchId, out string? existingSid)
+                            || string.IsNullOrWhiteSpace(existingSid)))
+                    {
+                        effectiveStepSessionIds[compiledBranchId] = priorState.SessionId;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(priorState.CandidateFingerprint)
+                        && (!effectiveStepCandidateFingerprints.TryGetValue(compiledBranchId, out string? existingFp)
+                            || string.IsNullOrWhiteSpace(existingFp)))
+                    {
+                        effectiveStepCandidateFingerprints[compiledBranchId] = priorState.CandidateFingerprint;
+                    }
+                }
+            }
+        }
+
         return new WorkflowCheckEvaluationContext
         {
             TemplateContext = tplCtx,
@@ -1018,9 +1074,11 @@ public sealed class WorkflowVerifyStepExecutor
             CurrentSessionId = reviewerSessionId,
             ImplementationSessionId = historyScan.LatestCompletedImpl?.SessionId,
             ImplementationStepId = historyScan.LatestCompletedImpl?.StepId,
-            StepSessionIds = historyScan.StepSessionIds,
-            StepCandidateFingerprints = historyScan.StepCandidateFingerprints,
+            StepSessionIds = effectiveStepSessionIds,
+            StepCandidateFingerprints = effectiveStepCandidateFingerprints,
             StepAuditorIds = historyScan.StepAuditorIds,
+            Graph = graph,
+            CarriedForwardPassedBranchIds = carriedForwardPassedBranchIds.Count > 0 ? carriedForwardPassedBranchIds : null,
             ReviewerCandidateFingerprint = reviewerFp,
             ReviewerAuditorId = submission.AuditorId,
             PreviousAuditorIds = historyScan.PreviousAuditorIds,
@@ -1279,6 +1337,372 @@ public sealed class WorkflowVerifyStepExecutor
             or WorkflowStepExecutionStatus.Failed
             or WorkflowStepExecutionStatus.Cancelled
             or WorkflowStepExecutionStatus.Skipped;
+
+    private static bool ResolveEffectiveAutoConvergeAtMaxIterations(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        if (!string.IsNullOrWhiteSpace(step.AutoConvergeAtMaxIterationsTemplate))
+        {
+            WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+                graph,
+                step,
+                WorkflowPromptComposer.ResolveRootInputs(run, graph));
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.AutoConvergeAtMaxIterationsTemplate)
+                ? WorkflowTemplateRenderer.Render(step.AutoConvergeAtMaxIterationsTemplate, inputsCtx).Trim()
+                : step.AutoConvergeAtMaxIterationsTemplate.Trim();
+            if (string.Equals(rendered, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rendered, "1", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (string.Equals(rendered, "false", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rendered, "0", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return step.AutoConvergeAtMaxIterations;
+    }
+
+    private void UpdateReviewBranchStatesAfterCheckInTransaction(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowCheckEvaluationContext checkCtx,
+        WorkflowCheckResult checkResult)
+    {
+        HashSet<string> candidateBranchIds = new(StringComparer.Ordinal);
+        foreach (CompiledWorkflowCheckItem item in step.Checks)
+        {
+            if (item.Kind == WorkflowCheckKind.ReviewerIndependent && item.StepIds.Count > 0)
+            {
+                foreach (string stepId in item.StepIds)
+                {
+                    if (graph.FindBranch(stepId) is not null)
+                    {
+                        candidateBranchIds.Add(stepId);
+                    }
+                }
+            }
+        }
+
+        if (candidateBranchIds.Count == 0)
+        {
+            return;
+        }
+
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
+        int currentRound = Math.Max(1, run.CurrentRound);
+        Dictionary<string, WorkflowReviewBranchState> updates = new(StringComparer.Ordinal);
+
+        foreach (string compiledBranchId in candidateBranchIds)
+        {
+            CompiledWorkflowParallelBranch? branch = graph.FindBranch(compiledBranchId);
+            if (branch is null)
+            {
+                continue;
+            }
+
+            bool isCarriedForward = checkCtx.CarriedForwardPassedBranchIds?.Contains(compiledBranchId) == true;
+            WorkflowStepExecutionRecord? latestBranchExec = null;
+            for (int i = executions.Count - 1; i >= 0; i--)
+            {
+                WorkflowStepExecutionRecord ex = executions[i];
+                if (ex.Status == WorkflowStepExecutionStatus.Completed
+                    && string.Equals(ex.StepId, compiledBranchId, StringComparison.Ordinal)
+                    && ex.RoundIndex == currentRound)
+                {
+                    latestBranchExec = ex;
+                    break;
+                }
+            }
+
+            run.ReviewBranchStates.TryGetValue(compiledBranchId, out WorkflowReviewBranchState? existing);
+            if (latestBranchExec is null && existing is null)
+            {
+                continue;
+            }
+
+            string? resolvedSessionId = !string.IsNullOrWhiteSpace(latestBranchExec?.SessionId)
+                ? latestBranchExec.SessionId
+                : existing?.SessionId;
+            if (string.IsNullOrWhiteSpace(resolvedSessionId)
+                && checkCtx.StepSessionIds is not null
+                && checkCtx.StepSessionIds.TryGetValue(compiledBranchId, out string? ctxSid))
+            {
+                resolvedSessionId = ctxSid;
+            }
+
+            string? artifactPath = latestBranchExec?.Output?.ArtifactPath ?? existing?.ArtifactPath;
+            bool branchPassed;
+            if (isCarriedForward && existing is not null)
+            {
+                branchPassed = existing.Passed;
+            }
+            else if (TryResolveBranchVerdictOutcome(step, branch, latestBranchExec, checkCtx, checkResult, out bool matchedPassed, out string? matchedArtifactPath))
+            {
+                branchPassed = matchedPassed;
+                if (!string.IsNullOrWhiteSpace(matchedArtifactPath))
+                {
+                    artifactPath = matchedArtifactPath;
+                }
+            }
+            else
+            {
+                branchPassed = checkResult.Passed || IsPassingReviewVerdict(latestBranchExec?.Verdict);
+            }
+
+            WorkflowReviewBranchState nextState = new()
+            {
+                CompiledBranchId = compiledBranchId,
+                SubflowDomainId = branch.SubflowDomainId,
+                RoundIndex = currentRound,
+                LastGlobalAttempt = latestBranchExec?.GlobalAttempt ?? existing?.LastGlobalAttempt ?? 1,
+                CarriedForwardInParallelAttempt = existing?.CarriedForwardInParallelAttempt ?? 0,
+                Passed = branchPassed,
+                Verdict = latestBranchExec?.Verdict ?? existing?.Verdict ?? (branchPassed ? "pass" : "fail"),
+                SessionId = resolvedSessionId,
+                ArtifactPath = artifactPath,
+                CandidateFingerprint = latestBranchExec?.CandidateFingerprint ?? existing?.CandidateFingerprint
+            };
+
+            run.ReviewBranchStates[compiledBranchId] = nextState;
+            updates[compiledBranchId] = nextState;
+        }
+
+        if (updates.Count == 0)
+        {
+            return;
+        }
+
+        _boardService.ExecuteWorkflowTaskTransaction(_ =>
+        {
+            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+            if (latestRun is null || latestRun.IsTerminal)
+            {
+                return;
+            }
+
+            foreach ((string branchId, WorkflowReviewBranchState state) in updates)
+            {
+                latestRun.ReviewBranchStates[branchId] = state;
+            }
+
+            latestRun.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _workflowRepository.UpdateRun(latestRun);
+        });
+    }
+
+    private static bool TryResolveBranchVerdictOutcome(
+        CompiledWorkflowStep checkStep,
+        CompiledWorkflowParallelBranch branch,
+        WorkflowStepExecutionRecord? latestBranchExec,
+        WorkflowCheckEvaluationContext checkCtx,
+        WorkflowCheckResult checkResult,
+        out bool passed,
+        out string? resolvedArtifactPath)
+    {
+        passed = false;
+        resolvedArtifactPath = null;
+        if (checkResult.ItemResults is null || checkResult.ItemResults.Count != checkStep.Checks.Count)
+        {
+            return false;
+        }
+
+        string? branchOutputRelPath = latestBranchExec?.Output?.ArtifactPath;
+        if (string.IsNullOrWhiteSpace(branchOutputRelPath) && branch.Outputs.Count > 0)
+        {
+            branchOutputRelPath = WorkflowTemplateRenderer.Render(branch.Outputs[0].Path, checkCtx.TemplateContext).Trim();
+        }
+
+        bool foundAny = false;
+        bool allMatchedPassed = true;
+
+        for (int i = 0; i < checkStep.Checks.Count; i++)
+        {
+            CompiledWorkflowCheckItem item = checkStep.Checks[i];
+            if (item.Kind != WorkflowCheckKind.Verdict)
+            {
+                continue;
+            }
+
+            WorkflowCheckItemOutcome outcome = checkResult.ItemResults[i];
+            string rawPathTemplate = item.ArtifactPath ?? string.Empty;
+            string renderedPath = !string.IsNullOrWhiteSpace(rawPathTemplate)
+                ? WorkflowTemplateRenderer.Render(rawPathTemplate, checkCtx.TemplateContext).Trim()
+                : string.Empty;
+
+            bool matchesBranch =
+                (!string.IsNullOrWhiteSpace(rawPathTemplate)
+                    && (rawPathTemplate.Contains(branch.CompiledBranchId, StringComparison.OrdinalIgnoreCase)
+                        || rawPathTemplate.Contains(branch.BranchId, StringComparison.OrdinalIgnoreCase)))
+                || (!string.IsNullOrWhiteSpace(renderedPath)
+                    && !string.IsNullOrWhiteSpace(branchOutputRelPath)
+                    && string.Equals(
+                        renderedPath.Replace('\\', '/'),
+                        branchOutputRelPath.Replace('\\', '/'),
+                        StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(outcome.ResolvedArtifactPath)
+                    && !string.IsNullOrWhiteSpace(branchOutputRelPath)
+                    && outcome.ResolvedArtifactPath.Replace('\\', '/').EndsWith(
+                        branchOutputRelPath.Replace('\\', '/'),
+                        StringComparison.OrdinalIgnoreCase));
+
+            if (!matchesBranch)
+            {
+                continue;
+            }
+
+            foundAny = true;
+            if (!outcome.Passed)
+            {
+                allMatchedPassed = false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(outcome.ResolvedArtifactPath))
+            {
+                resolvedArtifactPath ??= outcome.ResolvedArtifactPath;
+            }
+        }
+
+        if (!foundAny)
+        {
+            return false;
+        }
+
+        passed = allMatchedPassed;
+        return true;
+    }
+
+    private static bool TryEvaluateTerminalP0Convergence(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowCheckEvaluationContext checkCtx,
+        WorkflowCheckResult checkResult,
+        out string convergedSummary)
+    {
+        convergedSummary = string.Empty;
+
+        if (!ResolveEffectiveAutoConvergeAtMaxIterations(run, graph, step))
+        {
+            return false;
+        }
+
+        int? effectiveMax = WorkflowRuntimeEngine.ResolveEffectiveMaxIterations(run, graph, step);
+        if (!effectiveMax.HasValue || effectiveMax.Value <= 0)
+        {
+            return false;
+        }
+
+        bool hasLoopOnFail = step.OutgoingEdges.Any(e => e.Kind == WorkflowEdgeKind.OnFail && e.IsLoopEdge);
+        bool hasOnPass = step.OutgoingEdges.Any(e => e.Kind == WorkflowEdgeKind.OnPass);
+        if (!hasLoopOnFail || !hasOnPass)
+        {
+            return false;
+        }
+
+        string loopKey = WorkflowRuntimeEngine.BuildLoopKey(step.SubflowDomainId, step.Id);
+        int currentLoopCountBefore = run.LoopDomainIterations.TryGetValue(loopKey, out int lc) ? lc : 0;
+        int nextLoopCount = currentLoopCountBefore + 1;
+        if (nextLoopCount < effectiveMax.Value)
+        {
+            return false;
+        }
+
+        if (checkResult.ItemResults is null || checkResult.ItemResults.Count == 0)
+        {
+            return false;
+        }
+
+        List<(int Index, WorkflowCheckItemOutcome Outcome)> failedItems = [];
+        for (int i = 0; i < checkResult.ItemResults.Count; i++)
+        {
+            WorkflowCheckItemOutcome outcome = checkResult.ItemResults[i];
+            if (!outcome.Passed)
+            {
+                failedItems.Add((i, outcome));
+            }
+        }
+
+        if (failedItems.Count == 0)
+        {
+            return false;
+        }
+
+        // 所有非 Verdict 硬约束必须 100% 通过（严禁绕过 workspace_clean / reviewer_independent / scope_compliant / test_passed / artifact_exists 等）
+        if (failedItems.Any(f => f.Outcome.Kind != WorkflowCheckKind.Verdict))
+        {
+            return false;
+        }
+
+        List<string> analysisNotes = [];
+        foreach ((int idx, WorkflowCheckItemOutcome failedVerdict) in failedItems)
+        {
+            if (!string.Equals(failedVerdict.FailureCode, "VERDICT_FAILED", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(failedVerdict.FailureCode, "BLOCKING_FINDINGS_EXCEEDED", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string? reportContent = null;
+            if (!string.IsNullOrWhiteSpace(failedVerdict.ResolvedArtifactPath)
+                && File.Exists(failedVerdict.ResolvedArtifactPath))
+            {
+                FileInfo info = new(failedVerdict.ResolvedArtifactPath);
+                if (info.Length > WorkflowLimits.MaxCheckArtifactBytes)
+                {
+                    return false;
+                }
+
+                reportContent = File.ReadAllText(failedVerdict.ResolvedArtifactPath, Encoding.UTF8);
+            }
+            else if (idx < step.Checks.Count && !string.IsNullOrWhiteSpace(step.Checks[idx].ArtifactPath)
+                && !string.IsNullOrWhiteSpace(checkCtx.StorageDirPath))
+            {
+                string renderedRel = WorkflowTemplateRenderer.Render(step.Checks[idx].ArtifactPath!, checkCtx.TemplateContext).Trim();
+                if (WorkflowLibraryStore.TryResolveSandboxedPath(checkCtx.StorageDirPath, renderedRel, out string? resolvedPath, out _)
+                    && resolvedPath is not null
+                    && File.Exists(resolvedPath)
+                    && new FileInfo(resolvedPath).Length <= WorkflowLimits.MaxCheckArtifactBytes)
+                {
+                    reportContent = File.ReadAllText(resolvedPath, Encoding.UTF8);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(reportContent))
+            {
+                reportContent = checkCtx.StepOutputText;
+            }
+
+            if (string.IsNullOrWhiteSpace(reportContent)
+                && (checkCtx.StepFields is null || checkCtx.StepFields.Count == 0))
+            {
+                return false;
+            }
+
+            WorkflowP0FindingsAnalysis analysis = WorkflowGuardEvaluator.AnalyzeP0Findings(
+                reportContent,
+                checkCtx.StepFields);
+            if (!analysis.CanAutoConverge)
+            {
+                return false;
+            }
+
+            string reportLabel = !string.IsNullOrWhiteSpace(failedVerdict.ResolvedArtifactPath)
+                ? Path.GetFileName(failedVerdict.ResolvedArtifactPath)
+                : $"verdict#{idx + 1}";
+            analysisNotes.Add($"{reportLabel}: {analysis.Summary}");
+        }
+
+        convergedSummary =
+            $"终轮（{nextLoopCount}/{effectiveMax.Value}）触发 [P0] 硬收敛：全部非 Verdict 硬约束通过且无 [P0]/BLOCKED/未分类阻塞项，已将剩余非 [P0] 意见降级为 [Nit] 并沿 OnPass 放行（{string.Join("；", analysisNotes)}）。";
+        return true;
+    }
 
     private static string FormatDiagnostics(IReadOnlyList<WorkflowDiagnostic> diagnostics)
     {

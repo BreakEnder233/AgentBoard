@@ -49,6 +49,8 @@ public sealed class WorkflowCheckEvaluationContext
     public IReadOnlyDictionary<string, string?>? StepSessionIds { get; init; }
     public IReadOnlyDictionary<string, string?>? StepCandidateFingerprints { get; init; }
     public IReadOnlyDictionary<string, string?>? StepAuditorIds { get; init; }
+    public CompiledWorkflowGraph? Graph { get; init; }
+    public IReadOnlySet<string>? CarriedForwardPassedBranchIds { get; init; }
     public string? ReviewerCandidateFingerprint { get; init; }
     public string? ReviewerAuditorId { get; init; }
     public IReadOnlySet<string>? PreviousAuditorIds { get; init; }
@@ -70,6 +72,19 @@ public sealed record WorkflowCandidateIntegrityResult(
     bool Valid,
     string? FailureCode,
     string Summary);
+
+public sealed record WorkflowP0FindingsAnalysis(
+    int EffectiveP0Count,
+    int? DeclaredP0Count,
+    int ScannedP0Count,
+    int ScannedNonP0Count,
+    int? BlockingFindingsCount,
+    bool IsExplicitBlockedVerdict,
+    bool HasUnclassifiedBlocking,
+    string Summary)
+{
+    public bool CanAutoConverge => !IsExplicitBlockedVerdict && EffectiveP0Count == 0 && !HasUnclassifiedBlocking;
+}
 
 /// <summary>
 /// 工作流安全门禁与确定性守卫评估器：
@@ -105,6 +120,42 @@ public static partial class WorkflowGuardEvaluator
 
     [GeneratedRegex(@"^\s*(?:<!--\s*)?(?:[-*+]\s+|>\s+|#{1,6}\s+)?(?:\*{1,2}|_{1,2}|`)?(?<key>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`)?\s*[:=]\s*(?:\*{1,2}|_{1,2})?\s*(?:\*{1,2}|_{1,2}|`|""|')?(?<val>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`|""|')?(?:\s*-->)?\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     private static partial Regex VerdictLineRegex();
+
+    private static readonly string[] P0CountKeys =
+    [
+        "p0Findings",
+        "p0_findings",
+        "p0Count",
+        "p0_count"
+    ];
+
+    private static readonly HashSet<string> P0Severities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "p0",
+        "critical",
+        "blocker",
+        "sev0"
+    };
+
+    private static readonly HashSet<string> NonP0Severities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "p1",
+        "p2",
+        "p3",
+        "nit",
+        "info",
+        "suggestion",
+        "minor",
+        "low",
+        "medium",
+        "warning"
+    };
+
+    [GeneratedRegex(@"^\s*(?:[-*+]|\d+[.)])\s+(?:(?:\*{1,2}|_{1,2}|`)\s*)?\[(?<sev>P0|Critical|Blocker|P1|P2|P3|Nit|Info|Suggestion)\](?:\s*(?:\*{1,2}|_{1,2}|`))?(?=\s|$|[:：\-—，,。.])", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SeverityListItemRegex();
+
+    [GeneratedRegex(@"^\s*(?:(?:\*{1,2}|_{1,2}|`)\s*)?\[(?<sev>P0|Critical|Blocker|P1|P2|P3|Nit|Info|Suggestion)\](?:\s*(?:\*{1,2}|_{1,2}|`))?(?=\s|$|[:：\-—，,。.])", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SeveritySegmentPrefixRegex();
 
     public static bool IsGovernanceBridgeEnabled(CompiledWorkflowStep step, WorkflowTemplateContext context)
     {
@@ -254,12 +305,15 @@ public static partial class WorkflowGuardEvaluator
             }
 
             if (step.Kind == WorkflowStepKind.Agent
-                && step.Session == WorkflowSessionMode.Fresh
+                && (step.Session == WorkflowSessionMode.Fresh
+                    || (!string.IsNullOrWhiteSpace(step.SessionKey)
+                        && (step.EvidenceKind == WorkflowEvidenceKind.Review
+                            || step.SessionLocalFallback != WorkflowSessionLocalFallback.SameSession)))
                 && step.SessionLocalFallback == WorkflowSessionLocalFallback.Error)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "SESSION_LOCAL_FRESH_SESSION_UNSUPPORTED",
-                    $"步骤 '{step.Id}' 声明 session=fresh 且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
+                    $"步骤 '{step.Id}' 声明独立会话（session={step.Session}, sessionKey={step.SessionKey ?? "-"}）且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
                     step.Id));
             }
 
@@ -267,12 +321,15 @@ public static partial class WorkflowGuardEvaluator
             {
                 foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
                 {
-                    if (branch.Session == WorkflowSessionMode.Fresh
+                    if ((branch.Session == WorkflowSessionMode.Fresh
+                            || (!string.IsNullOrWhiteSpace(branch.SessionKey)
+                                && (branch.EvidenceKind == WorkflowEvidenceKind.Review
+                                    || branch.SessionLocalFallback != WorkflowSessionLocalFallback.SameSession)))
                         && branch.SessionLocalFallback == WorkflowSessionLocalFallback.Error)
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "SESSION_LOCAL_FRESH_SESSION_UNSUPPORTED",
-                            $"parallel 分支 '{branch.CompiledBranchId}' 声明 session=fresh 且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
+                            $"parallel 分支 '{branch.CompiledBranchId}' 声明独立会话（session={branch.Session}, sessionKey={branch.SessionKey ?? "-"}）且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
                             branch.CompiledBranchId));
                     }
                 }
@@ -639,6 +696,19 @@ public static partial class WorkflowGuardEvaluator
         CompiledWorkflowCheckItem item,
         WorkflowCheckEvaluationContext context)
     {
+        if (!string.IsNullOrWhiteSpace(item.When))
+        {
+            string renderedWhen = WorkflowTemplateRenderer.Render(item.When, context.TemplateContext).Trim();
+            if (!EvaluateSafeBooleanExpression(renderedWhen))
+            {
+                return new WorkflowCheckItemOutcome(
+                    item.Kind,
+                    true,
+                    $"when=false，跳过检查项（{item.When}）。",
+                    DiagnosticNote: "when=false，跳过检查项");
+            }
+        }
+
         return item.Kind switch
         {
             WorkflowCheckKind.ArtifactExists => EvaluateArtifactExistsCheck(item, context),
@@ -1197,12 +1267,52 @@ public static partial class WorkflowGuardEvaluator
         WorkflowCheckEvaluationContext context,
         bool requireCandidateMatch)
     {
+        List<string> activeStepIds = [];
+        foreach (string revStepId in item.StepIds)
+        {
+            if (context.Graph is not null)
+            {
+                CompiledWorkflowParallelBranch? branch = context.Graph.FindBranch(revStepId);
+                if (branch is not null && !string.IsNullOrWhiteSpace(branch.When))
+                {
+                    string renderedBranchWhen = WorkflowTemplateRenderer.Render(branch.When, context.TemplateContext).Trim();
+                    if (!EvaluateSafeBooleanExpression(renderedBranchWhen))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    CompiledWorkflowStep? revStep = context.Graph.FindStep(revStepId);
+                    if (revStep is not null && !string.IsNullOrWhiteSpace(revStep.When))
+                    {
+                        string renderedStepWhen = WorkflowTemplateRenderer.Render(revStep.When, context.TemplateContext).Trim();
+                        if (!EvaluateSafeBooleanExpression(renderedStepWhen))
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            activeStepIds.Add(revStepId);
+        }
+
+        if (activeStepIds.Count == 0)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                "所有评审分支均被 when 条件跳过，缺少至少 1 个活跃独立评审者。",
+                "NO_ACTIVE_REVIEWER");
+        }
+
         if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
         {
             HashSet<string> seenAuditors = new(StringComparer.OrdinalIgnoreCase);
             List<string> resolvedPairs = [];
 
-            foreach (string revStepId in item.StepIds)
+            foreach (string revStepId in activeStepIds)
             {
                 string? auditorId = null;
                 if (context.StepAuditorIds is not null && context.StepAuditorIds.TryGetValue(revStepId, out string? explicitAud))
@@ -1285,7 +1395,10 @@ public static partial class WorkflowGuardEvaluator
 
         HashSet<string> seenReviewerSessions = new(StringComparer.OrdinalIgnoreCase);
         List<string> summaryParts = [];
-        foreach (string revStepId in item.StepIds)
+        int carriedForwardCount = 0;
+        int activeFreshMatchedCount = 0;
+
+        foreach (string revStepId in activeStepIds)
         {
             string? revSessionId = null;
             if (context.StepSessionIds is not null)
@@ -1327,40 +1440,61 @@ public static partial class WorkflowGuardEvaluator
                     "REVIEWERS_NOT_DISTINCT");
             }
 
+            bool isCarriedForward = context.CarriedForwardPassedBranchIds is not null
+                && context.CarriedForwardPassedBranchIds.Contains(revStepId);
+
             if (requireCandidateMatch)
             {
-                string? revFp = null;
-                if (context.StepCandidateFingerprints is not null
-                    && context.StepCandidateFingerprints.TryGetValue(revStepId, out string? explicitFp))
+                if (isCarriedForward)
                 {
-                    revFp = explicitFp;
+                    carriedForwardCount++;
                 }
-                if (string.IsNullOrWhiteSpace(revFp)
-                    && context.TemplateContext.Steps.TryGetValue(revStepId, out WorkflowStepOutput? stepOut))
+                else
                 {
-                    revFp = stepOut.CandidateFingerprint;
-                }
+                    string? revFp = null;
+                    if (context.StepCandidateFingerprints is not null
+                        && context.StepCandidateFingerprints.TryGetValue(revStepId, out string? explicitFp))
+                    {
+                        revFp = explicitFp;
+                    }
+                    if (string.IsNullOrWhiteSpace(revFp)
+                        && context.TemplateContext.Steps.TryGetValue(revStepId, out WorkflowStepOutput? stepOut))
+                    {
+                        revFp = stepOut.CandidateFingerprint;
+                    }
 
-                if (string.IsNullOrWhiteSpace(revFp))
-                {
-                    return new WorkflowCheckItemOutcome(
-                        WorkflowCheckKind.ReviewerIndependent,
-                        false,
-                        $"审查步骤 '{revStepId}' 缺少候选指纹（candidateFingerprint），无法证明审查的是当前工作区代码。",
-                        "REVIEW_FINGERPRINT_MISSING");
-                }
+                    if (string.IsNullOrWhiteSpace(revFp))
+                    {
+                        return new WorkflowCheckItemOutcome(
+                            WorkflowCheckKind.ReviewerIndependent,
+                            false,
+                            $"审查步骤 '{revStepId}' 缺少候选指纹（candidateFingerprint），无法证明审查的是当前工作区代码。",
+                            "REVIEW_FINGERPRINT_MISSING");
+                    }
 
-                if (!string.Equals(revFp.Trim(), context.CurrentCandidateFingerprint!.Trim(), StringComparison.Ordinal))
-                {
-                    return new WorkflowCheckItemOutcome(
-                        WorkflowCheckKind.ReviewerIndependent,
-                        false,
-                        $"审查步骤 '{revStepId}' 的指纹（{revFp}）与当前工作区候选指纹（{context.CurrentCandidateFingerprint}）不一致。",
-                        "REVIEW_FINGERPRINT_MISMATCH");
+                    if (!string.Equals(revFp.Trim(), context.CurrentCandidateFingerprint!.Trim(), StringComparison.Ordinal))
+                    {
+                        return new WorkflowCheckItemOutcome(
+                            WorkflowCheckKind.ReviewerIndependent,
+                            false,
+                            $"审查步骤 '{revStepId}' 的指纹（{revFp}）与当前工作区候选指纹（{context.CurrentCandidateFingerprint}）不一致。",
+                            "REVIEW_FINGERPRINT_MISMATCH");
+                    }
+
+                    activeFreshMatchedCount++;
                 }
             }
 
-            summaryParts.Add($"{revStepId}:{trimmedRevSession}");
+            summaryParts.Add(isCarriedForward ? $"{revStepId}:{trimmedRevSession}(carried)" : $"{revStepId}:{trimmedRevSession}");
+        }
+
+        if (requireCandidateMatch && carriedForwardCount > 0 && activeFreshMatchedCount == 0)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                "全部活跃评审分支均来自前轮结转，缺少至少 1 个针对最新候选指纹执行的活跃独立评审分支。",
+                "REVIEW_FINGERPRINT_MISMATCH");
         }
 
         return new WorkflowCheckItemOutcome(
@@ -1773,6 +1907,336 @@ public static partial class WorkflowGuardEvaluator
         failureCode = "ARTIFACT_NOT_FOUND";
         errorMessage = $"必需产物文件不存在：'{relPath}'。";
         return false;
+    }
+
+    /// <summary>
+    /// 加固版终轮 [P0] 阻塞发现分析器：
+    /// 1. 先剥除 fenced code blocks（``` / ~~~）防示例代码误报；
+    /// 2. 显式 Verdict: BLOCKED 强制拦截（effectiveP0 >= 1）；
+    /// 3. 提取结构化 p0Findings / p0Count 声明计数；
+    /// 4. 严格匹配 JSON findings 或 Markdown 列表/编号项起始的严重度标签（允许 ** / __ / ` 包裹及空格），排除叙述句与空标题；
+    /// 5. Math.Max(declaredP0, scannedP0) 防造假；
+    /// 6. 对存在阻塞项或非通过裁决但完全无标签的老式散文报告保守拦截（HasUnclassifiedBlocking = true）。
+    /// </summary>
+    public static WorkflowP0FindingsAnalysis AnalyzeP0Findings(
+        string? content,
+        IReadOnlyDictionary<string, string>? fields = null,
+        string? explicitVerdict = null)
+    {
+        string? rawVerdict = ExtractVerdict(content, "verdict")
+            ?? TryGetDictionaryValueIgnoreCase(fields, "verdict")
+            ?? explicitVerdict;
+        bool isBlocked = !string.IsNullOrWhiteSpace(rawVerdict)
+            && string.Equals(rawVerdict.Trim(), "blocked", StringComparison.OrdinalIgnoreCase);
+        bool isPassVerdict = !string.IsNullOrWhiteSpace(rawVerdict)
+            && DefaultPassValues.Any(v => string.Equals(v, rawVerdict.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        string strippedContent = StripFencedCodeBlocks(content);
+        int? blockingCount = ExtractBlockingFindingsCount(content, fields);
+        int? declaredP0 = ExtractDeclaredP0Count(strippedContent, fields);
+
+        int scannedP0 = 0;
+        int scannedNonP0 = 0;
+        bool parsedAsJson = false;
+
+        if (!string.IsNullOrWhiteSpace(content))
+        {
+            string trimmed = content.Trim();
+            if (trimmed.StartsWith('{') && trimmed.EndsWith('}'))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(trimmed);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        parsedAsJson = true;
+                        ScanJsonObjectFindings(doc.RootElement, ref declaredP0, ref scannedP0, ref scannedNonP0);
+                    }
+                }
+                catch (JsonException)
+                {
+                    parsedAsJson = false;
+                }
+            }
+        }
+
+        if (!parsedAsJson && !string.IsNullOrWhiteSpace(strippedContent))
+        {
+            using StringReader reader = new(strippedContent);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                Match m = SeverityListItemRegex().Match(line);
+                if (!m.Success)
+                {
+                    continue;
+                }
+
+                string sev = m.Groups["sev"].Value;
+                if (P0Severities.Contains(sev))
+                {
+                    scannedP0++;
+                }
+                else if (NonP0Severities.Contains(sev))
+                {
+                    scannedNonP0++;
+                }
+            }
+        }
+
+        int effectiveP0 = Math.Max(declaredP0 ?? 0, scannedP0);
+        if (isBlocked && effectiveP0 == 0)
+        {
+            effectiveP0 = 1;
+        }
+
+        bool hasUnclassifiedBlocking =
+            !declaredP0.HasValue
+            && scannedP0 == 0
+            && scannedNonP0 == 0
+            && ((blockingCount is > 0) || (!isPassVerdict && !string.IsNullOrWhiteSpace(rawVerdict)));
+
+        string summary = isBlocked
+            ? $"裁决为 BLOCKED，强制拦截（effectiveP0={effectiveP0}）。"
+            : effectiveP0 > 0
+                ? $"检测到 {effectiveP0} 个 [P0]/阻塞级问题（declared={declaredP0?.ToString(CultureInfo.InvariantCulture) ?? "-"}, scannedP0={scannedP0}, scannedNonP0={scannedNonP0}），拒绝自动收敛。"
+                : hasUnclassifiedBlocking
+                    ? $"报告存在未标注严重度等级的阻塞/待改内容（blockingFindings={blockingCount?.ToString(CultureInfo.InvariantCulture) ?? "-"}, verdict={rawVerdict ?? "-"}），保守拦截交人工确认。"
+                    : $"无 [P0] 阻塞项（declared={declaredP0?.ToString(CultureInfo.InvariantCulture) ?? "-"}, scannedP0={scannedP0}, scannedNonP0={scannedNonP0}），允许终轮降级收敛。";
+
+        return new WorkflowP0FindingsAnalysis(
+            EffectiveP0Count: effectiveP0,
+            DeclaredP0Count: declaredP0,
+            ScannedP0Count: scannedP0,
+            ScannedNonP0Count: scannedNonP0,
+            BlockingFindingsCount: blockingCount,
+            IsExplicitBlockedVerdict: isBlocked,
+            HasUnclassifiedBlocking: hasUnclassifiedBlocking,
+            Summary: summary);
+    }
+
+    private static string StripFencedCodeBlocks(string? content)
+    {
+        if (string.IsNullOrEmpty(content))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(content.Length);
+        bool inFence = false;
+        char fenceChar = '\0';
+        int fenceLen = 0;
+
+        using StringReader reader = new(content);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            string trimmedStart = line.TrimStart();
+            if (!inFence)
+            {
+                if (TryGetFenceMarker(trimmedStart, out char ch, out int len))
+                {
+                    inFence = true;
+                    fenceChar = ch;
+                    fenceLen = len;
+                    continue;
+                }
+
+                sb.AppendLine(line);
+            }
+            else
+            {
+                if (TryGetFenceMarker(trimmedStart, out char closeCh, out int closeLen)
+                    && closeCh == fenceChar
+                    && closeLen >= fenceLen
+                    && string.IsNullOrWhiteSpace(trimmedStart[closeLen..]))
+                {
+                    inFence = false;
+                    fenceChar = '\0';
+                    fenceLen = 0;
+                }
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool TryGetFenceMarker(string trimmedStart, out char fenceChar, out int length)
+    {
+        fenceChar = '\0';
+        length = 0;
+        if (trimmedStart.Length < 3)
+        {
+            return false;
+        }
+
+        char first = trimmedStart[0];
+        if (first is not ('`' or '~'))
+        {
+            return false;
+        }
+
+        int count = 0;
+        while (count < trimmedStart.Length && trimmedStart[count] == first)
+        {
+            count++;
+        }
+
+        if (count < 3)
+        {
+            return false;
+        }
+
+        fenceChar = first;
+        length = count;
+        return true;
+    }
+
+    private static int? ExtractDeclaredP0Count(
+        string strippedContent,
+        IReadOnlyDictionary<string, string>? fields)
+    {
+        if (!string.IsNullOrWhiteSpace(strippedContent))
+        {
+            foreach (string key in P0CountKeys)
+            {
+                string? rawVal = ExtractVerdict(strippedContent, key);
+                if (!string.IsNullOrWhiteSpace(rawVal)
+                    && int.TryParse(rawVal.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed >= 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+
+        if (fields is not null)
+        {
+            foreach (string key in P0CountKeys)
+            {
+                string? rawField = TryGetDictionaryValueIgnoreCase(fields, key);
+                if (!string.IsNullOrWhiteSpace(rawField)
+                    && int.TryParse(rawField.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed >= 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static void ScanJsonObjectFindings(
+        JsonElement obj,
+        ref int? declaredP0,
+        ref int scannedP0,
+        ref int scannedNonP0)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (P0CountKeys.Any(k => string.Equals(k, prop.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int num) && num >= 0)
+                {
+                    declaredP0 = num;
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.String
+                    && int.TryParse(prop.Value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed >= 0)
+                {
+                    declaredP0 = parsed;
+                }
+            }
+
+            if ((string.Equals(prop.Name, "findings", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(prop.Name, "blockingFindings", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(prop.Name, "blocking_findings", StringComparison.OrdinalIgnoreCase))
+                && prop.Value.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement elem in prop.Value.EnumerateArray())
+                {
+                    if (elem.ValueKind == JsonValueKind.String)
+                    {
+                        ClassifyDelimitedFindingText(elem.GetString(), ref scannedP0, ref scannedNonP0);
+                    }
+                    else if (elem.ValueKind == JsonValueKind.Object)
+                    {
+                        ClassifyJsonFindingObject(elem, ref scannedP0, ref scannedNonP0);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void ClassifyDelimitedFindingText(string? rawText, ref int scannedP0, ref int scannedNonP0)
+    {
+        if (string.IsNullOrWhiteSpace(rawText))
+        {
+            return;
+        }
+
+        string[] segments = rawText.Split(['\n', '\r', ';', '；'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string seg in segments)
+        {
+            Match m = SeveritySegmentPrefixRegex().Match(seg);
+            if (!m.Success)
+            {
+                continue;
+            }
+
+            string sev = m.Groups["sev"].Value;
+            if (P0Severities.Contains(sev))
+            {
+                scannedP0++;
+            }
+            else if (NonP0Severities.Contains(sev))
+            {
+                scannedNonP0++;
+            }
+        }
+    }
+
+    private static void ClassifyJsonFindingObject(JsonElement elem, ref int scannedP0, ref int scannedNonP0)
+    {
+        string? severity = null;
+        string? text = null;
+        foreach (JsonProperty p in elem.EnumerateObject())
+        {
+            if ((string.Equals(p.Name, "severity", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(p.Name, "level", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(p.Name, "priority", StringComparison.OrdinalIgnoreCase))
+                && p.Value.ValueKind == JsonValueKind.String)
+            {
+                severity = p.Value.GetString()?.Trim();
+            }
+            else if ((string.Equals(p.Name, "title", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(p.Name, "message", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(p.Name, "summary", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(p.Name, "description", StringComparison.OrdinalIgnoreCase))
+                && p.Value.ValueKind == JsonValueKind.String)
+            {
+                text ??= p.Value.GetString();
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(severity))
+        {
+            string norm = severity.Trim('[', ']', ' ');
+            if (P0Severities.Contains(norm))
+            {
+                scannedP0++;
+                return;
+            }
+
+            if (NonP0Severities.Contains(norm))
+            {
+                scannedNonP0++;
+                return;
+            }
+        }
+
+        ClassifyDelimitedFindingText(text, ref scannedP0, ref scannedNonP0);
     }
 
     public static int? ExtractBlockingFindingsCount(

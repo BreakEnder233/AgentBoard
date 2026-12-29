@@ -17,6 +17,8 @@ namespace AgentBoard.Git.Vcs;
 internal sealed class VcsCheckpointStore
 {
     public const int DEFAULT_MAX_CHECKPOINTS = 30;
+    public const int DEFAULT_MAX_REVIEW_CHECKPOINTS = 8;
+    public const string REVIEW_CHECKPOINT_LABEL_PREFIX = "wf:review:";
     public const int DEFAULT_MAX_DELTA_FILES = 500;
     public const long DEFAULT_MAX_DELTA_BYTES = 100L * 1024 * 1024;
 
@@ -26,6 +28,7 @@ internal sealed class VcsCheckpointStore
     private readonly BoardProjectConfig _config;
     private readonly Enum_VcsKind _vcsKind;
     private readonly int _maxCheckpoints;
+    private readonly int _maxReviewCheckpoints;
     private readonly int _maxDeltaFiles;
     private readonly long _maxDeltaBytes;
 
@@ -34,13 +37,21 @@ internal sealed class VcsCheckpointStore
         Enum_VcsKind vcsKind,
         int maxCheckpoints = DEFAULT_MAX_CHECKPOINTS,
         int maxDeltaFiles = DEFAULT_MAX_DELTA_FILES,
-        long maxDeltaBytes = DEFAULT_MAX_DELTA_BYTES)
+        long maxDeltaBytes = DEFAULT_MAX_DELTA_BYTES,
+        int maxReviewCheckpoints = DEFAULT_MAX_REVIEW_CHECKPOINTS)
     {
         _config = config;
         _vcsKind = vcsKind;
         _maxCheckpoints = Math.Max(1, maxCheckpoints);
+        _maxReviewCheckpoints = Math.Max(1, Math.Min(maxReviewCheckpoints, _maxCheckpoints));
         _maxDeltaFiles = Math.Max(1, maxDeltaFiles);
         _maxDeltaBytes = Math.Max(1, maxDeltaBytes);
+    }
+
+    internal static bool IsReviewCheckpoint(VcsCheckpointInfo info)
+    {
+        return !string.IsNullOrWhiteSpace(info.Label)
+            && info.Label.StartsWith(REVIEW_CHECKPOINT_LABEL_PREFIX, StringComparison.Ordinal);
     }
 
     public static string GetTaskSnapshotRootPath(BoardProjectConfig config, Enum_VcsKind vcsKind, long taskId)
@@ -253,10 +264,47 @@ internal sealed class VcsCheckpointStore
             index.LastTrackedFiles = trackedFiles;
 
             bool evictedAny = false;
+
+            // 1. 评审临时检查点（wf:review:*）独立 8 槽桶限流，防止高频评审检查点挤占工作流主回滚锚点
+            int reviewCount = index.Checkpoints.Count(IsReviewCheckpoint);
+            while (reviewCount > _maxReviewCheckpoints)
+            {
+                int oldestReviewIdx = index.Checkpoints.FindIndex(IsReviewCheckpoint);
+                if (oldestReviewIdx < 0)
+                {
+                    break;
+                }
+
+                VcsCheckpointInfo evicted = index.Checkpoints[oldestReviewIdx];
+                index.Checkpoints.RemoveAt(oldestReviewIdx);
+                reviewCount--;
+                evictedAny = true;
+
+                string evictedManifest = Path.Combine(manifestsDir, $"{evicted.CheckpointId}.json");
+                DeleteFileSafe(evictedManifest);
+            }
+
+            // 2. 总量超限时优先淘汰历史 wf:review:*（排除当次刚保存的末尾检查点），保护主回滚点不被挤出
             while (index.Checkpoints.Count > _maxCheckpoints)
             {
-                VcsCheckpointInfo evicted = index.Checkpoints[0];
-                index.Checkpoints.RemoveAt(0);
+                int evictIdx = -1;
+                int searchLimit = Math.Max(0, index.Checkpoints.Count - 1);
+                for (int i = 0; i < searchLimit; i++)
+                {
+                    if (IsReviewCheckpoint(index.Checkpoints[i]))
+                    {
+                        evictIdx = i;
+                        break;
+                    }
+                }
+
+                if (evictIdx < 0)
+                {
+                    evictIdx = 0;
+                }
+
+                VcsCheckpointInfo evicted = index.Checkpoints[evictIdx];
+                index.Checkpoints.RemoveAt(evictIdx);
                 evictedAny = true;
 
                 string evictedManifest = Path.Combine(manifestsDir, $"{evicted.CheckpointId}.json");

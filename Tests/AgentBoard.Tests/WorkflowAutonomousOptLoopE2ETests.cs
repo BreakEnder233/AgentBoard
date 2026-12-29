@@ -48,47 +48,77 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         CompiledWorkflowStep dualParallel = dualGraph.GetStepRequired("dual_review");
         Assert.Equal(WorkflowStepKind.Parallel, dualParallel.Kind);
         Assert.Equal(WorkflowParallelJoinMode.All, dualParallel.JoinMode);
+        Assert.True(dualParallel.SkipPassedBranches);
         Assert.Equal(2, dualParallel.ParallelBranches.Count);
         Assert.All(dualParallel.ParallelBranches, b =>
         {
             Assert.Equal(WorkflowWorkspaceMode.ReadOnly, b.Workspace);
-            Assert.Equal(WorkflowSessionMode.Fresh, b.Session);
+            Assert.Equal(WorkflowSessionMode.Reuse, b.Session);
+            Assert.False(string.IsNullOrWhiteSpace(b.SessionKey));
             Assert.Equal(WorkflowEvidenceKind.Review, b.EvidenceKind);
             Assert.Equal(WorkflowGovernanceBridge.RecordReview, b.GovernanceBridge);
             Assert.Contains("agentboard file write", b.Prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("{{harness.auditSubagentGuidance}}", b.Prompt ?? string.Empty, StringComparison.Ordinal);
         });
+        Assert.Equal("{{inputs.reviewMode}} == dual", dualParallel.ParallelBranches.Single(b => b.BranchId == "reviewer_b").When);
+        Assert.Equal("author", dualGraph.GetStepRequired("revise").SessionKey);
 
         CompiledWorkflowStep dualGate = dualGraph.GetStepRequired("verdict_gate");
         Assert.Equal(WorkflowVerifyMode.Check, dualGate.VerifyMode);
         Assert.Equal(WorkflowCheckMatchMode.All, dualGate.CheckMatch);
-        Assert.Equal(10, dualGate.MaxIterations);
+        Assert.Equal(3, dualGate.MaxIterations);
+        Assert.Equal("{{inputs.maxReviewRounds}}", dualGate.MaxIterationsTemplate);
+        Assert.True(dualGate.AutoConvergeAtMaxIterations);
         Assert.All(dualParallel.ParallelBranches, b =>
         {
             Assert.Contains("[P0]", b.Prompt, StringComparison.Ordinal);
             Assert.Contains("[Nit]", b.Prompt, StringComparison.Ordinal);
+            Assert.Contains("p0Findings", b.Prompt, StringComparison.Ordinal);
         });
         Assert.Equal(2, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.MaxBlockingFindings == 0));
+        Assert.Contains(dualGate.Checks, c => c.Kind == WorkflowCheckKind.Verdict && c.When == "{{inputs.reviewMode}} == dual");
 
         WorkflowCompileResult dualCodeResult = library.LoadAndCompile("builtin:dual-code-verify-review-loop");
         Assert.True(dualCodeResult.Succeeded, FormatDiagnostics(dualCodeResult.Diagnostics));
         CompiledWorkflowGraph dualCodeGraph = dualCodeResult.Graph!;
-        Assert.Equal(10, dualCodeGraph.GetStepRequired("verdict_gate").MaxIterations);
+        CompiledWorkflowStep dualCodeGate = dualCodeGraph.GetStepRequired("verdict_gate");
+        Assert.Equal(3, dualCodeGate.MaxIterations);
+        Assert.Equal("{{inputs.maxReviewRounds}}", dualCodeGate.MaxIterationsTemplate);
+        Assert.True(dualCodeGate.AutoConvergeAtMaxIterations);
+        Assert.False(dualCodeGraph.GetStepRequired("dual_review").SkipPassedBranches);
         Assert.True(dualCodeGraph.GetStepRequired("run_tests").MaxIterations >= 10);
+        Assert.Equal("{{inputs.testResourceLock}}", dualCodeGraph.GetStepRequired("run_tests").ResourceLock);
+        Assert.Equal("author", dualCodeGraph.GetStepRequired("fix_tests").SessionKey);
+        Assert.Equal("author", dualCodeGraph.GetStepRequired("revise").SessionKey);
         Assert.All(dualCodeGraph.GetStepRequired("dual_review").ParallelBranches, b =>
         {
+            Assert.Equal(WorkflowSessionMode.Reuse, b.Session);
+            Assert.False(string.IsNullOrWhiteSpace(b.SessionKey));
             Assert.Contains("[P0]", b.Prompt, StringComparison.Ordinal);
             Assert.Contains("[Nit]", b.Prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("{{harness.auditSubagentGuidance}}", b.Prompt ?? string.Empty, StringComparison.Ordinal);
         });
         CompiledWorkflowCheckItem indepCheck = Assert.Single(dualGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
         Assert.Equal(["dual_review/reviewer_a", "dual_review/reviewer_b"], indepCheck.StepIds);
         Assert.True(indepCheck.RequireDistinctReviewers);
         Assert.Equal("{{inputs.requireCandidateMatchMode}}", indepCheck.RequireCandidateMatchMode);
 
-        // 参数化 includeDiff 与 requireCandidateMatchMode 在 BindAndFreeze 后按默认/调用方输入正确冻结
+        // 参数化 includeDiff / maxReviewRounds / requireCandidateMatchMode 在 BindAndFreeze 后按默认与覆盖输入正确冻结
         WorkflowSkillBindResult boundDual = WorkflowDynamicSkillBinder.BindAndFreeze(dualGraph, new Dictionary<string, string>(StringComparer.Ordinal));
         Assert.True(boundDual.Succeeded, FormatDiagnostics(boundDual.Diagnostics));
         Assert.Equal("auto", Assert.Single(boundDual.Graph!.GetStepRequired("verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.Equal(3, boundDual.Graph.GetStepRequired("verdict_gate").MaxIterations);
         Assert.All(boundDual.Graph.GetStepRequired("dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.None, b.IncludeDiff));
+
+        WorkflowSkillBindResult boundDualOverride = WorkflowDynamicSkillBinder.BindAndFreeze(
+            dualGraph,
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["maxReviewRounds"] = "5" });
+        Assert.True(boundDualOverride.Succeeded, FormatDiagnostics(boundDualOverride.Diagnostics));
+        Assert.Equal(5, boundDualOverride.Graph!.GetStepRequired("verdict_gate").MaxIterations);
+
+        WorkflowSkillBindResult boundDualCode = WorkflowDynamicSkillBinder.BindAndFreeze(dualCodeGraph, new Dictionary<string, string>(StringComparer.Ordinal));
+        Assert.True(boundDualCode.Succeeded, FormatDiagnostics(boundDualCode.Diagnostics));
+        Assert.All(boundDualCode.Graph!.GetStepRequired("dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.SinceLastReview, b.IncludeDiff));
 
         WorkflowCompileResult optResult = library.LoadAndCompile("builtin:autonomous-opt-loop");
         Assert.True(optResult.Succeeded, FormatDiagnostics(optResult.Diagnostics));
@@ -122,11 +152,30 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
 
         CompiledWorkflowStep implementStep = optGraph.GetStepRequired("implement");
         Assert.Equal(WorkflowWorkspaceMode.Isolated, implementStep.Workspace);
-        Assert.Equal(WorkflowSessionMode.Fresh, implementStep.Session);
+        Assert.Equal(WorkflowSessionMode.Reuse, implementStep.Session);
+        Assert.Equal("author", implementStep.SessionKey);
         Assert.Equal(WorkflowCheckpointMode.Before, implementStep.Checkpoint);
         Assert.Equal("round-{{run.round}}-start", implementStep.CheckpointLabel);
 
-        // 展平后的 plan_review 与 code_review 双审节点均正确重写 stepIds 与 governanceBridge
+        // 拓扑升级校验：precheck_gate -> code_review(dual-code-verify-review-loop) -> benchmark_atomic，
+        // 移除倒挂的 verify_tests / fix_verify，archive_check.onFail 回流 code_review/run_tests
+        Assert.Equal("code_review/run_tests", optGraph.GetStepRequired("precheck_gate").OnPass);
+        Assert.Null(optGraph.FindStep("verify_tests"));
+        Assert.Null(optGraph.FindStep("fix_verify"));
+        Assert.Equal("benchmark_atomic", optGraph.GetStepRequired("code_review/verdict_gate").OnPass);
+        Assert.Equal("code_review/run_tests", optGraph.GetStepRequired("archive_check").OnFail);
+        CompiledWorkflowStep archiveRoundStep = optGraph.GetStepRequired("archive_round");
+        Assert.Equal(WorkflowSessionMode.Reuse, archiveRoundStep.Session);
+        Assert.DoesNotContain("steps.verify_tests", archiveRoundStep.Prompt ?? string.Empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("steps.benchmark_atomic", archiveRoundStep.Prompt ?? string.Empty, StringComparison.Ordinal);
+
+        // 默认评审模式与轮次参数：planReviewMode=single / maxPlanReviewRounds=2 / codeReviewMode=dual / maxCodeReviewRounds=3
+        Assert.Equal("single", optGraph.Inputs["planReviewMode"].Default);
+        Assert.Equal("2", optGraph.Inputs["maxPlanReviewRounds"].Default);
+        Assert.Equal("dual", optGraph.Inputs["codeReviewMode"].Default);
+        Assert.Equal("3", optGraph.Inputs["maxCodeReviewRounds"].Default);
+
+        // 展平后的 plan_review 与 code_review 评审节点均正确重写 stepIds 与 governanceBridge
         CompiledWorkflowStep planReviewGate = optGraph.GetStepRequired("plan_review/verdict_gate");
         CompiledWorkflowCheckItem planIndep = Assert.Single(planReviewGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
         Assert.Equal(["plan_review/dual_review/reviewer_a", "plan_review/dual_review/reviewer_b"], planIndep.StepIds);
@@ -138,9 +187,11 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         WorkflowSkillBindResult boundOpt = WorkflowDynamicSkillBinder.BindAndFreeze(optGraph, new Dictionary<string, string>(StringComparer.Ordinal));
         Assert.True(boundOpt.Succeeded, FormatDiagnostics(boundOpt.Diagnostics));
         Assert.Equal("false", Assert.Single(boundOpt.Graph!.GetStepRequired("plan_review/verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.Equal(2, boundOpt.Graph.GetStepRequired("plan_review/verdict_gate").MaxIterations);
         Assert.All(boundOpt.Graph.GetStepRequired("plan_review/dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.None, b.IncludeDiff));
-        Assert.Equal("auto", Assert.Single(boundOpt.Graph.GetStepRequired("code_review/verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
-        Assert.All(boundOpt.Graph.GetStepRequired("code_review/dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.Round, b.IncludeDiff));
+        Assert.Equal("true", Assert.Single(boundOpt.Graph.GetStepRequired("code_review/verdict_gate").Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent).RequireCandidateMatchMode);
+        Assert.Equal(3, boundOpt.Graph.GetStepRequired("code_review/verdict_gate").MaxIterations);
+        Assert.All(boundOpt.Graph.GetStepRequired("code_review/dual_review").ParallelBranches, b => Assert.Equal(WorkflowDiffMode.SinceLastReview, b.IncludeDiff));
 
         CompiledWorkflowStep pareto = optGraph.GetStepRequired("pareto_decide");
         Assert.Equal(WorkflowStepKind.Decision, pareto.Kind);
@@ -196,17 +247,17 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
                     new WorkflowScriptedOutcome { Succeeded = false, Verdict = "needs_changes", Summary = "发现并发边界遗漏" },
                     new WorkflowScriptedOutcome { Succeeded = true, Verdict = "pass", Summary = "双审达成共识" }
                 ],
-                // Round 1: code_review 首次失败触发 revise，第 2 次通过
+                // Round 1: code_review 内先跑 run_tests，首次失败触发 fix_tests -> run_tests，第 2 次通过进入 dual_review
+                ["code_review/run_tests"] =
+                [
+                    new WorkflowScriptedOutcome { Succeeded = false, Verdict = "fail", Summary = "单测失败" },
+                    new WorkflowScriptedOutcome { Succeeded = true, Verdict = "pass", Summary = "全部测试通过" }
+                ],
+                // Round 1: code_review/verdict_gate 首次失败触发 revise -> run_tests -> dual_review，第 2 次通过进入 benchmark_atomic
                 ["code_review/verdict_gate"] =
                 [
                     new WorkflowScriptedOutcome { Succeeded = false, Verdict = "needs_changes", Summary = "发现潜在内存分配回归" },
                     new WorkflowScriptedOutcome { Succeeded = true, Verdict = "pass", Summary = "双审一致通过" }
-                ],
-                // Round 1: verify_tests 首次失败触发 fix_verify -> code_review -> verify_tests，第 2 次通过
-                ["verify_tests"] =
-                [
-                    new WorkflowScriptedOutcome { Succeeded = false, Verdict = "fail", Summary = "单测失败" },
-                    new WorkflowScriptedOutcome { Succeeded = true, Verdict = "pass", Summary = "全部测试通过" }
                 ],
                 // Pareto 决策：R1 keep_continue -> R2 revert_continue -> R3 keep_finish
                 ["pareto_decide"] =
@@ -224,10 +275,18 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.False(sim.BudgetExceededTriggered);
         Assert.False(sim.MaxTotalStepsTriggered);
 
-        // 验证关键节点全部按拓扑流转
+        // 验证关键节点全部按新拓扑流转（plan_review 默认单审跳过 reviewer_b，code_review 内 run_tests 先于 dual_review）
+        Assert.Contains(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_a");
+        Assert.DoesNotContain(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_b");
         Assert.Contains(sim.Steps, s => s.StepId == "plan_review/revise");
+        Assert.Contains(sim.Steps, s => s.StepId == "code_review/run_tests");
+        Assert.Contains(sim.Steps, s => s.StepId == "code_review/fix_tests");
         Assert.Contains(sim.Steps, s => s.StepId == "code_review/revise");
-        Assert.Contains(sim.Steps, s => s.StepId == "fix_verify");
+        Assert.Contains(sim.Steps, s => s.StepId == "code_review/dual_review/reviewer_a");
+        Assert.Contains(sim.Steps, s => s.StepId == "code_review/dual_review/reviewer_b");
+        int firstTestIdx = sim.Steps.ToList().FindIndex(s => s.StepId == "code_review/run_tests");
+        int firstCodeRevIdx = sim.Steps.ToList().FindIndex(s => s.StepId == "code_review/dual_review/reviewer_a");
+        Assert.True(firstTestIdx >= 0 && firstCodeRevIdx > firstTestIdx, "托管测试 code_review/run_tests 必须先于代码评审执行。");
         Assert.Contains(sim.Steps, s => s.StepId == "benchmark_atomic" && s.Status == WorkflowStepExecutionStatus.Completed);
         Assert.Contains(sim.Steps, s => s.StepId == "archive_round" && s.Status == WorkflowStepExecutionStatus.Completed);
         Assert.Contains(sim.Steps, s => s.StepId == "revert_round_continue" && s.Status == WorkflowStepExecutionStatus.Completed);

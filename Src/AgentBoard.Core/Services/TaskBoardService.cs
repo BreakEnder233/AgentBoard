@@ -2618,10 +2618,13 @@ public sealed class TaskBoardService
                 now);
         }
 
-        var primary = branchSessions[0];
-        task.SessionId = primary.SessionId.Trim();
-        task.SessionTitle = primary.SessionTitle;
-        task.SessionLaunchedReadOnly = true;
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            var primary = branchSessions[0];
+            task.SessionId = primary.SessionId.Trim();
+            task.SessionTitle = primary.SessionTitle;
+            task.SessionLaunchedReadOnly = true;
+        }
 
         if (!string.IsNullOrWhiteSpace(branchName))
         {

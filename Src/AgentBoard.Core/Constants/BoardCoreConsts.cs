@@ -106,4 +106,9 @@ public static class BoardCoreConsts
     public const int MAX_STORED_CHANGED_FILES = 60;
     public const int MAX_EVENT_DETAIL_CHARS = 2048;
     public const int MAX_FAILURE_EVENT_DETAIL_CHARS = 8192;
+    public const string INTERNAL_STORAGE_DIR_NAME = ".internal";
+    public const int DEFAULT_WORKFLOW_INITIAL_PROMPT_MAX_BYTES = 32 * 1024;
+    public const int DEFAULT_STEP_DIFF_INLINE_MAX_BYTES = 10 * 1024;
+    public const int MAX_RETAINED_INTERNAL_DISPATCH_PROMPTS = 16;
+    public const int INTERNAL_DISPATCH_PROMPT_MIN_RETENTION_MINUTES = 10;
 }

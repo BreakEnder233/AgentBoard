@@ -25,11 +25,13 @@ description: 修复组组长技能：快速对齐缺陷复现路径与影响面�
    agentboard brick list --tag bugfix
    agentboard brick list --phase verify
    ```
-2. 推荐以 `mode: "chain"` 拼装最小完备闭环配方（写入 `bugfix-recipe.json`）：
+2. 推荐以 `mode: "chain"` 拼装最小完备闭环配方（写入 `bugfix-recipe.json`，多步作者操作统一声明 `session: "reuse", sessionKey: "author"` 以复用角色会话槽并降冷启动）：
    - **`repro`**：`uses: "builtin:bricks/bug-repro-gate"`（在未修复基线上编写最小失败测试并经 `test_queue` 证伪失败，杜绝永真伪测试与 `EvaluateNewTestAsset` 违规）；
-   - **`impl`**：`kind: "agent", workspace: "isolated", evidenceKind: "code"`（在隔离工作区最小化修复生产代码，同步核对 6-VCS / 多 Harness 与受影响旧测试，禁删/放宽断言）；
+   - **`impl`**：`kind: "agent", workspace: "isolated", session: "reuse", sessionKey: "author", evidenceKind: "code"`（在隔离工作区最小化修复生产代码，同步核对 6-VCS / 多 Harness 与受影响旧测试，禁删/放宽断言）；
    - **`regression`**：`uses: "builtin:test-verify-loop"`（按 `verifyPreset` 如 `affected`/`default` 跑通受影响回归测试）；
-   - **`review`**：`uses: "builtin:dual-code-verify-review-loop"`（高风险/并发缺陷）或 `builtin:code-verify-review-loop`（中低风险缺陷，修订后必重经 `test_queue`）；
+   - **`review`**：统一优先用 `uses: "builtin:dual-code-verify-review-loop"`（测试先行 + `includeDiff: "since_last_review"` 增量复审 + 修订必重经 `test_queue`），按风险分级配置参数：
+     - **低中风险修复**：`reviewMode: "single", maxReviewRounds: "2", autoConvergeAtMaxIterations: "true"`（或 `builtin:code-verify-review-loop`）；
+     - **高风险并发/状态机缺陷**：`reviewMode: "dual", maxReviewRounds: "3", autoConvergeAtMaxIterations: "true"`；
    - **`deliver`**：`kind: "deliver", deliverMode: "auto"`。
 
 ## 三、隔离 Worktree 建单与运行期补正

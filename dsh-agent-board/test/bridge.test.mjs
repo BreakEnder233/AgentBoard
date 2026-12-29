@@ -1437,6 +1437,7 @@ test('dsh-bridge: 缺失 updatedAt 时 updateTimeUtc 返回 null（不假在线�
         return {
           running: item.running,
           archived: item.archived,
+          cancelling: item.cancelling,
           title: item.title,
           updatedAt: item.updatedAt,
           updateTimeUtc: item.updateTimeUtc,
@@ -1480,12 +1481,30 @@ test('dsh-bridge: 缺失 updatedAt 时 updateTimeUtc 返回 null（不假在线�
     sessions.get(created.sessionId).updateTimeUtc = undefined;
     assert.equal((await bridge.getSessionStatus(created.sessionId)).updateTimeUtc, null);
 
-    // 2) 归档/退出会话区分：liveSteering=true 返回 409 STEERING_DEGRADED，普通追发（不带 liveSteering）正常透传
+    // 2) 归档/退出/取消中会话无论是否带 liveSteering 均稳定返回 HTTP 409（以便触发透明冷启动），取消归档后恢复正常追发
     await bridge.archiveSession(created.sessionId, true);
     await assert.rejects(
       () => bridge.sendPromptToSession(created.sessionId, '即时纠偏', { liveSteering: true }),
       (err) => err?.statusCode === 409 && err?.code === 'STEERING_DEGRADED',
     );
+    await assert.rejects(
+      () => bridge.sendPromptToSession(created.sessionId, '普通追发续跑'),
+      (err) => err?.statusCode === 409 && err?.code === 'SESSION_NOT_ACTIVE',
+    );
+
+    // 取消中（Cancelling）且不带 liveSteering 时同样返回 409
+    sessions.get(created.sessionId).archived = false;
+    sessions.get(created.sessionId).running = true;
+    sessions.get(created.sessionId).cancelling = true;
+    await assert.rejects(
+      () => bridge.sendPromptToSession(created.sessionId, '取消中普通追发', { liveSteering: false }),
+      (err) => err?.statusCode === 409 && err?.code === 'SESSION_NOT_ACTIVE',
+    );
+
+    // 恢复活跃/空闲状态后可正常追发
+    sessions.get(created.sessionId).cancelling = false;
+    sessions.get(created.sessionId).running = false;
+    await bridge.archiveSession(created.sessionId, false);
     const normalFollowUp = await bridge.sendPromptToSession(created.sessionId, '普通追发续跑');
     assert.equal(normalFollowUp.accepted, true);
     assert.equal(normalFollowUp.delivered, true);

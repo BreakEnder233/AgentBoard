@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: autonomous-opt-loop
 name: 多轮自主优化循环工作流
-description: 端到端多轮自主优化与双独立评审工作流：并发热点扫描与深度诊断 → 起草方案 → 双独立方案评审 → 可选方案审批 → 隔离编码（自动保存轮首 Checkpoint）→ 范围预检 → 双独立代码评审 → 托管测试与独占宿主基准采集 → 交接摘要/演进日志归档与硬边界教训沉淀 → Pareto 多轮决策（保留继续 / 保留收官 / 退化回滚继续 / 退化回滚收官 / 升级人工）→ 终态全量复验与串行交付。
+description: 端到端多轮自主优化与独立评审工作流：并发热点扫描与深度诊断 → 起草精简方案 → 有界独立方案评审 → 可选方案审批 → 隔离编码（自动保存轮首 Checkpoint）→ 范围预检 → 托管测试先行与双独立代码评审闭环 → 独占宿主基准采集 → 交接摘要/演进日志归档与硬边界教训沉淀 → Pareto 多轮决策 → 终态全量复验与串行交付。
 kind: workflow
 entry: analyze
 maxTotalSteps: 400
@@ -61,6 +61,26 @@ inputs:
     required: false
     default: ""
     description: 可选基准采集步骤独占宿主资源锁名（如 unity-editor）
+  planReviewMode:
+    type: string
+    required: false
+    default: single
+    description: 方案评审模式（single / dual，默认 single）
+  maxPlanReviewRounds:
+    type: string
+    required: false
+    default: "2"
+    description: 方案评审最大修订轮次（1..50，默认 2）
+  codeReviewMode:
+    type: string
+    required: false
+    default: dual
+    description: 代码评审模式（single / dual，默认 dual）
+  maxCodeReviewRounds:
+    type: string
+    required: false
+    default: "3"
+    description: 代码评审最大修订轮次（1..50，默认 3）
   requirePlanApproval:
     type: boolean
     required: false
@@ -173,6 +193,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.proModel}}"
     skills:
       - "{{inputs.domainSkills}}"
@@ -182,6 +203,9 @@ steps:
       请综合第 R{{run.round}} 轮两份并行调研产物，在只读模式下起草可落地、可验证的本轮优化方案 `{{inputs.planPath}}`（严禁修改仓库代码）：
       - 热点扫描：`rounds/r{{run.round}}/hotspot-scan.md`（摘要：{{steps.analyze/hotspot_scan.summary}}）
       - 深度诊断：`rounds/r{{run.round}}/deep-diagnosis.md`（摘要：{{steps.analyze/deep_diagnosis.summary}}）
+
+      精简方案纪律：
+      - 推荐控制在 `<= 12 KB` / 300 行以内（硬上限 32 KB），聚焦量化目标、符号锚点、硬边界与验收判据，严禁粘贴大段逐行伪代码或完整源码。
 
       方案必须通过 `agentboard file write --path {{inputs.planPath}} --content <text|@file>` 落盘并包含：
       1. 本轮唯一主攻目标、预期量化收益与严守的硬边界；
@@ -197,21 +221,30 @@ steps:
       checks:
         - kind: required_outputs
           description: 本轮实施方案文档必须已落盘且非空
+        - kind: artifact_exists
+          artifactPath: "{{inputs.planPath}}"
+          nonEmpty: true
+          maxBytes: 32768
+          description: 本轮实施方案文档必须存在、非空且严格 <= 32768 字节
     next: plan_review
 
   - id: plan_review
-    title: 双独立方案评审闭环
+    title: 独立方案评审闭环
     kind: subflow
     uses: builtin:dual-review-loop
     with:
       artifact: "{{inputs.planPath}}"
       criteria: 审查第 R{{run.round}} 轮优化方案的收益假设、硬边界完整性、并发与状态安全、ProposedScopes 与回滚判据
-      fixPrompt: 请合并处理 A/B 两份方案评审意见，修订方案文档并保留准确完整的 ProposedScopes，列出待沉淀硬边界。
+      fixPrompt: 请合并处理评审意见，修订方案文档并保留准确完整的 ProposedScopes，列出待沉淀硬边界。
       reviewerAModel: "{{inputs.reviewerAModel}}"
       reviewerBModel: "{{inputs.reviewerBModel}}"
       reviseModel: "{{inputs.proModel}}"
       domainSkills: "{{inputs.domainSkills}}"
       includeDiff: none
+      reviewMode: "{{inputs.planReviewMode}}"
+      maxReviewRounds: "{{inputs.maxPlanReviewRounds}}"
+      skipPassedBranches: "true"
+      autoConvergeAtMaxIterations: "true"
       updatePlanOnFix: "true"
       recordReviewOnPass: "false"
       requireCandidateMatchMode: "false"
@@ -223,7 +256,7 @@ steps:
     title: 方案人工审批（可选）
     kind: approval
     when: "{{inputs.requirePlanApproval}}"
-    prompt: 请审阅第 R{{run.round}} 轮已通过双独立评审的优化方案 `{{inputs.planPath}}`，批准后将进入隔离工作区实施编码。
+    prompt: 请审阅第 R{{run.round}} 轮已通过独立评审的优化方案 `{{inputs.planPath}}`，批准后将进入隔离工作区实施编码。
     artifactPaths:
       - "{{inputs.planPath}}"
     requireNoteOnReject: true
@@ -237,6 +270,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.proModel}}"
     skills:
       - "{{inputs.domainSkills}}"
@@ -245,14 +279,15 @@ steps:
     preserveProposedScopes: true
     prompt: |
       方案人工审批未通过（反馈意见：{{steps.approve_plan.summary}}）。
-      请通过 `agentboard file write --path {{inputs.planPath}} --content <text|@file>` 修订方案并保留准确完整的 ProposedScopes，完成后重新进入双独立方案评审。
+      请通过 `agentboard file write --path {{inputs.planPath}} --content <text|@file>` 修订方案并保留准确完整的 ProposedScopes，完成后重新进入独立方案评审。
     next: plan_review
 
   - id: implement
     title: 隔离工作区编码实现（轮首自动存点）
     kind: agent
     workspace: isolated
-    session: fresh
+    session: reuse
+    sessionKey: author
     checkpoint: before
     checkpointLabel: "round-{{run.round}}-start"
     model: "{{inputs.implementModel}}"
@@ -285,52 +320,28 @@ steps:
     onFail: implement
 
   - id: code_review
-    title: 双独立代码评审闭环
+    title: 托管测试先行与双独立代码评审闭环
     kind: subflow
-    uses: builtin:dual-review-loop
+    uses: builtin:dual-code-verify-review-loop
     with:
+      verifyPreset: "{{inputs.verifyPreset}}"
+      testResourceLock: "{{inputs.testResourceLock}}"
       artifact: "第 R{{run.round}} 轮代码改动（轮首检查点 {{run.roundStartCheckpointId}} 至当前候选增量 Diff）"
       criteria: 严格审查本轮优化代码改动的正确性、并发与锁序安全、副作用重入、性能/内存边界、范围合规与测试覆盖
-      fixPrompt: 请合并处理 A/B 两份代码评审意见，在工作区内完成修复（高危子项可直接撤回），并输出待沉淀硬边界清单。
+      fixPrompt: 请合并处理评审意见，在工作区内完成修复（高危子项可直接撤回），并输出待沉淀硬边界清单。
       reviewerAModel: "{{inputs.reviewerAModel}}"
       reviewerBModel: "{{inputs.reviewerBModel}}"
+      fixModel: "{{inputs.implementModel}}"
       reviseModel: "{{inputs.implementModel}}"
       domainSkills: "{{inputs.domainSkills}}"
-      includeDiff: round
-      updatePlanOnFix: "false"
-      recordReviewOnPass: "true"
-      requireCandidateMatchMode: "auto"
+      includeDiff: since_last_review
+      reviewMode: "{{inputs.codeReviewMode}}"
+      maxReviewRounds: "{{inputs.maxCodeReviewRounds}}"
+      skipPassedBranches: "false"
+      autoConvergeAtMaxIterations: "true"
     exits:
-      consensus: verify_tests
+      passed: benchmark_atomic
       escalated: $escalate
-
-  - id: verify_tests
-    title: 托管构建与测试验证
-    kind: verify
-    mode: test_queue
-    verifyPreset: "{{inputs.verifyPreset}}"
-    requireCleanCandidate: true
-    resourceLock: "{{inputs.testResourceLock}}"
-    maxIterations: 4
-    onMaxIterations: $escalate
-    onPass: benchmark_atomic
-    onFail: fix_verify
-
-  - id: fix_verify
-    title: 修复验证失败并回流双审
-    kind: agent
-    workspace: isolated
-    session: reuse
-    model: "{{inputs.implementModel}}"
-    skills:
-      - "{{inputs.domainSkills}}"
-    evidenceKind: code
-    prompt: |
-      托管构建或测试未通过（第 {{steps.verify_tests.globalAttempt}} 次）：
-      {{steps.verify_tests.summary}}
-
-      请在工作区内定位并修复根因（严禁删除或弱化既有测试断言）；修复完成后流程将自动回流双独立代码评审并重新验证。
-    next: code_review
 
   - id: benchmark_atomic
     title: 独占宿主原子基准采集（可选）
@@ -367,7 +378,8 @@ steps:
     title: 归档轮次交接摘要与硬边界教训沉淀
     kind: agent
     workspace: read_only
-    session: fresh
+    session: reuse
+    sessionKey: archiver
     model: "{{inputs.fastModel}}"
     skills:
       - builtin:lesson-distiller
@@ -377,12 +389,11 @@ steps:
       请以严格只读模式完成第 R{{run.round}} 轮优化归档（严禁修改仓库代码文件）：
       - 轮首检查点：`{{run.roundStartCheckpointId}}` | 最新检查点：`{{run.lastCheckpointId}}`
       - 累计消耗：`{{run.totalTokens}}` tokens（估算 `${{run.estimatedCostUsd}}`，缓存命中率 `{{run.cacheHitRate}}`）
-      - 验证摘要：{{steps.verify_tests.summary}}
-      - 基准摘要：{{steps.benchmark_atomic.summary}}
+      - 验证与基准数据：请直接读取存储目录下的 `rounds/r{{run.round}}/benchmark.md` 或 `perf-report.md`（若执行了基准门禁）以及本轮 `reviews/` 代码评审报告，勿依赖硬编码步骤摘要。
 
       必须通过 `agentboard file write --path <relPath> --content <text|@file>` 更新两份文档：
       1. `HANDOFF_STATE.md`（**严格 <= 6144 字节**，覆写为最新精炼交接状态：当前基线与最新指标、已验证有效优化、已否决/禁碰路线、下轮首要候选，供下一轮顶部 `contextPrefix` 直接命中 Prompt Prefix Cache）；
-      2. `OPTIMIZATION_LOG.md`（追加第 R{{run.round}} 轮完整演进记录：方案摘要、双审结论、检查点 ID、核心指标前后对比与 Token/成本开销）。
+      2. `OPTIMIZATION_LOG.md`（追加第 R{{run.round}} 轮完整演进记录：方案摘要、评审结论、检查点 ID、核心指标前后对比与 Token/成本开销）。
 
       同时在 `advance` 的 `fields.lessons` 中以 JSON 数组提交本轮确认的高价值硬边界教训（`category: "hard_boundary"`），由 `record_lesson` 自动批量去重写入仓库经验库。
     outputs:
@@ -428,7 +439,7 @@ steps:
     maxIterations: 3
     onMaxIterations: $escalate
     onPass: pareto_decide
-    onFail: verify_tests
+    onFail: code_review
 
   - id: pareto_decide
     title: Pareto 多轮收益与收敛决策
@@ -436,7 +447,7 @@ steps:
     workspace: read_only
     model: "{{inputs.proModel}}"
     prompt: |
-      请基于第 R{{run.round}} 轮归档产物 `HANDOFF_STATE.md`、`OPTIMIZATION_LOG.md` 与基准报告 `rounds/r{{run.round}}/benchmark.md` 做出结构化 Pareto 决策：
+      请基于第 R{{run.round}} 轮归档产物 `HANDOFF_STATE.md`、`OPTIMIZATION_LOG.md` 与基准报告 `rounds/r{{run.round}}/benchmark.md`（或 `perf-report.md`）做出结构化 Pareto 决策：
       - 累计 Token：`{{run.totalTokens}}` | 预估成本：`${{run.estimatedCostUsd}}` | 缓存命中率：`{{run.cacheHitRate}}`
 
       分支选择准则：
@@ -578,6 +589,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     skills:
       - "{{inputs.domainSkills}}"

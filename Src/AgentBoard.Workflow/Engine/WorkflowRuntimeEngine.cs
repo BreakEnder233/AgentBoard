@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -139,6 +140,35 @@ public sealed class WorkflowRuntimeEngine
         ArgumentNullException.ThrowIfNull(run);
         return JsonSerializer.Deserialize<CompiledWorkflowGraph>(run.CompiledGraphJson, BoardJsonOptions.McpCompact)
             ?? throw new InvalidOperationException($"无法反序列化工作流运行 '{run.RunId}' 的 CompiledGraphJson。");
+    }
+
+    /// <summary>
+    /// 解析步骤生效的最大循环次数：优先读取已冻结的 <see cref="CompiledWorkflowStep.MaxIterations"/>；
+    /// 若仍存在未冻结的 <see cref="CompiledWorkflowStep.MaxIterationsTemplate"/>，则基于运行期输入逐层求值并钳位至 [1, 50]。
+    /// </summary>
+    public static int? ResolveEffectiveMaxIterations(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (!string.IsNullOrWhiteSpace(step.MaxIterationsTemplate))
+        {
+            Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(run, graph);
+            WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootInputs);
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.MaxIterationsTemplate)
+                ? WorkflowTemplateRenderer.Render(step.MaxIterationsTemplate, ctx).Trim()
+                : step.MaxIterationsTemplate.Trim();
+            if (int.TryParse(rendered, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            {
+                return Math.Clamp(parsed, WorkflowLimits.MinMaxIterations, WorkflowLimits.MaxMaxIterations);
+            }
+        }
+
+        return step.MaxIterations;
     }
 
     public WorkflowStartResult StartRun(CompiledWorkflowGraph graph, WorkflowStartOptions options)
@@ -513,12 +543,13 @@ public sealed class WorkflowRuntimeEngine
         // Dual-counter: LoopDomainIterations increments ONLY when traversing a loop edge!
         bool loopLimitTriggered = false;
         CompiledWorkflowEdge effectiveEdge = chosenEdge;
+        int? effectiveMaxIterations = ResolveEffectiveMaxIterations(run, graph, currentStep);
         if (chosenEdge.IsLoopEdge)
         {
             int nextLoopCount = currentLoopCountBefore + 1;
             run.LoopDomainIterations[currentLoopKey] = nextLoopCount;
 
-            if (currentStep.MaxIterations.HasValue && nextLoopCount >= currentStep.MaxIterations.Value)
+            if (effectiveMaxIterations.HasValue && nextLoopCount >= effectiveMaxIterations.Value)
             {
                 loopLimitTriggered = true;
                 CompiledWorkflowEdge? maxEdge = currentStep.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.OnMaxIterations);
@@ -839,6 +870,7 @@ public sealed class WorkflowRuntimeEngine
         }
 
         // Handle built-in terminals ($escalate / $fail) or standalone subflow exit
+        int? effectiveMaxForMsg = ResolveEffectiveMaxIterations(run, graph, currentStep);
         if (string.Equals(effectiveEdge.ToStepId, WorkflowTargets.Escalate, StringComparison.Ordinal))
         {
             run.Status = WorkflowRunStatus.Escalated;
@@ -848,7 +880,7 @@ public sealed class WorkflowRuntimeEngine
             run.OutcomeSummary = budgetTriggered
                 ? (summary ?? "工作流触发预算上限，已升级人工处理。")
                 : (loopLimitTriggered
-                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），已升级人工处理。"
+                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{effectiveMaxForMsg}），已升级人工处理。"
                     : summary ?? error ?? $"步骤 '{currentStep.Id}' 触发升级人工处理（$escalate）。");
             run.LastError = run.OutcomeSummary;
             run.CompletedAtUtc = now;
@@ -874,7 +906,7 @@ public sealed class WorkflowRuntimeEngine
             run.LastError = budgetTriggered
                 ? (error ?? summary ?? "工作流触发预算上限，终止失败。")
                 : (loopLimitTriggered
-                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），工作流终止失败。"
+                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{effectiveMaxForMsg}），工作流终止失败。"
                     : error ?? summary ?? $"步骤 '{currentStep.Id}' 触发终止失败（$fail）。");
             run.OutcomeSummary = run.LastError;
             run.CompletedAtUtc = now;
@@ -912,11 +944,21 @@ public sealed class WorkflowRuntimeEngine
                 CancelledBranchExecutions: cancelledBranchExecs);
         }
 
-        // Increment CurrentRound ONLY when effectiveEdge.StartsNewRound == true (and reset RoundStartCheckpointId)
+        // Increment CurrentRound ONLY when effectiveEdge.StartsNewRound == true (and reset RoundStartCheckpointId & review states)
         if (effectiveEdge.StartsNewRound)
         {
             run.CurrentRound = Math.Max(1, run.CurrentRound) + 1;
             run.RoundStartCheckpointId = null;
+            run.ReviewCheckpoints.Clear();
+            run.ReviewBranchStates.Clear();
+            List<string> reviewSlotKeys = run.SessionSlots
+                .Where(kv => kv.Value.IsReviewRole)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (string key in reviewSlotKeys)
+            {
+                run.SessionSlots.Remove(key);
+            }
         }
 
         return EnterNextStepAfterEdge(
@@ -1194,7 +1236,7 @@ public sealed class WorkflowRuntimeEngine
         CompiledWorkflowStep parallelStep,
         out List<CompiledWorkflowParallelBranch> skipped)
     {
-        List<CompiledWorkflowParallelBranch> active = [];
+        List<CompiledWorkflowParallelBranch> enabled = [];
         skipped = [];
         foreach (CompiledWorkflowParallelBranch branch in parallelStep.ParallelBranches)
         {
@@ -1208,7 +1250,45 @@ public sealed class WorkflowRuntimeEngine
                 }
             }
 
+            enabled.Add(branch);
+        }
+
+        if (!parallelStep.SkipPassedBranches || enabled.Count <= 1)
+        {
+            return enabled;
+        }
+
+        int nextParentAttempt = run.StepGlobalAttempts.TryGetValue(parallelStep.Id, out int pPrev) ? pPrev + 1 : 1;
+        if (nextParentAttempt < 2)
+        {
+            return enabled;
+        }
+
+        int currentRound = Math.Max(1, run.CurrentRound);
+        List<CompiledWorkflowParallelBranch> active = [];
+        List<WorkflowReviewBranchState> carriedCandidates = [];
+        foreach (CompiledWorkflowParallelBranch branch in enabled)
+        {
+            if (run.ReviewBranchStates.TryGetValue(branch.CompiledBranchId, out WorkflowReviewBranchState? prior)
+                && prior.Passed
+                && prior.RoundIndex == currentRound)
+            {
+                carriedCandidates.Add(prior);
+                continue;
+            }
+
             active.Add(branch);
+        }
+
+        // 保底：若全部启用分支都已标记通过（理论上不应回流），不空跑，全部保留执行
+        if (active.Count == 0)
+        {
+            return enabled;
+        }
+
+        foreach (WorkflowReviewBranchState carried in carriedCandidates)
+        {
+            carried.CarriedForwardInParallelAttempt = nextParentAttempt;
         }
 
         return active;
@@ -1726,7 +1806,8 @@ public sealed class WorkflowRuntimeEngine
             int sep = kvp.Key.IndexOf("::", StringComparison.Ordinal);
             string candidateId = sep >= 0 ? kvp.Key[(sep + 2)..] : kvp.Key;
             CompiledWorkflowStep? candidate = graph.FindStep(candidateId);
-            if (candidate is not null && candidate.MaxIterations.HasValue && kvp.Value >= candidate.MaxIterations.Value)
+            int? candidateMax = candidate is not null ? ResolveEffectiveMaxIterations(run, graph, candidate) : null;
+            if (candidate is not null && candidateMax.HasValue && kvp.Value >= candidateMax.Value)
             {
                 return candidate.Id;
             }
@@ -1899,16 +1980,50 @@ public sealed class WorkflowRuntimeEngine
                 continue;
             }
 
-            // Entering subflow domain from outside -> reset LoopDomainIterations inside this domain!
+            // Entering subflow domain from outside -> reset LoopDomainIterations & domain review states!
             resetDomains.Add(domainId);
             string exactPrefix = $"{domainId}::";
             string nestedPrefix = $"{domainId}/";
+            string colonPrefix = $"{domainId}:";
             List<string> keysToRemove = run.LoopDomainIterations.Keys
                 .Where(k => k.StartsWith(exactPrefix, StringComparison.Ordinal) || k.StartsWith(nestedPrefix, StringComparison.Ordinal))
                 .ToList();
             foreach (string key in keysToRemove)
             {
                 run.LoopDomainIterations.Remove(key);
+            }
+
+            List<string> reviewCpKeys = run.ReviewCheckpoints.Keys
+                .Where(k => string.Equals(k, domainId, StringComparison.Ordinal)
+                    || k.StartsWith(nestedPrefix, StringComparison.Ordinal)
+                    || k.StartsWith(colonPrefix, StringComparison.Ordinal))
+                .ToList();
+            foreach (string key in reviewCpKeys)
+            {
+                run.ReviewCheckpoints.Remove(key);
+            }
+
+            List<string> branchStateKeys = run.ReviewBranchStates
+                .Where(kv => string.Equals(kv.Value.SubflowDomainId, domainId, StringComparison.Ordinal)
+                    || (!string.IsNullOrEmpty(kv.Value.SubflowDomainId) && kv.Value.SubflowDomainId.StartsWith(nestedPrefix, StringComparison.Ordinal))
+                    || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (string key in branchStateKeys)
+            {
+                run.ReviewBranchStates.Remove(key);
+            }
+
+            List<string> reviewSlotKeys = run.SessionSlots
+                .Where(kv => kv.Value.IsReviewRole
+                    && (string.Equals(kv.Key, domainId, StringComparison.Ordinal)
+                        || kv.Key.StartsWith(colonPrefix, StringComparison.Ordinal)
+                        || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal)))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (string key in reviewSlotKeys)
+            {
+                run.SessionSlots.Remove(key);
             }
         }
 

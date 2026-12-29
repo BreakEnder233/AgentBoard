@@ -1792,7 +1792,7 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         public Action<string, string>? OnSendPrompt { get; set; }
 
         public string Name => name;
-        public HarnessCapabilities Capabilities => new() { DisplayName = name };
+        public HarnessCapabilities Capabilities => new() { DisplayName = name, SupportsSessionResume = true };
         public bool IsAvailable => true;
         public string StatusSummary => "ok";
 

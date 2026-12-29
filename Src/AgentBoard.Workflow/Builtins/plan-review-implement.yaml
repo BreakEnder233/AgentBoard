@@ -36,12 +36,23 @@ inputs:
     required: false
     default: ""
     description: 可选独立审查模型或档位（如 pro / flash；留空继承工单默认模型）
+  maxPlanReviewRounds:
+    type: string
+    required: false
+    default: "2"
+    description: 方案独立审查最大修订轮次（1..50，默认 2）
+  maxCodeReviewRounds:
+    type: string
+    required: false
+    default: "3"
+    description: 代码独立审查最大修订轮次（1..50，默认 3）
 steps:
   - id: explore
     title: 只读调研与上下文整理
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.exploreModel}}"
     evidenceKind: artifact
     prompt: |
@@ -63,11 +74,14 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.planModel}}"
     evidenceKind: plan
     governanceBridge: submit_plan
     prompt: |
       基于调研结论（{{steps.explore.summary}}），在工单专属存储空间编写清晰、可落地的实施方案 `{{inputs.planPath}}`（严禁修改仓库代码）。
+      精简方案纪律：推荐控制在 `<= 12 KB` / 300 行以内（硬上限 32 KB），聚焦目标、架构/接口契约、关键锚点与验收判据，严禁粘贴大段逐行伪代码或完整源码。
+
       方案须包含：
       1. 目标与非目标、架构/接口变更设计；
       2. 精确的建议修改范围（ProposedScopes）；
@@ -77,6 +91,14 @@ steps:
         required: true
         role: plan
         description: 实施方案文档
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: artifact_exists
+          artifactPath: "{{inputs.planPath}}"
+          nonEmpty: true
+          maxBytes: 32768
+          description: 实施方案文档必须存在、非空且严格 <= 32768 字节
     next: plan_review
 
   - id: plan_review
@@ -89,6 +111,7 @@ steps:
       updatePlanOnFix: "true"
       reviewModel: "{{inputs.reviewModel}}"
       fixModel: "{{inputs.planModel}}"
+      maxReviewRounds: "{{inputs.maxPlanReviewRounds}}"
     exits:
       consensus: approve_plan
       escalated: $escalate
@@ -110,6 +133,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.planModel}}"
     evidenceKind: plan
     governanceBridge: update_plan
@@ -124,6 +148,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     prompt: |
@@ -139,6 +164,7 @@ steps:
       verifyPreset: "{{inputs.verifyPreset}}"
       fixModel: "{{inputs.implementModel}}"
       reviewModel: "{{inputs.reviewModel}}"
+      maxReviewRounds: "{{inputs.maxCodeReviewRounds}}"
     exits:
       passed: deliver
       escalated: $escalate
@@ -157,6 +183,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     prompt: |

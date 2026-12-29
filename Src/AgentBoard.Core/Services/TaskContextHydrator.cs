@@ -20,6 +20,12 @@ public static partial class TaskContextHydrator
     private const int SINGLE_LINE_WINDOW_AFTER = 25;
     private const int RANGE_MERGE_GAP_LINES = 3;
 
+    public const string DIRECTORY_REF_REASON = "目录参考（目录本身不全文内联，请按需读取其中目标文件）";
+
+    public static bool IsDirectoryDeferredRef(DeferredContextRef? item) =>
+        item is not null &&
+        string.Equals(item.Reason, DIRECTORY_REF_REASON, StringComparison.Ordinal);
+
     [GeneratedRegex(@":(\d+)(?:-(\d+))?$", RegexOptions.Compiled)]
     private static partial Regex TrailingLineRangeRegex();
 
@@ -63,6 +69,7 @@ public static partial class TaskContextHydrator
         List<DeferredContextRef> deferred = [];
         List<ResolvedSegment> resolvedSegments = [];
         Dictionary<string, string[]> fileLinesCache = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenDirectoryRefs = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (string rawEntry in contextRefs)
         {
@@ -105,6 +112,22 @@ public static partial class TaskContextHydrator
                     Note = parsed.Note,
                     Reason = "敏感凭据文件已跳过自动内联"
                 });
+                continue;
+            }
+
+            if (Directory.Exists(fullPath))
+            {
+                string dirRel = relativePath.TrimEnd('/');
+                if (seenDirectoryRefs.Add(dirRel))
+                {
+                    deferred.Add(new DeferredContextRef
+                    {
+                        OriginalRef = trimmed,
+                        RelativePath = dirRel,
+                        Note = parsed.Note,
+                        Reason = DIRECTORY_REF_REASON
+                    });
+                }
                 continue;
             }
 

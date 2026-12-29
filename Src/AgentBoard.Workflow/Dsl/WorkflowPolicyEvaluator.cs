@@ -872,7 +872,7 @@ public static class WorkflowPolicyEvaluator
             if (s.Kind == WorkflowStepKind.Agent)
             {
                 return s.Workspace == WorkflowWorkspaceMode.ReadOnly
-                    && s.Session == WorkflowSessionMode.Fresh
+                    && HasIsolatedReviewSession(stepMap.Values, s.Session, s.SessionKey)
                     && (s.EvidenceKind == WorkflowEvidenceKind.Review
                         || s.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit);
             }
@@ -881,7 +881,7 @@ public static class WorkflowPolicyEvaluator
             {
                 return s.ParallelBranches.Any(b =>
                     b.Workspace == WorkflowWorkspaceMode.ReadOnly
-                    && b.Session == WorkflowSessionMode.Fresh
+                    && HasIsolatedReviewSession(stepMap.Values, b.Session, b.SessionKey)
                     && (b.EvidenceKind == WorkflowEvidenceKind.Review
                         || b.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit));
             }
@@ -1450,8 +1450,8 @@ public static class WorkflowPolicyEvaluator
             return false;
         }
 
-        // 必须 session: fresh + workspace: read_only
-        if (step.Session != WorkflowSessionMode.Fresh || step.Workspace != WorkflowWorkspaceMode.ReadOnly)
+        // 必须独立会话（session: fresh 或 session: reuse + 独立于写步骤的角色 sessionKey）+ workspace: read_only
+        if (!HasIsolatedReviewSession(graph.Steps, step.Session, step.SessionKey) || step.Workspace != WorkflowWorkspaceMode.ReadOnly)
         {
             return false;
         }
@@ -1529,7 +1529,8 @@ public static class WorkflowPolicyEvaluator
                 continue;
             }
 
-            if (branch.Workspace != WorkflowWorkspaceMode.ReadOnly || branch.Session != WorkflowSessionMode.Fresh)
+            if (branch.Workspace != WorkflowWorkspaceMode.ReadOnly
+                || !HasIsolatedReviewSession(graph.Steps, branch.Session, branch.SessionKey))
             {
                 return false;
             }
@@ -1581,6 +1582,36 @@ public static class WorkflowPolicyEvaluator
             }
 
             return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasIsolatedReviewSession(
+        IEnumerable<CompiledWorkflowStep> allSteps,
+        WorkflowSessionMode session,
+        string? sessionKey)
+    {
+        if (session == WorkflowSessionMode.Fresh)
+        {
+            return true;
+        }
+
+        if (session != WorkflowSessionMode.Reuse || string.IsNullOrWhiteSpace(sessionKey))
+        {
+            return false;
+        }
+
+        string normalizedKey = sessionKey.Trim();
+        foreach (CompiledWorkflowStep other in allSteps)
+        {
+            if (other.Kind == WorkflowStepKind.Agent
+                && (other.Workspace == WorkflowWorkspaceMode.Isolated || other.EvidenceKind == WorkflowEvidenceKind.Code)
+                && !string.IsNullOrWhiteSpace(other.SessionKey)
+                && string.Equals(other.SessionKey.Trim(), normalizedKey, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
         }
 
         return true;

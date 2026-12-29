@@ -1078,26 +1078,24 @@ export function createDshBridge(ctx, options = {}) {
       throw err;
     }
 
-    if (options?.liveSteering) {
-      let currentState = null;
-      try {
-        currentState = await readSessionState(controller, id);
-      } catch (err) {
-        if (isSessionNotFoundError(err)) {
-          const notFound = new Error(`会话不存在：${id}`);
-          notFound.statusCode = 404;
-          notFound.code = 'STEERING_SESSION_NOT_FOUND';
-          throw notFound;
-        }
+    let currentState = null;
+    try {
+      currentState = await readSessionState(controller, id);
+    } catch (err) {
+      if (isSessionNotFoundError(err)) {
+        const notFound = new Error(`会话不存在：${id}`);
+        notFound.statusCode = 404;
+        notFound.code = 'STEERING_SESSION_NOT_FOUND';
+        throw notFound;
       }
-      const cached = sessionMeta.get(id);
-      const runState = currentState ? resolveSessionRunState(currentState, cached) : (cached?.archived ? 'Exited' : 'Running');
-      if (runState === 'Exited' || runState === 'Cancelling') {
-        const err = new Error(`会话 ${id} 当前状态为 ${runState}，无法即时追发，请降级至下一步骤边界队列`);
-        err.statusCode = 409;
-        err.code = 'STEERING_DEGRADED';
-        throw err;
-      }
+    }
+    const cached = sessionMeta.get(id);
+    const runState = currentState ? resolveSessionRunState(currentState, cached) : (cached?.archived ? 'Exited' : 'Running');
+    if (runState === 'Exited' || runState === 'Cancelling' || runState === 'Archived') {
+      const err = new Error(`会话 ${id} 当前状态为 ${runState}，无法追发，请降级冷启动或排队至下一步骤边界`);
+      err.statusCode = 409;
+      err.code = options?.liveSteering ? 'STEERING_DEGRADED' : 'SESSION_NOT_ACTIVE';
+      throw err;
     }
 
     const meta = sessionMeta.get(id);

@@ -548,8 +548,11 @@ public sealed class CompiledWorkflowStep
 
     // Loop bounds
     public int? MaxIterations { get; set; }
+    public string? MaxIterationsTemplate { get; set; }
     public string? OnMaxIterations { get; set; }
     public bool IsSyntheticRetryGate { get; set; }
+    public bool AutoConvergeAtMaxIterations { get; set; }
+    public string? AutoConvergeAtMaxIterationsTemplate { get; set; }
 
     // Checkpoints, diff injection & host resource lock
     public WorkflowCheckpointMode Checkpoint { get; set; } = WorkflowCheckpointMode.None;
@@ -561,11 +564,15 @@ public sealed class CompiledWorkflowStep
 
     // Parallel fan-out properties
     public WorkflowParallelJoinMode JoinMode { get; set; } = WorkflowParallelJoinMode.All;
+    public bool SkipPassedBranches { get; set; }
+    public string? SkipPassedBranchesTemplate { get; set; }
     public List<CompiledWorkflowParallelBranch> ParallelBranches { get; set; } = [];
 
     // Agent properties
     public WorkflowWorkspaceMode Workspace { get; set; } = WorkflowWorkspaceMode.Inherit;
     public WorkflowSessionMode Session { get; set; } = WorkflowSessionMode.Reuse;
+    public string? SessionKey { get; set; }
+    public int? MaxSlotReuseTurns { get; set; }
     public WorkflowSessionLocalFallback SessionLocalFallback { get; set; } = WorkflowSessionLocalFallback.SameSession;
     public string? Adapter { get; set; }
     public string? Model { get; set; }
@@ -670,6 +677,8 @@ public sealed class CompiledWorkflowParallelBranch
     public List<string> SubflowStack { get; set; } = [];
     public WorkflowWorkspaceMode Workspace { get; set; } = WorkflowWorkspaceMode.ReadOnly;
     public WorkflowSessionMode Session { get; set; } = WorkflowSessionMode.Fresh;
+    public string? SessionKey { get; set; }
+    public int? MaxSlotReuseTurns { get; set; }
     public WorkflowSessionLocalFallback SessionLocalFallback { get; set; } = WorkflowSessionLocalFallback.Subagent;
     public string? Adapter { get; set; }
     public string? Model { get; set; }
@@ -704,6 +713,8 @@ public sealed class CompiledWorkflowParallelBranch
             SubflowStack = [.. SubflowStack],
             Workspace = Workspace,
             Session = Session,
+            SessionKey = SessionKey,
+            MaxSlotReuseTurns = MaxSlotReuseTurns,
             SessionLocalFallback = SessionLocalFallback,
             Adapter = Adapter,
             Model = Model,
@@ -742,6 +753,7 @@ public sealed class CompiledWorkflowCheckItem
 {
     public WorkflowCheckKind Kind { get; set; }
     public string? Description { get; set; }
+    public string? When { get; set; }
     public string? ArtifactPath { get; set; }
     public string? PathScope { get; set; }
     public bool NonEmpty { get; set; } = true;

@@ -1247,6 +1247,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
             Capabilities = new HarnessCapabilities
             {
                 DisplayName = name,
+                SupportsSessionResume = true,
                 PromptProfile = new HarnessPromptProfile
                 {
                     WaitCommandGuidance = waitGuidance

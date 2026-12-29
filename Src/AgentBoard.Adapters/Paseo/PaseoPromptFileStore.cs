@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBoard.Core.Constants;
 
 namespace AgentBoard.Adapters.Paseo;
 
@@ -55,10 +56,6 @@ internal sealed class PaseoPromptFileStore
         }
 
         Directory.CreateDirectory(targetDir);
-        if (usingGlobalTemp)
-        {
-            CleanupExpiredTempPromptFiles(targetDir, TimeSpan.FromDays(7));
-        }
 
         string filePath = Path.Combine(
             targetDir,
@@ -68,6 +65,16 @@ internal sealed class PaseoPromptFileStore
             promptContent,
             Utf8NoBom,
             cancellationToken).ConfigureAwait(false);
+
+        if (ShouldRunRollingCleanup(targetDir, usingGlobalTemp))
+        {
+            CleanupExpiredAndOverflowPromptFiles(
+                targetDir,
+                maxAge: TimeSpan.FromDays(7),
+                maxRetainedCount: BoardCoreConsts.MAX_RETAINED_INTERNAL_DISPATCH_PROMPTS,
+                minRetentionWindow: TimeSpan.FromMinutes(BoardCoreConsts.INTERNAL_DISPATCH_PROMPT_MIN_RETENTION_MINUTES));
+        }
+
         return filePath;
     }
 
@@ -133,16 +140,86 @@ internal sealed class PaseoPromptFileStore
         }
     }
 
-    private static void CleanupExpiredTempPromptFiles(string dir, TimeSpan maxAge)
+    internal static bool ShouldRunRollingCleanup(string targetDir, bool usingGlobalTemp)
+    {
+        if (usingGlobalTemp)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetDir))
+        {
+            return false;
+        }
+
+        string trimmed = targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string leafName = Path.GetFileName(trimmed);
+        return string.Equals(leafName, BoardCoreConsts.INTERNAL_STORAGE_DIR_NAME, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static void CleanupExpiredAndOverflowPromptFiles(
+        string dir,
+        TimeSpan maxAge,
+        int maxRetainedCount,
+        TimeSpan minRetentionWindow,
+        DateTime? utcNowOverride = null)
     {
         try
         {
-            DateTime cutoffUtc = DateTime.UtcNow - maxAge;
+            if (!Directory.Exists(dir))
+            {
+                return;
+            }
+
+            DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+            DateTime ttlCutoffUtc = nowUtc - maxAge;
+            DateTime minRetentionCutoffUtc = nowUtc - minRetentionWindow;
+            int retainLimit = Math.Max(0, maxRetainedCount);
+
+            List<(string Path, DateTime LastWriteTimeUtc)> surviving = [];
+
             foreach (string path in Directory.EnumerateFiles(dir, "dispatch-prompt-*.md"))
             {
-                if (File.GetLastWriteTimeUtc(path) < cutoffUtc)
+                DateTime lastWriteUtc;
+                try
                 {
-                    File.Delete(path);
+                    if (!File.Exists(path))
+                    {
+                        continue;
+                    }
+
+                    lastWriteUtc = File.GetLastWriteTimeUtc(path);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (lastWriteUtc < ttlCutoffUtc)
+                {
+                    TryDeleteFileQuietly(path);
+                    continue;
+                }
+
+                surviving.Add((path, lastWriteUtc));
+            }
+
+            if (surviving.Count <= retainLimit)
+            {
+                return;
+            }
+
+            surviving.Sort(static (a, b) =>
+            {
+                int cmp = b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b.Path, a.Path);
+            });
+
+            for (int i = retainLimit; i < surviving.Count; i++)
+            {
+                if (surviving[i].LastWriteTimeUtc < minRetentionCutoffUtc)
+                {
+                    TryDeleteFileQuietly(surviving[i].Path);
                 }
             }
         }

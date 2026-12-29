@@ -74,6 +74,11 @@ public static class WorkflowDynamicSkillBinder
                 mutated = true;
             }
 
+            if (BindStepStage2Templates(step, GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
             if (BindCheckCandidateMatchModes(step.Checks, step.Id, "checks", GetStepInputsCtx, diagnostics))
             {
                 mutated = true;
@@ -120,6 +125,12 @@ public static class WorkflowDynamicSkillBinder
                 {
                     branch.IncludeDiff = BindIncludeDiff(branch.IncludeDiffTemplate, branch.CompiledBranchId, GetBranchInputsCtx(), diagnostics);
                     branch.IncludeDiffTemplate = null;
+                    mutated = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(branch.SessionKey) && WorkflowTemplateRenderer.ContainsTemplateToken(branch.SessionKey))
+                {
+                    branch.SessionKey = WorkflowTemplateRenderer.Render(branch.SessionKey, GetBranchInputsCtx()).Trim();
                     mutated = true;
                 }
 
@@ -215,6 +226,11 @@ public static class WorkflowDynamicSkillBinder
                 mutated = true;
             }
 
+            if (BindStepStage2Templates(step, GetStepInputsCtx, diagnostics))
+            {
+                mutated = true;
+            }
+
             if (BindCheckCandidateMatchModes(step.Checks, step.Id, "checks", GetStepInputsCtx, diagnostics))
             {
                 mutated = true;
@@ -261,6 +277,12 @@ public static class WorkflowDynamicSkillBinder
                 {
                     branch.IncludeDiff = BindIncludeDiff(branch.IncludeDiffTemplate, branch.CompiledBranchId, GetBranchInputsCtx(), diagnostics);
                     branch.IncludeDiffTemplate = null;
+                    mutated = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(branch.SessionKey) && WorkflowTemplateRenderer.ContainsTemplateToken(branch.SessionKey))
+                {
+                    branch.SessionKey = WorkflowTemplateRenderer.Render(branch.SessionKey, GetBranchInputsCtx()).Trim();
                     mutated = true;
                 }
 
@@ -331,11 +353,99 @@ public static class WorkflowDynamicSkillBinder
             return WorkflowDiffMode.Cumulative;
         }
 
+        if (string.Equals(rendered, "since_last_review", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(rendered, "sincelastreview", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(rendered, "since-last-review", StringComparison.OrdinalIgnoreCase))
+        {
+            return WorkflowDiffMode.SinceLastReview;
+        }
+
         diagnostics.Add(new WorkflowDiagnostic(
             "INVALID_INCLUDE_DIFF",
-            $"步骤 '{ownerId}' 的 includeDiff 运行期绑定结果 '{rendered}' 无效（允许值：none, round, cumulative）。",
+            $"步骤 '{ownerId}' 的 includeDiff 运行期绑定结果 '{rendered}' 无效（允许值：none, round, cumulative, since_last_review）。",
             ownerId));
         return WorkflowDiffMode.None;
+    }
+
+    private static bool BindStepStage2Templates(
+        CompiledWorkflowStep step,
+        Func<WorkflowTemplateContext> getInputsCtx,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        bool mutated = false;
+
+        if (!string.IsNullOrWhiteSpace(step.MaxIterationsTemplate))
+        {
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.MaxIterationsTemplate)
+                ? WorkflowTemplateRenderer.Render(step.MaxIterationsTemplate, getInputsCtx()).Trim()
+                : step.MaxIterationsTemplate.Trim();
+            if (int.TryParse(rendered, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                && parsed >= WorkflowLimits.MinMaxIterations
+                && parsed <= WorkflowLimits.MaxMaxIterations)
+            {
+                step.MaxIterations = parsed;
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_MAX_ITERATIONS",
+                    $"步骤 '{step.Id}' 的 maxIterations 运行期绑定结果 '{rendered}' 无效（须为 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间的整数）。",
+                    step.Id));
+            }
+
+            step.MaxIterationsTemplate = null;
+            mutated = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(step.SkipPassedBranchesTemplate))
+        {
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.SkipPassedBranchesTemplate)
+                ? WorkflowTemplateRenderer.Render(step.SkipPassedBranchesTemplate, getInputsCtx()).Trim()
+                : step.SkipPassedBranchesTemplate.Trim();
+            if (WorkflowCompiler.TryParseFlexibleBool(rendered, out bool parsedSkip))
+            {
+                step.SkipPassedBranches = parsedSkip;
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_SKIP_PASSED_BRANCHES",
+                    $"步骤 '{step.Id}' 的 skipPassedBranches 运行期绑定结果 '{rendered}' 无效（须为 true 或 false）。",
+                    step.Id));
+            }
+
+            step.SkipPassedBranchesTemplate = null;
+            mutated = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(step.AutoConvergeAtMaxIterationsTemplate))
+        {
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.AutoConvergeAtMaxIterationsTemplate)
+                ? WorkflowTemplateRenderer.Render(step.AutoConvergeAtMaxIterationsTemplate, getInputsCtx()).Trim()
+                : step.AutoConvergeAtMaxIterationsTemplate.Trim();
+            if (WorkflowCompiler.TryParseFlexibleBool(rendered, out bool parsedAuto))
+            {
+                step.AutoConvergeAtMaxIterations = parsedAuto;
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_AUTO_CONVERGE_VALUE",
+                    $"步骤 '{step.Id}' 的 autoConvergeAtMaxIterations 运行期绑定结果 '{rendered}' 无效（须为 true 或 false）。",
+                    step.Id));
+            }
+
+            step.AutoConvergeAtMaxIterationsTemplate = null;
+            mutated = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(step.SessionKey) && WorkflowTemplateRenderer.ContainsTemplateToken(step.SessionKey))
+        {
+            step.SessionKey = WorkflowTemplateRenderer.Render(step.SessionKey, getInputsCtx()).Trim();
+            mutated = true;
+        }
+
+        return mutated;
     }
 
     private static bool BindCheckCandidateMatchModes(

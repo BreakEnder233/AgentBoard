@@ -87,6 +87,7 @@ public static partial class WorkflowValidator
         ValidateTopLevelConfigs(graph, stepMap, diagnostics);
         ValidateBrickMetadata(graph, diagnostics);
         ValidateStepSemantics(graph, stepMap, validStepAndBranchIds, diagnostics);
+        ValidateSessionSlotIsolation(graph, diagnostics);
         ValidateStepRoutingConfigs(graph, diagnostics);
         ValidateCompiledStepTemplateReferences(graph, validStepAndBranchIds, diagnostics);
         ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
@@ -223,6 +224,60 @@ public static partial class WorkflowValidator
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(step.MaxIterationsTemplate))
+            {
+                ValidateStepInputsOnlyField(
+                    graph,
+                    step,
+                    step.Id,
+                    step.MaxIterationsTemplate,
+                    "maxIterations",
+                    "INVALID_MAX_ITERATIONS_TEMPLATE",
+                    "INVALID_MAX_ITERATIONS_TEMPLATE",
+                    diagnostics);
+
+                if (string.IsNullOrWhiteSpace(step.OnMaxIterations))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "MISSING_ON_MAX_ITERATIONS",
+                        $"步骤 '{step.Id}' 声明了 maxIterations 模板但缺少 onMaxIterations。",
+                        step.Id));
+                }
+            }
+
+            if (step.MaxSlotReuseTurns.HasValue
+                && (step.MaxSlotReuseTurns.Value < WorkflowLimits.MinMaxSlotReuseTurns || step.MaxSlotReuseTurns.Value > WorkflowLimits.MaxMaxSlotReuseTurns))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_MAX_SLOT_REUSE_TURNS",
+                    $"步骤 '{step.Id}' 的 maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间。",
+                    step.Id));
+            }
+
+            if ((step.SkipPassedBranches || !string.IsNullOrWhiteSpace(step.SkipPassedBranchesTemplate))
+                && step.Kind != WorkflowStepKind.Parallel)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SKIP_PASSED_BRANCHES_ONLY_FOR_PARALLEL",
+                    $"步骤 '{step.Id}'（类型 {step.Kind}）不支持 skipPassedBranches（仅 parallel 步骤支持）。",
+                    step.Id));
+            }
+
+            if (step.AutoConvergeAtMaxIterations || !string.IsNullOrWhiteSpace(step.AutoConvergeAtMaxIterationsTemplate))
+            {
+                bool hasBoundedLoop = (step.MaxIterations.HasValue || !string.IsNullOrWhiteSpace(step.MaxIterationsTemplate))
+                    && !string.IsNullOrWhiteSpace(step.OnMaxIterations);
+                if (step.Kind != WorkflowStepKind.Verify
+                    || step.VerifyMode != WorkflowVerifyMode.Check
+                    || !hasBoundedLoop)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "AUTO_CONVERGE_REQUIRES_BOUNDED_CHECK_VERIFY",
+                        $"步骤 '{step.Id}' 的 autoConvergeAtMaxIterations 仅允许用于带有限循环（maxIterations + onMaxIterations）的 verify(mode: check) 步骤。",
+                        step.Id));
+                }
+            }
+
             switch (step.Kind)
             {
                 case WorkflowStepKind.Agent:
@@ -261,7 +316,7 @@ public static partial class WorkflowValidator
 
                     if (step.ExitConditions is not null)
                     {
-                        ValidateExitConditions(step.Id, step.ExitConditions, validStepAndBranchIds, diagnostics);
+                        ValidateExitConditions(graph, step, step.Id, step.ExitConditions, validStepAndBranchIds, diagnostics);
                     }
                     foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
                     {
@@ -497,6 +552,7 @@ public static partial class WorkflowValidator
         }
 
         HashSet<string> seenBranchIds = new(StringComparer.Ordinal);
+        HashSet<string> seenSessionKeys = new(StringComparer.OrdinalIgnoreCase);
         string siblingPrefix = step.Id + "/";
         foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
         {
@@ -516,11 +572,28 @@ public static partial class WorkflowValidator
                     branch.CompiledBranchId));
             }
 
-            if (branch.Session != WorkflowSessionMode.Fresh)
+            if (branch.Session != WorkflowSessionMode.Fresh && string.IsNullOrWhiteSpace(branch.SessionKey))
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED",
-                    $"parallel 分支 '{branch.CompiledBranchId}' 强制要求独立新会话（session: fresh）。",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 使用 session: reuse 时必须声明唯一的 sessionKey（否则强制要求 session: fresh）。",
+                    branch.CompiledBranchId));
+            }
+
+            if (!string.IsNullOrWhiteSpace(branch.SessionKey) && !seenSessionKeys.Add(branch.SessionKey))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "PARALLEL_DUPLICATE_SESSION_KEY",
+                    $"parallel 步骤 '{step.Id}' 内多个并行分支声明了重复的 sessionKey '{branch.SessionKey}'。",
+                    branch.CompiledBranchId));
+            }
+
+            if (branch.MaxSlotReuseTurns.HasValue
+                && (branch.MaxSlotReuseTurns.Value < WorkflowLimits.MinMaxSlotReuseTurns || branch.MaxSlotReuseTurns.Value > WorkflowLimits.MaxMaxSlotReuseTurns))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_MAX_SLOT_REUSE_TURNS",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 的 maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间。",
                     branch.CompiledBranchId));
             }
 
@@ -552,7 +625,7 @@ public static partial class WorkflowValidator
 
             if (branch.ExitConditions is not null)
             {
-                ValidateExitConditions(branch.CompiledBranchId, branch.ExitConditions, validStepAndBranchIds, diagnostics);
+                ValidateExitConditions(graph, syntheticStep, branch.CompiledBranchId, branch.ExitConditions, validStepAndBranchIds, diagnostics);
             }
 
             void CheckNoSiblingRef(string? template)
@@ -750,6 +823,8 @@ public static partial class WorkflowValidator
     }
 
     private static void ValidateExitConditions(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep ownerStep,
         string ownerStepId,
         CompiledWorkflowExitConditions exitConditions,
         HashSet<string> validStepAndBranchIds,
@@ -773,10 +848,12 @@ public static partial class WorkflowValidator
             return;
         }
 
-        ValidateCheckItems(ownerStepId, exitConditions.Checks, validStepAndBranchIds, diagnostics, "exitConditions.checks");
+        ValidateCheckItems(graph, ownerStep, ownerStepId, exitConditions.Checks, validStepAndBranchIds, diagnostics, "exitConditions.checks");
     }
 
     private static void ValidateCheckItems(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep ownerStep,
         string ownerStepId,
         IReadOnlyList<CompiledWorkflowCheckItem> checks,
         HashSet<string> validStepAndBranchIds,
@@ -786,6 +863,28 @@ public static partial class WorkflowValidator
         for (int i = 0; i < checks.Count; i++)
         {
             CompiledWorkflowCheckItem item = checks[i];
+            if (item.When is not null)
+            {
+                if (string.IsNullOrWhiteSpace(item.When))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_WHEN_EXPRESSION",
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].when 表达式不能为空白。",
+                        ownerStepId));
+                }
+                else
+                {
+                    ValidateStepInputsOnlyField(
+                        graph,
+                        ownerStep,
+                        ownerStepId,
+                        item.When,
+                        $"{fieldLabel}[{i}].when",
+                        "WHEN_STEP_TEMPLATE_FORBIDDEN",
+                        "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
+                        diagnostics);
+                }
+            }
             if (!string.IsNullOrWhiteSpace(item.PathScope)
                 && item.PathScope is not ("storage" or "workspace" or "auto"))
             {
@@ -1009,7 +1108,7 @@ public static partial class WorkflowValidator
 
             if (hasComposableChecks)
             {
-                ValidateCheckItems(step.Id, step.Checks, validStepAndBranchIds, diagnostics, "checks");
+                ValidateCheckItems(graph, step, step.Id, step.Checks, validStepAndBranchIds, diagnostics, "checks");
             }
         }
         else if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
@@ -1992,6 +2091,102 @@ public static partial class WorkflowValidator
         }
 
         return false;
+    }
+
+    private static void ValidateSessionSlotIsolation(
+        CompiledWorkflowGraph graph,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        // 收集所有被 reviewer_independent.StepIds 引用的独立评审步骤/分支
+        HashSet<string> multiReviewerStepIds = new(StringComparer.Ordinal);
+        void CollectReviewerIds(IReadOnlyList<CompiledWorkflowCheckItem>? checks)
+        {
+            if (checks is null)
+            {
+                return;
+            }
+
+            foreach (CompiledWorkflowCheckItem item in checks)
+            {
+                if (item.Kind == WorkflowCheckKind.ReviewerIndependent && item.StepIds.Count > 0)
+                {
+                    foreach (string revId in item.StepIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(revId))
+                        {
+                            multiReviewerStepIds.Add(revId);
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            CollectReviewerIds(step.Checks);
+            CollectReviewerIds(step.ExitConditions?.Checks);
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                CollectReviewerIds(branch.ExitConditions?.Checks);
+            }
+        }
+
+        // 精准收集独立评审角色槽位（仅限 ReadOnly + Review 或被 reviewer_independent.StepIds 显式引用）
+        // 不误杀 quick-bugfix/self_review（isolated）与 parent-wrapup-audit/record_audit_consensus
+        List<(string SlotKey, string StepId)> reviewRoleSlots = [];
+        Dictionary<string, string> authorRoleSlots = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (!string.IsNullOrWhiteSpace(step.SessionKey))
+            {
+                string key = step.SessionKey.Trim();
+                bool isIndependentReviewer =
+                    (step.Workspace == WorkflowWorkspaceMode.ReadOnly && step.EvidenceKind == WorkflowEvidenceKind.Review)
+                    || multiReviewerStepIds.Contains(step.Id);
+                bool isAuthorRole =
+                    step.Workspace == WorkflowWorkspaceMode.Isolated
+                    || step.EvidenceKind is WorkflowEvidenceKind.Code or WorkflowEvidenceKind.Plan;
+
+                if (isIndependentReviewer)
+                {
+                    reviewRoleSlots.Add((key, step.Id));
+                }
+
+                if (isAuthorRole && !authorRoleSlots.ContainsKey(key))
+                {
+                    authorRoleSlots[key] = step.Id;
+                }
+            }
+
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                if (string.IsNullOrWhiteSpace(branch.SessionKey))
+                {
+                    continue;
+                }
+
+                string key = branch.SessionKey.Trim();
+                bool isIndependentReviewer =
+                    (branch.Workspace == WorkflowWorkspaceMode.ReadOnly && branch.EvidenceKind == WorkflowEvidenceKind.Review)
+                    || multiReviewerStepIds.Contains(branch.CompiledBranchId);
+                if (isIndependentReviewer)
+                {
+                    reviewRoleSlots.Add((key, branch.CompiledBranchId));
+                }
+            }
+        }
+
+        foreach ((string slotKey, string reviewStepId) in reviewRoleSlots)
+        {
+            if (authorRoleSlots.TryGetValue(slotKey, out string? authorStepId))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "REVIEW_SLOT_SHARES_AUTHOR_KEY",
+                    $"独立评审步骤 '{reviewStepId}' 声明的 sessionKey '{slotKey}' 与作者/写入步骤 '{authorStepId}' 冲突，违反独立评审隔离约束。",
+                    reviewStepId));
+            }
+        }
     }
 
     private static void ValidateBrickMetadata(
