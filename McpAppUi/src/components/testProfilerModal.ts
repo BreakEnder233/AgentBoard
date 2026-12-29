@@ -206,6 +206,9 @@ export function createTestProfilerModal(
     const slowSuites = radarData?.slowestSuites || [];
     const slowCases = radarData?.latestProfile?.topSlowCases || [];
     const flaky = radarData?.flakyTests || [];
+    const health = radarData?.configHealth || previewData?.configHealth;
+    const slowClassThresholdMs = health?.advisorySlowClassMs ?? 30_000;
+    const slowCaseThresholdMs = health?.advisorySlowCaseMs ?? 5_000;
 
     const suitesHtml = slowSuites.length > 0
       ? `
@@ -227,9 +230,14 @@ export function createTestProfilerModal(
                   ? `${s.deltaVsBaselineMs > 0 ? '+' : ''}${formatMsDuration(s.deltaVsBaselineMs)}`
                   : '-';
                 const deltaCls = (s.deltaVsBaselineMs ?? 0) > 2000 ? 'style="color:var(--warn);font-weight:600;"' : '';
+                const effectiveDurationMs = s.latestDurationMs > 0 ? s.latestDurationMs : s.medianDurationMs;
+                const isSlowClass = slowClassThresholdMs > 0 && effectiveDurationMs >= slowClassThresholdMs;
+                const slowBadge = isSlowClass
+                  ? `<span class="prof-slow-badge" title="超过慢类告警阈值 ${esc(formatMsDuration(slowClassThresholdMs))}">慢类短板</span>`
+                  : '';
                 return `
-                  <tr>
-                    <td class="mono">${esc(s.suiteKey)}</td>
+                  <tr class="${isSlowClass ? 'is-bottleneck-row' : ''}">
+                    <td class="mono">${esc(s.suiteKey)}${slowBadge}</td>
                     <td>${esc(formatMsDuration(s.medianDurationMs))}</td>
                     <td>${esc(formatMsDuration(s.latestDurationMs))}</td>
                     <td ${deltaCls}>${esc(delta)}</td>
@@ -253,14 +261,20 @@ export function createTestProfilerModal(
               <tr><th>测试类 / 套件</th><th>用例名</th><th>耗时</th><th>结果</th></tr>
             </thead>
             <tbody>
-              ${slowCases.map(c => `
-                <tr>
-                  <td class="mono">${esc(c.suiteKey)}</td>
-                  <td class="mono">${esc(c.caseName)}</td>
-                  <td>${esc(formatMsDuration(c.durationMs))}</td>
-                  <td>${esc(c.outcome)}</td>
-                </tr>
-              `).join('')}
+              ${slowCases.map(c => {
+                const isSlowCase = slowCaseThresholdMs > 0 && c.durationMs >= slowCaseThresholdMs;
+                const slowCaseBadge = isSlowCase
+                  ? `<span class="prof-slow-badge" title="超过超慢单用例阈值 ${esc(formatMsDuration(slowCaseThresholdMs))}">超慢用例</span>`
+                  : '';
+                return `
+                  <tr class="${isSlowCase ? 'is-bottleneck-row' : ''}">
+                    <td class="mono">${esc(c.suiteKey)}</td>
+                    <td class="mono">${esc(c.caseName)}${slowCaseBadge}</td>
+                    <td>${esc(formatMsDuration(c.durationMs))}</td>
+                    <td>${esc(c.outcome)}</td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>

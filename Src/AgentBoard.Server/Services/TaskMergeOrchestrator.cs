@@ -10,6 +10,10 @@ using AgentBoard.Git.Services;
 
 namespace AgentBoard.Server.Services;
 
+public sealed record SubmitTaskDeliverableOutcome(
+    TaskItem Task,
+    IReadOnlyList<string> AdvisoryWarnings);
+
 /// <summary>
 /// 工单交付与串行合入编排协作者：
 /// 负责 <see cref="SubmitTaskDeliverableAsync"/> 全门禁交卷、<see cref="ProcessMergeAsync"/> 串行合入/独立 Diff 审阅/失败重试编排，
@@ -472,8 +476,42 @@ public sealed class TaskMergeOrchestrator
         string? selfReviewSummary = null,
         IReadOnlyList<string>? reviewFindings = null)
     {
+        SubmitTaskDeliverableOutcome outcome = await SubmitTaskDeliverableWithOutcomeAsync(
+            taskId,
+            completionSummary,
+            cancellationToken,
+            walkthroughDocPath,
+            walkthroughContent,
+            unresolved,
+            autoMergeOverride,
+            skipTestCheck,
+            allowWorkflowEngineCaller,
+            pushBranchOnBranchOnly,
+            remoteBranchOnBranchOnly,
+            selfReviewSummary,
+            reviewFindings).ConfigureAwait(false);
+        return outcome.Task;
+    }
+
+    public async Task<SubmitTaskDeliverableOutcome> SubmitTaskDeliverableWithOutcomeAsync(
+        long taskId,
+        string? completionSummary,
+        CancellationToken cancellationToken,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null,
+        IReadOnlyList<string>? unresolved = null,
+        bool? autoMergeOverride = null,
+        bool skipTestCheck = false,
+        bool allowWorkflowEngineCaller = false,
+        bool pushBranchOnBranchOnly = false,
+        string? remoteBranchOnBranchOnly = null,
+        string? selfReviewSummary = null,
+        IReadOnlyList<string>? reviewFindings = null)
+    {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        List<string> advisoryWarnings = [];
 
         TaskGovernanceService.EnsureTaskScopeConfigNotCorrupted(detail.Task, "提交交付物");
 
@@ -647,42 +685,23 @@ public sealed class TaskMergeOrchestrator
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
                 }
 
-                VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
-                if (scalePolicy.Enabled && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
+                if (filesToEvaluate.Count > 0)
                 {
-                    Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
-                    if (filesToEvaluate.Count > 0)
-                    {
-                        TaskScaleWaiver? activeWaiver = _governanceService.GetActiveScaleWaiver(detail.Task.Id, candidate.Fingerprint);
-                        TestDiffGuardResult guardResult = await TestDiffGuardEvaluator.EvaluateAsync(
-                            detail.Task.WorktreePath,
-                            candidate.BaselineId,
+                    TaskDeliveryGateService qualityGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                    DeliveryQualityGuardsEvaluationOutcome guardOutcome = await qualityGate
+                        .EvaluateDeliveryQualityGuardsAsync(
+                            detail,
+                            candidate,
                             filesToEvaluate,
-                            scalePolicy,
-                            activeWaiver,
                             _processRunner,
-                            supportsGitDiff: _vcsProvider.Capabilities.SupportsLocalCommit,
-                            vcsProvider: _vcsProvider,
-                            task: detail.Task,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
-                        if (!guardResult.Passed)
-                        {
-                            string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", guardResult.Violations)}";
-                            if (scalePolicy.BlockOnViolation)
-                            {
-                                List<string> suggestions = detail.Task.ParentTaskId.HasValue
-                                    ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\""]
-                                    : [$"请通过 CLI（agentboard gov grant-scale-waiver {detail.Task.Id}）或 REST（POST /api/tasks/{detail.Task.Id}/governance/grant-scale-waiver）授予定量豁免，或精简/拆分新增测试规模。"];
-                                throw new GovernanceGateException(
-                                    "TEST_SCALE_POLICY_VIOLATION",
-                                    detail.Task.Id,
-                                    summaryText,
-                                    candidateFingerprint: candidate.Fingerprint,
-                                    suggestedActions: suggestions);
-                            }
-
-                            _boardService.AppendTaskNotice(detail.Task.Id, $"[ScalePolicyWarning] {summaryText}");
-                        }
+                            _logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (guardOutcome.AdvisoryWarnings.Count > 0)
+                    {
+                        advisoryWarnings.AddRange(guardOutcome.AdvisoryWarnings);
                     }
                 }
 
@@ -706,6 +725,28 @@ public sealed class TaskMergeOrchestrator
                 }
 
                 _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
+            }
+            else if (candidate is not null)
+            {
+                Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
+                if (filesToEvaluate.Count > 0)
+                {
+                    TaskDeliveryGateService qualityGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService, _testQueueService);
+                    DeliveryQualityGuardsEvaluationOutcome guardOutcome = await qualityGate
+                        .EvaluateDeliveryQualityGuardsAsync(
+                            detail,
+                            candidate,
+                            filesToEvaluate,
+                            _processRunner,
+                            _logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (guardOutcome.AdvisoryWarnings.Count > 0)
+                    {
+                        advisoryWarnings.AddRange(guardOutcome.AdvisoryWarnings);
+                    }
+                }
             }
         }
         else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
@@ -803,14 +844,15 @@ public sealed class TaskMergeOrchestrator
             }
 
             await _tryRecordTaskLedgerAsync(deliveredTask, TaskExecutionCoordinator.ResolveLedgerPhase(deliveredTask), cancellationToken).ConfigureAwait(false);
-            return deliveredTask;
+            return new SubmitTaskDeliverableOutcome(deliveredTask, advisoryWarnings);
         }
 
-        return _boardService.MarkSubmittedForMerge(
+        TaskItem queuedTask = _boardService.MarkSubmittedForMerge(
             taskId,
             completionSummary,
             validatedWalkthrough,
             allowWorkflowEngineCaller: allowWorkflowEngineCaller);
+        return new SubmitTaskDeliverableOutcome(queuedTask, advisoryWarnings);
     }
 
     public static Dictionary<string, VcsFileEntry> BuildFilesForScaleEvaluation(VcsCandidateSnapshot candidate)

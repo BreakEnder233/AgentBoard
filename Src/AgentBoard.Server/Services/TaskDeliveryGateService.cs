@@ -6,11 +6,18 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Server.Services;
+
+public sealed record DeliveryQualityGuardsEvaluationOutcome(
+    IReadOnlyList<string> AdvisoryWarnings,
+    TestDiffGuardResult? TestDiffGuardResult = null,
+    CodeComplexityEvaluationResult? CodeComplexityResult = null);
 
 public sealed record WorkflowGovernanceBridgeOutcome(
     string? CandidateFingerprint = null,
@@ -2083,5 +2090,170 @@ public sealed class TaskDeliveryGateService
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 交卷期统一编排测试体量护栏（<see cref="TestDiffGuardEvaluator"/>）与生产代码复杂度护栏（<see cref="CodeComplexityGuardEvaluator"/>）。
+    /// Strict 模式违规抛出 <see cref="GovernanceGateException"/>；Advisory 模式违规写任务通知、结构化日志并收集至告警列表而不阻断交付；
+    /// 当存在基线不可用被跳过的文件时，无论 Strict/Advisory 均强制写入 Warning 级 SystemNotice 并透出告警。
+    /// </summary>
+    public async Task<DeliveryQualityGuardsEvaluationOutcome> EvaluateDeliveryQualityGuardsAsync(
+        TaskDetailSnapshot detail,
+        VcsCandidateSnapshot candidate,
+        IReadOnlyDictionary<string, VcsFileEntry> filesToEvaluate,
+        IProcessRunner processRunner,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(detail);
+        ArgumentNullException.ThrowIfNull(candidate);
+        ArgumentNullException.ThrowIfNull(filesToEvaluate);
+        ArgumentNullException.ThrowIfNull(processRunner);
+
+        if (filesToEvaluate.Count == 0)
+        {
+            return new DeliveryQualityGuardsEvaluationOutcome([]);
+        }
+
+        List<string> advisoryWarnings = [];
+        VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
+        TestDiffGuardResult? testGuardResult = null;
+        if (scalePolicy.Enabled &&
+            (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) || !_vcsProvider.Capabilities.SupportsLocalCommit))
+        {
+            TaskScaleWaiver? activeWaiver = _governanceService?.GetActiveScaleWaiver(detail.Task.Id, candidate.Fingerprint);
+            testGuardResult = await TestDiffGuardEvaluator.EvaluateAsync(
+                detail.Task.WorktreePath ?? string.Empty,
+                candidate.BaselineId,
+                filesToEvaluate,
+                scalePolicy,
+                activeWaiver,
+                processRunner,
+                supportsGitDiff: _vcsProvider.Capabilities.SupportsLocalCommit,
+                vcsProvider: _vcsProvider,
+                task: detail.Task,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (!testGuardResult.Passed)
+            {
+                string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", testGuardResult.Violations)}";
+                if (testGuardResult.ShouldBlock)
+                {
+                    List<string> suggestions = detail.Task.ParentTaskId.HasValue
+                        ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", testGuardResult.Violations)}\""]
+                        : [$"请通过 CLI（agentboard gov grant-scale-waiver {detail.Task.Id}）或 REST（POST /api/tasks/{detail.Task.Id}/governance/grant-scale-waiver）授予定量豁免，或精简/拆分新增测试规模。"];
+                    throw new GovernanceGateException(
+                        "TEST_SCALE_POLICY_VIOLATION",
+                        detail.Task.Id,
+                        summaryText,
+                        candidateFingerprint: candidate.Fingerprint,
+                        suggestedActions: suggestions);
+                }
+
+                string notice = $"[ScalePolicyWarning] {summaryText}";
+                _boardService.AppendTaskNotice(detail.Task.Id, notice, detail: "Warning");
+                logger?.LogWarning(
+                    "工单 #{TaskId} 测试体量/规范护栏触发 Advisory 告警（不阻断交付）：{Summary}",
+                    detail.Task.Id,
+                    summaryText);
+                advisoryWarnings.Add(notice);
+            }
+        }
+
+        CodeComplexityPolicyConfig complexityPolicy = _boardService.Config.CodeComplexityPolicy ?? new CodeComplexityPolicyConfig();
+        CodeComplexityEvaluationResult? complexityResult = null;
+        if (complexityPolicy.Enabled)
+        {
+            complexityResult = await CodeComplexityGuardEvaluator.EvaluateAsync(
+                filesToEvaluate,
+                complexityPolicy,
+                _vcsProvider,
+                detail.Task,
+                baselineRefOverride: candidate.BaselineId,
+                extraTestPathPatterns: scalePolicy.TestPathPatterns,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (complexityResult.SkippedBaselineUnavailableFiles.Count > 0)
+            {
+                string skippedPreview = string.Join("、", complexityResult.SkippedBaselineUnavailableFiles.Take(8));
+                if (complexityResult.SkippedBaselineUnavailableFiles.Count > 8)
+                {
+                    skippedPreview += $" 等共 {complexityResult.SkippedBaselineUnavailableFiles.Count} 个文件";
+                }
+
+                string skippedNotice = $"[CodeComplexityWarning] Warning: {complexityResult.SkippedBaselineUnavailableFiles.Count} 个文件基线不可用，已跳过复杂度增量校验：{skippedPreview}";
+                _boardService.AppendTaskNotice(detail.Task.Id, skippedNotice, detail: "Warning");
+                logger?.LogWarning(
+                    "工单 #{TaskId} 生产代码复杂度护栏跳过 {SkippedCount} 个基线不可用文件：{Files}",
+                    detail.Task.Id,
+                    complexityResult.SkippedBaselineUnavailableFiles.Count,
+                    skippedPreview);
+                advisoryWarnings.Add(skippedNotice);
+            }
+
+            if (complexityResult.ExemptionWarnings.Count > 0)
+            {
+                string exemptionPreview = string.Join("；", complexityResult.ExemptionWarnings.Take(5));
+                if (complexityResult.ExemptionWarnings.Count > 5)
+                {
+                    exemptionPreview += $" 等共 {complexityResult.ExemptionWarnings.Count} 处";
+                }
+
+                string exemptionNotice = $"[CodeComplexityWarning] 复杂度豁免标注告警：{exemptionPreview}";
+                _boardService.AppendTaskNotice(detail.Task.Id, exemptionNotice, detail: "Warning");
+                logger?.LogWarning(
+                    "工单 #{TaskId} 生产代码复杂度豁免标注告警：{Summary}",
+                    detail.Task.Id,
+                    exemptionPreview);
+                advisoryWarnings.Add(exemptionNotice);
+            }
+
+            if (!complexityResult.Passed)
+            {
+                string violationsPreview = string.Join("；", complexityResult.Violations.Take(5).Select(FormatCodeComplexityViolation));
+                if (complexityResult.Violations.Count > 5)
+                {
+                    violationsPreview += $" 等共 {complexityResult.Violations.Count} 处";
+                }
+
+                string summaryText = $"生产代码复杂度门禁未通过（共 {complexityResult.Violations.Count} 处）：{violationsPreview}";
+                if (complexityResult.ShouldBlock)
+                {
+                    List<string> suggestions =
+                    [
+                        "请拆分高圈复杂度/深嵌套方法或精简构造函数参数后重新测试并提交；若确有正当架构理由，请添加带理由的复杂度豁免标记。"
+                    ];
+                    throw new GovernanceGateException(
+                        "CODE_COMPLEXITY_VIOLATION",
+                        detail.Task.Id,
+                        summaryText,
+                        candidateFingerprint: candidate.Fingerprint,
+                        suggestedActions: suggestions);
+                }
+
+                string notice = $"[CodeComplexityAdvisory] {summaryText}";
+                _boardService.AppendTaskNotice(detail.Task.Id, notice, detail: "Warning");
+                logger?.LogWarning(
+                    "工单 #{TaskId} 生产代码复杂度护栏触发 Advisory 告警（不阻断交付）：{Summary}",
+                    detail.Task.Id,
+                    summaryText);
+                advisoryWarnings.Add(notice);
+            }
+        }
+
+        return new DeliveryQualityGuardsEvaluationOutcome(
+            AdvisoryWarnings: advisoryWarnings,
+            TestDiffGuardResult: testGuardResult,
+            CodeComplexityResult: complexityResult);
+    }
+
+    private static string FormatCodeComplexityViolation(CodeComplexityViolation violation)
+    {
+        if (!string.IsNullOrWhiteSpace(violation.Message))
+        {
+            return violation.Message;
+        }
+
+        return $"{violation.FilePath}:{violation.LineNumber} {violation.MemberName} {violation.Metric}={violation.ActualValue}（阈值 {violation.Threshold}）";
     }
 }

@@ -1566,6 +1566,35 @@ public sealed class TaskExecutionCoordinator : IDisposable
             selfReviewSummary,
             reviewFindings);
 
+    public Task<SubmitTaskDeliverableOutcome> SubmitTaskDeliverableWithOutcomeAsync(
+        long taskId,
+        string? completionSummary,
+        CancellationToken cancellationToken,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null,
+        IReadOnlyList<string>? unresolved = null,
+        bool? autoMergeOverride = null,
+        bool skipTestCheck = false,
+        bool allowWorkflowEngineCaller = false,
+        bool pushBranchOnBranchOnly = false,
+        string? remoteBranchOnBranchOnly = null,
+        string? selfReviewSummary = null,
+        IReadOnlyList<string>? reviewFindings = null)
+        => _mergeOrchestrator.SubmitTaskDeliverableWithOutcomeAsync(
+            taskId,
+            completionSummary,
+            cancellationToken,
+            walkthroughDocPath,
+            walkthroughContent,
+            unresolved,
+            autoMergeOverride,
+            skipTestCheck,
+            allowWorkflowEngineCaller,
+            pushBranchOnBranchOnly,
+            remoteBranchOnBranchOnly,
+            selfReviewSummary,
+            reviewFindings);
+
     public async Task<TaskCommitInspection> InspectTaskCommitsAsync(
         long taskId,
         int maxCommits,

@@ -509,6 +509,8 @@ export interface SmartTestConfigHealthSnapshot {
   preset?: string | null;
   dynamicShardingEnabled: boolean;
   profilingEnabled: boolean;
+  advisorySlowClassMs?: number;
+  advisorySlowCaseMs?: number;
   status: 'Healthy' | 'Warning' | 'Error' | string;
   warnings: string[];
 }
@@ -839,6 +841,30 @@ export interface RepositoriesListResponse {
   syncedTaskCount?: number;
 }
 
+export type GuardEnforcementMode = 'Strict' | 'Advisory' | string;
+export type CodeComplexityCheckMode = 'IncrementalOnly' | 'TouchedFileAll' | string;
+
+export interface GovernanceGuardsConfigSummary {
+  verifyScale?: {
+    enabled: boolean;
+    enforcementMode: GuardEnforcementMode;
+    maxAddedTestMethods?: number;
+    maxAddedTestLines?: number;
+    maxTotalAddedTestFiles?: number;
+    allowAgentSelfWaiver?: boolean;
+  };
+  codeComplexity?: {
+    enabled: boolean;
+    enforcementMode: GuardEnforcementMode;
+    checkMode?: CodeComplexityCheckMode;
+    maxCyclomaticComplexity?: number;
+    maxNestingDepth?: number;
+    maxConstructorParameters?: number;
+    excludePositionalRecords?: boolean;
+    requireExemptionReason?: boolean;
+  };
+}
+
 export interface BoardPayload {
   hasActiveRepository?: boolean;
   activeRepositoryId?: string | null;
@@ -910,6 +936,7 @@ export interface BoardPayload {
     maxWaitTimeoutSeconds: number;
     verifyPresets: string[];
     antigravitySyncScriptPath?: string;
+    governanceGuards?: GovernanceGuardsConfigSummary | null;
   };
 }
 

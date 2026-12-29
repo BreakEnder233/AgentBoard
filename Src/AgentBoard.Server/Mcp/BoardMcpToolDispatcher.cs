@@ -1307,7 +1307,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             preEffectiveAutoMerge &&
             _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
 
-        TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(
+        SubmitTaskDeliverableOutcome outcome = await _coordinator.SubmitTaskDeliverableWithOutcomeAsync(
             taskId,
             summary,
             cancellationToken,
@@ -1318,6 +1318,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             skipTestCheck: skipTestCheck,
             selfReviewSummary: selfReviewSummary,
             reviewFindings: reviewFindings).ConfigureAwait(false);
+        TaskItem updated = outcome.Task;
         bool effectiveAutoMerge = autoMergeOverride ?? updated.AutoMerge;
         bool asyncVerificationQueued = asyncSubmitEligible && effectiveAutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
@@ -1366,6 +1367,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             asyncVerificationQueued,
             waitMergeCommand,
             instruction,
+            advisoryWarnings = outcome.AdvisoryWarnings,
             message = msg
         };
     }

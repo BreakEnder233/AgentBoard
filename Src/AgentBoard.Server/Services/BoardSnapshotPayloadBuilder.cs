@@ -1,5 +1,6 @@
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -59,6 +60,7 @@ public sealed class BoardSnapshotPayloadBuilder
         string? activeRepositoryId = null,
         object? userConfig = null)
     {
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
         BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
         TestQueueSnapshot? testQueue = _testQueueService?.GetSnapshot();
         MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
@@ -68,6 +70,8 @@ public sealed class BoardSnapshotPayloadBuilder
         long latestActivitySeq = _boardService.Notifier.CurrentSeq;
         IReadOnlyList<BoardActivityEvent> recentActivities = _boardService.Notifier.GetRecentActivities(resolvedRepoId, 20);
         long boardRevision = snapshot.Tasks.Aggregate(0L, static (acc, item) => acc + item.Revision);
+        VerifyScalePolicyConfig verifyScale = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
+        CodeComplexityPolicyConfig codeComplexity = _boardService.Config.CodeComplexityPolicy ?? new CodeComplexityPolicyConfig();
 
         return new
         {
@@ -108,7 +112,30 @@ public sealed class BoardSnapshotPayloadBuilder
                 allowAgentSelfExpandScope = _boardService.Config.AllowAgentSelfExpandScope,
                 defaultAllowedScopes = _boardService.Config.DefaultAllowedScopes,
                 verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList(),
-                antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot)
+                antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot),
+                governanceGuards = new
+                {
+                    verifyScale = new
+                    {
+                        enabled = verifyScale.Enabled,
+                        enforcementMode = verifyScale.EffectiveEnforcementMode.ToString(),
+                        maxAddedTestMethods = verifyScale.MaxAddedTestMethods,
+                        maxAddedTestLines = verifyScale.MaxAddedTestLines,
+                        maxTotalAddedTestFiles = verifyScale.MaxTotalAddedTestFiles,
+                        allowAgentSelfWaiver = verifyScale.AllowAgentSelfWaiver
+                    },
+                    codeComplexity = new
+                    {
+                        enabled = codeComplexity.Enabled,
+                        enforcementMode = codeComplexity.EnforcementMode.ToString(),
+                        checkMode = codeComplexity.CheckMode.ToString(),
+                        maxCyclomaticComplexity = codeComplexity.MaxCyclomaticComplexity,
+                        maxNestingDepth = codeComplexity.MaxNestingDepth,
+                        maxConstructorParameters = codeComplexity.MaxConstructorParameters,
+                        excludePositionalRecords = codeComplexity.ExcludePositionalRecords,
+                        requireExemptionReason = codeComplexity.RequireExemptionReason
+                    }
+                }
             }
         };
     }

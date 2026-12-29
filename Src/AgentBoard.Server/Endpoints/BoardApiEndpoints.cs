@@ -411,7 +411,7 @@ public static class BoardApiEndpoints
                 string? completionSummary = !string.IsNullOrWhiteSpace(request?.CompletionSummary)
                     ? request.CompletionSummary
                     : request?.Summary;
-                return Results.Ok(await ctx.Coordinator.SubmitTaskDeliverableAsync(
+                SubmitTaskDeliverableOutcome outcome = await ctx.Coordinator.SubmitTaskDeliverableWithOutcomeAsync(
                     taskId,
                     completionSummary,
                     cancellationToken,
@@ -421,7 +421,17 @@ public static class BoardApiEndpoints
                     skipTestCheck: request?.SkipTestCheck ?? false,
                     selfReviewSummary: request?.SelfReviewSummary,
                     reviewFindings: request?.ReviewFindings,
-                    autoMergeOverride: request?.AutoMerge).ConfigureAwait(false));
+                    autoMergeOverride: request?.AutoMerge).ConfigureAwait(false);
+                if (outcome.AdvisoryWarnings.Count > 0)
+                {
+                    string encodedWarnings = EncodeAdvisoryWarningsHeaderValue(outcome.AdvisoryWarnings);
+                    if (!string.IsNullOrEmpty(encodedWarnings))
+                    {
+                        httpContext.Response.Headers[HEADER_ADVISORY_WARNINGS] = encodedWarnings;
+                    }
+                }
+
+                return Results.Ok(outcome.Task);
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", async (
@@ -1118,6 +1128,67 @@ public static class BoardApiEndpoints
         }
 
         return resolved;
+    }
+
+    public const string HEADER_ADVISORY_WARNINGS = "X-AgentBoard-Advisory-Warnings";
+    public const int MAX_ADVISORY_WARNINGS_HEADER_BYTES = 2048;
+
+    /// <summary>
+    /// 将交卷期非阻断告警编码为纯 ASCII 且长度不超过 <paramref name="maxEncodedBytes"/> 字节的响应头值，
+    /// 避免中文字符触发 Kestrel 非 ASCII 响应头异常，并保证 <see cref="Uri.UnescapeDataString"/> 可无损解码。
+    /// </summary>
+    public static string EncodeAdvisoryWarningsHeaderValue(
+        IReadOnlyList<string> warnings,
+        int maxEncodedBytes = MAX_ADVISORY_WARNINGS_HEADER_BYTES)
+    {
+        if (warnings is null || warnings.Count == 0 || maxEncodedBytes <= 0)
+        {
+            return string.Empty;
+        }
+
+        string joined = string.Join(" | ", warnings.Where(w => !string.IsNullOrWhiteSpace(w)).Select(w => w.Trim()));
+        if (string.IsNullOrEmpty(joined))
+        {
+            return string.Empty;
+        }
+
+        string fullEncoded = Uri.EscapeDataString(joined);
+        if (fullEncoded.Length <= maxEncodedBytes)
+        {
+            return fullEncoded;
+        }
+
+        const string ellipsis = "...";
+        if (ellipsis.Length >= maxEncodedBytes)
+        {
+            return ellipsis[..maxEncodedBytes];
+        }
+
+        int low = 0;
+        int high = joined.Length;
+        string bestEncoded = ellipsis;
+        while (low <= high)
+        {
+            int mid = low + ((high - low) / 2);
+            int safeLen = mid;
+            if (safeLen > 0 && safeLen < joined.Length && char.IsHighSurrogate(joined[safeLen - 1]))
+            {
+                safeLen--;
+            }
+
+            string candidate = Uri.EscapeDataString(string.Concat(joined.AsSpan(0, safeLen), ellipsis));
+            if (candidate.Length <= maxEncodedBytes)
+            {
+                bestEncoded = candidate;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        return bestEncoded;
     }
 
     internal static IResult ExecuteSafe(Func<IResult> action)

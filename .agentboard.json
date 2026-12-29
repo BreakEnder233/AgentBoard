@@ -47,6 +47,23 @@
     "LICENSE",
     "AGENTS.md"
   ],
+  "verifyScalePolicy": {
+    "enabled": true,
+    "enforcementMode": "Advisory",
+    "maxAddedTestMethods": 40,
+    "maxAddedTestLines": 800,
+    "maxTotalAddedTestFiles": 10
+  },
+  "codeComplexityPolicy": {
+    "enabled": true,
+    "enforcementMode": "Advisory",
+    "checkMode": "IncrementalOnly",
+    "maxCyclomaticComplexity": 18,
+    "maxNestingDepth": 4,
+    "maxConstructorParameters": 8,
+    "excludePositionalRecords": true,
+    "requireExemptionReason": true
+  },
   "stepLabelRules": [
     {
       "contains": "dotnet build AgentBoard.sln",
@@ -80,6 +97,13 @@
   "smartTest": {
     "filterCommandTemplate": "dotnet test {target} -c Debug --nologo --filter \"{filter}\"",
     "fallbackCommand": "dotnet test AgentBoard.sln -c Debug --nologo",
+    "profiling": {
+      "enabled": true,
+      "suppressDebugBuildHint": true,
+      "advisorySlowClassMs": 60000,
+      "advisorySlowCaseMs": 5000,
+      "slowClassWallSharePercent": 40
+    },
     "zeroImpactPatterns": [
       "README.md",
       "LICENSE",
