@@ -789,6 +789,8 @@ public sealed class L4DelegatedFiveHarnessTests : IDisposable
             sb.Append($">>\"{tmpFile}\" echo SID=%AGENTBOARD_SESSION_ID%\r\n");
             sb.Append($">>\"{tmpFile}\" echo ARGS=%*\r\n");
             sb.Append($">>\"{tmpFile}\" echo {TestCliStubHelper.DEFAULT_END_MARKER}\r\n");
+            // 排空 stdin 直到父进程 WriteUtf8PromptToStdinAsync 写完并关闭管道，防止 2 核 Windows CI 下子进程早退引发 IOException（The pipe is being closed）
+            sb.Append("findstr \"^\" >nul 2>nul\r\n");
             sb.Append($"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n");
             sb.Append("exit /b 0\r\n");
             File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
@@ -800,6 +802,7 @@ public sealed class L4DelegatedFiveHarnessTests : IDisposable
             StringBuilder sb = new();
             sb.Append("#!/bin/sh\n");
             sb.Append($"printf 'TASK=%s\\nWFD_RUN=%s\\nWFD_ROOT=%s\\nWFD_PARENT=%s\\nWFD_DEPTH=%s\\nREPO=%s\\nSID=%s\\nARGS=%s\\n{TestCliStubHelper.DEFAULT_END_MARKER}\\n' \"$AGENTBOARD_TASK_ID\" \"$AGENTBOARD_WORKFLOW_RUN_ID\" \"$AGENTBOARD_ROOT_RUN_ID\" \"$AGENTBOARD_PARENT_RUN_ID\" \"$AGENTBOARD_DELEGATION_DEPTH\" \"$AGENTBOARD_REPO_ID\" \"$AGENTBOARD_SESSION_ID\" \"$*\" > \"{tmpFile}\"\n");
+            sb.Append("[ ! -t 0 ] && cat > /dev/null\n");
             sb.Append($"mv -f \"{tmpFile}\" \"{captureFile}\"\n");
             sb.Append("exit 0\n");
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));

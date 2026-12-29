@@ -917,6 +917,8 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             StringBuilder sb = new();
             sb.Append("@echo off\r\n");
             sb.Append($"> \"{tmpFile}\" echo %*\r\n");
+            // 排空 stdin 直到父进程 WriteUtf8PromptToStdinAsync 关闭管道，防止 2 核 Windows CI 下早退触发 IOException（The pipe is being closed）
+            sb.Append("findstr \"^\" >nul 2>nul\r\n");
             sb.Append($"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n");
             sb.Append("echo {\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}\r\n");
             sb.Append("exit /b 0\r\n");
@@ -929,6 +931,7 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             StringBuilder sb = new();
             sb.Append("#!/bin/sh\n");
             sb.Append($"printf '%s\\n' \"$*\" > \"{tmpFile}\"\n");
+            sb.Append("[ ! -t 0 ] && cat > /dev/null\n");
             sb.Append($"mv -f \"{tmpFile}\" \"{captureFile}\"\n");
             sb.Append("printf '%s\\n' '{\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}'\n");
             sb.Append("exit 0\n");
