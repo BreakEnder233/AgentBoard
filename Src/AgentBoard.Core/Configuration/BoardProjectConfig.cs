@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Core.Configuration;
 
@@ -56,6 +57,12 @@ public sealed class BoardProjectConfig
     public bool HasExplicitWorkspaceIsolationMode { get; set; }
     [JsonIgnore]
     public bool HasExplicitRequireParentAuditRound { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitVerifyScaleEnforcementMode { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitVerifyScaleBlockOnViolation { get; set; }
+    [JsonIgnore]
+    public List<TestDiagnosticItem> ConfigDiagnostics { get; set; } = [];
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
     public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
@@ -106,6 +113,7 @@ public sealed class BoardProjectConfig
     public bool AutoDetectSmartTestWhenUnconfigured { get; set; } = true;
     public bool VerifyFailFastInBatch { get; set; } = true;
     public VerifyScalePolicyConfig VerifyScalePolicy { get; set; } = new();
+    public CodeComplexityPolicyConfig CodeComplexityPolicy { get; set; } = new();
     public SmartTestConfig? SmartTest { get; set; }
     public string? SmartTestConfigPath { get; set; }
     public List<StepLabelRule> StepLabelRules { get; set; } = [];
@@ -425,7 +433,52 @@ public sealed class VerifyScalePolicyConfig
     ];
     public List<string> DisallowedPatterns { get; set; } = [];
     public bool BlockOnViolation { get; set; } = true;
+    public Enum_GuardEnforcementMode? EnforcementMode { get; set; }
     public bool AllowAgentSelfWaiver { get; set; } = false;
+
+    [JsonIgnore]
+    public Enum_GuardEnforcementMode EffectiveEnforcementMode =>
+        EnforcementMode ?? (BlockOnViolation ? Enum_GuardEnforcementMode.Strict : Enum_GuardEnforcementMode.Advisory);
+}
+
+public enum Enum_CodeComplexityCheckMode
+{
+    IncrementalOnly = 0,
+    TouchedFileAll = 1
+}
+
+/// <summary>
+/// 生产代码复杂度护栏配置：阈值等于 0 表示显式关闭对应维度，负数在加载时回退默认值。
+/// </summary>
+public sealed class CodeComplexityPolicyConfig
+{
+    public const int DEFAULT_MAX_CYCLOMATIC_COMPLEXITY = 15;
+    public const int DEFAULT_MAX_NESTING_DEPTH = 4;
+    public const int DEFAULT_MAX_CONSTRUCTOR_PARAMETERS = 8;
+
+    public bool Enabled { get; set; } = false;
+    public Enum_GuardEnforcementMode EnforcementMode { get; set; } = Enum_GuardEnforcementMode.Advisory;
+    public Enum_CodeComplexityCheckMode CheckMode { get; set; } = Enum_CodeComplexityCheckMode.IncrementalOnly;
+    public int MaxCyclomaticComplexity { get; set; } = DEFAULT_MAX_CYCLOMATIC_COMPLEXITY;
+    public int MaxNestingDepth { get; set; } = DEFAULT_MAX_NESTING_DEPTH;
+    public int MaxConstructorParameters { get; set; } = DEFAULT_MAX_CONSTRUCTOR_PARAMETERS;
+    public bool ExcludePositionalRecords { get; set; } = true;
+    public bool RequireExemptionReason { get; set; } = true;
+    public List<string> IncludePatterns { get; set; } =
+    [
+        "**/*.cs"
+    ];
+    public List<string> ExemptPaths { get; set; } =
+    [
+        "Tests/**",
+        "**/*Tests.cs",
+        "**/*Test.cs",
+        "**/obj/**",
+        "**/bin/**",
+        "**/*.g.cs",
+        "**/*.generated.cs",
+        "**/*.Designer.cs"
+    ];
 }
 
 /// <summary>

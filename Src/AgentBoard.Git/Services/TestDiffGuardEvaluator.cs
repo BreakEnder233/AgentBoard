@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
@@ -14,7 +15,9 @@ public sealed record TestDiffGuardResult(
     int AddedTestMethods,
     IReadOnlyList<string> Violations,
     IReadOnlyList<string> DisallowedMatches,
-    bool WaiverApplied);
+    bool WaiverApplied,
+    Enum_GuardEnforcementMode EffectiveEnforcementMode = Enum_GuardEnforcementMode.Strict,
+    bool ShouldBlock = false);
 
 /// <summary>
 /// 交付前测试改动体量与禁用模式护栏：按增量 Diff（或新增文件全文）评估测试扩张是否超出仓库配置或已获豁免阈值。
@@ -55,9 +58,19 @@ public static partial class TestDiffGuardEvaluator
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(policy);
+        Enum_GuardEnforcementMode effectiveMode = policy.EffectiveEnforcementMode;
         if (!policy.Enabled || changedFiles.Count == 0)
         {
-            return new TestDiffGuardResult(true, 0, 0, 0, [], [], activeWaiver is not null);
+            return new TestDiffGuardResult(
+                Passed: true,
+                AddedTestFiles: 0,
+                AddedTestLines: 0,
+                AddedTestMethods: 0,
+                Violations: [],
+                DisallowedMatches: [],
+                WaiverApplied: activeWaiver is not null,
+                EffectiveEnforcementMode: effectiveMode,
+                ShouldBlock: false);
         }
 
         IReadOnlyList<string> patterns = policy.TestPathPatterns is { Count: > 0 }
@@ -90,7 +103,16 @@ public static partial class TestDiffGuardEvaluator
 
         if (touchedTests.Count == 0)
         {
-            return new TestDiffGuardResult(true, 0, 0, 0, [], [], activeWaiver is not null);
+            return new TestDiffGuardResult(
+                Passed: true,
+                AddedTestFiles: 0,
+                AddedTestLines: 0,
+                AddedTestMethods: 0,
+                Violations: [],
+                DisallowedMatches: [],
+                WaiverApplied: activeWaiver is not null,
+                EffectiveEnforcementMode: effectiveMode,
+                ShouldBlock: false);
         }
 
         List<string> addedLines = await CollectAddedTestLinesAsync(
@@ -160,14 +182,18 @@ public static partial class TestDiffGuardEvaluator
             violations.Add($"命中禁用测试模式：{string.Join("；", disallowedMatches.Take(5))}");
         }
 
+        bool passed = violations.Count == 0;
+        bool shouldBlock = !passed && effectiveMode == Enum_GuardEnforcementMode.Strict;
         return new TestDiffGuardResult(
-            Passed: violations.Count == 0,
+            Passed: passed,
             AddedTestFiles: addedFilesCount,
             AddedTestLines: addedLineCount,
             AddedTestMethods: addedMethodCount,
             Violations: violations,
             DisallowedMatches: disallowedMatches,
-            WaiverApplied: activeWaiver is not null);
+            WaiverApplied: activeWaiver is not null,
+            EffectiveEnforcementMode: effectiveMode,
+            ShouldBlock: shouldBlock);
     }
 
     private static async Task<List<string>> CollectAddedTestLinesAsync(

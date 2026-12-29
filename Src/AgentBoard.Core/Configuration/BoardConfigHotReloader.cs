@@ -160,6 +160,10 @@ public static class BoardConfigHotReloader
             StringComparison.Ordinal);
 
         List<TestDiagnosticItem> diagnostics = [];
+        if (entry.DiskConfig.ConfigDiagnostics.Count > 0)
+        {
+            diagnostics.AddRange(entry.DiskConfig.ConfigDiagnostics);
+        }
         if (!string.IsNullOrWhiteSpace(effectiveExternalError))
         {
             diagnostics.Add(new TestDiagnosticItem
@@ -256,6 +260,7 @@ public static class BoardConfigHotReloader
             config.IndependentDiffReview,
             config.VerifyFailFastInBatch,
             config.VerifyScalePolicy,
+            config.CodeComplexityPolicy,
             config.AllowGuardedTestAutoExpand,
             config.EnableEvidenceBackedTestRepair,
             config.EvidenceBackedTestRepairMaxFiles,
@@ -438,6 +443,8 @@ public static class BoardConfigHotReloader
         target.IndependentDiffReview = CloneIndependentDiffReviewConfig(source.IndependentDiffReview);
         target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
         target.VerifyScalePolicy = CloneVerifyScalePolicyConfig(source.VerifyScalePolicy);
+        target.CodeComplexityPolicy = CloneCodeComplexityPolicyConfig(source.CodeComplexityPolicy);
+        target.ConfigDiagnostics = [.. (source.ConfigDiagnostics ?? [])];
         target.AllowGuardedTestAutoExpand = source.AllowGuardedTestAutoExpand;
         target.EnableEvidenceBackedTestRepair = source.EnableEvidenceBackedTestRepair;
         target.EvidenceBackedTestRepairMaxFiles = source.EvidenceBackedTestRepairMaxFiles > 0
@@ -510,7 +517,34 @@ public static class BoardConfigHotReloader
             TestPathPatterns = [.. (source.TestPathPatterns ?? [])],
             DisallowedPatterns = [.. (source.DisallowedPatterns ?? [])],
             BlockOnViolation = source.BlockOnViolation,
+            EnforcementMode = source.EnforcementMode,
             AllowAgentSelfWaiver = source.AllowAgentSelfWaiver
+        };
+    }
+
+    private static CodeComplexityPolicyConfig CloneCodeComplexityPolicyConfig(CodeComplexityPolicyConfig? source)
+    {
+        if (source is null)
+        {
+            return new CodeComplexityPolicyConfig
+            {
+                IncludePatterns = [],
+                ExemptPaths = []
+            };
+        }
+
+        return new CodeComplexityPolicyConfig
+        {
+            Enabled = source.Enabled,
+            EnforcementMode = source.EnforcementMode,
+            CheckMode = source.CheckMode,
+            MaxCyclomaticComplexity = source.MaxCyclomaticComplexity,
+            MaxNestingDepth = source.MaxNestingDepth,
+            MaxConstructorParameters = source.MaxConstructorParameters,
+            ExcludePositionalRecords = source.ExcludePositionalRecords,
+            RequireExemptionReason = source.RequireExemptionReason,
+            IncludePatterns = [.. (source.IncludePatterns ?? [])],
+            ExemptPaths = [.. (source.ExemptPaths ?? [])]
         };
     }
 

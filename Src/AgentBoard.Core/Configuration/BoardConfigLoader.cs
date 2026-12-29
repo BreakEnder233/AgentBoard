@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Core.Configuration;
 
@@ -179,6 +181,23 @@ public static class BoardConfigLoader
         config.VerifyScalePolicy ??= new VerifyScalePolicyConfig();
         config.VerifyScalePolicy.TestPathPatterns ??= [];
         config.VerifyScalePolicy.DisallowedPatterns ??= [];
+        config.CodeComplexityPolicy ??= new CodeComplexityPolicyConfig();
+        config.CodeComplexityPolicy.IncludePatterns ??= [];
+        config.CodeComplexityPolicy.ExemptPaths ??= [];
+        if (config.CodeComplexityPolicy.MaxCyclomaticComplexity < 0)
+        {
+            config.CodeComplexityPolicy.MaxCyclomaticComplexity = CodeComplexityPolicyConfig.DEFAULT_MAX_CYCLOMATIC_COMPLEXITY;
+        }
+        if (config.CodeComplexityPolicy.MaxNestingDepth < 0)
+        {
+            config.CodeComplexityPolicy.MaxNestingDepth = CodeComplexityPolicyConfig.DEFAULT_MAX_NESTING_DEPTH;
+        }
+        if (config.CodeComplexityPolicy.MaxConstructorParameters < 0)
+        {
+            config.CodeComplexityPolicy.MaxConstructorParameters = CodeComplexityPolicyConfig.DEFAULT_MAX_CONSTRUCTOR_PARAMETERS;
+        }
+        config.ConfigDiagnostics = [];
+        DetectVerifyScalePolicyConflict(config);
         config.GuardedTestAutoExpandPatterns ??= [];
         config.ScopeExemptPatterns ??= [];
         if (config.EvidenceBackedTestRepairMaxFiles < 1)
@@ -340,11 +359,63 @@ public static class BoardConfigLoader
                 {
                     config.HasExplicitRequireParentAuditRound = true;
                 }
+                else if (string.Equals(prop.Name, "verifyScalePolicy", StringComparison.OrdinalIgnoreCase) &&
+                         prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty scaleProp in prop.Value.EnumerateObject())
+                    {
+                        if (scaleProp.Value.ValueKind == JsonValueKind.Null)
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(scaleProp.Name, "enforcementMode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (scaleProp.Value.ValueKind != JsonValueKind.String || !string.IsNullOrWhiteSpace(scaleProp.Value.GetString()))
+                            {
+                                config.HasExplicitVerifyScaleEnforcementMode = true;
+                            }
+                        }
+                        else if (string.Equals(scaleProp.Name, "blockOnViolation", StringComparison.OrdinalIgnoreCase))
+                        {
+                            config.HasExplicitVerifyScaleBlockOnViolation = true;
+                        }
+                    }
+                }
             }
         }
         catch
         {
             // 忽略解析显式字段时的异常，按默认值回退。
         }
+    }
+
+    private static void DetectVerifyScalePolicyConflict(BoardProjectConfig config)
+    {
+        VerifyScalePolicyConfig policy = config.VerifyScalePolicy;
+        if (policy.EnforcementMode is not { } mode)
+        {
+            return;
+        }
+
+        bool strictWithBlockFalse = mode == Enum_GuardEnforcementMode.Strict && !policy.BlockOnViolation;
+        bool explicitAdvisoryWithBlockTrue =
+            config.HasExplicitVerifyScaleBlockOnViolation &&
+            mode == Enum_GuardEnforcementMode.Advisory &&
+            policy.BlockOnViolation;
+
+        if (!strictWithBlockFalse && !explicitAdvisoryWithBlockTrue)
+        {
+            return;
+        }
+
+        config.ConfigDiagnostics.Add(new TestDiagnosticItem
+        {
+            Code = "VERIFY_SCALE_POLICY_CONFLICT",
+            Severity = "Warning",
+            Title = "verifyScalePolicy 配置存在冲突（已以 enforcementMode 为准）",
+            Message = $"verifyScalePolicy 同时配置了 enforcementMode={mode} 与 blockOnViolation={policy.BlockOnViolation}，两者语义矛盾；已优先以 enforcementMode={mode} 生效。",
+            Suggestion = "建议移除旧字段 blockOnViolation，仅保留 enforcementMode（Strict 或 Advisory）。"
+        });
     }
 }

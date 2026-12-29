@@ -1,0 +1,167 @@
+{
+  "repositoryName": "AgentBoard",
+  "baseBranch": "main",
+  "defaultTestTarget": "AgentBoard.sln",
+  "verifyCommands": [
+    "dotnet build AgentBoard.sln -c Debug --nologo",
+    "@smart-test"
+  ],
+  "verifyPresets": {
+    "default": [
+      "dotnet build AgentBoard.sln -c Debug --nologo",
+      "@smart-test"
+    ],
+    "dotnet-only": [
+      "dotnet build AgentBoard.sln -c Debug --nologo",
+      "dotnet test AgentBoard.sln -c Debug --no-build --nologo"
+    ],
+    "full": [
+      "dotnet build AgentBoard.sln -c Debug --nologo",
+      "dotnet test AgentBoard.sln -c Debug --no-build --nologo",
+      "npm --prefix dsh-agent-board test",
+      "npm --prefix paseo-agent-board run typecheck",
+      "npm --prefix paseo-agent-board test",
+      "npm --prefix McpAppUi run typecheck",
+      "npm --prefix McpAppUi run check:wwwroot"
+    ],
+    "docs-only": [
+      "echo docs-only"
+    ]
+  },
+  "verifyPresetCovers": {
+    "full": [
+      "default",
+      "dotnet-only",
+      "docs-only"
+    ],
+    "dotnet-only": [
+      "docs-only"
+    ],
+    "default": [
+      "docs-only"
+    ]
+  },
+  "nonCodeDocPatterns": [
+    "Docs/**",
+    "README.md",
+    "LICENSE",
+    "AGENTS.md"
+  ],
+  "stepLabelRules": [
+    {
+      "contains": "dotnet build AgentBoard.sln",
+      "label": "Build (.NET Debug)"
+    },
+    {
+      "contains": "dotnet test AgentBoard.sln",
+      "label": "Test (.NET Debug)"
+    },
+    {
+      "contains": "dsh-agent-board",
+      "label": "Test (dsh-agent-board)"
+    },
+    {
+      "contains": "paseo-agent-board run typecheck",
+      "label": "Typecheck (paseo)"
+    },
+    {
+      "contains": "paseo-agent-board test",
+      "label": "Test (paseo)"
+    },
+    {
+      "contains": "McpAppUi run typecheck",
+      "label": "Typecheck (McpAppUi)"
+    },
+    {
+      "contains": "McpAppUi run check:wwwroot",
+      "label": "Check wwwroot (McpAppUi)"
+    }
+  ],
+  "smartTest": {
+    "filterCommandTemplate": "dotnet test {target} -c Debug --nologo --filter \"{filter}\"",
+    "fallbackCommand": "dotnet test AgentBoard.sln -c Debug --nologo",
+    "zeroImpactPatterns": [
+      "README.md",
+      "LICENSE",
+      "AGENTS.md",
+      "Docs/**",
+      "**/*.md"
+    ],
+    "fallbackFullPatterns": [
+      "AgentBoard.sln",
+      "Directory.Build.props",
+      "**/*.csproj",
+      ".agentboard.json",
+      ".github/workflows/**",
+      "VerifyCi.ps1"
+    ],
+    "commandPruneRules": [
+      {
+        "commandContains": "dotnet build AgentBoard.sln",
+        "skipWhenAllMatch": [
+          "dsh-agent-board/**",
+          "paseo-agent-board/**",
+          "McpAppUi/**"
+        ]
+      }
+    ],
+    "shards": [
+      {
+        "label": "DotNet (Debug)",
+        "shellCommand": "dotnet test AgentBoard.sln -c Debug --no-build --nologo",
+        "matchPatterns": [
+          "Src/**",
+          "Tests/**"
+        ],
+        "requiredFile": "AgentBoard.sln"
+      },
+      {
+        "label": "dsh-agent-board",
+        "shellCommand": "npm --prefix dsh-agent-board test",
+        "matchPatterns": [
+          "dsh-agent-board/**"
+        ],
+        "requiredFile": "dsh-agent-board/package.json",
+        "parallelGroup": "js-checks"
+      },
+      {
+        "label": "paseo-agent-board (typecheck)",
+        "shellCommand": "npm --prefix paseo-agent-board run typecheck",
+        "matchPatterns": [
+          "paseo-agent-board/**"
+        ],
+        "requiredFile": "paseo-agent-board/package.json",
+        "parallelGroup": "js-checks"
+      },
+      {
+        "label": "paseo-agent-board (test)",
+        "shellCommand": "npm --prefix paseo-agent-board test",
+        "matchPatterns": [
+          "paseo-agent-board/**"
+        ],
+        "requiredFile": "paseo-agent-board/package.json",
+        "parallelGroup": "js-checks"
+      },
+      {
+        "label": "McpAppUi (typecheck)",
+        "shellCommand": "npm --prefix McpAppUi run typecheck",
+        "matchPatterns": [
+          "McpAppUi/**",
+          "Src/AgentBoard.Server/wwwroot/**"
+        ],
+        "requiredFile": "McpAppUi/package.json",
+        "parallelGroup": "js-checks"
+      },
+      {
+        "label": "McpAppUi (check:wwwroot)",
+        "shellCommand": "npm --prefix McpAppUi run check:wwwroot",
+        "matchPatterns": [
+          "McpAppUi/**",
+          "Src/AgentBoard.Server/wwwroot/**"
+        ],
+        "requiredFile": "McpAppUi/package.json",
+        "parallelGroup": "js-checks"
+      }
+    ]
+  }
+}
