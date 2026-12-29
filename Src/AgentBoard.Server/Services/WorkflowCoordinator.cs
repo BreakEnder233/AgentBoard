@@ -4884,15 +4884,20 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
 
                 CompiledWorkflowGraph compiledGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
-                if (run.Status == WorkflowRunStatus.Failed)
+                bool wasEscalated = run.Status == WorkflowRunStatus.Escalated;
+                if (run.Status is WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated)
                 {
                     IReadOnlyList<WorkflowStepExecutionRecord> existingExecs = _workflowRepository.GetStepExecutions(run.RunId);
                     int nextSeq = existingExecs.Count > 0 ? existingExecs.Max(e => e.Sequence) + 1 : 1;
-                    WorkflowStartResult resumed = _engine.ResumeFailedStep(run, compiledGraph, nextSeq, now);
+                    string? fallbackStepId = existingExecs
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => e.StepId)
+                        .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id) && compiledGraph.FindStep(id) is not null);
+                    WorkflowStartResult resumed = _engine.ResumeFailedStep(run, compiledGraph, nextSeq, now, fallbackStepId);
                     if (!resumed.Succeeded || resumed.Run is null || resumed.InitialExecution is null)
                     {
                         throw new InvalidOperationException(
-                            $"无法从失败步骤恢复工作流 '{run.RunId}'：{FormatDiagnostics(resumed.Diagnostics)}");
+                            $"无法从失败/升级步骤恢复工作流 '{run.RunId}'：{FormatDiagnostics(resumed.Diagnostics)}");
                     }
 
                     _workflowRepository.InsertStepExecution(resumed.InitialExecution);
@@ -4905,6 +4910,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
                     _workflowRepository.UpdateRun(resumed.Run);
                     run = resumed.Run;
+
+                    if (wasEscalated)
+                    {
+                        // 升级恢复时保留既有 Worktree、分支与提交，但清理旧的终止会话引用，确保下一修订/恢复步骤拉起干净新会话。
+                        task.SessionId = null;
+                        task.SessionTitle = null;
+                        task.SessionLaunchedReadOnly = false;
+                        task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
+                    }
                 }
                 else if (!run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentExecutionId))
                 {

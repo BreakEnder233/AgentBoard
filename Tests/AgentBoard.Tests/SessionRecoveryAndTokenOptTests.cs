@@ -343,6 +343,22 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         Assert.DoesNotContain(subagentTask.Id, snapshot.StaleSessionTaskIds);
         Assert.Contains(staleTask.Id, snapshot.StaleSessionTaskIds);
 
+        // Exited 会话即使 UpdateTimeUtc 很新也严禁误判为 Active，须立即标记 SuspectedStale 并追加退出告警事件
+        TaskItem exitedTask = _boardService.CreateTask(new CreateTaskRequest { Title = "远端已退出会话单", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(exitedTask.Id, "conv-exited", "已退出会话", "task/t-4", _tempDir);
+        _adapter.SessionStatusBySessionId["conv-exited"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Exited,
+            UpdateTimeUtc = now.AddSeconds(-5),
+            OpenHint = "conv-exited"
+        };
+        await _monitor.PollManagedSessionHealthAsync(now.AddSeconds(1), CancellationToken.None);
+        BoardSnapshot exitedSnap = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.SuspectedStale, exitedSnap.SessionActivities[exitedTask.Id].Kind);
+        Assert.Contains(exitedTask.Id, exitedSnap.StaleSessionTaskIds);
+        Assert.Contains(_boardService.GetTaskDetail(exitedTask.Id)!.Events, e => e.Message.Contains("已退出（Exited）", StringComparison.Ordinal));
+
         waitCts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatchWait);
     }

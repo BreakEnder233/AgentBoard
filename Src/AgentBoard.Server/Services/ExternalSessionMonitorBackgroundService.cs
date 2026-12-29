@@ -420,7 +420,9 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         _missingSessionNotifiedTaskIds.Remove(task.Id);
 
         DateTimeOffset? mainUpdateUtc = liveStatus.UpdateTimeUtc;
-        if (mainUpdateUtc.HasValue && (now - mainUpdateUtc.Value).TotalSeconds < staleThresholdSeconds)
+        if (liveStatus.RunState != Enum_SessionRunState.Exited
+            && mainUpdateUtc.HasValue
+            && (now - mainUpdateUtc.Value).TotalSeconds < staleThresholdSeconds)
         {
             _managedIdleSinceUtc.Remove(task.Id);
             _managedNoTimestampRunningSinceUtc.Remove(task.Id);
@@ -457,6 +459,28 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 Detail = runningSubagents > 0
                     ? $"有 {runningSubagents} 个子代理正在运行"
                     : "子代理近期有更新"
+            };
+        }
+
+        if (liveStatus.RunState == Enum_SessionRunState.Exited)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            _managedNoTimestampRunningSinceUtc.Remove(task.Id);
+            if (_missingSessionNotifiedTaskIds.Add(task.Id))
+            {
+                _boardService.AppendTaskNotice(
+                    task.Id,
+                    $"健康巡检发现关联会话（{task.SessionId}）已退出（Exited）但工单未推进，请在看板点击“重置回排队”或“切新会话”继续执行。");
+            }
+
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SuspectedStale,
+                LastUpdateTimeUtc = latestUpdateUtc,
+                SubagentCount = subagentCount,
+                RunningSubagentCount = runningSubagents,
+                Detail = "关联会话已退出（Exited）但工单未推进"
             };
         }
 

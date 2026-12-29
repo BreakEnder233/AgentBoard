@@ -1557,22 +1557,27 @@ public sealed class WorkflowRuntimeEngine
         WorkflowRunRecord run,
         CompiledWorkflowGraph graph,
         int nextSequence,
-        DateTimeOffset? nowUtc = null)
+        DateTimeOffset? nowUtc = null,
+        string? fallbackStepId = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(graph);
 
-        if (run.Status != WorkflowRunStatus.Failed)
+        if (run.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated))
         {
             return new WorkflowStartResult(
                 false,
                 null,
                 null,
                 null,
-                [new WorkflowDiagnostic("RUN_NOT_FAILED", $"仅 Failed 状态的工作流运行支持恢复当前步骤，当前状态：{run.Status}。")]);
+                [new WorkflowDiagnostic("RUN_NOT_FAILED", $"仅 Failed 或 Escalated 状态的工作流运行支持无损恢复步骤，当前状态：{run.Status}。")]);
         }
 
-        if (string.IsNullOrWhiteSpace(run.CurrentStepId))
+        string? resolvedStepId = !string.IsNullOrWhiteSpace(run.CurrentStepId)
+            ? run.CurrentStepId
+            : ResolveEscalatedFallbackStepId(run, graph, fallbackStepId);
+
+        if (string.IsNullOrWhiteSpace(resolvedStepId))
         {
             return new WorkflowStartResult(
                 false,
@@ -1593,7 +1598,29 @@ public sealed class WorkflowRuntimeEngine
         }
 
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
-        CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+        bool wasEscalated = run.Status == WorkflowRunStatus.Escalated;
+        CompiledWorkflowStep step = graph.GetStepRequired(resolvedStepId);
+        run.CurrentStepId = step.Id;
+        run.ActiveSubflowDomainId = step.SubflowDomainId;
+
+        if (wasEscalated)
+        {
+            // 从 Escalated（如双审/验证达到 maxIterations 升级）无损恢复时：
+            // 清零当前门禁循环域计数，若为带具体失败修订目标（如 revise / fix_tests）的 Verify 节点，直接切入修订步骤续跑，保留全部工作树、分支与前轮评审报告。
+            string escalatedLoopKey = BuildLoopKey(step.SubflowDomainId, step.Id);
+            run.LoopDomainIterations[escalatedLoopKey] = 0;
+
+            if (step.Kind == WorkflowStepKind.Verify
+                && !string.IsNullOrWhiteSpace(step.OnFail)
+                && graph.FindStep(step.OnFail) is { } remediationStep)
+            {
+                step = remediationStep;
+                run.CurrentStepId = step.Id;
+                run.ActiveSubflowDomainId = step.SubflowDomainId;
+            }
+
+            run.OutcomeSummary = null;
+        }
 
         if (step.Kind == WorkflowStepKind.Parallel)
         {
@@ -1682,6 +1709,30 @@ public sealed class WorkflowRuntimeEngine
         };
 
         return new WorkflowStartResult(true, run, execution, BuildDirective(run, execution, step), []);
+    }
+
+    private static string? ResolveEscalatedFallbackStepId(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        string? explicitFallbackStepId)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitFallbackStepId) && graph.FindStep(explicitFallbackStepId) is not null)
+        {
+            return explicitFallbackStepId.Trim();
+        }
+
+        foreach (KeyValuePair<string, int> kvp in run.LoopDomainIterations)
+        {
+            int sep = kvp.Key.IndexOf("::", StringComparison.Ordinal);
+            string candidateId = sep >= 0 ? kvp.Key[(sep + 2)..] : kvp.Key;
+            CompiledWorkflowStep? candidate = graph.FindStep(candidateId);
+            if (candidate is not null && candidate.MaxIterations.HasValue && kvp.Value >= candidate.MaxIterations.Value)
+            {
+                return candidate.Id;
+            }
+        }
+
+        return null;
     }
 
     public void Cancel(

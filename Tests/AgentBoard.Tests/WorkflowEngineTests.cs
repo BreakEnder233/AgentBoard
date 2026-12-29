@@ -935,7 +935,7 @@ public sealed class WorkflowEngineTests : IDisposable
             id: bounded-loop
             kind: workflow
             entry: chk
-            maxTotalSteps: 6
+            maxTotalSteps: 10
             steps:
               - id: chk
                 kind: verify
@@ -991,6 +991,21 @@ public sealed class WorkflowEngineTests : IDisposable
         Assert.True(f2.LoopLimitTriggered);
         Assert.Equal(WorkflowRunStatus.Escalated, run.Status);
         Assert.Equal(WorkflowDirectiveKind.Escalated, f2.Directive.Kind);
+
+        // Escalated 无损恢复：清零 chk 循环计数并直接切入 onFail 修订节点 fix，完成后可继续回流 chk 并正常收官
+        WorkflowStartResult resumedEsc = engine.ResumeFailedStep(run, graph, nextSequence: 6);
+        Assert.True(resumedEsc.Succeeded);
+        Assert.Equal(WorkflowRunStatus.Running, run.Status);
+        Assert.Equal("fix", run.CurrentStepId);
+        Assert.All(run.LoopDomainIterations.Values, v => Assert.Equal(0, v));
+        Assert.Null(run.CompletedAtUtc);
+        Assert.Null(run.OutcomeSummary);
+        WorkflowAdvanceResult afterFix = engine.Advance(run, resumedEsc.InitialExecution!, graph, new WorkflowAdvanceRequest { StepToken = run.CurrentStepToken! });
+        Assert.True(afterFix.Succeeded);
+        Assert.Equal("chk", run.CurrentStepId);
+        WorkflowAdvanceResult afterPass = engine.Advance(run, afterFix.NextExecution!, graph, new WorkflowAdvanceRequest { StepToken = run.CurrentStepToken!, Succeeded = true });
+        Assert.True(afterPass.Succeeded);
+        Assert.Equal("d", run.CurrentStepId);
 
         // Test maxTotalSteps global hard circuit breaker
         string tinyBudgetYaml = """
