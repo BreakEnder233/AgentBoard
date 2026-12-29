@@ -399,13 +399,16 @@ public static partial class ProcessExecutionPolicyHelper
             startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
 
             // 仅对 dotnet build 启用按亲和掩码隔离的受控共享编译并设置短 TTL；普通命令与 dotnet test 维持关闭共享编译。
+            // 同时对称清理可能从父级托管进程继承的互斥环境变量，避免外层 dotnet test / dotnet build 污染子 ProcessStartInfo。
             if (IsDotnetBuildStartInfo(startInfo))
             {
+                startInfo.Environment.Remove("UseSharedCompilation");
                 startInfo.Environment["VBCSCOMPILER_TTL"] = ProcessPolicyConsts.VBCSCOMPILER_TTL_SECONDS;
             }
             else
             {
                 startInfo.Environment["UseSharedCompilation"] = "false";
+                startInfo.Environment.Remove("VBCSCOMPILER_TTL");
             }
         }
 
