@@ -61,8 +61,24 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         CompiledWorkflowStep dualGate = dualGraph.GetStepRequired("verdict_gate");
         Assert.Equal(WorkflowVerifyMode.Check, dualGate.VerifyMode);
         Assert.Equal(WorkflowCheckMatchMode.All, dualGate.CheckMatch);
-        Assert.Equal(3, dualGate.MaxIterations);
+        Assert.Equal(10, dualGate.MaxIterations);
+        Assert.All(dualParallel.ParallelBranches, b =>
+        {
+            Assert.Contains("[P0]", b.Prompt, StringComparison.Ordinal);
+            Assert.Contains("[Nit]", b.Prompt, StringComparison.Ordinal);
+        });
         Assert.Equal(2, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.MaxBlockingFindings == 0));
+
+        WorkflowCompileResult dualCodeResult = library.LoadAndCompile("builtin:dual-code-verify-review-loop");
+        Assert.True(dualCodeResult.Succeeded, FormatDiagnostics(dualCodeResult.Diagnostics));
+        CompiledWorkflowGraph dualCodeGraph = dualCodeResult.Graph!;
+        Assert.Equal(10, dualCodeGraph.GetStepRequired("verdict_gate").MaxIterations);
+        Assert.True(dualCodeGraph.GetStepRequired("run_tests").MaxIterations >= 10);
+        Assert.All(dualCodeGraph.GetStepRequired("dual_review").ParallelBranches, b =>
+        {
+            Assert.Contains("[P0]", b.Prompt, StringComparison.Ordinal);
+            Assert.Contains("[Nit]", b.Prompt, StringComparison.Ordinal);
+        });
         CompiledWorkflowCheckItem indepCheck = Assert.Single(dualGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
         Assert.Equal(["dual_review/reviewer_a", "dual_review/reviewer_b"], indepCheck.StepIds);
         Assert.True(indepCheck.RequireDistinctReviewers);

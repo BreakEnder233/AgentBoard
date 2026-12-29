@@ -4,7 +4,7 @@ name: 代码双审验证闭环
 description: 面向代码交付的双独立并发评审闭环：先经托管测试队列验证干净候选版本，再并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/边界，Reviewer B 审并发/状态一致性/副作用重入），由 verdict_gate 统一检验双报告裁决、零阻塞发现、工作区干净与双评审独立性；任意修订改码后强制回流经 verify(test_queue) 重验再进下一轮双审，严格满足验证后交付不变量。
 kind: subflow
 entry: run_tests
-maxTotalSteps: 50
+maxTotalSteps: 120
 brick:
   enabled: true
   phase: review
@@ -96,7 +96,7 @@ steps:
     mode: test_queue
     verifyPreset: "{{inputs.verifyPreset}}"
     requireCleanCandidate: true
-    maxIterations: 4
+    maxIterations: 15
     onMaxIterations: escalated
     onPass: dual_review
     onFail: fix_tests
@@ -149,6 +149,11 @@ steps:
           2. 修改范围合规（AllowedScopes / ExcludedScopes）、测试覆盖缺口与断言完整性；
           3. 全 VCS / 多 Harness 契约一致性。
 
+          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
+          - **第 2~3 轮（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**把上轮未认定为阻塞的风格偏好、锦上添花或假想边界不断扩写为新阻塞项；
+          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可证实的编译/测试破坏、契约断裂、范围/安全越界或明确缺陷才计入 `blockingFindings`；其余建议**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
+
           强制执行约束：
           - 严格只读模式，严禁修改任何仓库文件；
           - 将报告写入 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md`，包含：
@@ -188,6 +193,11 @@ steps:
           1. 并发可见性、锁序与死锁风险、状态持久化原子性；
           2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
           3. 性能退化隐患与隐藏逻辑回归。
+
+          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
+          - **第 2~3 轮（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**不断新增此前未认定为阻塞的纯理论边界、过度设计或风格偏好来拖延收敛；
+          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可复现的崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确逻辑回归才计入 `blockingFindings`；其余加固建议**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
 
           强制执行约束：
           - 严格只读模式，严禁修改任何仓库文件；
@@ -251,7 +261,7 @@ steps:
         requireDistinctReviewers: true
         requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
         description: 两位评审员须彼此独立且独立于实现会话，并与已验证候选指纹一致
-    maxIterations: 3
+    maxIterations: 10
     onMaxIterations: escalated
     onPass: passed
     onFail: revise
@@ -280,6 +290,6 @@ steps:
       修订指引：{{inputs.fixPrompt}}
 
       要求：
-      1. 完整修复 A/B 两份报告中的全部阻塞项与高危缺陷并保持工作区干净；
+      1. 完整修复 A/B 两份报告中的全部阻塞项与高危缺陷并保持工作区干净，同时在总结中逐条回溯响应各阻塞项处理结果；若某项高危改动反复引发回归风险，应主动缩窄或撤回该子项以促成收敛；
       2. 修订完成后流程将强制回流托管测试队列 `run_tests` 重新验证后再进入下一轮双独立评审。
     next: run_tests

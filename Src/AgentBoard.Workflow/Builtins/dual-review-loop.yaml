@@ -4,7 +4,7 @@ name: 双独立并发评审循环
 description: 面向方案或代码改动的双独立并发客观评审闭环：每轮并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/槽位/边界，Reviewer B 审并发/状态一致性/副作用重入），始终等待双审全部完成后由 verdict_gate 统一检验双报告裁决、零阻塞发现与双评审独立性，未达成一致时合并修订并沉淀硬边界清单，直至一致通过或达到最大轮次升级人工。
 kind: subflow
 entry: dual_review
-maxTotalSteps: 40
+maxTotalSteps: 80
 brick:
   enabled: true
   phase: review
@@ -111,6 +111,11 @@ steps:
           2. 修改范围边界（AllowedScopes / ExcludedScopes）、越界修改、遗漏更新或无效配置；
           3. 产物格式、测试覆盖缺口与可验证性。
 
+          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
+          - **第 2~3 轮（增量复核与回归审）**：先核对前轮报告中的历史阻塞项是否已闭环，再重点审查修订引入的新改动与新回归；**严禁**把上轮未认定为阻塞的锦上添花、风格偏好、纯行号注释微调或假想边界不断扩写为新阻塞项；
+          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可证实的编译/测试破坏、接口契约断裂、范围/安全越界或必然失败场景才计入 `blockingFindings`；其余建议、文档润色与低概率边角**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
+
           强制执行约束：
           - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
           - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
@@ -153,6 +158,11 @@ steps:
           1. 并发可见性、锁序与死锁风险、跨线程/跨轮状态一致性与持久化原子性；
           2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
           3. 性能退化隐患、内存/GC 分配放大与隐藏逻辑回归。
+
+          反发散与多轮收敛纪律（上限 10 轮，严防“越审越多”无限循环）：
+          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
+          - **第 2~3 轮（增量复核与回归审）**：先核对前轮报告中的历史阻塞项是否已闭环，再重点审查修订引入的新改动与新回归；**严禁**不断新增此前未认定为阻塞的纯理论边界、过度设计或风格偏好来拖延收敛；
+          - **第 4 轮及以上（收敛收口阶段）**：严格遵循 **仅真实 `[P0]` 阻断**——只有可复现的崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确回归风险才计入 `blockingFindings`；其余加固建议与非关键边角**一律降级为非阻塞 `[Nit]`**，零真实 `[P0]` 时必须果断返回 `Verdict: PASS` 与 `blockingFindings: 0`。
 
           强制执行约束：
           - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
@@ -216,7 +226,7 @@ steps:
         requireDistinctReviewers: true
         requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
         description: 两位评审员须为彼此独立且独立于实现会话的新会话（按 requireCandidateMatchMode 校验候选指纹一致）
-    maxIterations: 3
+    maxIterations: 10
     onMaxIterations: escalated
     onPass: consensus
     onFail: revise
@@ -243,7 +253,7 @@ steps:
       修订指引：{{inputs.fixPrompt}}
 
       要求：
-      1. 合并去重处理 A/B 两份报告的全部阻塞项与高危风险；若某项尝试性优化风险过高，允许主动撤回该高危子项并记录原因；
+      1. 合并去重处理 A/B 两份报告的全部阻塞项与高危风险，并在修订说明中逐条回溯响应（避免漏改引发下一轮重复质疑）；若某项尝试性优化在反复修订中持续引入高危风险，应主动缩窄或撤回该高危子项以促成收敛；
       2. 若正在修订方案文档，保持 PlanDocPath/PlanSummary 准确并完整保留既有 ProposedScopes；若处于代码隔离工作区，请在工作区内完成修复并保持改动整洁；
       3. 在本次总结末尾输出【待沉淀硬边界清单】（逐条说明触发条件、约束与避坑做法），供外层 `record_lesson` 写入 `hard_boundary` 教训库。
     next: dual_review
