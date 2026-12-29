@@ -5,6 +5,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -418,7 +419,12 @@ public sealed class GuardEnforcementModeTests : IDisposable
 
         Dictionary<string, VcsFileEntry> changed = new(StringComparer.OrdinalIgnoreCase)
         {
-            [addedRel] = new VcsFileEntry(addedRel, VcsFileChangeKind.Added, addedContent.Length, null, false)
+            [addedRel] = new VcsFileEntry
+            {
+                RelativePath = addedRel,
+                ChangeKind = VcsFileChangeKind.Added,
+                SizeBytes = addedContent.Length
+            }
         };
 
         VerifyScalePolicyConfig strictPolicy = new()
