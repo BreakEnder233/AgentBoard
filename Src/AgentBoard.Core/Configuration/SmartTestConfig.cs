@@ -196,4 +196,9 @@ public sealed class TestProfilingConfig
     public long RegressionMinDeltaMs { get; set; } = 15_000;
     public double ShardImbalanceThresholdPercent { get; set; } = 60.0;
     public double LowParallelismEfficiencyRatio { get; set; } = 0.35;
+    public long AdvisorySlowClassMs { get; set; } = 30_000;
+    public long AdvisorySlowCaseMs { get; set; } = 5_000;
+    public double SlowClassWallSharePercent { get; set; } = 35.0;
+    public int MaxSlowAdvisoryItems { get; set; } = 5;
+    public bool SuppressDebugBuildHint { get; set; }
 }

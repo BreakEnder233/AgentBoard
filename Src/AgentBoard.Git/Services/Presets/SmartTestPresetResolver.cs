@@ -535,6 +535,8 @@ public static class SmartTestPresetResolver
         bool dynamicEnabled = config.SmartTest?.DynamicSharding?.Enabled
             ?? (config.SmartTest?.SuiteSharding?.AutoDynamicLogicSharding ?? (autoDetected is not null));
 
+        TestProfilingConfig profiling = config.SmartTest?.Profiling ?? new TestProfilingConfig();
+
         return new SmartTestConfigHealthSnapshot
         {
             ConfigSourcePath = configSourcePath,
@@ -542,7 +544,9 @@ public static class SmartTestPresetResolver
             HotReloaded = hotReloaded,
             Preset = presetLabel,
             DynamicShardingEnabled = dynamicEnabled,
-            ProfilingEnabled = config.EnableTestProfiling && (config.SmartTest?.Profiling?.Enabled ?? true),
+            ProfilingEnabled = config.EnableTestProfiling && profiling.Enabled,
+            AdvisorySlowClassMs = profiling.AdvisorySlowClassMs,
+            AdvisorySlowCaseMs = profiling.AdvisorySlowCaseMs,
             Status = status,
             Warnings = warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToList()
         };

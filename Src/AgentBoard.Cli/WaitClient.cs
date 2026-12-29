@@ -303,6 +303,9 @@ internal static class WaitClient
     }
 
     private static void PrintTestWaitText(JsonElement root, string runId)
+        => WriteTestWaitText(root, runId, Console.Out);
+
+    internal static void WriteTestWaitText(JsonElement root, string runId, TextWriter output)
     {
         long taskId = GetLong(root, "taskId");
         string status = GetString(root, "status") ?? string.Empty;
@@ -313,46 +316,92 @@ internal static class WaitClient
         string? logFilePath = GetString(root, "logFilePath");
         bool reusable = root.TryGetProperty("reusableForMerge", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.True;
 
-        Console.WriteLine($"[AgentBoard] 工单 #{taskId} 托管测试结束（RunId={runId}, Status={status}, Preset={preset}{(string.IsNullOrWhiteSpace(filter) ? string.Empty : $", Filter={filter}")}）");
+        output.WriteLine($"[AgentBoard] 工单 #{taskId} 托管测试结束（RunId={runId}, Status={status}, Preset={preset}{(string.IsNullOrWhiteSpace(filter) ? string.Empty : $", Filter={filter}")}）");
         if (!string.IsNullOrWhiteSpace(summary))
         {
-            Console.WriteLine($"[AgentBoard] 摘要：{summary}");
+            output.WriteLine($"[AgentBoard] 摘要：{summary}");
         }
 
         if (reusable)
         {
-            Console.WriteLine("[AgentBoard] 该次验证在干净代码树上全部通过，合并队列可直接复用结果。");
+            output.WriteLine("[AgentBoard] 该次验证在干净代码树上全部通过，合并队列可直接复用结果。");
         }
 
         if (!string.IsNullOrWhiteSpace(errorMessage) && !string.Equals(errorMessage, summary, StringComparison.Ordinal))
         {
-            Console.WriteLine($"[AgentBoard] 错误：{errorMessage}");
+            output.WriteLine($"[AgentBoard] 错误：{errorMessage}");
         }
 
         if (!string.IsNullOrWhiteSpace(logFilePath))
         {
-            Console.WriteLine($"[AgentBoard] 完整日志：{logFilePath}");
+            output.WriteLine($"[AgentBoard] 完整日志：{logFilePath}");
         }
 
         if (root.TryGetProperty("steps", out JsonElement stepsEl) && stepsEl.ValueKind == JsonValueKind.Array && stepsEl.GetArrayLength() > 0)
         {
-            Console.WriteLine();
-            Console.WriteLine("## 执行步骤明细");
+            output.WriteLine();
+            output.WriteLine("## 执行步骤明细");
             foreach (JsonElement step in stepsEl.EnumerateArray())
             {
                 string cmd = GetString(step, "command") ?? string.Empty;
                 int exitCode = step.TryGetProperty("exitCode", out JsonElement ecEl) && ecEl.TryGetInt32(out int ec) ? ec : -1;
                 long durationMs = GetLong(step, "durationMs");
                 bool ok = step.TryGetProperty("succeeded", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.True;
-                Console.WriteLine($"- [{(ok ? "PASS" : "FAIL")}] {cmd}（exit={exitCode}, {durationMs / 1000.0:F1}s）");
+                output.WriteLine($"- [{(ok ? "PASS" : "FAIL")}] {cmd}（exit={exitCode}, {durationMs / 1000.0:F1}s）");
                 if (!ok)
                 {
                     string? snippet = GetString(step, "outputSnippet");
                     if (!string.IsNullOrWhiteSpace(snippet))
                     {
-                        Console.WriteLine("```text");
-                        Console.WriteLine(snippet);
-                        Console.WriteLine("```");
+                        output.WriteLine("```text");
+                        output.WriteLine(snippet);
+                        output.WriteLine("```");
+                    }
+                }
+            }
+        }
+
+        if (root.TryGetProperty("diagnostics", out JsonElement diagsEl) &&
+            diagsEl.ValueKind == JsonValueKind.Array &&
+            diagsEl.GetArrayLength() > 0)
+        {
+            List<JsonElement> alertDiags = [];
+            foreach (JsonElement diag in diagsEl.EnumerateArray())
+            {
+                if (diag.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string? severity = GetString(diag, "severity");
+                if (string.Equals(severity, "Warning", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(severity, "Error", StringComparison.OrdinalIgnoreCase))
+                {
+                    alertDiags.Add(diag);
+                }
+            }
+
+            if (alertDiags.Count > 0)
+            {
+                output.WriteLine();
+                output.WriteLine("## 诊断与性能短板提示");
+                foreach (JsonElement diag in alertDiags)
+                {
+                    string severity = GetString(diag, "severity") ?? "Warning";
+                    string code = GetString(diag, "code") ?? "DIAGNOSTIC";
+                    string title = GetString(diag, "title") ?? string.Empty;
+                    string? message = GetString(diag, "message");
+                    string? suggestion = GetString(diag, "suggestion");
+
+                    output.WriteLine($"- [{severity}][{code}] {title}");
+                    if (!string.IsNullOrWhiteSpace(message))
+                    {
+                        output.WriteLine($"  {message}");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(suggestion))
+                    {
+                        output.WriteLine($"  建议：{suggestion}");
                     }
                 }
             }

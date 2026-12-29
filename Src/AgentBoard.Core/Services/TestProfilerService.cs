@@ -353,13 +353,19 @@ public sealed class TestProfilerService
             }
         }
 
-        topSlowSuites = topSlowSuites
+        List<SlowTestUnitSummary> orderedSlowSuites = topSlowSuites
             .OrderByDescending(s => s.LatestDurationMs)
+            .ToList();
+
+        topSlowSuites = orderedSlowSuites
             .Take(15)
             .ToList();
 
-        topSlowCases = allCases
+        List<ParsedTestCaseResult> orderedAllCases = allCases
             .OrderByDescending(c => c.DurationMs)
+            .ToList();
+
+        topSlowCases = orderedAllCases
             .Take(15)
             .Select(c => new SlowTestCaseSummary
             {
@@ -380,7 +386,8 @@ public sealed class TestProfilerService
             input,
             wallMs,
             stepProfiles,
-            topSlowSuites,
+            orderedSlowSuites,
+            orderedAllCases,
             regressions,
             hitFlakyCases,
             cfg);
@@ -535,7 +542,8 @@ public sealed class TestProfilerService
         TestRunProfileInput input,
         long wallMs,
         List<StepProfileSummary> stepProfiles,
-        List<SlowTestUnitSummary> topSlowSuites,
+        List<SlowTestUnitSummary> orderedSlowSuites,
+        List<ParsedTestCaseResult> orderedAllCases,
         List<DurationRegressionItem> regressions,
         List<string> hitFlakyCases,
         TestProfilingConfig cfg)
@@ -577,7 +585,7 @@ public sealed class TestProfilerService
         bool mentionsRelease = input.Steps.Any(s =>
             s.Command.Contains("-c Release", StringComparison.OrdinalIgnoreCase) ||
             s.Command.Contains("--configuration Release", StringComparison.OrdinalIgnoreCase));
-        if (wallMs >= 60_000 && usesDotnet && !mentionsRelease)
+        if (wallMs >= 60_000 && usesDotnet && !mentionsRelease && !cfg.SuppressDebugBuildHint)
         {
             diagnostics.Add(new TestDiagnosticItem
             {
@@ -592,8 +600,8 @@ public sealed class TestProfilerService
         // 3. 进程内串行瓶颈 / 低核利用率雷达。
         foreach (StepProfileSummary bottleneck in stepProfiles.Where(s => s.IsSerialBottleneck))
         {
-            string topHint = topSlowSuites.Count > 0
-                ? $"最慢套件：{string.Join("、", topSlowSuites.Take(3).Select(s => $"{s.SuiteKey}({s.LatestDurationMs / 1000.0:F1}s)"))}。"
+            string topHint = orderedSlowSuites.Count > 0
+                ? $"最慢套件：{string.Join("、", orderedSlowSuites.Take(3).Select(s => $"{s.SuiteKey}({s.LatestDurationMs / 1000.0:F1}s)"))}。"
                 : string.Empty;
             diagnostics.Add(new TestDiagnosticItem
             {
@@ -632,6 +640,74 @@ public sealed class TestProfilerService
                 Message = $"示例用例：{sampleList}。",
                 Suggestion = "建议检查并发共享状态/端口争用/定时器竞态，或在分片隔离桶中对相关套件降低并发线程数（如 ServerSafe）。"
             });
+        }
+
+        int maxAdvisoryItems = Math.Clamp(cfg.MaxSlowAdvisoryItems, 0, 50);
+
+        // 6. 慢测试类并行短板检测（双门槛防刷屏：同时满足绝对耗时与挂钟耗时占比）。
+        if (cfg.AdvisorySlowClassMs > 0 && maxAdvisoryItems > 0 && orderedSlowSuites.Count > 0)
+        {
+            long safeWallMs = Math.Max(1, wallMs);
+            List<(SlowTestUnitSummary Suite, double WallSharePct)> bottleneckSuites = orderedSlowSuites
+                .Select(s => (Suite: s, WallSharePct: s.LatestDurationMs * 100.0 / safeWallMs))
+                .Where(x => x.Suite.LatestDurationMs >= cfg.AdvisorySlowClassMs &&
+                            x.WallSharePct >= cfg.SlowClassWallSharePercent)
+                .ToList();
+
+            if (bottleneckSuites.Count > 0)
+            {
+                List<(SlowTestUnitSummary Suite, double WallSharePct)> topBottlenecks = bottleneckSuites
+                    .Take(maxAdvisoryItems)
+                    .ToList();
+                var top1 = topBottlenecks[0];
+                string itemDetails = string.Join(
+                    "、",
+                    topBottlenecks.Select(x =>
+                        $"{x.Suite.SuiteKey}({x.Suite.LatestDurationMs / 1000.0:F1}s, 占挂钟 {x.WallSharePct:F0}%, {x.Suite.CaseCount} 用例)"));
+                string overflowHint = bottleneckSuites.Count > topBottlenecks.Count
+                    ? $"（仅展示前 {topBottlenecks.Count}/{bottleneckSuites.Count} 个）"
+                    : string.Empty;
+
+                diagnostics.Add(new TestDiagnosticItem
+                {
+                    Code = "SLOW_TEST_CLASS_BOTTLENECK",
+                    Severity = "Warning",
+                    Title = $"检测到 {bottleneckSuites.Count} 个慢测试类并行短板（Top1 {top1.Suite.SuiteKey} {top1.Suite.LatestDurationMs / 1000.0:F1}s / 占挂钟 {top1.WallSharePct:F0}%）",
+                    Message = $"以下测试类同时超过耗时阈值 {cfg.AdvisorySlowClassMs / 1000.0:F1}s 与挂钟占比阈值 {cfg.SlowClassWallSharePercent:F0}%：{itemDetails}{overflowHint}。",
+                    Suggestion = "主流测试框架默认按测试类并行、类内串行执行；建议拆分过重测试类、复用共享夹具（如 IClassFixture）或减少类内串行等待以降低尾延迟。"
+                });
+            }
+        }
+
+        // 7. 超慢单用例观察提示（仅观察提醒，绝不阻断测试通过）。
+        if (cfg.AdvisorySlowCaseMs > 0 && maxAdvisoryItems > 0 && orderedAllCases.Count > 0)
+        {
+            List<ParsedTestCaseResult> slowCases = orderedAllCases
+                .Where(c => c.DurationMs >= cfg.AdvisorySlowCaseMs)
+                .ToList();
+
+            if (slowCases.Count > 0)
+            {
+                List<ParsedTestCaseResult> topCases = slowCases
+                    .Take(maxAdvisoryItems)
+                    .ToList();
+                ParsedTestCaseResult top1 = topCases[0];
+                string caseDetails = string.Join(
+                    "、",
+                    topCases.Select(c => $"{c.SuiteKey}.{c.CaseName}({c.DurationMs / 1000.0:F1}s)"));
+                string overflowHint = slowCases.Count > topCases.Count
+                    ? $"（仅展示前 {topCases.Count}/{slowCases.Count} 个）"
+                    : string.Empty;
+
+                diagnostics.Add(new TestDiagnosticItem
+                {
+                    Code = "SLOW_TEST_CASE_ADVISORY",
+                    Severity = "Warning",
+                    Title = $"检测到 {slowCases.Count} 个超慢单用例（>= {cfg.AdvisorySlowCaseMs / 1000.0:F1}s，Top1 {top1.DurationMs / 1000.0:F1}s）",
+                    Message = $"耗时最高的单用例：{caseDetails}{overflowHint}。",
+                    Suggestion = "建议排查超慢单用例是否存在固定 Sleep/超时轮询、重复冷启动外部进程或过重初始化，必要时拆分为更轻量的测试。"
+                });
+            }
         }
 
         return diagnostics;

@@ -141,6 +141,8 @@ public sealed class SmartTestConfigHealthSnapshot
     public string? Preset { get; init; }
     public bool DynamicShardingEnabled { get; init; }
     public bool ProfilingEnabled { get; init; }
+    public long AdvisorySlowClassMs { get; init; } = 30_000;
+    public long AdvisorySlowCaseMs { get; init; } = 5_000;
     public required string Status { get; init; }
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }

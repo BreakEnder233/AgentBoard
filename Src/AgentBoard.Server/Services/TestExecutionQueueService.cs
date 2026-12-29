@@ -1818,6 +1818,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 return;
             }
 
+            TestRunProfileSummary? capturedProfile = null;
             if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0)
             {
                 long totalWallMs = entry.StartedAtUtc.HasValue
@@ -1840,6 +1841,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     ProfilingConfig = effectiveConfig.SmartTest?.Profiling,
                     InitialDiagnostics = entry.Diagnostics
                 });
+                capturedProfile = profile;
                 lock (_syncRoot)
                 {
                     entry.Profile = profile;
@@ -1861,6 +1863,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     {
                         fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
                     }
+                }
+            }
+
+            List<TestDiagnosticItem> bottleneckAdvisories = capturedProfile?.Diagnostics
+                .Where(static d =>
+                    string.Equals(d.Code, "SLOW_TEST_CLASS_BOTTLENECK", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(d.Code, "SLOW_TEST_CASE_ADVISORY", StringComparison.OrdinalIgnoreCase))
+                .ToList() ?? [];
+
+            if (bottleneckAdvisories.Count > 0 && entry.TaskId > 0)
+            {
+                try
+                {
+                    string noticeMessage = $"[TestBottleneckAdvisory] 托管测试（{entry.RunId}）发现 {bottleneckAdvisories.Count} 项耗时短板提示：{string.Join("；", bottleneckAdvisories.Select(d => d.Title))}";
+                    string noticeDetail = string.Join(
+                        Environment.NewLine,
+                        bottleneckAdvisories.Select(d =>
+                            string.IsNullOrWhiteSpace(d.Suggestion)
+                                ? $"[{d.Code}] {d.Title}：{d.Message}"
+                                : $"[{d.Code}] {d.Title}：{d.Message} 建议：{d.Suggestion}"));
+                    _boardService.AppendTaskNotice(entry.TaskId, noticeMessage, noticeDetail);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "写入托管测试耗时短板提示事件失败（RunId={RunId}, TaskId={TaskId}），已降级忽略", entry.RunId, entry.TaskId);
                 }
             }
 
@@ -1889,6 +1916,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     ? $"全部 {stepResults.Count} 步验证通过（代码树干净，合并队列变基无代码文件冲突时将直接复用本次结果）。"
                     : $"全部 {stepResults.Count} 步测试验证通过。")
                 : failureMessage ?? "托管测试未通过。";
+            if (allSucceeded && bottleneckAdvisories.Count > 0)
+            {
+                summary = $"{summary}\n[性能短板提示] 发现 {bottleneckAdvisories.Count} 项慢测试观察项（{string.Join("、", bottleneckAdvisories.Select(d => d.Code))}），详情见诊断明细或测试雷达。";
+            }
 
             Enum_TestRunStatus finalStatus = allSucceeded ? Enum_TestRunStatus.Succeeded : Enum_TestRunStatus.Failed;
             bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
