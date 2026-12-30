@@ -1331,6 +1331,87 @@ public sealed class V013OrchestratorFlowControlAndVerifyTests : IDisposable
         Assert.Empty(noResumeAdapter.LiveSteerings);
     }
 
+    // 行为: 委派子会话自身调 wf advance 到达终态时，先完成 WaitHub 信号与 DELEGATION_COMPLETED 回调且不因请求取消而截断，再延迟归档自身会话
+    [Fact]
+    public async Task DelegatedWorkflowService_TerminalAdvance_NotifiesCreatorAndWaitHubBeforeSelfArchiveEvenWhenCallerCancels()
+    {
+        string userHome = Path.Combine(_tempRoot, "wfd-term-order-home");
+        string repoRoot = Path.Combine(_tempRoot, "wfd-term-order-repo");
+        Directory.CreateDirectory(userHome);
+        Directory.CreateDirectory(repoRoot);
+        File.WriteAllText(Path.Combine(repoRoot, "README.md"), "repo content", new UTF8Encoding(false));
+
+        string workflowsDir = Path.Combine(userHome, "workflows");
+        Directory.CreateDirectory(workflowsDir);
+        const string singleStepYaml = """
+            schemaVersion: 1
+            id: wfd-terminal-order
+            name: 终态顺序与抗取消测试
+            entry: critique
+            steps:
+              - id: critique
+                kind: agent
+                workspace: read_only
+                prompt: 执行评审
+                next: complete
+              - id: complete
+                kind: deliver
+                mode: complete
+            """;
+        File.WriteAllText(Path.Combine(workflowsDir, "wfd-terminal-order.yaml"), singleStepYaml, new UTF8Encoding(false));
+
+        ControllableHarnessAdapter liveAdapter = new(
+            "paseo-live",
+            supportsLiveSteering: true,
+            supportsSessionResume: true);
+        liveAdapter.SessionStates["creator-parent-sess"] = Enum_SessionRunState.Idle;
+
+        HarnessAdapterRegistry registry = new([liveAdapter]);
+        DelegatedWorkflowWaitHub waitHub = new();
+        DelegatedWorkflowService svc = new(
+            userHome,
+            waitHub,
+            new FakeProcessRunner(),
+            repoContextResolver: null,
+            adapterRegistry: registry);
+
+        DelegatedWorkflowOperationResult started = await svc.StartDelegationAsync(new DelegatedWorkflowStartRequest
+        {
+            WorkflowRef = "global:wfd-terminal-order",
+            RepoRoot = repoRoot,
+            AdapterName = "paseo-live",
+            CreatorSessionId = "creator-parent-sess",
+            CreatorAdapterName = "paseo-live"
+        });
+        Assert.True(started.Succeeded);
+        WorkflowRunRecord run = started.Run!;
+
+        Task<DelegatedRunWaitSignal> waitTask = svc.WaitForTerminalAsync(run.RunId, CancellationToken.None);
+
+        // 模拟调用方 HTTP RequestAborted 在终态推进返回前已取消，验证终态回调与 WaitHub 绝不被中断
+        using CancellationTokenSource abortedRequestCts = new();
+        abortedRequestCts.Cancel();
+
+        DelegatedWorkflowOperationResult adv = await svc.AdvanceStepAsync(
+            run.RunId,
+            new DelegatedWorkflowAdvanceRequest
+            {
+                StepToken = run.CurrentStepToken!,
+                Summary = "评审完成"
+            },
+            abortedRequestCts.Token);
+        Assert.True(adv.Succeeded);
+        Assert.Equal(WorkflowRunStatus.Completed, adv.Run!.Status);
+
+        DelegatedRunWaitSignal signal = await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(run.RunId, signal.RunId);
+        Assert.Equal(WorkflowRunStatus.Completed, signal.RunStatus);
+
+        Assert.Contains(
+            liveAdapter.SentFollowups,
+            x => x.SessionId == "creator-parent-sess" && x.Prompt.Contains("DELEGATION_COMPLETED", StringComparison.Ordinal));
+    }
+
     private sealed class FlowControlTestHarness : IDisposable
     {
         public string RepoRoot { get; }

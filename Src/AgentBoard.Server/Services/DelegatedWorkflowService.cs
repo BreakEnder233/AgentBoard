@@ -799,25 +799,29 @@ public sealed class DelegatedWorkflowService
 
         if (becameTerminal)
         {
+            // 终态后的级联取消、资源释放、发起者回调与 WaitHub 信号必须使用 CancellationToken.None，
+            // 且必须在归档委派自身会话之前完成：托管子会话自身调用 `wf advance` 触发终态时，
+            // Archive 会关闭子会话并终止其 CLI 子进程（取消 HTTP RequestAborted），绝不能因此截断回调与唤醒。
+            CancellationToken terminalCt = CancellationToken.None;
             IReadOnlyList<string> orphanCancelled = await CancelActiveDescendantsAsync(
                 runId,
                 $"父委派运行 '{runId}' 已进入终态（{result.Run?.Status}），自动级联取消全部活跃后代委派。",
-                cancellationToken).ConfigureAwait(false);
+                terminalCt).ConfigureAwait(false);
             if (orphanCancelled.Count > 0)
             {
                 cascadeCancelled = cascadeCancelled.Concat(orphanCancelled).Distinct(StringComparer.Ordinal).ToList();
                 result = result with { CascadeCancelledRunIds = cascadeCancelled };
             }
 
-            await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, cancellationToken).ConfigureAwait(false);
-            await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
-            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+            await ReleaseRunResourcesAsync(runId, terminalCt).ConfigureAwait(false);
+            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, terminalCt).ConfigureAwait(false);
             if (result.Run is not null)
             {
-                await TryNotifyCreatorOnTerminalAsync(result.Run, cancellationToken).ConfigureAwait(false);
+                await TryNotifyCreatorOnTerminalAsync(result.Run, terminalCt).ConfigureAwait(false);
             }
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_terminal:{runId}");
+            await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, terminalCt).ConfigureAwait(false);
         }
         else if (result.Succeeded && result.Run is not null && result.Graph is not null)
         {
