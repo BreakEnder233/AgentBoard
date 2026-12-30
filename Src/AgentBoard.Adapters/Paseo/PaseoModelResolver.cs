@@ -363,7 +363,7 @@ public sealed class PaseoModelResolver
 
             using JsonDocument doc = JsonDocument.Parse(result.StdOut);
             JsonElement arr = doc.RootElement;
-            if (arr.ValueKind == JsonValueKind.Object && arr.TryGetProperty("providers", out JsonElement nested))
+            if (arr.ValueKind == JsonValueKind.Object && PaseoJsonHelper.TryGetPropertyIgnoreCase(arr, "providers", out JsonElement nested))
             {
                 arr = nested;
             }
@@ -390,7 +390,7 @@ public sealed class PaseoModelResolver
                     continue;
                 }
 
-                if (item.TryGetProperty("available", out JsonElement availEl) && availEl.ValueKind == JsonValueKind.False)
+                if (PaseoJsonHelper.TryGetBoolIgnoreCase(item, "available", out bool availFlag) && !availFlag)
                 {
                     continue;
                 }
@@ -402,7 +402,7 @@ public sealed class PaseoModelResolver
                     continue;
                 }
 
-                if (item.TryGetProperty("enabled", out JsonElement enabledEl))
+                if (PaseoJsonHelper.TryGetPropertyIgnoreCase(item, "enabled", out JsonElement enabledEl))
                 {
                     if (enabledEl.ValueKind == JsonValueKind.False ||
                         (enabledEl.ValueKind == JsonValueKind.String &&
@@ -441,7 +441,7 @@ public sealed class PaseoModelResolver
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement arrayEl = doc.RootElement;
             if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("models", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(arrayEl, "models", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -563,10 +563,6 @@ public sealed class PaseoModelResolver
         }
     ];
 
-    private static string? TryGetString(JsonElement element, string propertyName)
-    {
-        return element.TryGetProperty(propertyName, out JsonElement value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
+    private static string? TryGetString(JsonElement element, string propertyName) =>
+        PaseoJsonHelper.TryGetStringIgnoreCase(element, propertyName);
 }

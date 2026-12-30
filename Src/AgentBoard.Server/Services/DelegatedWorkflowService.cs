@@ -145,7 +145,7 @@ public sealed class DelegatedWorkflowService
     public const int DefaultMaxConcurrentDelegations = 6;
     public const int DefaultMaxRetainedTerminalRuns = 200;
     public static readonly TimeSpan DefaultTerminalRunRetention = TimeSpan.FromDays(30);
-    public static readonly TimeSpan DefaultHardTimeout = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan DefaultHardTimeout = TimeSpan.FromMinutes(60);
     public const string DelegatedRunIdPrefix = "wfd_";
 
     public const string DispatchModeManaged = "managed";

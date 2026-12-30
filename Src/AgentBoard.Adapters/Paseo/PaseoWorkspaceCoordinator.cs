@@ -329,7 +329,7 @@ internal sealed class PaseoWorkspaceCoordinator
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement arrayEl = doc.RootElement;
             if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("projects", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(arrayEl, "projects", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -384,7 +384,7 @@ internal sealed class PaseoWorkspaceCoordinator
             JsonElement root = doc.RootElement;
             JsonElement arrayEl = root;
             if (root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty("agents", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "agents", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -411,7 +411,7 @@ internal sealed class PaseoWorkspaceCoordinator
 
                 string? itemWsId = TryGetString(item, "workspaceId");
                 if (string.IsNullOrWhiteSpace(itemWsId) &&
-                    item.TryGetProperty("workspace", out JsonElement itemWs) &&
+                    PaseoJsonHelper.TryGetPropertyIgnoreCase(item, "workspace", out JsonElement itemWs) &&
                     itemWs.ValueKind == JsonValueKind.Object)
                 {
                     itemWsId = TryGetString(itemWs, "workspaceId") ?? TryGetString(itemWs, "id");
@@ -479,7 +479,7 @@ internal sealed class PaseoWorkspaceCoordinator
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement arrayEl = doc.RootElement;
             if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("workspaces", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(arrayEl, "workspaces", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -530,15 +530,13 @@ internal sealed class PaseoWorkspaceCoordinator
 
     private static bool IsItemArchived(JsonElement item)
     {
-        if (item.TryGetProperty("archived", out JsonElement archivedEl) &&
-            archivedEl.ValueKind == JsonValueKind.True)
+        if (PaseoJsonHelper.TryGetBoolIgnoreCase(item, "archived", out bool archivedFlag) && archivedFlag)
         {
             return true;
         }
 
-        if (item.TryGetProperty("archivedAt", out JsonElement archivedAtEl) &&
-            archivedAtEl.ValueKind == JsonValueKind.String &&
-            !string.IsNullOrWhiteSpace(archivedAtEl.GetString()))
+        string? archivedAt = TryGetString(item, "archivedAt");
+        if (!string.IsNullOrWhiteSpace(archivedAt))
         {
             return true;
         }
@@ -564,7 +562,7 @@ internal sealed class PaseoWorkspaceCoordinator
                 return direct.Trim();
             }
 
-            if (root.TryGetProperty("workspace", out JsonElement wsEl) && wsEl.ValueKind == JsonValueKind.Object)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "workspace", out JsonElement wsEl) && wsEl.ValueKind == JsonValueKind.Object)
             {
                 string? nested = TryGetString(wsEl, "workspaceId") ?? TryGetString(wsEl, "id");
                 if (!string.IsNullOrWhiteSpace(nested))
@@ -573,7 +571,7 @@ internal sealed class PaseoWorkspaceCoordinator
                 }
             }
 
-            if (root.TryGetProperty("agent", out JsonElement agentEl) && agentEl.ValueKind == JsonValueKind.Object)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "agent", out JsonElement agentEl) && agentEl.ValueKind == JsonValueKind.Object)
             {
                 string? fromAgent = TryGetString(agentEl, "workspaceId");
                 if (!string.IsNullOrWhiteSpace(fromAgent))
@@ -602,7 +600,7 @@ internal sealed class PaseoWorkspaceCoordinator
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement arrayEl = doc.RootElement;
             if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("workspaces", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(arrayEl, "workspaces", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -673,10 +671,6 @@ internal sealed class PaseoWorkspaceCoordinator
         }
     }
 
-    private static string? TryGetString(JsonElement element, string propertyName)
-    {
-        return element.TryGetProperty(propertyName, out JsonElement value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
+    private static string? TryGetString(JsonElement element, string propertyName) =>
+        PaseoJsonHelper.TryGetStringIgnoreCase(element, propertyName);
 }

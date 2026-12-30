@@ -328,7 +328,27 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         try
         {
             await _promptFileStore
-                .SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, ExtractCliErrorMessage, cancellationToken)
+                .SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, ExtractCliErrorMessage, cancellationToken, behavior: "queue")
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default)
+    {
+        if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+
+        try
+        {
+            await _promptFileStore
+                .SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, ExtractCliErrorMessage, cancellationToken, behavior: "steer")
                 .ConfigureAwait(false);
             return true;
         }
@@ -778,13 +798,13 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         {
             using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
             JsonElement root = doc.RootElement;
-            if (root.TryGetProperty("agent", out JsonElement nested) && nested.ValueKind == JsonValueKind.Object)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "agent", out JsonElement nested) && nested.ValueKind == JsonValueKind.Object)
             {
                 root = nested;
             }
 
             string? status = TryGetString(root, "status") ?? TryGetString(root, "state");
-            bool isArchived = root.TryGetProperty("archived", out JsonElement archivedEl) && archivedEl.ValueKind == JsonValueKind.True;
+            bool isArchived = PaseoJsonHelper.TryGetBoolIgnoreCase(root, "archived", out bool archivedFlag) && archivedFlag;
             string? title = TryGetString(root, "title") ?? TryGetString(root, "name");
             DateTimeOffset? updatedAt = TryParseTimestamp(TryGetString(root, "updatedAt") ?? TryGetString(root, "lastActivityAt"));
 
@@ -867,7 +887,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 return direct.Trim();
             }
 
-            if (root.TryGetProperty("agent", out JsonElement agentEl) && agentEl.ValueKind == JsonValueKind.Object)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "agent", out JsonElement agentEl) && agentEl.ValueKind == JsonValueKind.Object)
             {
                 return (TryGetString(agentEl, "agentId") ?? TryGetString(agentEl, "id"))?.Trim();
             }
@@ -888,7 +908,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             using JsonDocument doc = JsonDocument.Parse(json);
             JsonElement arrayEl = doc.RootElement;
             if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("agents", out JsonElement nested))
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(arrayEl, "agents", out JsonElement nested))
             {
                 arrayEl = nested;
             }
@@ -931,7 +951,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         try
         {
             using JsonDocument doc = JsonDocument.Parse(payload);
-            if (doc.RootElement.TryGetProperty("error", out JsonElement errEl) &&
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(doc.RootElement, "error", out JsonElement errEl) &&
                 errEl.ValueKind == JsonValueKind.Object)
             {
                 return TryGetString(errEl, "code");
@@ -956,7 +976,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         try
         {
             using JsonDocument doc = JsonDocument.Parse(payload);
-            if (doc.RootElement.TryGetProperty("error", out JsonElement errEl) &&
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(doc.RootElement, "error", out JsonElement errEl) &&
                 errEl.ValueKind == JsonValueKind.Object)
             {
                 string? code = TryGetString(errEl, "code");
@@ -1009,12 +1029,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             : null;
     }
 
-    private static string? TryGetString(JsonElement element, string propertyName)
-    {
-        return element.TryGetProperty(propertyName, out JsonElement value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
+    private static string? TryGetString(JsonElement element, string propertyName) =>
+        PaseoJsonHelper.TryGetStringIgnoreCase(element, propertyName);
 
     private sealed record DaemonProbeSnapshot(bool IsReady, string Summary, DateTimeOffset CheckedAtUtc);
 }

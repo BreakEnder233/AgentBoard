@@ -632,6 +632,69 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Equal(1, logsCalls);
     }
 
+    // 行为: AgentBoard/Paseo兼容paseo inspect --json的PascalCase字段准确识别Idle/Running/Archived与更新时间
+    [Fact]
+    public async Task GetSessionStatusAsync_ParsesPascalCaseInspectJsonAccurately()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        // 1) Idle 状态（真实 paseo v0.22.4 inspect --json PascalCase 输出）
+        runner.Enqueue(new PaseoCliResult(0, """
+            {
+              "Id": "0492b6ae-ffa7-40e4-bc99-93bedacce14a",
+              "Name": "AI研发主管：残余偶发测试根因排查与修复",
+              "Status": "idle",
+              "Archived": false,
+              "UpdatedAt": "2026-12-30T17:40:56.803Z",
+              "LastUsage": { "InputTokens": 5622, "OutputTokens": 1096, "CachedTokens": 85757, "CostUsd": 0 }
+            }
+            """, string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty)); // logs fallback for Idle summary
+
+        // 2) Running 状态
+        runner.Enqueue(new PaseoCliResult(0, """{"Id":"ag_run","Name":"执行中会话","Status":"running","Archived":false,"UpdatedAt":"2026-12-30T18:00:00Z"}""", string.Empty));
+
+        // 3) Archived: true -> 强制映射为 Exited
+        runner.Enqueue(new PaseoCliResult(0, """{"Id":"ag_arch","Name":"已归档会话","Status":"idle","Archived":true,"UpdatedAt":"2026-12-30T18:10:00Z"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+
+        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+
+        AdapterSessionStatus idleStatus = await adapter.GetSessionStatusAsync("0492b6ae-ffa7-40e4-bc99-93bedacce14a", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Idle, idleStatus.RunState);
+        Assert.Equal("AI研发主管：残余偶发测试根因排查与修复", idleStatus.Title);
+        Assert.NotNull(idleStatus.UpdateTimeUtc);
+
+        AdapterSessionStatus runningStatus = await adapter.GetSessionStatusAsync("ag_run", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Running, runningStatus.RunState);
+        Assert.Equal("执行中会话", runningStatus.Title);
+
+        AdapterSessionStatus archivedStatus = await adapter.GetSessionStatusAsync("ag_arch", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Exited, archivedStatus.RunState);
+    }
+
+    // 行为: AgentBoard/Paseo实时热插话使用--behavior steer而普通续发保持--behavior queue
+    [Fact]
+    public async Task SendLiveSteeringPromptAsync_UsesSteerBehavior_WhileSendPromptUsesQueue()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+
+        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+
+        Assert.True(await adapter.SendLiveSteeringPromptAsync("ag_live", "补充热纠偏", CancellationToken.None));
+        Assert.True(await adapter.SendPromptToSessionAsync("ag_idle", "空闲唤醒", CancellationToken.None));
+
+        Assert.Equal(2, runner.Invocations.Count);
+        IReadOnlyList<string> steerArgs = runner.Invocations[0];
+        int steerIdx = steerArgs.ToList().IndexOf("--behavior");
+        Assert.True(steerIdx >= 0 && steerArgs[steerIdx + 1] == "steer", $"期望 --behavior steer，实际：{string.Join(' ', steerArgs)}");
+
+        IReadOnlyList<string> queueArgs = runner.Invocations[1];
+        int queueIdx = queueArgs.ToList().IndexOf("--behavior");
+        Assert.True(queueIdx >= 0 && queueArgs[queueIdx + 1] == "queue", $"期望 --behavior queue，实际：{string.Join(' ', queueArgs)}");
+    }
+
     private sealed class FakePaseoCliRunner : IPaseoCliRunner
     {
         private readonly Queue<Func<IReadOnlyList<string>, PaseoCliResult>> _responses = new();

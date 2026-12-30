@@ -158,7 +158,7 @@ internal static class PaseoLogAndUsageParser
 
         foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
         {
-            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(element, listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
             {
                 AdapterSessionUsage? fromList = ExtractUsageFromLogsArray(sessionId, listEl);
                 if (HasMeaningfulUsage(fromList))
@@ -180,7 +180,7 @@ internal static class PaseoLogAndUsageParser
 
         foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
         {
-            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) &&
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(element, nestedKey, out JsonElement nestedEl) &&
                 nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 AdapterSessionUsage? nestedUsage = ExtractUsageFromLogsElement(sessionId, nestedEl);
@@ -217,7 +217,7 @@ internal static class PaseoLogAndUsageParser
             {
                 foreach (string nestedKey in new[] { "payload", "data", "entry", "item", "message" })
                 {
-                    if (item.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
+                    if (PaseoJsonHelper.TryGetPropertyIgnoreCase(item, nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
                     {
                         itemUsage = AdapterUsageParser.TryParseFromJsonElement(
                             sessionId,
@@ -251,7 +251,7 @@ internal static class PaseoLogAndUsageParser
             }
 
             string? msgId = null;
-            if (item.TryGetProperty("message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.Object)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(item, "message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.Object)
             {
                 msgId = TryGetString(msgEl, "id");
             }
@@ -356,7 +356,7 @@ internal static class PaseoLogAndUsageParser
 
         foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
         {
-            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(element, listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
             {
                 string? found = ExtractLastAssistantTextFromElement(listEl);
                 if (!string.IsNullOrWhiteSpace(found))
@@ -377,7 +377,7 @@ internal static class PaseoLogAndUsageParser
 
         foreach (string nestedKey in new[] { "message", "item", "payload", "data", "entry" })
         {
-            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(element, nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 string? nestedText = ExtractLastAssistantTextFromElement(nestedEl);
                 if (!string.IsNullOrWhiteSpace(nestedText))
@@ -420,7 +420,7 @@ internal static class PaseoLogAndUsageParser
             return directText.Trim();
         }
 
-        if (obj.TryGetProperty("content", out JsonElement contentEl))
+        if (PaseoJsonHelper.TryGetPropertyIgnoreCase(obj, "content", out JsonElement contentEl))
         {
             string? fromContent = ExtractTextFromContentElement(contentEl);
             if (!string.IsNullOrWhiteSpace(fromContent))
@@ -429,7 +429,7 @@ internal static class PaseoLogAndUsageParser
             }
         }
 
-        if (obj.TryGetProperty("parts", out JsonElement partsEl))
+        if (PaseoJsonHelper.TryGetPropertyIgnoreCase(obj, "parts", out JsonElement partsEl))
         {
             string? fromParts = ExtractTextFromContentElement(partsEl);
             if (!string.IsNullOrWhiteSpace(fromParts))
@@ -489,10 +489,6 @@ internal static class PaseoLogAndUsageParser
         return null;
     }
 
-    private static string? TryGetString(JsonElement element, string propertyName)
-    {
-        return element.TryGetProperty(propertyName, out JsonElement value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
+    private static string? TryGetString(JsonElement element, string propertyName) =>
+        PaseoJsonHelper.TryGetStringIgnoreCase(element, propertyName);
 }

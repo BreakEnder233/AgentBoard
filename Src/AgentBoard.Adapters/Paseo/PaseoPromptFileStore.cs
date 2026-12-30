@@ -116,15 +116,17 @@ internal sealed class PaseoPromptFileStore
         string prompt,
         string? workingDir,
         Func<PaseoCliResult, string> extractErrorMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string behavior = "queue")
     {
+        string effectiveBehavior = string.IsNullOrWhiteSpace(behavior) ? "queue" : behavior.Trim();
         string tempFile = Path.Combine(Path.GetTempPath(), $"agentboard-paseo-prompt-{Guid.NewGuid():N}.txt");
         try
         {
             await File.WriteAllTextAsync(tempFile, prompt, Utf8NoBom, cancellationToken).ConfigureAwait(false);
             PaseoCliResult sendResult = await _cliRunner
                 .RunAsync(
-                    ["send", agentId, "--no-wait", "--behavior", "queue", "--prompt-file", tempFile, "--json"],
+                    ["send", agentId, "--no-wait", "--behavior", effectiveBehavior, "--prompt-file", tempFile, "--json"],
                     workingDir,
                     cancellationToken)
                 .ConfigureAwait(false);
