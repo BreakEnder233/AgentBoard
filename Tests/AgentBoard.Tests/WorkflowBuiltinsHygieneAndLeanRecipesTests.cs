@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -188,6 +189,7 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         Assert.Equal(4, graph.GetStepRequired("diagnose_repro").MaxSlotReuseTurns);
         Assert.Equal("verify_and_review:reviewer_a", graph.FindBranch("verify_and_review/dual_review/reviewer_a")?.SessionKey);
         Assert.Equal("verify_and_review:reviewer_b", graph.FindBranch("verify_and_review/dual_review/reviewer_b")?.SessionKey);
+        Assert.Equal("verify_and_review:reviewer_single", graph.FindBranch("verify_and_review/dual_review/reviewer_single")?.SessionKey);
 
         // BindAndFreeze 冻结检查
         WorkflowSkillBindResult bound = WorkflowDynamicSkillBinder.BindAndFreeze(graph, new Dictionary<string, string>(StringComparer.Ordinal));
@@ -195,7 +197,7 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         CompiledWorkflowStep gate = bound.Graph!.GetStepRequired("verify_and_review/verdict_gate");
         Assert.Equal(2, gate.MaxIterations);
         Assert.True(gate.AutoConvergeAtMaxIterations);
-        Assert.Equal(WorkflowDiffMode.SinceLastReview, bound.Graph.FindBranch("verify_and_review/dual_review/reviewer_a")?.IncludeDiff);
+        Assert.Equal(WorkflowDiffMode.SinceLastReview, bound.Graph.FindBranch("verify_and_review/dual_review/reviewer_single")?.IncludeDiff);
 
         // WorkflowSimulator 全链路仿真验收
         WorkflowSimulationResult sim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
@@ -210,16 +212,17 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         Assert.Contains("diagnose_repro", executedIds);
         Assert.Contains("implement_fix", executedIds);
         Assert.Contains("verify_and_review/run_tests", executedIds);
-        Assert.Contains("verify_and_review/dual_review/reviewer_a", executedIds);
+        Assert.Contains("verify_and_review/dual_review/reviewer_single", executedIds);
         Assert.Contains("verify_and_review/verdict_gate", executedIds);
         Assert.Contains("deliver", executedIds);
 
-        // single 模式下严禁执行 reviewer_b
+        // single 模式下执行综合 reviewer_single，严禁执行 reviewer_a 或 reviewer_b
+        Assert.DoesNotContain("verify_and_review/dual_review/reviewer_a", executedIds);
         Assert.DoesNotContain("verify_and_review/dual_review/reviewer_b", executedIds);
         Assert.True(
             executedIds.IndexOf("diagnose_repro") < executedIds.IndexOf("implement_fix")
             && executedIds.IndexOf("implement_fix") < executedIds.IndexOf("verify_and_review/run_tests")
-            && executedIds.IndexOf("verify_and_review/run_tests") < executedIds.IndexOf("verify_and_review/dual_review/reviewer_a")
+            && executedIds.IndexOf("verify_and_review/run_tests") < executedIds.IndexOf("verify_and_review/dual_review/reviewer_single")
             && executedIds.IndexOf("verify_and_review/verdict_gate") < executedIds.IndexOf("deliver"),
             $"步骤执行顺序异常：{string.Join(" -> ", executedIds)}");
     }
@@ -305,11 +308,13 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         Assert.True(passSim.Succeeded, FormatDiagnostics(passSim.Diagnostics));
         Assert.Equal(WorkflowRunStatus.Completed, passSim.FinalStatus);
         Assert.Equal(1, passSim.Steps.Count(s => s.StepId == "benchmark_atomic/run_perf_benchmark"));
-        Assert.Contains(passSim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_a");
+        Assert.Contains(passSim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_single");
+        Assert.DoesNotContain(passSim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_a");
         Assert.DoesNotContain(passSim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_b");
         Assert.Contains(passSim.Steps, s => s.StepId == "code_review/run_tests");
         Assert.Contains(passSim.Steps, s => s.StepId == "code_review/dual_review/reviewer_a");
         Assert.Contains(passSim.Steps, s => s.StepId == "code_review/dual_review/reviewer_b");
+        Assert.DoesNotContain(passSim.Steps, s => s.StepId == "code_review/dual_review/reviewer_single");
         Assert.Contains(passSim.Steps, s => s.StepId == "archive_round");
         Assert.Contains(passSim.Steps, s => s.StepId == "deliver");
 
@@ -346,6 +351,227 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         RecipeCompileResult unsafeCompiled = recipeCompiler.CompileFromJson(unsafeRegressedJson);
         Assert.False(unsafeCompiled.Succeeded);
         Assert.Contains(unsafeCompiled.Diagnostics, d => d.Code == "DELIVER_WITHOUT_REVERIFICATION");
+    }
+
+    // 行为: dual-code-verify-review-loop 与 dual-review-loop 在 reviewMode=single 与 dual 下均编译/校验/策略/门禁/仿真通过，
+    // 且 single 模式默认绑定 pro 模型 + 规范/并发/状态一致性/性能退化综合维度，彻底消除 flash 规范单审盲区
+    [Theory]
+    [InlineData("builtin:dual-code-verify-review-loop")]
+    [InlineData("builtin:dual-review-loop")]
+    public void DualReviewLoops_SingleAndDualModes_BindProComprehensiveSingleReviewerAndPassGuards(string builtinRef)
+    {
+        WorkflowLibraryStore library = new(Path.Combine(_tempRoot, "lib-review-modes-" + Guid.NewGuid().ToString("N")));
+        WorkflowCompileResult compiled = library.LoadAndCompile(builtinRef);
+        Assert.True(compiled.Succeeded, FormatDiagnostics(compiled.Diagnostics));
+        CompiledWorkflowGraph graph = compiled.Graph!;
+        Assert.DoesNotContain(WorkflowValidator.Validate(graph), d => !d.IsWarning);
+
+        Assert.True(graph.Inputs.TryGetValue("singleReviewerModel", out WorkflowInputSpec? singleModelInput));
+        Assert.Equal("pro", singleModelInput!.Default);
+
+        CompiledWorkflowParallelBranch revA = graph.FindBranch("dual_review/reviewer_a")!;
+        CompiledWorkflowParallelBranch revB = graph.FindBranch("dual_review/reviewer_b")!;
+        CompiledWorkflowParallelBranch revSingle = graph.FindBranch("dual_review/reviewer_single")!;
+        Assert.Equal("{{inputs.reviewMode}} == dual", revA.When);
+        Assert.Equal("{{inputs.reviewMode}} == dual", revB.When);
+        Assert.Equal("{{inputs.reviewMode}} == single", revSingle.When);
+        Assert.Equal("{{inputs.singleReviewerModel}}", revSingle.Model);
+        Assert.Contains("并发可见性", revSingle.Prompt, StringComparison.Ordinal);
+        Assert.Contains("状态一致性", revSingle.Prompt, StringComparison.Ordinal);
+        Assert.Contains("性能退化", revSingle.Prompt, StringComparison.Ordinal);
+        Assert.Contains("规范一致性", revSingle.Prompt, StringComparison.Ordinal);
+        Assert.Contains("-single.md", revSingle.Prompt, StringComparison.Ordinal);
+
+        Dictionary<string, string> singleInputs = new(StringComparer.Ordinal)
+        {
+            ["artifact"] = "plan.md",
+            ["reviewMode"] = "single"
+        };
+        Dictionary<string, string> dualInputs = new(StringComparer.Ordinal)
+        {
+            ["artifact"] = "plan.md",
+            ["reviewMode"] = "dual"
+        };
+
+        // 1) single 模式仿真：仅执行 reviewer_single，跳过 reviewer_a / reviewer_b；且渲染模型为 pro
+        WorkflowSimulationResult singleSim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            Inputs = singleInputs
+        });
+        Assert.True(singleSim.Succeeded, FormatDiagnostics(singleSim.Diagnostics));
+        Assert.Contains(singleSim.Steps, s => s.StepId == "dual_review/reviewer_single");
+        Assert.DoesNotContain(singleSim.Steps, s => s.StepId == "dual_review/reviewer_a");
+        Assert.DoesNotContain(singleSim.Steps, s => s.StepId == "dual_review/reviewer_b");
+
+        CompiledWorkflowStep syntheticSingle = revSingle.ToSyntheticAgentStep(graph.GetStepRequired("dual_review").Next);
+        (_, string? renderedSingleModel) = WorkflowPromptComposer.RenderStepRoutingFromInputs(graph, syntheticSingle, singleInputs);
+        Assert.Equal("pro", renderedSingleModel);
+
+        // 2) dual 模式仿真：仅执行 reviewer_a + reviewer_b，跳过 reviewer_single
+        WorkflowSimulationResult dualSim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            Inputs = dualInputs
+        });
+        Assert.True(dualSim.Succeeded, FormatDiagnostics(dualSim.Diagnostics));
+        Assert.Contains(dualSim.Steps, s => s.StepId == "dual_review/reviewer_a");
+        Assert.Contains(dualSim.Steps, s => s.StepId == "dual_review/reviewer_b");
+        Assert.DoesNotContain(dualSim.Steps, s => s.StepId == "dual_review/reviewer_single");
+
+        // 3) verdict_gate 运行期门禁校验（single 与 dual 两种模式下的 verdict + reviewer_independent）
+        string storageDir = Path.Combine(_tempRoot, "gate-storage-" + Guid.NewGuid().ToString("N"));
+        string reviewsDir = Path.Combine(storageDir, "reviews");
+        Directory.CreateDirectory(reviewsDir);
+        string subflowInst = graph.WorkflowId;
+        File.WriteAllText(Path.Combine(reviewsDir, $"{subflowInst}-r1-single.md"), "Verdict: PASS\nblockingFindings: 0\np0Findings: 0\n");
+        File.WriteAllText(Path.Combine(reviewsDir, $"{subflowInst}-r1-a.md"), "Verdict: PASS\nblockingFindings: 0\np0Findings: 0\n");
+        File.WriteAllText(Path.Combine(reviewsDir, $"{subflowInst}-r1-b.md"), "Verdict: PASS\nblockingFindings: 0\np0Findings: 0\n");
+
+        CompiledWorkflowStep gateStep = graph.GetStepRequired("verdict_gate");
+
+        // 3a) single 模式：仅存在 reviewer_single 报告与会话，reviewer_independent 必须放行
+        WorkflowTemplateContext singleTplCtx = new()
+        {
+            SubflowInstanceId = subflowInst,
+            Inputs = singleInputs,
+            Steps = new Dictionary<string, WorkflowStepOutput>(StringComparer.Ordinal)
+            {
+                ["dual_review/reviewer_single"] = new WorkflowStepOutput { GlobalAttempt = 1 }
+            }
+        };
+        WorkflowCheckResult singleGatePass = WorkflowGuardEvaluator.EvaluateCheckStep(
+            gateStep,
+            new WorkflowCheckEvaluationContext
+            {
+                CarrierKind = WorkflowCarrierKind.TaskBound,
+                StorageDirPath = storageDir,
+                TemplateContext = singleTplCtx,
+                Graph = graph,
+                HasActiveWorkspace = true,
+                CandidateIsClean = true,
+                ImplementationSessionId = "sess-author",
+                CurrentCandidateFingerprint = "fp-001",
+                StepSessionIds = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_single"] = "sess-rev-single"
+                },
+                StepCandidateFingerprints = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_single"] = "fp-001"
+                }
+            });
+        Assert.True(singleGatePass.Passed, singleGatePass.Summary);
+
+        // 3b) single 模式反例：reviewer_single 与 author 同会话必须被拦截
+        WorkflowCheckResult singleGateSameAuthor = WorkflowGuardEvaluator.EvaluateCheckStep(
+            gateStep,
+            new WorkflowCheckEvaluationContext
+            {
+                CarrierKind = WorkflowCarrierKind.TaskBound,
+                StorageDirPath = storageDir,
+                TemplateContext = singleTplCtx,
+                Graph = graph,
+                HasActiveWorkspace = true,
+                CandidateIsClean = true,
+                ImplementationSessionId = "sess-author",
+                CurrentCandidateFingerprint = "fp-001",
+                StepSessionIds = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_single"] = "sess-author"
+                },
+                StepCandidateFingerprints = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_single"] = "fp-001"
+                }
+            });
+        Assert.False(singleGateSameAuthor.Passed);
+        Assert.Equal("REVIEWER_NOT_INDEPENDENT", singleGateSameAuthor.FailureCode);
+
+        // 3c) dual 模式：reviewer_a 与 reviewer_b 独立且指纹一致放行
+        WorkflowTemplateContext dualTplCtx = new()
+        {
+            SubflowInstanceId = subflowInst,
+            Inputs = dualInputs,
+            Steps = new Dictionary<string, WorkflowStepOutput>(StringComparer.Ordinal)
+            {
+                ["dual_review/reviewer_a"] = new WorkflowStepOutput { GlobalAttempt = 1 },
+                ["dual_review/reviewer_b"] = new WorkflowStepOutput { GlobalAttempt = 1 }
+            }
+        };
+        WorkflowCheckResult dualGatePass = WorkflowGuardEvaluator.EvaluateCheckStep(
+            gateStep,
+            new WorkflowCheckEvaluationContext
+            {
+                CarrierKind = WorkflowCarrierKind.TaskBound,
+                StorageDirPath = storageDir,
+                TemplateContext = dualTplCtx,
+                Graph = graph,
+                HasActiveWorkspace = true,
+                CandidateIsClean = true,
+                ImplementationSessionId = "sess-author",
+                CurrentCandidateFingerprint = "fp-001",
+                StepSessionIds = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_a"] = "sess-rev-a",
+                    ["dual_review/reviewer_b"] = "sess-rev-b"
+                },
+                StepCandidateFingerprints = new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["dual_review/reviewer_a"] = "fp-001",
+                    ["dual_review/reviewer_b"] = "fp-001"
+                }
+            });
+        Assert.True(dualGatePass.Passed, dualGatePass.Summary);
+
+        // 4) 策略治理校验：针对 dual-code-verify-review-loop，single 模式默认 pro 模型须通过 minReviewModelTier=pro 策略红线
+        if (builtinRef == "builtin:dual-code-verify-review-loop")
+        {
+            RecipeCompiler recipeCompiler = new(library);
+            const string singleCodeRecipe = """
+                {
+                  "schemaVersion": 1,
+                  "id": "single-pro-policy-check",
+                  "mode": "chain",
+                  "stages": [
+                    { "id": "impl", "kind": "agent", "workspace": "isolated", "session": "reuse", "sessionKey": "author", "evidenceKind": "code", "prompt": "implement" },
+                    { "id": "review", "uses": "builtin:dual-code-verify-review-loop", "with": { "reviewMode": "single", "verifyPreset": "default" } },
+                    { "id": "deliver", "kind": "deliver", "deliverMode": "auto" }
+                  ]
+                }
+                """;
+            RecipeCompileResult recipeRes = recipeCompiler.CompileFromJson(singleCodeRecipe);
+            Assert.True(recipeRes.Succeeded, FormatDiagnostics(recipeRes.Diagnostics));
+            BoardProjectConfig policyCfg = new()
+            {
+                RepositoryId = "repo-policy",
+                RepositoryName = "repo-policy",
+                WorkflowPolicies =
+                [
+                    new WorkflowPolicyRule
+                    {
+                        Id = "require-pro-review",
+                        Enabled = true,
+                        Match = new WorkflowPolicyMatch { PathGlobs = ["Src/**"] },
+                        RequireCapabilities = [WorkflowPolicyCapabilities.CodeVerify, WorkflowPolicyCapabilities.IndependentReview],
+                        MinReviewModelTier = "pro"
+                    }
+                ]
+            };
+            WorkflowPolicyEvaluationResult policyEval = WorkflowPolicyEvaluator.EvaluateGraph(
+                recipeRes.Graph!,
+                new WorkflowPolicyContext
+                {
+                    Config = policyCfg,
+                    Stage = WorkflowPolicyEvaluationStage.CreateOrUpdate,
+                    AllowedScopes = ["Src/Core.cs"],
+                    DefaultModel = "pro"
+                });
+            Assert.True(policyEval.Passed, string.Join(" | ", policyEval.Violations.Select(v => $"{v.Code}:{v.Message}")));
+            Assert.Contains(WorkflowPolicyCapabilities.IndependentReview, policyEval.DerivedCapabilities);
+        }
     }
 
     private static string FormatDiagnostics(IReadOnlyList<WorkflowDiagnostic> diagnostics)

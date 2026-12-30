@@ -724,25 +724,47 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
             Assert.Contains("since_last_review->cumulative", degradedDiff!, StringComparison.Ordinal);
             Assert.Contains("降级说明", degradedDiff!, StringComparison.Ordinal);
 
-            // 3) >10KB 大 Diff 自动跳过内联 ```diff，保留文件级清单 + .patch 路径指针
-            string largeContent = string.Join('\n', Enumerable.Range(1, 400).Select(i => $"large-payload-line-{i:D4}-abcdefghijklmnopqrstuvwxyz")) + "\n";
-            File.WriteAllText(Path.Combine(task.WorktreePath, "src", "large.txt"), largeContent, TestGitHelper.Utf8NoBom);
-            if (vcsKind == Enum_VcsKind.Svn) fakeSvn.DirtyStatuses["src/large.txt"] = 'A';
+            // 3) >20KB 多文件 Diff 在传入 DefaultDiffMaxBytes(16KB) 且 persistToPatchFile=true 时：
+            //    - 内联仍按 10KB 上限走指针模式（不含 ```diff），保留文件级清单与 .patch 路径指针；
+            //    - 落盘 .patch 按 512KB 上限采集，完整保留全部多文件变更（不被 16KB 截断）。
+            string largeChunkA = string.Join('\n', Enumerable.Range(1, 220).Select(i => $"large-a-line-{i:D4}-abcdefghijklmnopqrstuvwxyz0123456789")) + "\n";
+            string largeChunkB = string.Join('\n', Enumerable.Range(1, 220).Select(i => $"large-b-line-{i:D4}-zyxwvutsrqponmlkjihgfedcba9876543210")) + "\n";
+            string tailFileContent = "tail-file-header\ntail-file-unique-marker-after-20kb\n";
+            File.WriteAllText(Path.Combine(task.WorktreePath, "src", "large_a.txt"), largeChunkA, TestGitHelper.Utf8NoBom);
+            File.WriteAllText(Path.Combine(task.WorktreePath, "src", "large_b.txt"), largeChunkB, TestGitHelper.Utf8NoBom);
+            File.WriteAllText(Path.Combine(task.WorktreePath, "src", "large_z_tail.txt"), tailFileContent, TestGitHelper.Utf8NoBom);
+            if (vcsKind == Enum_VcsKind.Svn)
+            {
+                fakeSvn.DirtyStatuses["src/large_a.txt"] = 'A';
+                fakeSvn.DirtyStatuses["src/large_b.txt"] = 'A';
+                fakeSvn.DirtyStatuses["src/large_z_tail.txt"] = 'A';
+            }
 
             string? largeDiffMd = await promptBuilder.TryBuildStepDiffMarkdownAsync(
                 task,
                 run,
                 WorkflowDiffMode.Cumulative,
-                65536,
+                WorkflowLimits.DefaultDiffMaxBytes,
                 persistToPatchFile: true,
                 reviewScopeKey: "code_review",
                 stepAttempt: 4,
                 CancellationToken.None);
             Assert.NotNull(largeDiffMd);
             Assert.DoesNotContain("```diff", largeDiffMd!, StringComparison.Ordinal);
-            Assert.Contains("src/large.txt", largeDiffMd!, StringComparison.Ordinal);
+            Assert.Contains("src/large_a.txt", largeDiffMd!, StringComparison.Ordinal);
+            Assert.Contains("src/large_z_tail.txt", largeDiffMd!, StringComparison.Ordinal);
             Assert.Contains("review-code_review-a4.patch", largeDiffMd!, StringComparison.Ordinal);
-            Assert.True(File.Exists(Path.Combine(storageDir, "rounds", "r1", "review-code_review-a4.patch")));
+            Assert.DoesNotContain("截断警告", largeDiffMd!, StringComparison.Ordinal);
+
+            string patchFullPath = Path.Combine(storageDir, "rounds", "r1", "review-code_review-a4.patch");
+            Assert.True(File.Exists(patchFullPath));
+            string persistedPatch = File.ReadAllText(patchFullPath, TestGitHelper.Utf8NoBom);
+            Assert.True(
+                Encoding.UTF8.GetByteCount(persistedPatch) > 20 * 1024,
+                $"预期落盘 .patch > 20KB（不被 16KB 截断），实际仅 {Encoding.UTF8.GetByteCount(persistedPatch)} 字节。");
+            Assert.Contains("large-a-line-0001", persistedPatch, StringComparison.Ordinal);
+            Assert.Contains("tail-file-unique-marker-after-20kb", persistedPatch, StringComparison.Ordinal);
+            Assert.DoesNotContain("... (diff truncated)", persistedPatch, StringComparison.Ordinal);
 
             await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
         }
@@ -753,6 +775,96 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
                 disp.Dispose();
             }
         }
+    }
+
+    // 行为: 当落盘补丁仍触发 Truncated=true（如超 512KB 上限）时，元信息与提示正文须明确标示截断警告并指引审阅者使用只读命令按文件核查
+    [Fact]
+    public async Task StepDiff_WhenPersistedPatchStillTruncated_EmitsExplicitTruncationWarningInMetadataAndNotice()
+    {
+        string caseRoot = Path.Combine(_tempRoot, "diff-truncated-warn");
+        string repoRoot = Path.Combine(caseRoot, "repo");
+        string dataDir = Path.Combine(caseRoot, "data");
+        string wtDir = Path.Combine(caseRoot, "wt");
+        string storageDir = Path.Combine(caseRoot, "storage");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(wtDir);
+        Directory.CreateDirectory(storageDir);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-trunc",
+            RepositoryName = "repo-trunc",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir
+        };
+        BoardChangeNotifier notifier = new();
+        SqliteTaskRepository taskRepo = new(cfg.ResolveDatabasePath());
+        taskRepo.Initialize();
+        SqliteWorkflowRunRepository wfRepo = new(taskRepo);
+        wfRepo.Initialize();
+        TaskBoardService board = new(taskRepo, cfg, notifier);
+
+        int observedFetchMaxBytes = 0;
+        string oversampledPatch = new string('+', 12 * 1024) + "\n... (diff truncated)";
+        StubVcsProvider vcsStub = new(repoRoot, wtDir)
+        {
+            DiffOverride = maxBytes =>
+            {
+                observedFetchMaxBytes = maxBytes;
+                return new VcsCheckpointDiffResult
+                {
+                    Mode = "cumulative",
+                    BaselineId = "base-01",
+                    Files =
+                    [
+                        new VcsCheckpointFileLineChange { RelativePath = "src/huge_1.cs", ChangeKind = VcsFileChangeKind.Modified, AddedLines = 6000 },
+                        new VcsCheckpointFileLineChange { RelativePath = "src/huge_2.cs", ChangeKind = VcsFileChangeKind.Added, AddedLines = 4000 }
+                    ],
+                    TotalAddedLines = 10000,
+                    TotalRemovedLines = 0,
+                    UnifiedDiff = oversampledPatch,
+                    Truncated = true,
+                    MaxBytes = maxBytes
+                };
+            }
+        };
+
+        AdapterPromptProfileResolver profileResolver = new(new HarnessAdapterRegistry([]), board);
+        WorkflowStepPromptBuilder promptBuilder = new(
+            board,
+            wfRepo,
+            vcsStub,
+            profileResolver,
+            (_, a, m) => (a ?? "primary", m ?? "pro", null),
+            NullLogger.Instance);
+
+        TaskItem task = new() { Id = 88, Title = "超大补丁截断告警", WorktreePath = repoRoot };
+        WorkflowRunRecord run = new()
+        {
+            RunId = "wft_trunc_warn",
+            CurrentRound = 1,
+            StorageDirPath = storageDir
+        };
+
+        string? md = await promptBuilder.TryBuildStepDiffMarkdownAsync(
+            task,
+            run,
+            WorkflowDiffMode.Cumulative,
+            WorkflowLimits.DefaultDiffMaxBytes,
+            persistToPatchFile: true,
+            reviewScopeKey: "code_review",
+            stepAttempt: 1,
+            CancellationToken.None);
+
+        Assert.Equal(BoardCoreConsts.DEFAULT_STEP_DIFF_PATCH_MAX_BYTES, observedFetchMaxBytes);
+        Assert.NotNull(md);
+        Assert.DoesNotContain("```diff", md!, StringComparison.Ordinal);
+        Assert.Contains("截断警告", md!, StringComparison.Ordinal);
+        Assert.Contains("Truncated=true", md!, StringComparison.Ordinal);
+        Assert.Contains(BoardCoreConsts.DEFAULT_STEP_DIFF_PATCH_MAX_BYTES.ToString(), md!, StringComparison.Ordinal);
+        Assert.Contains("只读命令按文件核查剩余变更", md!, StringComparison.Ordinal);
     }
 
     // 行为: VcsCheckpointStore 的 wf:review:* 8 槽独立限流保护主回滚检查点不被挤出；且 SaveCheckpointAsync 失败绝不炸毁工作流派发
@@ -1478,6 +1590,7 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
 
         public string CandidateFingerprint { get; set; } = "fp-default-001";
         public bool ThrowOnReviewCheckpointSave { get; set; }
+        public Func<int, VcsCheckpointDiffResult>? DiffOverride { get; set; }
 
         public VcsCapabilities Capabilities => new()
         {
@@ -1564,6 +1677,11 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
             int maxBytes,
             CancellationToken cancellationToken)
         {
+            if (DiffOverride is not null)
+            {
+                return Task.FromResult(DiffOverride(maxBytes));
+            }
+
             return Task.FromResult(new VcsCheckpointDiffResult
             {
                 Mode = string.IsNullOrWhiteSpace(fromCheckpointId) ? "cumulative" : "round",

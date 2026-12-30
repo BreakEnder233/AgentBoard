@@ -234,6 +234,122 @@ public sealed class WorkflowDecompositionTests : IDisposable
         Assert.Equal(1, svc.ActiveWatermarkCount);
     }
 
+    // 行为: 当步骤会话未从 Provider 采到 Token（null 或全 0）时，显式写入 UsageSource="provider_unreported" 并在 wf status 摘要可见；
+    // 非会话步骤（如 verify）保持 null；且若后续异步 Backfill 成功采到真实用量则自动覆盖为真实来源
+    [Fact]
+    public async Task UsageBackfillService_MarksProviderUnreportedWhenUnavailable_AndUpgradesWhenBackfillSucceeds()
+    {
+        using DecompFixture fx = new(_tempRoot);
+        using CancellationTokenSource shutdownCts = new();
+        WorkflowStepUsageBackfillService svc = new(
+            fx.BoardService,
+            fx.WorkflowRepo,
+            fx.AdapterRegistry,
+            NullLogger.Instance,
+            shutdownCts.Token);
+
+        TaskItem task = fx.CreateWorkflowTask("provider_unreported 语义验证");
+        string runId = "wft_unreported_01";
+        WorkflowStepExecutionRecord agentExec = new()
+        {
+            ExecutionId = "exec_agent_unrep",
+            RunId = runId,
+            Sequence = 1,
+            StepId = "diagnose",
+            StepKind = WorkflowStepKind.Agent,
+            Status = WorkflowStepExecutionStatus.Completed,
+            SessionId = "sess-antigravity-01"
+        };
+        WorkflowStepExecutionRecord verifyExec = new()
+        {
+            ExecutionId = "exec_verify_nosess",
+            RunId = runId,
+            Sequence = 2,
+            StepId = "run_tests",
+            StepKind = WorkflowStepKind.Verify,
+            Status = WorkflowStepExecutionStatus.Completed,
+            SessionId = null
+        };
+        fx.InsertMinimalRunAndExecutions(runId, [agentExec, verifyExec], taskId: task.Id, isTerminal: false);
+
+        // 1) Agent 步骤 cumulativeUsage == null -> 返回 UsageSource = "provider_unreported"
+        WorkflowStepUsageDeltaResult agentNullDelta = svc.ComputeStepUsageDeltaInTransaction(
+            runId, agentExec, "sess-antigravity-01", "primary", cumulativeUsage: null);
+        Assert.Equal(0L, agentNullDelta.InputTokensDelta);
+        Assert.Equal(BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED, agentNullDelta.UsageSource);
+        Assert.Null(agentNullDelta.NextWatermark);
+
+        // 2) Verify 非会话步骤 cumulativeUsage == null -> 保持 null（不误标 provider_unreported）
+        WorkflowStepUsageDeltaResult verifyNullDelta = svc.ComputeStepUsageDeltaInTransaction(
+            runId, verifyExec, null, null, cumulativeUsage: null);
+        Assert.Null(verifyNullDelta.UsageSource);
+
+        // 3) 异步 Backfill 返回 null 时，若执行记录 UsageSource 为空也须落盘标记为 provider_unreported
+        fx.Adapter.WaitForExitUsageOverride = (_, _) => Task.FromResult<AdapterSessionUsage?>(null);
+        svc.ScheduleAsyncTokenBackfillIfNeeded(task.Id, runId, agentExec.ExecutionId, "primary", "sess-antigravity-01");
+
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        WorkflowStepExecutionRecord? afterNullBackfill = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            afterNullBackfill = fx.WorkflowRepo.GetStepExecution(agentExec.ExecutionId);
+            if (afterNullBackfill is not null
+                && afterNullBackfill.UsageSource == BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED
+                && svc.PendingBackfillCount == 0)
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
+
+        Assert.NotNull(afterNullBackfill);
+        Assert.Equal(BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED, afterNullBackfill!.UsageSource);
+        string summaryJson = System.Text.Json.JsonSerializer.Serialize(
+            WorkflowApplicationService.BuildSanitizedExecutionSummary(afterNullBackfill));
+        Assert.Contains("\"usageSource\":\"provider_unreported\"", summaryJson, StringComparison.Ordinal);
+
+        // 4) 若另一执行记录先标记 provider_unreported，随后异步 Backfill 成功采到真实用量 -> 自动覆盖为真实来源
+        WorkflowStepExecutionRecord agentDelayed = new()
+        {
+            ExecutionId = "exec_agent_delayed",
+            RunId = runId,
+            Sequence = 3,
+            StepId = "implement",
+            StepKind = WorkflowStepKind.Agent,
+            Status = WorkflowStepExecutionStatus.Completed,
+            SessionId = "sess-paseo-claude-01",
+            UsageSource = BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED
+        };
+        fx.WorkflowRepo.InsertStepExecution(agentDelayed);
+
+        fx.Adapter.WaitForExitUsageOverride = (_, _) => Task.FromResult<AdapterSessionUsage?>(new AdapterSessionUsage
+        {
+            AdapterName = "paseo",
+            Source = "paseo:inspect",
+            InputTokens = 1024,
+            OutputTokens = 256,
+            CachedTokens = 128,
+            EstimatedCostUsd = 0.02m
+        });
+        svc.ScheduleAsyncTokenBackfillIfNeeded(task.Id, runId, agentDelayed.ExecutionId, "primary", "sess-paseo-claude-01");
+
+        DateTimeOffset deadline2 = DateTimeOffset.UtcNow.AddSeconds(10);
+        WorkflowStepExecutionRecord? upgraded = null;
+        while (DateTimeOffset.UtcNow < deadline2)
+        {
+            upgraded = fx.WorkflowRepo.GetStepExecution(agentDelayed.ExecutionId);
+            if (upgraded is not null && upgraded.InputTokens > 0 && svc.PendingBackfillCount == 0)
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
+
+        Assert.NotNull(upgraded);
+        Assert.Equal(1024L, upgraded!.InputTokens);
+        Assert.Equal("paseo:inspect", upgraded.UsageSource);
+    }
+
     // 行为: WorkflowStepPromptBuilder 正确注入 ContextPrefix、Diff 摘要（含补丁落盘）、推进指令与幂等检查点
     [Fact]
     public async Task StepPromptBuilder_ComposesContextPrefixDiffCheckpointAndAdvanceInstruction()

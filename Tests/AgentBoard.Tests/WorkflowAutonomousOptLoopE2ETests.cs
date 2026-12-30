@@ -49,7 +49,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Equal(WorkflowStepKind.Parallel, dualParallel.Kind);
         Assert.Equal(WorkflowParallelJoinMode.All, dualParallel.JoinMode);
         Assert.True(dualParallel.SkipPassedBranches);
-        Assert.Equal(2, dualParallel.ParallelBranches.Count);
+        Assert.Equal(3, dualParallel.ParallelBranches.Count);
         Assert.All(dualParallel.ParallelBranches, b =>
         {
             Assert.Equal(WorkflowWorkspaceMode.ReadOnly, b.Workspace);
@@ -60,7 +60,12 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Assert.Contains("agentboard file write", b.Prompt, StringComparison.Ordinal);
             Assert.DoesNotContain("{{harness.auditSubagentGuidance}}", b.Prompt ?? string.Empty, StringComparison.Ordinal);
         });
+        Assert.Equal("{{inputs.reviewMode}} == dual", dualParallel.ParallelBranches.Single(b => b.BranchId == "reviewer_a").When);
         Assert.Equal("{{inputs.reviewMode}} == dual", dualParallel.ParallelBranches.Single(b => b.BranchId == "reviewer_b").When);
+        CompiledWorkflowParallelBranch dualSingleBranch = dualParallel.ParallelBranches.Single(b => b.BranchId == "reviewer_single");
+        Assert.Equal("{{inputs.reviewMode}} == single", dualSingleBranch.When);
+        Assert.Equal("{{inputs.singleReviewerModel}}", dualSingleBranch.Model);
+        Assert.Equal("pro", dualGraph.Inputs["singleReviewerModel"].Default);
         Assert.Equal("author", dualGraph.GetStepRequired("revise").SessionKey);
 
         CompiledWorkflowStep dualGate = dualGraph.GetStepRequired("verdict_gate");
@@ -75,8 +80,9 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Assert.Contains("[Nit]", b.Prompt, StringComparison.Ordinal);
             Assert.Contains("p0Findings", b.Prompt, StringComparison.Ordinal);
         });
-        Assert.Equal(2, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.MaxBlockingFindings == 0));
-        Assert.Contains(dualGate.Checks, c => c.Kind == WorkflowCheckKind.Verdict && c.When == "{{inputs.reviewMode}} == dual");
+        Assert.Equal(3, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.MaxBlockingFindings == 0));
+        Assert.Equal(2, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.When == "{{inputs.reviewMode}} == dual"));
+        Assert.Equal(1, dualGate.Checks.Count(c => c.Kind == WorkflowCheckKind.Verdict && c.When == "{{inputs.reviewMode}} == single"));
 
         WorkflowCompileResult dualCodeResult = library.LoadAndCompile("builtin:dual-code-verify-review-loop");
         Assert.True(dualCodeResult.Succeeded, FormatDiagnostics(dualCodeResult.Diagnostics));
@@ -99,7 +105,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Assert.DoesNotContain("{{harness.auditSubagentGuidance}}", b.Prompt ?? string.Empty, StringComparison.Ordinal);
         });
         CompiledWorkflowCheckItem indepCheck = Assert.Single(dualGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
-        Assert.Equal(["dual_review/reviewer_a", "dual_review/reviewer_b"], indepCheck.StepIds);
+        Assert.Equal(["dual_review/reviewer_a", "dual_review/reviewer_b", "dual_review/reviewer_single"], indepCheck.StepIds);
         Assert.True(indepCheck.RequireDistinctReviewers);
         Assert.Equal("{{inputs.requireCandidateMatchMode}}", indepCheck.RequireCandidateMatchMode);
 
@@ -178,11 +184,11 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         // 展平后的 plan_review 与 code_review 评审节点均正确重写 stepIds 与 governanceBridge
         CompiledWorkflowStep planReviewGate = optGraph.GetStepRequired("plan_review/verdict_gate");
         CompiledWorkflowCheckItem planIndep = Assert.Single(planReviewGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
-        Assert.Equal(["plan_review/dual_review/reviewer_a", "plan_review/dual_review/reviewer_b"], planIndep.StepIds);
+        Assert.Equal(["plan_review/dual_review/reviewer_a", "plan_review/dual_review/reviewer_b", "plan_review/dual_review/reviewer_single"], planIndep.StepIds);
 
         CompiledWorkflowStep codeReviewGate = optGraph.GetStepRequired("code_review/verdict_gate");
         CompiledWorkflowCheckItem codeIndep = Assert.Single(codeReviewGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent);
-        Assert.Equal(["code_review/dual_review/reviewer_a", "code_review/dual_review/reviewer_b"], codeIndep.StepIds);
+        Assert.Equal(["code_review/dual_review/reviewer_a", "code_review/dual_review/reviewer_b", "code_review/dual_review/reviewer_single"], codeIndep.StepIds);
 
         WorkflowSkillBindResult boundOpt = WorkflowDynamicSkillBinder.BindAndFreeze(optGraph, new Dictionary<string, string>(StringComparer.Ordinal));
         Assert.True(boundOpt.Succeeded, FormatDiagnostics(boundOpt.Diagnostics));
@@ -275,8 +281,9 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.False(sim.BudgetExceededTriggered);
         Assert.False(sim.MaxTotalStepsTriggered);
 
-        // 验证关键节点全部按新拓扑流转（plan_review 默认单审跳过 reviewer_b，code_review 内 run_tests 先于 dual_review）
-        Assert.Contains(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_a");
+        // 验证关键节点全部按新拓扑流转（plan_review 默认单审执行综合 reviewer_single 并跳过 reviewer_a/b，code_review 内 run_tests 先于 dual_review）
+        Assert.Contains(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_single");
+        Assert.DoesNotContain(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_a");
         Assert.DoesNotContain(sim.Steps, s => s.StepId == "plan_review/dual_review/reviewer_b");
         Assert.Contains(sim.Steps, s => s.StepId == "plan_review/revise");
         Assert.Contains(sim.Steps, s => s.StepId == "code_review/run_tests");
@@ -284,6 +291,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Contains(sim.Steps, s => s.StepId == "code_review/revise");
         Assert.Contains(sim.Steps, s => s.StepId == "code_review/dual_review/reviewer_a");
         Assert.Contains(sim.Steps, s => s.StepId == "code_review/dual_review/reviewer_b");
+        Assert.DoesNotContain(sim.Steps, s => s.StepId == "code_review/dual_review/reviewer_single");
         int firstTestIdx = sim.Steps.ToList().FindIndex(s => s.StepId == "code_review/run_tests");
         int firstCodeRevIdx = sim.Steps.ToList().FindIndex(s => s.StepId == "code_review/dual_review/reviewer_a");
         Assert.True(firstTestIdx >= 0 && firstCodeRevIdx > firstTestIdx, "托管测试 code_review/run_tests 必须先于代码评审执行。");

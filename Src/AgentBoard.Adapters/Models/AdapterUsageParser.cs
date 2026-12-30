@@ -575,12 +575,12 @@ internal static partial class AdapterUsageParser
     private static List<JsonElement> CollectCandidateUsageObjects(JsonElement root)
     {
         List<JsonElement> objects = [root];
-        foreach (string containerKey in (string[])["usage", "tokenUsage", "metrics", "stats", "message", "agent", "conversation", "state", "result", "data"])
+        foreach (string containerKey in (string[])["usage", "lastUsage", "last_usage", "tokenUsage", "metrics", "stats", "message", "agent", "conversation", "state", "result", "data"])
         {
             if (TryGetPropertyIgnoreCase(root, containerKey, out JsonElement nested) && nested.ValueKind == JsonValueKind.Object)
             {
                 objects.Add(nested);
-                foreach (string subKey in (string[])["usage", "tokenUsage", "metrics", "stats"])
+                foreach (string subKey in (string[])["usage", "lastUsage", "last_usage", "tokenUsage", "metrics", "stats"])
                 {
                     if (TryGetPropertyIgnoreCase(nested, subKey, out JsonElement deep) && deep.ValueKind == JsonValueKind.Object)
                     {

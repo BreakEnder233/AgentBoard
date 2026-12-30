@@ -109,6 +109,8 @@ public static class BoardCoreConsts
     public const string INTERNAL_STORAGE_DIR_NAME = ".internal";
     public const int DEFAULT_WORKFLOW_INITIAL_PROMPT_MAX_BYTES = 32 * 1024;
     public const int DEFAULT_STEP_DIFF_INLINE_MAX_BYTES = 10 * 1024;
+    public const int DEFAULT_STEP_DIFF_PATCH_MAX_BYTES = 512 * 1024;
+    public const string USAGE_SOURCE_PROVIDER_UNREPORTED = "provider_unreported";
     public const int MAX_RETAINED_INTERNAL_DISPATCH_PROMPTS = 16;
     public const int INTERNAL_DISPATCH_PROMPT_MIN_RETENTION_MINUTES = 10;
 }

@@ -56,6 +56,11 @@ inputs:
     required: false
     default: pro
     description: 评审员 B 模型或档位（默认 pro，侧重并发/状态一致性/副作用重入）
+  singleReviewerModel:
+    type: string
+    required: false
+    default: pro
+    description: 单审模式（reviewMode=single）评审员模型或档位（默认 pro，综合覆盖规范/契约/范围与并发/状态一致性/性能回归全维度）
   fixModel:
     type: string
     required: false
@@ -85,7 +90,7 @@ inputs:
     type: string
     required: false
     default: dual
-    description: 代码评审模式（dual 双独立并发评审 / single 仅评审员 A 单审）
+    description: 代码评审模式（dual 双独立并发评审 / single 综合维度单审）
   maxReviewRounds:
     type: string
     required: false
@@ -155,6 +160,7 @@ steps:
     parallelBranches:
       - id: reviewer_a
         title: 独立评审 A（规范/类型/契约/范围边界）
+        when: "{{inputs.reviewMode}} == dual"
         workspace: read_only
         session: reuse
         sessionKey: "{{subflow.instanceId}}:reviewer_a"
@@ -249,6 +255,55 @@ steps:
           checks:
             - kind: required_outputs
               description: 评审员 B 报告必须已落盘且非空
+
+      - id: reviewer_single
+        title: 独立综合单审（规范/契约/范围 + 并发/状态一致性/副作用/性能退化）
+        when: "{{inputs.reviewMode}} == single"
+        workspace: read_only
+        session: reuse
+        sessionKey: "{{subflow.instanceId}}:reviewer_single"
+        sessionLocalFallback: subagent
+        model: "{{inputs.singleReviewerModel}}"
+        skills:
+          - "{{inputs.domainSkills}}"
+        evidenceKind: review
+        governanceBridge: record_review
+        governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
+        includeDiff: "{{inputs.includeDiff}}"
+        prompt: |
+          你正在对已通过托管测试的干净代码候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮【独立综合单审】（子流程实例：`{{subflow.instanceId}}`，模式：`{{inputs.reviewMode}}`）。
+
+          待评审目标：`{{inputs.artifact}}`
+          评审准则：{{inputs.criteria}}
+          增量 Diff 模式：`{{inputs.includeDiff}}`（R2+ 优先结合注入的增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归）。
+
+          综合全维度审查准则（兼顾规范契约与深度并发/性能防线，严禁遗漏）：
+          1. 规范一致性、类型/接口契约、边界条件、向后兼容性、修改范围合规（AllowedScopes / ExcludedScopes）、测试覆盖缺口与全 VCS / 多 Harness 契约一致性；
+          2. 并发可见性、锁序与死锁风险、状态一致性与持久化原子性；
+          3. 异常路径、副作用重入、幂等性、资源释放、故障恢复边界、性能退化/内存分配放大隐患与隐藏逻辑回归。
+
+          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
+          - **第 1 轮（全量基线审）**：一次性全面检出上述全部维度的真实阻塞缺陷，不拆批留尾巴；
+          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮阻塞项是否已闭环，再重点审查修订引入的新 Diff 与新回归；**严禁**把上轮未认定为阻塞的风格偏好、锦上添花或假想边界不断扩写为新阻塞项；
+          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可证实的编译/测试破坏、契约断裂、范围/安全越界、可复现崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确逻辑回归才标 `[P0]` 并计入 `p0Findings`；其余建议**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
+
+          强制执行约束：
+          - 严格只读模式，严禁修改任何仓库文件；
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md --content <text|@file>` 将报告落盘，首部须含机器可解析键值对：
+            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
+            `blockingFindings: 0`（实际阻塞项整数个数）
+            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
+          - 逐条发现须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），明确文件路径、符号锚点/失效场景与修复建议。
+        outputs:
+          - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md
+            required: true
+            role: review
+            description: "综合单审代码评审报告（须含 Verdict / blockingFindings / p0Findings）"
+        exitConditions:
+          maxRejections: 3
+          checks:
+            - kind: required_outputs
+              description: 综合单审报告必须已落盘且非空
     next: verdict_gate
 
   - id: verdict_gate
@@ -258,6 +313,7 @@ steps:
     match: all
     checks:
       - kind: verdict
+        when: "{{inputs.reviewMode}} == dual"
         artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md
         verdictField: verdict
         passValues:
@@ -290,12 +346,30 @@ steps:
           - blocked
         maxBlockingFindings: 0
         description: 评审员 B 裁决须为 PASS 且 blockingFindings <= 0
+      - kind: verdict
+        when: "{{inputs.reviewMode}} == single"
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_single.globalAttempt}}-single.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+          - blocked
+        maxBlockingFindings: 0
+        description: 综合单审裁决须为 PASS 且 blockingFindings <= 0
       - kind: workspace_clean
         description: 评审后隔离工作区必须保持干净
       - kind: reviewer_independent
         stepIds:
           - dual_review/reviewer_a
           - dual_review/reviewer_b
+          - dual_review/reviewer_single
         requireDistinctReviewers: true
         requireCandidateMatchMode: "{{inputs.requireCandidateMatchMode}}"
         description: 活跃评审员须彼此独立且独立于实现会话，并与已验证候选指纹一致
@@ -323,8 +397,9 @@ steps:
     prompt: |
       代码独立评审未达成一致通过（模式：`{{inputs.reviewMode}}`，裁决摘要：{{steps.verdict_gate.summary}}）。
       请阅读本轮独立评审报告并一次性合并修复：
-      - 评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
-      - 评审员 B 报告（若启用双审）：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+      - 双审（`reviewMode=dual`）评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
+      - 双审（`reviewMode=dual`）评审员 B 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+      - 单审（`reviewMode=single`）综合评审报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_single.globalAttempt}}-single.md`
 
       修订目标：`{{inputs.artifact}}`
       修订指引：{{inputs.fixPrompt}}

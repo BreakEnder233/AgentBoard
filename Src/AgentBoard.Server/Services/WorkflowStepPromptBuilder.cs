@@ -429,6 +429,9 @@ public sealed class WorkflowStepPromptBuilder
         }
 
         int clampedMaxBytes = Math.Clamp(diffMaxBytes, WorkflowLimits.MinDiffMaxBytes, WorkflowLimits.MaxDiffMaxBytes);
+        int fetchMaxBytes = persistToPatchFile
+            ? Math.Max(clampedMaxBytes, BoardCoreConsts.DEFAULT_STEP_DIFF_PATCH_MAX_BYTES)
+            : clampedMaxBytes;
         string effectiveScopeKey = string.IsNullOrWhiteSpace(reviewScopeKey) ? "__root__" : reviewScopeKey.Trim();
         string? roundAnchorId = !string.IsNullOrWhiteSpace(run.RoundStartCheckpointId)
             ? run.RoundStartCheckpointId.Trim()
@@ -492,7 +495,7 @@ public sealed class WorkflowStepPromptBuilder
             try
             {
                 diff = await _vcsProvider
-                    .DiffCheckpointAsync(task, fromCheckpointId, clampedMaxBytes, cancellationToken)
+                    .DiffCheckpointAsync(task, fromCheckpointId, fetchMaxBytes, cancellationToken)
                     .ConfigureAwait(false);
                 effectiveLevel = level;
                 effectiveFallbackNote = fallbackNote;
@@ -584,6 +587,13 @@ public sealed class WorkflowStepPromptBuilder
             sb.Append("- 补丁落盘（位于 storageDir，未改动工作树）：`").Append(savedPatchRelPath).AppendLine("`");
         }
 
+        int effectiveLimitBytes = diff.MaxBytes > 0 ? diff.MaxBytes : fetchMaxBytes;
+        if (diff.Truncated)
+        {
+            sb.Append("- 截断警告：⚠️ 检查点补丁已超过采集上限 `").Append(effectiveLimitBytes)
+                .AppendLine("` 字节并发生截断（`Truncated=true`），补丁内容未涵盖末尾剩余变更；请结合上方文件清单使用只读命令按文件核查剩余变更。");
+        }
+
         if (diff.Files.Count > 0)
         {
             sb.AppendLine();
@@ -612,7 +622,7 @@ public sealed class WorkflowStepPromptBuilder
                 sb.AppendLine($"> *(Unified Diff 正文共 {unifiedDiffBytes} 字节，超过内联上限 {BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES} 字节；{patchHint})*");
                 if (diff.Truncated)
                 {
-                    sb.AppendLine($"> *(原始检查点 Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
+                    sb.AppendLine($"> *(⚠️ 截断警告：原始检查点 Diff 已超过落盘采集上限 {effectiveLimitBytes} 字节并发生截断，补丁文件不含末尾剩余变更；请结合上方文件清单使用只读命令按文件核查剩余变更。)*");
                 }
             }
             else
@@ -623,7 +633,7 @@ public sealed class WorkflowStepPromptBuilder
                 sb.AppendLine("```");
                 if (diff.Truncated)
                 {
-                    sb.AppendLine($"*(Unified Diff 已按预算上限 {diff.MaxBytes} 字节截断)*");
+                    sb.AppendLine($"*(⚠️ 截断警告：Unified Diff 已按预算上限 {effectiveLimitBytes} 字节截断，请结合上方文件清单使用只读命令按文件核查剩余变更)*");
                 }
             }
         }

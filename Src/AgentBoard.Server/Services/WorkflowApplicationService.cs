@@ -2161,6 +2161,7 @@ public sealed class WorkflowApplicationService
             outputTokens = exec.OutputTokens,
             cachedTokens = exec.CachedTokens,
             estimatedCostUsd = exec.EstimatedCostUsd,
+            usageSource = exec.UsageSource,
             startedAtUtc = exec.StartedAtUtc,
             endedAtUtc = exec.EndedAtUtc
         };

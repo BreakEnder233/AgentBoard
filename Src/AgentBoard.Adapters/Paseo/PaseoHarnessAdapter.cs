@@ -23,6 +23,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private DaemonProbeSnapshot? _cachedProbe;
     private bool _probeInFlight;
 
+    internal TimeSpan UsageBackfillMaxWait { get; init; } = TimeSpan.FromMilliseconds(2500);
+    internal TimeSpan UsageBackfillPollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
+
     public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "", ILogger? logger = null)
     {
         _cliRunner = cliRunner;
@@ -415,15 +418,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             }
 
             // paseo inspect 未返回 Token 用量时，兜底读取 paseo logs <sessionId> --json 提取。
-            PaseoCliResult logsResult = await _cliRunner
-                .RunAsync(["logs", trimmedId, "--json"], workingDirectory: null, cancellationToken)
-                .ConfigureAwait(false);
-            if (!logsResult.IsSuccess || string.IsNullOrWhiteSpace(logsResult.StdOut))
-            {
-                return null;
-            }
-
-            return PaseoLogAndUsageParser.TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
+            return await TryFetchUsageFromLogsAsync(trimmedId, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -433,6 +428,87 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         {
             return null;
         }
+    }
+
+    public async Task<AdapterSessionUsage?> WaitForSessionExitAndUsageAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string trimmedId = sessionId.Trim();
+        TimeSpan maxWait = UsageBackfillMaxWait > TimeSpan.Zero ? UsageBackfillMaxWait : TimeSpan.Zero;
+        TimeSpan pollInterval = UsageBackfillPollInterval > TimeSpan.Zero
+            ? UsageBackfillPollInterval
+            : TimeSpan.FromMilliseconds(250);
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                PaseoCliResult inspectResult = await _cliRunner
+                    .RunAsync(["inspect", trimmedId, "--json"], workingDirectory: null, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!inspectResult.IsSuccess || string.IsNullOrWhiteSpace(inspectResult.StdOut))
+                {
+                    return null;
+                }
+
+                AdapterSessionUsage? inspectUsage = PaseoLogAndUsageParser.TryParseUsageFromInspectJson(trimmedId, inspectResult.StdOut);
+                if (PaseoLogAndUsageParser.HasMeaningfulUsage(inspectUsage))
+                {
+                    return inspectUsage;
+                }
+
+                Enum_SessionRunState runState = ParseInspectStatus(trimmedId, inspectResult.StdOut).RunState;
+                if (runState == Enum_SessionRunState.NotFound)
+                {
+                    return null;
+                }
+
+                // 会话已进入 Idle / Exited（或无法判定为运行中）：读取一次 logs 兜底后立即早退，不空等。
+                if (runState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited or Enum_SessionRunState.Unknown)
+                {
+                    AdapterSessionUsage? logsUsage = await TryFetchUsageFromLogsAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+                    return PaseoLogAndUsageParser.HasMeaningfulUsage(logsUsage) ? logsUsage : null;
+                }
+
+                TimeSpan remaining = maxWait - sw.Elapsed;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    AdapterSessionUsage? finalLogsUsage = await TryFetchUsageFromLogsAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+                    return PaseoLogAndUsageParser.HasMeaningfulUsage(finalLogsUsage) ? finalLogsUsage : null;
+                }
+
+                TimeSpan delay = remaining < pollInterval ? remaining : pollInterval;
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<AdapterSessionUsage?> TryFetchUsageFromLogsAsync(string trimmedId, CancellationToken cancellationToken)
+    {
+        PaseoCliResult logsResult = await _cliRunner
+            .RunAsync(["logs", trimmedId, "--json"], workingDirectory: null, cancellationToken)
+            .ConfigureAwait(false);
+        if (!logsResult.IsSuccess || string.IsNullOrWhiteSpace(logsResult.StdOut))
+        {
+            return null;
+        }
+
+        return PaseoLogAndUsageParser.TryParseUsageFromLogsJson(trimmedId, logsResult.StdOut);
     }
 
     internal static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson) =>

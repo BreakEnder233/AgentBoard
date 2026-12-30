@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
@@ -93,9 +94,18 @@ public sealed class WorkflowStepUsageBackfillService
         string? adapterName,
         AdapterSessionUsage? cumulativeUsage)
     {
+        string effectiveSessionId = !string.IsNullOrWhiteSpace(targetExecution.SessionId)
+            ? targetExecution.SessionId.Trim()
+            : (!string.IsNullOrWhiteSpace(sessionId) ? sessionId.Trim() : string.Empty);
+
+        bool hasSessionContext = targetExecution.StepKind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+            && !string.IsNullOrWhiteSpace(effectiveSessionId);
+
         if (cumulativeUsage is null)
         {
-            return default;
+            return hasSessionContext
+                ? new WorkflowStepUsageDeltaResult(0L, 0L, 0L, 0m, BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED, null)
+                : default;
         }
 
         long cumInput = Math.Max(0L, cumulativeUsage.InputTokens);
@@ -103,9 +113,12 @@ public sealed class WorkflowStepUsageBackfillService
         long cumCached = Math.Min(Math.Max(0L, cumulativeUsage.CachedTokens), cumInput);
         decimal cumCost = Math.Max(0m, cumulativeUsage.EstimatedCostUsd);
 
-        string effectiveSessionId = !string.IsNullOrWhiteSpace(targetExecution.SessionId)
-            ? targetExecution.SessionId.Trim()
-            : (!string.IsNullOrWhiteSpace(sessionId) ? sessionId.Trim() : string.Empty);
+        if (cumInput == 0L && cumOutput == 0L && cumCached == 0L && cumCost == 0m)
+        {
+            return hasSessionContext
+                ? new WorkflowStepUsageDeltaResult(0L, 0L, 0L, 0m, BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED, null)
+                : default;
+        }
 
         string watermarkKey = $"{runId}|{effectiveSessionId}";
         WorkflowSessionUsageWatermark baseline;
@@ -228,6 +241,24 @@ public sealed class WorkflowStepUsageBackfillService
                         && finalUsage.CachedTokens <= 0
                         && finalUsage.EstimatedCostUsd <= 0m))
                 {
+                    _boardService.ExecuteWorkflowTaskTransaction(_ =>
+                    {
+                        WorkflowStepExecutionRecord? exec = _workflowRepository.GetStepExecution(executionId);
+                        if (exec is null)
+                        {
+                            return;
+                        }
+
+                        if (exec.InputTokens == 0
+                            && exec.OutputTokens == 0
+                            && exec.CachedTokens == 0
+                            && exec.EstimatedCostUsd == 0m
+                            && string.IsNullOrWhiteSpace(exec.UsageSource))
+                        {
+                            exec.UsageSource = BoardCoreConsts.USAGE_SOURCE_PROVIDER_UNREPORTED;
+                            _workflowRepository.UpdateStepExecution(exec);
+                        }
+                    }, $"workflow_usage_unreported:{taskId}");
                     return;
                 }
 

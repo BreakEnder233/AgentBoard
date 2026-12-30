@@ -531,6 +531,107 @@ public sealed class PaseoHarnessAdapterTests
         }
     }
 
+    // 行为: Paseo WaitForSessionExitAndUsageAsync 在会话刚推进仍处于 running 时有界轮询直到拿到 LastUsage，避免异步刷盘竞态漏采
+    [Fact]
+    public async Task WaitForSessionExitAndUsageAsync_PollsWhileRunning_UntilLastUsageArrives()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        // Poll 1: running, lastUsage=null
+        runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_poll_1","provider":"claude","status":"running","lastUsage":null}}""", string.Empty));
+        // Poll 2: idle, lastUsage populated
+        runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_poll_1","provider":"claude","status":"idle","lastUsage":{"inputTokens":2400,"outputTokens":600,"cachedInputTokens":800,"costUsd":0.032}}}""", string.Empty));
+
+        PaseoHarnessAdapter adapter = new(runner)
+        {
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(2),
+            UsageBackfillPollInterval = TimeSpan.FromMilliseconds(20)
+        };
+
+        AdapterSessionUsage? usage = await adapter.WaitForSessionExitAndUsageAsync("ag_poll_1", CancellationToken.None);
+        Assert.NotNull(usage);
+        Assert.Equal(2400L, usage!.InputTokens);
+        Assert.Equal(600L, usage.OutputTokens);
+        Assert.Equal(800L, usage.CachedTokens);
+        Assert.Equal(0.032m, usage.EstimatedCostUsd);
+        Assert.Equal("paseo:inspect", usage.Source);
+        Assert.Equal(2, runner.Invocations.Count);
+        Assert.All(runner.Invocations, inv => Assert.Equal("inspect", inv[0]));
+    }
+
+    // 行为: Paseo WaitForSessionExitAndUsageAsync 在会话已进入 idle/completed 且 inspect 无 usage 时，兜底查一次 logs；若 logs 也无 usage 则立即早退不空等
+    [Fact]
+    public async Task WaitForSessionExitAndUsageAsync_WhenIdleWithoutUsage_FallsBackToLogsOnceAndEarlyExits()
+    {
+        // Case A: Antigravity 等无 usage 字段的 Provider，已 idle -> inspect 一次 + logs 一次立即返回 null（0 次多余轮询）
+        FakePaseoCliRunner runnerNoUsage = new(supportsDirectMultiLine: true);
+        runnerNoUsage.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_idle_ag","provider":"antigravity","status":"idle","lastUsage":null}}""", string.Empty));
+        runnerNoUsage.Enqueue(new PaseoCliResult(0, """{"entries":[{"type":"user_message"},{"type":"assistant_message"}]}""", string.Empty));
+
+        PaseoHarnessAdapter adapterNoUsage = new(runnerNoUsage)
+        {
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(3),
+            UsageBackfillPollInterval = TimeSpan.FromMilliseconds(250)
+        };
+
+        AdapterSessionUsage? noUsage = await adapterNoUsage.WaitForSessionExitAndUsageAsync("ag_idle_ag", CancellationToken.None);
+        Assert.Null(noUsage);
+        Assert.Equal(2, runnerNoUsage.Invocations.Count);
+        Assert.Equal("inspect", runnerNoUsage.Invocations[0][0]);
+        Assert.Equal("logs", runnerNoUsage.Invocations[1][0]);
+
+        // Case B: inspect 为 completed 且 lastUsage=null，但 logs 包含 result usage -> 立即命中 logs 返回
+        FakePaseoCliRunner runnerFromLogs = new(supportsDirectMultiLine: true);
+        runnerFromLogs.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_idle_codex","provider":"codex","status":"completed","lastUsage":null}}""", string.Empty));
+        runnerFromLogs.Enqueue(new PaseoCliResult(0, """{"entries":[{"type":"result","usage":{"input_tokens":1500,"output_tokens":350,"cached_input_tokens":500},"total_cost_usd":0.015}]}""", string.Empty));
+
+        PaseoHarnessAdapter adapterFromLogs = new(runnerFromLogs)
+        {
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(3),
+            UsageBackfillPollInterval = TimeSpan.FromMilliseconds(250)
+        };
+
+        AdapterSessionUsage? logsUsage = await adapterFromLogs.WaitForSessionExitAndUsageAsync("ag_idle_codex", CancellationToken.None);
+        Assert.NotNull(logsUsage);
+        Assert.Equal(1500L, logsUsage!.InputTokens);
+        Assert.Equal(350L, logsUsage.OutputTokens);
+        Assert.Equal(500L, logsUsage.CachedTokens);
+        Assert.Equal("paseo:logs", logsUsage.Source);
+        Assert.Equal(2, runnerFromLogs.Invocations.Count);
+    }
+
+    // 行为: Paseo WaitForSessionExitAndUsageAsync 在会话持续 running 超出上限时间后安全终止并做最终 logs 兜底，不阻塞工作流
+    [Fact]
+    public async Task WaitForSessionExitAndUsageAsync_RespectsBoundedMaxWait_WhenSessionStaysRunning()
+    {
+        int inspectCalls = 0;
+        int logsCalls = 0;
+        DelegatingPaseoCliRunner runner = new((args, _) =>
+        {
+            if (args.Count > 0 && args[0] == "inspect")
+            {
+                Interlocked.Increment(ref inspectCalls);
+                return Task.FromResult(new PaseoCliResult(0, """{"agent":{"id":"ag_stuck","provider":"antigravity","status":"running","lastUsage":null}}""", string.Empty));
+            }
+            if (args.Count > 0 && args[0] == "logs")
+            {
+                Interlocked.Increment(ref logsCalls);
+                return Task.FromResult(new PaseoCliResult(0, """{"entries":[{"type":"assistant_message"}]}""", string.Empty));
+            }
+            return Task.FromResult(new PaseoCliResult(0, "{}", string.Empty));
+        });
+
+        PaseoHarnessAdapter adapter = new(runner)
+        {
+            UsageBackfillMaxWait = TimeSpan.FromMilliseconds(60),
+            UsageBackfillPollInterval = TimeSpan.FromMilliseconds(20)
+        };
+
+        AdapterSessionUsage? result = await adapter.WaitForSessionExitAndUsageAsync("ag_stuck", CancellationToken.None);
+        Assert.Null(result);
+        Assert.True(inspectCalls >= 2, $"预期有界轮询多次 inspect，实际仅 {inspectCalls} 次。");
+        Assert.Equal(1, logsCalls);
+    }
+
     private sealed class FakePaseoCliRunner : IPaseoCliRunner
     {
         private readonly Queue<Func<IReadOnlyList<string>, PaseoCliResult>> _responses = new();
