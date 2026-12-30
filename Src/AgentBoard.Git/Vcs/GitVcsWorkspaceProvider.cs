@@ -373,6 +373,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     {
         List<string> dirtyFiles = [];
         bool isClean = true;
+        bool isFingerprintReliable = true;
         string workDir = !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
             ? task.WorktreePath
             : _config.RepositoryRoot;
@@ -383,17 +384,76 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                 ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
                 task.WorktreePath,
                 cancellationToken).ConfigureAwait(false);
-            string effectiveStatus = statusRes.Succeeded
-                ? FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput)
-                : string.Empty;
-            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(effectiveStatus))
+            if (!statusRes.Succeeded)
             {
-                dirtyFiles = effectiveStatus
-                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                    .Select(line => line.TrimEnd())
-                    .ToList();
-                isClean = dirtyFiles.Count == 0;
+                isClean = false;
+                isFingerprintReliable = false;
             }
+            else
+            {
+                string effectiveStatus = FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput);
+                if (!string.IsNullOrWhiteSpace(effectiveStatus))
+                {
+                    dirtyFiles = effectiveStatus
+                        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                        .Select(line => line.TrimEnd())
+                        .ToList();
+                    isClean = dirtyFiles.Count == 0;
+                }
+            }
+
+            if (_gitManager.IsInPlaceTaskWorkspace(task.Id))
+            {
+                GitInPlaceWorkspaceManager.GitInPlaceManifest? inPlaceManifest = _gitManager.TryLoadInPlaceManifest(task.Id);
+                if (inPlaceManifest is null)
+                {
+                    isFingerprintReliable = false;
+                }
+                else if (inPlaceManifest.PreExistingUntracked.Count > 0)
+                {
+                    HashSet<string> existingDirtyPaths = new(StringComparer.OrdinalIgnoreCase);
+                    foreach (string dirtyLine in dirtyFiles)
+                    {
+                        if (dirtyLine.Length > 3)
+                        {
+                            AddPorcelainPaths(existingDirtyPaths, dirtyLine);
+                        }
+                    }
+
+                    foreach (string protectedRel in inPlaceManifest.PreExistingUntracked.Keys)
+                    {
+                        string fullPath;
+                        try
+                        {
+                            fullPath = VcsFileSystemHelper.ResolveSafeTargetPath(workDir, protectedRel);
+                        }
+                        catch
+                        {
+                            isClean = false;
+                            isFingerprintReliable = false;
+                            if (existingDirtyPaths.Add(protectedRel))
+                            {
+                                dirtyFiles.Add($"?? {protectedRel}");
+                            }
+                            continue;
+                        }
+
+                        if (!GitInPlaceWorkspaceManager.IsUnchangedPreExistingUntracked(inPlaceManifest, protectedRel, fullPath))
+                        {
+                            isClean = false;
+                            isFingerprintReliable = false;
+                            if (existingDirtyPaths.Add(protectedRel))
+                            {
+                                dirtyFiles.Add($"?? {protectedRel}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            isFingerprintReliable = false;
         }
 
         string branchOrHead = string.IsNullOrWhiteSpace(task.BranchName) ? "HEAD" : task.BranchName.Trim();
@@ -401,6 +461,10 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         CommandExecutionResult treeRes = await RunGitAsync(["rev-parse", $"{branchOrHead}^{{tree}}"], workDir, cancellationToken).ConfigureAwait(false);
         string commitHash = commitRes.Succeeded ? commitRes.StandardOutput.Trim() : string.Empty;
         string treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : commitHash;
+        if (!treeRes.Succeeded || string.IsNullOrWhiteSpace(treeRes.StandardOutput))
+        {
+            isFingerprintReliable = false;
+        }
 
         string? localBaseRef = await GitTaskChangedPathsCollector
             .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
@@ -505,7 +569,8 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             Files = files,
             ChangedPaths = changedPaths,
             IsClean = isClean,
-            DirtyFiles = dirtyFiles
+            DirtyFiles = dirtyFiles,
+            IsFingerprintReliable = isFingerprintReliable
         };
     }
 

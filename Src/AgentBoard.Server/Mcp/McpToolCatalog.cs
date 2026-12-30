@@ -1587,7 +1587,7 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "start", "status", "current_prompt", "advance", "cancel" } },
+                        action = new { type = "string", @enum = new[] { "start", "status", "current_prompt", "advance", "cancel", "splice", "retry_step", "resolve_approval", "steer" } },
                         runId = new { type = "string" },
                         workflowId = new { type = "string" },
                         carrier = new { type = "string", @enum = new[] { "session_local", "task_bound" } },
@@ -1608,7 +1608,11 @@ public static class McpToolCatalog
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         activeOnly = new { type = "boolean" },
-                        limit = new { type = "integer" }
+                        limit = new { type = "integer" },
+                        faultKind = new { type = "string" },
+                        live = new { type = "boolean" },
+                        approved = new { type = "boolean" },
+                        note = new { type = "string" }
                     }
                 }
             },

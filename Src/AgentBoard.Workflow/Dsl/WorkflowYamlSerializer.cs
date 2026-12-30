@@ -509,6 +509,7 @@ public static class WorkflowYamlSerializer
             ExitConditions = NormalizeExitConditions(step.ExitConditions),
             Next = NullIfWhiteSpace(step.Next),
             StartsNewRound = step.StartsNewRound,
+            ApprovalMode = NormalizeApprovalMode(step.Kind, step.ApprovalMode),
             ArtifactPaths = step.ArtifactPaths?.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).ToList() ?? [],
             OnApprove = NullIfWhiteSpace(step.OnApprove),
             OnReject = NullIfWhiteSpace(step.OnReject),
@@ -594,6 +595,27 @@ public static class WorkflowYamlSerializer
             IncludeDiff = NormalizeIncludeDiff(branch.IncludeDiff),
             DiffMaxBytes = branch.DiffMaxBytes
         };
+    }
+
+    private static string? NormalizeApprovalMode(WorkflowStepKind kind, string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        if (WorkflowCompiler.TryParseApprovalMode(trimmed, out WorkflowApprovalMode parsed))
+        {
+            if (kind == WorkflowStepKind.Approval && parsed == WorkflowApprovalMode.RequiredHuman)
+            {
+                return null;
+            }
+
+            return SnakeCaseEnumYamlConverter<WorkflowApprovalMode>.ToSnakeCase(parsed.ToString());
+        }
+
+        return trimmed;
     }
 
     private static string? NormalizeIncludeDiff(string? raw)
@@ -855,7 +877,7 @@ public static class WorkflowYamlSerializer
                 "timeoutSeconds", "requireCleanCandidate", "checkPreset", "check", "match", "checks",
                 "targetBranch", "pushBranch", "remoteBranch", "walkthroughPath", "summaryTemplate",
                 "uses", "with", "exits",
-                "artifactPaths", "requireNoteOnReject",
+                "approvalMode", "artifactPaths", "requireNoteOnReject",
                 "promptFile", "prompt", "outputs", "exitConditions",
                 "branches",
                 "maxIterations", "maxIterationsTemplate", "onMaxIterations", "autoConvergeAtMaxIterations", "autoConvergeAtMaxIterationsTemplate", "next", "startsNewRound", "onApprove", "onReject", "onPass", "onFail", "onMergeFail"

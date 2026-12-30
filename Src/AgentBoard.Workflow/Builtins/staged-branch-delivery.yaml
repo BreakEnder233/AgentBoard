@@ -52,6 +52,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.planModel}}"
     evidenceKind: plan
     governanceBridge: submit_plan
@@ -107,6 +108,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    sessionKey: author
     model: "{{inputs.planModel}}"
     evidenceKind: plan
     governanceBridge: update_plan
@@ -121,6 +123,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:
@@ -162,6 +165,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:
@@ -191,6 +195,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:
@@ -218,6 +223,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:

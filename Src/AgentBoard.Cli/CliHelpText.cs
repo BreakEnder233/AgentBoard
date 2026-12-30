@@ -73,7 +73,7 @@ internal static class CliHelpText
             Console.WriteLine("  audit run [taskId] / audit record [taskId]           父单独立审计快捷别名");
             Console.WriteLine("  kb search|record|list|reindex                        检索与沉淀项目经验库");
             Console.WriteLine("  ext list|describe|schema|plan|run|verify|jobs        声明式受控扩展预检、幂等执行与核验");
-            Console.WriteLine("  wf list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|bricks|splice");
+            Console.WriteLine("  wf list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|bricks|splice|retry-step|resolve-approval|steer");
             Console.WriteLine("  brick list|get|draft|drafts                          浏览可组合 Brick 积木与提交/查看仓外草稿");
             Console.WriteLine();
         }
@@ -159,7 +159,10 @@ internal static class CliHelpText
                 Console.WriteLine("  agentboard wf delegations [--active] [--status S] [--root-run <wfdId>] [--limit N]");
                 Console.WriteLine("  agentboard wf delegate-cancel <wfdId> [--reason <r|@file>]");
                 Console.WriteLine("  agentboard wf start <workflowId> [--inputs <json>] [--adapter A] [--model M]");
-                Console.WriteLine("  agentboard wf status|prompt|advance|cancel <runId> ...");
+                Console.WriteLine("  agentboard wf status|prompt|advance|cancel <runId> [--fault-kind tool_script] ...");
+                Console.WriteLine("  agentboard wf retry-step <wftId> [--step <stepId>] [--reason <r|@file>] [--if-revision N]");
+                Console.WriteLine("  agentboard wf resolve-approval <wftId> --approved true|false --note <n|@file> [--approved-scopes s1,s2] [--if-revision N]");
+                Console.WriteLine("  agentboard wf steer <wfdId> -m <msg|@file> [--live]");
                 Console.WriteLine("  agentboard wf bricks [--layer builtin|global|repo] [--tag T] [--phase P] [--capability C]");
                 Console.WriteLine("  agentboard wf validate-recipe (--recipe-file <r.json> | --batch-file <b.json>) [--allow-unapproved-drafts] [--inline-draft id=brick.yaml]");
                 Console.WriteLine("  agentboard wf splice <runId> --if-graph-version <N> [--if-revision R] --op insert_after|insert_before --anchor-step <id> [--exit E] [--branch B] (--brick <ref> | --draft-id <id> --draft-sha256 <sha>) [--with k=v] [--exits k=v] --reason \"...\" --key <idem>");

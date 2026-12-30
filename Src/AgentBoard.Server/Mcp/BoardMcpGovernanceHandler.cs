@@ -21,6 +21,7 @@ internal sealed class BoardMcpGovernanceHandler
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskReportExportService? _reportExportService;
     private readonly ParentIndependentAuditService? _parentAuditService;
+    private readonly ParentEscalationCoordinator? _parentEscalationCoordinator;
 
     public BoardMcpGovernanceHandler(
         TaskBoardService boardService,
@@ -29,7 +30,8 @@ internal sealed class BoardMcpGovernanceHandler
         IVcsWorkspaceProvider? vcsProvider,
         TaskGovernanceService? governanceService,
         TaskReportExportService? reportExportService,
-        ParentIndependentAuditService? parentAuditService)
+        ParentIndependentAuditService? parentAuditService,
+        ParentEscalationCoordinator? parentEscalationCoordinator = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -38,13 +40,15 @@ internal sealed class BoardMcpGovernanceHandler
         _governanceService = governanceService;
         _reportExportService = reportExportService;
         _parentAuditService = parentAuditService;
+        _parentEscalationCoordinator = parentEscalationCoordinator;
     }
 
     public async Task<object> HandleManageGovernanceAsync(
         JsonElement args,
         CancellationToken cancellationToken,
         long? defaultTaskId = null,
-        ToolInvocationChannel channel = ToolInvocationChannel.Mcp)
+        ToolInvocationChannel channel = ToolInvocationChannel.Mcp,
+        McpToolCallContext callContext = default)
     {
         if (_governanceService is null)
         {
@@ -122,6 +126,47 @@ internal sealed class BoardMcpGovernanceHandler
                     : isHumanUiChannel
                         ? "user"
                         : "agent";
+
+                if (!isHumanUiChannel)
+                {
+                    TaskItem? targetTask = _boardService.GetTask(taskId);
+                    if (targetTask is not null)
+                    {
+                        TaskItem? parentTask = targetTask.ParentTaskId.HasValue
+                            ? _boardService.GetTask(targetTask.ParentTaskId.Value)
+                            : null;
+                        IReadOnlyList<TaskItem> allTasks = _boardService.Repository.GetAllTasks();
+                        if (ShouldEnforceOrchestratorGuardForApproveExpand(
+                            targetTask,
+                            parentTask,
+                            allTasks,
+                            _boardService.Config.RepositoryRoot,
+                            callContext))
+                        {
+                            OrchestratorCallerIdentity caller = new(
+                                CallerSessionId: callContext.CallerSessionId,
+                                CallerRole: callContext.Role,
+                                CallerCwd: callContext.CallerCwd,
+                                OrchestratorToken: callContext.OrchestratorToken,
+                                IsTrustedUiChannel: false,
+                                CallerAdapterName: callContext.CallerAdapterName);
+                            OrchestratorIdentity identity = OrchestratorAccessGuard.AuthorizeOrchestratorAction(
+                                targetTask,
+                                parentTask,
+                                caller,
+                                allTasksInRepo: allTasks,
+                                repositoryRoot: _boardService.Config.RepositoryRoot,
+                                stepExecutions: null,
+                                runTokenHash: null,
+                                requireHumanApproval: false,
+                                actionName: "gov approve-expand");
+                            approvedBy = identity.Actor;
+                            approvalSource = identity.ApprovalSource;
+                            fromTaskId = explicitFromTaskId ?? identity.ParentTaskId ?? fromTaskId;
+                        }
+                    }
+                }
+
                 long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);
                 var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
                     taskId,
@@ -146,7 +191,16 @@ internal sealed class BoardMcpGovernanceHandler
                         await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                     }
                 }
-                return new { revision, newlyAddedPaths = newlyAdded };
+
+                bool workerWoken = false;
+                if (_parentEscalationCoordinator is not null)
+                {
+                    workerWoken = await _parentEscalationCoordinator
+                        .TryWakeWorkerAfterScopeApprovedAsync(taskId, revision, newlyAdded, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                return new { revision, newlyAddedPaths = newlyAdded, workerWoken };
             }
 
             case "reject_expand":
@@ -503,5 +557,80 @@ internal sealed class BoardMcpGovernanceHandler
             default:
                 throw new ArgumentException($"不支持的治理操作：{action}。");
         }
+    }
+
+    private static bool ShouldEnforceOrchestratorGuardForApproveExpand(
+        TaskItem targetTask,
+        TaskItem? parentTask,
+        IReadOnlyList<TaskItem> allTasks,
+        string? repositoryRoot,
+        McpToolCallContext callContext)
+    {
+        if (string.Equals(callContext.Role?.Trim(), ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(callContext.CallerSessionId)
+            || !string.IsNullOrWhiteSpace(callContext.OrchestratorToken))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(callContext.CallerCwd))
+        {
+            if (OrchestratorAccessGuard.IsInsideIsolatedWorktree(callContext.CallerCwd, targetTask.WorktreePath, repositoryRoot))
+            {
+                return true;
+            }
+
+            foreach (TaskItem item in allTasks)
+            {
+                if (item.Id == targetTask.Id || item.Id == parentTask?.Id)
+                {
+                    continue;
+                }
+
+                if (OrchestratorAccessGuard.IsInsideIsolatedWorktree(callContext.CallerCwd, item.WorktreePath, repositoryRoot))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return TaskOrParentHasOrchestratorBinding(targetTask, parentTask);
+    }
+
+    internal static bool TaskOrParentHasOrchestratorBinding(TaskItem targetTask, TaskItem? parentTask)
+    {
+        if (!string.IsNullOrWhiteSpace(targetTask.CreatorSessionId))
+        {
+            return true;
+        }
+
+        if (parentTask is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(parentTask.SessionId)
+            || !string.IsNullOrWhiteSpace(parentTask.CreatorSessionId))
+        {
+            return true;
+        }
+
+        if (parentTask.SessionRecords is { Count: > 0 })
+        {
+            foreach (TaskSessionRecord rec in parentTask.SessionRecords)
+            {
+                if (!string.IsNullOrWhiteSpace(rec.SessionId)
+                    && OrchestratorAccessGuard.IsOrchestratorSessionRecordPurpose(rec.Purpose))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 }

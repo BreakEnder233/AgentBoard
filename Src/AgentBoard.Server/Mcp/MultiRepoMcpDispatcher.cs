@@ -865,31 +865,58 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
             {
-                string? runAction = McpJsonArgReader.GetString(args, "action")?.Trim();
-                if (string.Equals(context.Role, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(runAction, "splice", StringComparison.OrdinalIgnoreCase))
+                string? runAction = McpJsonArgReader.GetString(args, "action")?.Trim().ToLowerInvariant();
+                if (string.Equals(context.Role, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
                 {
-                    sw.Stop();
-                    const string forbiddenMsg = "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。";
-                    return new ToolInvocationResult(
-                        Ok: false,
-                        ToolName: toolName,
-                        Data: null,
-                        Text: $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] {forbiddenMsg}",
-                        ResolvedRepoId: null,
-                        BoundTaskId: null,
-                        ElapsedMs: sw.ElapsedMilliseconds,
-                        ErrorCode: CliErrorCodes.CLI_ROLE_FORBIDDEN,
-                        ErrorMessage: forbiddenMsg,
-                        ErrorDetails: new
-                        {
-                            code = CliErrorCodes.CLI_ROLE_FORBIDDEN,
-                            tool = toolName,
-                            action = "splice",
-                            role = context.Role,
-                            error = forbiddenMsg
-                        },
-                        SuggestedHttpStatusCode: StatusCodes.Status403Forbidden);
+                    if (string.Equals(runAction, "splice", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sw.Stop();
+                        const string forbiddenMsg = "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。";
+                        return new ToolInvocationResult(
+                            Ok: false,
+                            ToolName: toolName,
+                            Data: null,
+                            Text: $"[{CliErrorCodes.CLI_ROLE_FORBIDDEN}] {forbiddenMsg}",
+                            ResolvedRepoId: null,
+                            BoundTaskId: null,
+                            ElapsedMs: sw.ElapsedMilliseconds,
+                            ErrorCode: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                            ErrorMessage: forbiddenMsg,
+                            ErrorDetails: new
+                            {
+                                code = CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                                tool = toolName,
+                                action = "splice",
+                                role = context.Role,
+                                error = forbiddenMsg
+                            },
+                            SuggestedHttpStatusCode: StatusCodes.Status403Forbidden);
+                    }
+
+                    if (runAction is "retry_step" or "resolve_approval" or "steer")
+                    {
+                        sw.Stop();
+                        string forbiddenMsg = $"角色 'worker' 禁止调用协调者流程控制动作 '{runAction}'；仅允许持有有效令牌的协调者或本机 UI 执行。";
+                        return new ToolInvocationResult(
+                            Ok: false,
+                            ToolName: toolName,
+                            Data: null,
+                            Text: $"[{CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN}] {forbiddenMsg}",
+                            ResolvedRepoId: null,
+                            BoundTaskId: null,
+                            ElapsedMs: sw.ElapsedMilliseconds,
+                            ErrorCode: CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN,
+                            ErrorMessage: forbiddenMsg,
+                            ErrorDetails: new
+                            {
+                                code = CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN,
+                                tool = toolName,
+                                action = runAction,
+                                role = context.Role,
+                                error = forbiddenMsg
+                            },
+                            SuggestedHttpStatusCode: StatusCodes.Status403Forbidden);
+                    }
                 }
 
                 string? runRepoSelector = softRepoSelector;
@@ -910,13 +937,15 @@ public sealed class MultiRepoMcpDispatcher
                     runRepoSelector = strictRunRouting.RepoSelector;
                 }
 
+                OrchestratorCallerIdentity wfCaller = BuildOrchestratorCallerIdentity(context, session, requestContext);
                 object payload = await _workflowHandler
                     .HandleWorkflowRunAsync(
                         args,
                         runRepoSelector,
                         cancellationToken,
                         ambientIfRevision: context.IfRevision,
-                        ambientIdempotencyKey: context.IdempotencyKey)
+                        ambientIdempotencyKey: context.IdempotencyKey,
+                        caller: wfCaller)
                     .ConfigureAwait(false);
                 string? resolvedRepo = _repoManager.TryGetContext(runRepoSelector)?.Config.RepositoryId;
                 ToolInvocationResult wfRunSuccess = BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
@@ -1047,11 +1076,28 @@ public sealed class MultiRepoMcpDispatcher
                 requestContext,
                 explicitRepoId);
             IRepoMcpToolExecutor executor = targetContext.McpDispatcher;
+            string? callerSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
+            string? callerAdapterName = FirstNonEmpty(
+                requestContext?.AdapterName,
+                session?.BoundAdapterName,
+                McpSessionStore.CurrentAmbientHeaders.AdapterName);
+            string? callerCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
+            string? orchestratorToken = FirstNonEmpty(
+                requestContext?.OrchestratorToken,
+                McpSessionStore.CurrentAmbientHeaders.OrchestratorToken);
             McpToolExecutionResult execResult = await executor
                 .ExecuteToolAsync(
                     toolName,
                     args,
-                    new McpToolCallContext(boundTaskId, context.Channel, context.Role, trustedBoundTaskId),
+                    new McpToolCallContext(
+                        boundTaskId,
+                        context.Channel,
+                        context.Role,
+                        trustedBoundTaskId,
+                        callerSessionId,
+                        callerAdapterName,
+                        callerCwd,
+                        orchestratorToken),
                     cancellationToken)
                 .ConfigureAwait(false);
             sw.Stop();
@@ -1422,7 +1468,10 @@ public sealed class MultiRepoMcpDispatcher
             toolProfile: requestContext?.ToolProfile,
             defaultTaskId: requestContext?.TaskId,
             rootAdapterSessionId: requestContext?.RootAdapterSessionId,
-            exposureMode: requestContext?.ExposureMode);
+            exposureMode: requestContext?.ExposureMode,
+            boundAdapterName: FirstNonEmpty(
+                requestContext?.AdapterName,
+                McpSessionStore.CurrentAmbientHeaders.AdapterName));
 
         object result = new
         {
@@ -1817,6 +1866,25 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         return null;
+    }
+
+    private static OrchestratorCallerIdentity BuildOrchestratorCallerIdentity(
+        ToolInvocationContext context,
+        McpSessionState? session,
+        McpRequestContext? requestContext)
+    {
+        return new OrchestratorCallerIdentity(
+            CallerSessionId: FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId),
+            CallerRole: context.Role,
+            CallerCwd: FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd),
+            OrchestratorToken: FirstNonEmpty(
+                requestContext?.OrchestratorToken,
+                McpSessionStore.CurrentAmbientHeaders.OrchestratorToken),
+            IsTrustedUiChannel: context.Channel == ToolInvocationChannel.McpAppUi,
+            CallerAdapterName: FirstNonEmpty(
+                requestContext?.AdapterName,
+                session?.BoundAdapterName,
+                McpSessionStore.CurrentAmbientHeaders.AdapterName));
     }
 
     private static string? FirstNonEmpty(params string?[] values)

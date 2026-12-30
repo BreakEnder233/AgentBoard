@@ -308,11 +308,69 @@ function toQueryString(params: Record<string, unknown>): string {
   return qs ? `?${qs}` : '';
 }
 
+const UI_TOKEN_HEADER = 'X-AgentBoard-Ui-Token';
+let cachedUiToken: string | null = null;
+let uiTokenRequestPromise: Promise<string | null> | null = null;
+
+function isMutatingMethod(method?: string): boolean {
+  const upper = (method || 'GET').toUpperCase();
+  return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
+}
+
+async function ensureUiToken(): Promise<string | null> {
+  if (cachedUiToken) {
+    return cachedUiToken;
+  }
+  if (!uiTokenRequestPromise) {
+    uiTokenRequestPromise = (async () => {
+      try {
+        const res = await fetch('/api/ui/session', {
+          method: 'GET',
+          credentials: 'same-origin'
+        });
+        const headerToken = res.headers.get(UI_TOKEN_HEADER);
+        if (headerToken) {
+          cachedUiToken = headerToken;
+          return cachedUiToken;
+        }
+        if (res.ok) {
+          const payload = (await res.json()) as { uiToken?: string };
+          if (typeof payload.uiToken === 'string' && payload.uiToken) {
+            cachedUiToken = payload.uiToken;
+            return cachedUiToken;
+          }
+        }
+      } catch {
+        // 非同源 Web 环境或离线测试桩时静默降级
+      } finally {
+        uiTokenRequestPromise = null;
+      }
+      return cachedUiToken;
+    })();
+  }
+  return uiTokenRequestPromise;
+}
+
 async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+  if (isMutatingMethod(options.method) && !cachedUiToken) {
+    await ensureUiToken();
+  }
+  const mergedHeaders = new Headers(options.headers);
+  if (!mergedHeaders.has('Content-Type')) {
+    mergedHeaders.set('Content-Type', 'application/json');
+  }
+  if (cachedUiToken && !mergedHeaders.has(UI_TOKEN_HEADER)) {
+    mergedHeaders.set(UI_TOKEN_HEADER, cachedUiToken);
+  }
   const response = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options
+    ...options,
+    credentials: options.credentials ?? 'same-origin',
+    headers: mergedHeaders
   });
+  const responseUiToken = response.headers.get(UI_TOKEN_HEADER);
+  if (responseUiToken) {
+    cachedUiToken = responseUiToken;
+  }
   const text = await response.text();
   let data: Record<string, unknown> = {};
   if (text) {

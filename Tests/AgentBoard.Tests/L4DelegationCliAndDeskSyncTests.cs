@@ -471,6 +471,75 @@ public sealed class L4DelegationCliAndDeskSyncTests : IDisposable
         }
     }
 
+    // 行为: v0.13.0 desk-requirement-lead/SKILL.md 严守 <= 5 KB 体积红线（含 CRLF 最坏情况），默认非阻塞 wf delegate + wf steer --live + 事件驱动休眠与 wf retry-step 处置契约；同步核验 plugin/rules/AGENTS.md CRLF <= 1,140 B
+    [Fact]
+    public void DeskRequirementLeadSkill_AndAgentsRules_EnforceV013EventDrivenContractAndByteBudgets()
+    {
+        string repoRoot = LocateRepoRoot();
+        string reqSkillPath = Path.Combine(repoRoot, "plugin", "skills", "desk-requirement-lead", "SKILL.md");
+        Assert.True(File.Exists(reqSkillPath), $"缺少技能文件：{reqSkillPath}");
+
+        byte[] skillBytes = File.ReadAllBytes(reqSkillPath);
+        string skillText = Encoding.UTF8.GetString(skillBytes);
+        int skillCrlfBytes = GetWorstCaseCrlfByteCount(skillText);
+        Assert.True(skillBytes.Length <= 5120, $"desk-requirement-lead/SKILL.md 超过 5 KB 上限：{skillBytes.Length} B > 5120 B");
+        Assert.True(skillCrlfBytes <= 5120, $"desk-requirement-lead/SKILL.md 在 CRLF 检出下超过 5 KB 上限：{skillCrlfBytes} B > 5120 B");
+
+        // 保留既有 7 关键词并补充 v0.13.0 非阻塞委派、热插话、顶层 parentTaskId、事件驱动休眠与协调者恢复处置契约
+        string[] v013Keywords =
+        [
+            "Codebase-Blind",
+            "wf delegate",
+            "explore-and-adversarial-design",
+            "decision-brief.json",
+            "decision-brief.md",
+            "brick draft",
+            "task create-batch",
+            "wf steer",
+            "--live",
+            "DELEGATION_COMPLETED",
+            "parentTaskId",
+            "session bind-wait",
+            "CHILD_SCOPE_EXPAND_REQUESTED",
+            "CHILD_WAITING_APPROVAL",
+            "CHILD_TOOL_FAULT_HANDOFF",
+            "CHILD_ESCALATED",
+            "CHILD_FAILED",
+            "CHILD_SESSION_IDLE_STALL",
+            "ALL_CHILDREN_TERMINAL",
+            "wf retry-step",
+            "wf splice",
+            "wf resolve-approval",
+            "required_human"
+        ];
+        foreach (string keyword in v013Keywords)
+        {
+            Assert.Contains(keyword, skillText, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 不再在 Phase 2 默认示例中使用阻塞 --wait 导致主会话失聪
+        Assert.DoesNotContain("--budget-tokens 120000 --wait", skillText, StringComparison.Ordinal);
+
+        // 同步校验 plugin/rules/AGENTS.md 在 CRLF 检出下严格 <= 1,140 B 且涵盖 v0.13.0 精简规则
+        string agentsPath = Path.Combine(repoRoot, "plugin", "rules", "AGENTS.md");
+        Assert.True(File.Exists(agentsPath), $"缺少规则文件：{agentsPath}");
+        byte[] agentsBytes = File.ReadAllBytes(agentsPath);
+        string agentsText = Encoding.UTF8.GetString(agentsBytes);
+        int agentsCrlfBytes = GetWorstCaseCrlfByteCount(agentsText);
+        Assert.True(agentsBytes.Length <= 1140, $"plugin/rules/AGENTS.md 超限：{agentsBytes.Length} B > 1140 B");
+        Assert.True(agentsCrlfBytes <= 1140, $"plugin/rules/AGENTS.md 在 CRLF 检出下超限：{agentsCrlfBytes} B > 1140 B");
+        Assert.Contains("wf steer", agentsText, StringComparison.Ordinal);
+        Assert.Contains("wf retry-step", agentsText, StringComparison.Ordinal);
+        Assert.Contains("事件唤醒", agentsText, StringComparison.Ordinal);
+    }
+
+    private static int GetWorstCaseCrlfByteCount(string text)
+    {
+        string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal);
+        string crlf = normalized.Replace("\n", "\r\n", StringComparison.Ordinal);
+        return Encoding.UTF8.GetByteCount(crlf);
+    }
+
     // 行为: Install.ps1 与 HotUpdate.ps1 按受管白名单（agent-board-* / desk-*）对全 5 Harness 精准同步与 -Uninstall 卸载，严禁覆盖或误删用户自有技能与父目录
     [Fact]
     public async Task InstallScript_ManagedSkillWhitelistSyncAndUninstall_PreservesUserSkillsAcrossAllFiveHarnesses()

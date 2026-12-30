@@ -262,9 +262,10 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         string storageDir = Path.Combine(_tempDir, "hydrate-storage");
         Directory.CreateDirectory(Path.Combine(repoDir, "Src"));
 
-        string smallFile = Path.Combine(repoDir, "Src", "Small.cs");
-        string bareBigFile = Path.Combine(repoDir, "Src", "BareBig.cs");
-        File.WriteAllLines(smallFile, ["namespace Demo;", "public record Small(int X);"]);
+        string smallFile = Path.Combine(repoDir, "Docs", "Small.txt");
+        string bareBigFile = Path.Combine(repoDir, "Docs", "BareBig.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(smallFile)!);
+        File.WriteAllLines(smallFile, ["section: demo", "contract: Small(X)"]);
         File.WriteAllLines(bareBigFile, Enumerable.Range(1, 90).Select(i => $"// line {i:D2} " + new string('Z', 40)));
 
         BoardProjectConfig cfg = new()
@@ -277,17 +278,17 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
 
         HydratedContextPack pack = TaskContextHydrator.Hydrate(
             repoDir,
-            ["Src/Small.cs:1-2 | 契约", "Src/BareBig.cs | 完整大文件"],
+            ["Docs/Small.txt:1-2 | 契约", "Docs/BareBig.txt | 完整大文件"],
             cfg,
             repositoryRootFallback: null,
             storageDirPath: storageDir);
 
         Assert.Equal(2, pack.Snippets.Count);
         Assert.False(pack.Snippets[0].Truncated);
-        // BareBig 即使 Pass-2 获取了 Small.cs 剩余几乎全部预算，内联仍收口在 <= 50 行，且完整 90 行导出到 dispatch-context.md
+        // BareBig.txt 即使 Pass-2 获取了 Small.txt 剩余几乎全部预算，内联仍收口在 <= 50 行，且完整 90 行导出到 dispatch-context.md
         Assert.True(pack.Snippets[1].Truncated);
         Assert.InRange(pack.Snippets[1].EndLine, 1, 50);
-        Assert.True(pack.Snippets[1].ContentBytes > 1024); // Pass-2 成功接住 Small.cs 富余配额（超出 2048/2=1024 均摊）
+        Assert.True(pack.Snippets[1].ContentBytes > 1024); // Pass-2 成功接住 Small.txt 富余配额（超出 2048/2=1024 均摊）
         Assert.True(pack.TotalBytes <= 2048);
         Assert.False(string.IsNullOrWhiteSpace(pack.DiskPackPath));
         Assert.True(File.Exists(pack.DiskPackPath!));
@@ -307,13 +308,13 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.Contains("dispatch-context.md", prompt);
         Assert.Contains("dispatch-context.md", wfPrompt);
 
-        // 单个超大短行文件超越 maxDiskPackBytes（6144 B）时仍须完整写入部分代码与截断提示，不得静默丢弃成空头
+        // 单个超大短行文档超越 maxDiskPackBytes（6144 B）时仍须完整写入部分正文与截断提示，不得静默丢弃成空头
         string hugeDir = Path.Combine(_tempDir, "huge-disk-storage");
-        string shortHuge = Path.Combine(repoDir, "Src", "ShortHuge.cs");
+        string shortHuge = Path.Combine(repoDir, "Docs", "ShortHuge.txt");
         File.WriteAllLines(shortHuge, Enumerable.Range(1, 500).Select(i => $"// s {i:D3}"));
         HydratedContextPack singleOversizedPack = TaskContextHydrator.Hydrate(
             repoDir,
-            ["Src/ShortHuge.cs"],
+            ["Docs/ShortHuge.txt"],
             cfg,
             repositoryRootFallback: null,
             storageDirPath: hugeDir,
@@ -331,7 +332,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
             List<string> segPaths = [];
             for (int idx = 0; idx < 3; idx++)
             {
-                string relPath = $"Src/Nested/LongSubdirectoryName/ModuleSegment{idx}_ComponentFile.cs";
+                string relPath = $"Docs/Nested/LongSubdirectoryName/ModuleSegment{idx}_ComponentFile.txt";
                 string fullSeg = Path.Combine(repoDir, relPath.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(fullSeg)!);
                 File.WriteAllLines(fullSeg, Enumerable.Range(1, 500).Select(line => $"// seg-{idx} line-{line:D3} payload content for budget verification"));
@@ -356,7 +357,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         // 裸路径合并显式范围后不再被 50 行上限卡断
         HydratedContextPack mergedExplicitPack = TaskContextHydrator.Hydrate(
             repoDir,
-            ["Src/BareBig.cs", "Src/BareBig.cs:48-65"],
+            ["Docs/BareBig.txt", "Docs/BareBig.txt:48-65"],
             new BoardProjectConfig
             {
                 RepositoryRoot = repoDir,
@@ -407,11 +408,13 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
 
         string devPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, _tempDir, "task/t-2");
         string wfPrompt = TaskPromptBuilder.BuildWorkflowStepInitialPrompt(detail, config, "implement", "实现接口");
-        foreach (string p in new[] { devPrompt, wfPrompt })
-        {
-            Assert.Contains("上游审查结论：Passed（review-bot）：边界清晰；覆盖全量单测", p);
-            Assert.Contains("改动文件（1）：`Src/ICore.cs`", p);
-        }
+
+        // 传统 BuildInitialPrompt 保持原详细格式零回归
+        Assert.Contains("上游审查结论：Passed（review-bot）：边界清晰；覆盖全量单测", devPrompt);
+        Assert.Contains("改动文件（1）：`Src/ICore.cs`", devPrompt);
+
+        // 工作流 BuildWorkflowStepInitialPrompt 使用 1 行紧凑前置交付格式
+        Assert.Contains($"- #{pre.Id}《前置C1》| deadbeef | 1 文件 | 主目录：Src | 审查：Passed（review-bot）：边界清晰；覆盖全量单测", wfPrompt);
     }
 
     // 行为: AgentBoard/EnableAsyncSubmitVerification开启时SubmitAndExit绕过提交前阻塞测试并由独立Diff审查在合入前并行把关或拦截回流

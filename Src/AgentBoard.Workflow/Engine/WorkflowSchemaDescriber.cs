@@ -89,7 +89,7 @@ public static class WorkflowSchemaDescriber
         {
             ["agent"] = "AI步骤:next*,startsNewRound?,when?,workspace,session,adapter,model,prompt/promptFile,skills[],knowledge{},checkpoint,includeDiff,resourceLock,evidenceKind,governanceBridge,outputs[],exitConditions{}",
             ["parallel"] = "只读扇出:parallelBranches[](read_only+fresh,1..6),joinMode(all|fail_fast),next",
-            ["approval"] = "人工审批:onApprove,onReject,when?,artifactPaths[],requireNoteOnReject,maxIterations/onMaxIterations",
+            ["approval"] = "人工审批:onApprove,onReject,when?,approvalMode?(required_human|orchestrator_or_human),artifactPaths[],requireNoteOnReject,maxIterations/onMaxIterations",
             ["verify"] = "托管验证:mode(test_queue|check|check_preset|command),onPass,onFail,verifyPreset/checkPreset/checks[],match,maxIterations/onMaxIterations",
             ["decision"] = "分支决策:branches[{name,target,role,countsTowardLoop,startsNewRound}],maxIterations/onMaxIterations",
             ["publish"] = "分支交付(task_bound):mode(push_branch|merge_branch),targetBranch,remoteBranch,onPass,onFail",
@@ -100,6 +100,7 @@ public static class WorkflowSchemaDescriber
         Dictionary<string, IReadOnlyList<string>> enums = new(StringComparer.Ordinal)
         {
             ["workspace"] = ["inherit", "read_only", "isolated"],
+            ["approvalMode"] = ["required_human", "orchestrator_or_human"],
             ["session"] = ["reuse", "fresh"],
             ["sessionLocalFallback"] = ["same_session", "subagent", "error"],
             ["parallelJoinMode"] = ["all", "fail_fast"],

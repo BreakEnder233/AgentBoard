@@ -1967,10 +1967,12 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             }
             """, new UTF8Encoding(false));
 
+        const string orchestratorSessionId = "cli-e2e-splice-orch-1";
         CliExecResult createRes = await RunCliProcessAsync(
             ["task", "create", "-t", "CLI Recipe File Task", "--mode", "Workflow", "--recipe-file", recipeFilePath, "--publish", "--repo", repo.Id, "--server", serverUrl, "--no-auto-start", "--no-sync-env"],
             serverUrl,
-            userHome);
+            userHome,
+            sessionId: orchestratorSessionId);
         Assert.Equal(CliExitCodes.Success, createRes.ExitCode);
         using JsonDocument createDoc = JsonDocument.Parse(createRes.StdOut);
         Assert.True(createDoc.RootElement.GetProperty("data").GetProperty("hasWorkflowRecipe").GetBoolean());
@@ -2042,7 +2044,8 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
                 "--no-sync-env"
             ],
             serverUrl,
-            userHome);
+            userHome,
+            sessionId: orchestratorSessionId);
         Assert.Equal(CliExitCodes.Success, spliceRes.ExitCode);
         using JsonDocument spliceDoc = JsonDocument.Parse(spliceRes.StdOut);
         Assert.Equal(2, spliceDoc.RootElement.GetProperty("data").GetProperty("graphVersionAfter").GetInt32());
@@ -2063,7 +2066,8 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
                 "--no-sync-env"
             ],
             serverUrl,
-            userHome);
+            userHome,
+            sessionId: orchestratorSessionId);
         Assert.Equal(CliExitCodes.ConflictOrGovernanceGate, staleRes.ExitCode);
         Assert.Contains(CliErrorCodes.STALE_GRAPH_VERSION, staleRes.StdErr + staleRes.StdOut, StringComparison.Ordinal);
     }
@@ -2073,7 +2077,8 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
     private static async Task<CliExecResult> RunCliProcessAsync(
         IReadOnlyList<string> args,
         string serverBaseUrl,
-        string userHome)
+        string userHome,
+        string? sessionId = null)
     {
         string baseDir = AppContext.BaseDirectory;
         string exeName = OperatingSystem.IsWindows() ? "agentboard.exe" : "agentboard";
@@ -2108,6 +2113,11 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         psi.Environment.Remove(ProtocolConsts.ENV_TASK_ID);
         psi.Environment.Remove(ProtocolConsts.ENV_REPO_ID);
         psi.Environment.Remove(ProtocolConsts.ENV_SESSION_ID);
+        psi.Environment.Remove(ProtocolConsts.ENV_ORCHESTRATOR_TOKEN);
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            psi.Environment[ProtocolConsts.ENV_SESSION_ID] = sessionId;
+        }
         psi.Environment[ProtocolConsts.ENV_SERVER_URL] = serverBaseUrl;
         psi.Environment[ProtocolConsts.ENV_USER_HOME] = userHome;
 

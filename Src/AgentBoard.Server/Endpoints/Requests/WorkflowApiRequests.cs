@@ -87,6 +87,7 @@ public sealed class AdvanceSessionLocalWorkflowApiRequest
     public string? Model { get; set; }
     public string? ReworkCauseKind { get; set; }
     public string? ReworkCauseNote { get; set; }
+    public string? FaultKind { get; set; }
 }
 
 public sealed class ResolveWorkflowApprovalApiRequest
@@ -98,6 +99,7 @@ public sealed class ResolveWorkflowApprovalApiRequest
     public long? ExpectedTaskRevision { get; set; }
     public string? ReworkCauseKind { get; set; }
     public string? ReworkCauseNote { get; set; }
+    public string? FaultKind { get; set; }
 }
 
 public sealed class UpdateLessonLifecycleApiRequest
@@ -170,5 +172,31 @@ public sealed class SpliceWorkflowRunApiRequest
     public Dictionary<string, string>? Exits { get; set; }
     public string? Reason { get; set; }
     public string? IdempotencyKey { get; set; }
+    public string? Actor { get; set; }
+}
+
+public sealed class RetryWorkflowStepApiRequest
+{
+    public string? StepId { get; set; }
+    public string? Reason { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
+    public long? IfRevision { get; set; }
+}
+
+public sealed class ResolveWorkflowApprovalByOrchestratorApiRequest
+{
+    public bool Approved { get; set; }
+    public string? Note { get; set; }
+    public List<string>? ApprovedScopes { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
+    public long? IfRevision { get; set; }
+}
+
+public sealed class SteerDelegationApiRequest
+{
+    public string? Message { get; set; }
+    public string? Summary { get; set; }
+    public string? Output { get; set; }
+    public bool? Live { get; set; }
     public string? Actor { get; set; }
 }

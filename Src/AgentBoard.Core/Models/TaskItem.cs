@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 
@@ -28,6 +29,10 @@ public sealed class TaskItem
     public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
     public string? SessionId { get; set; }
     public string? SessionTitle { get; set; }
+    public string? CreatorSessionId { get; set; }
+    public string? CreatorAdapterName { get; set; }
+    [JsonIgnore]
+    public string? OrchestratorTokenHash { get; set; }
     public bool SessionLaunchedReadOnly { get; set; }
     public List<string> SessionIds { get; set; } = [];
     public List<TaskSessionRecord> SessionRecords { get; set; } = [];

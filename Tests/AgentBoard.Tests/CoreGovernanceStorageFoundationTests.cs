@@ -841,9 +841,11 @@ public sealed class CoreGovernanceStorageFoundationTests : IDisposable
         VcsWorkspaceLease lease = await ctx.VcsProvider.IsolateAsync(claimed, CancellationToken.None);
         ctx.BoardService.BindWorktreeLocation(task.Id, lease.BranchName ?? string.Empty, lease.WorkspacePath, lease.BaselineId);
 
+        UiTrustGuard uiTrustGuard = new();
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+        builder.Services.AddSingleton(uiTrustGuard);
         builder.Services.AddSingleton(repoManager);
         builder.Services.AddSingleton(repoManager.AdapterRegistry);
         builder.Services.AddSingleton(repoManager.Notifier);
@@ -856,14 +858,29 @@ public sealed class CoreGovernanceStorageFoundationTests : IDisposable
         try
         {
             using HttpClient client = new() { BaseAddress = new Uri(app.Urls.First()) };
-            using HttpResponseMessage resp = await client.PostAsJsonAsync(
-                $"/api/tasks/{task.Id}/governance/expand-scope?repoId={Uri.EscapeDataString(repo.Id)}",
-                new
-                {
-                    paths = new[] { "Src/Shared.cs" },
-                    approvalText = "人工通过 UI 放行 Src/Shared.cs",
-                    allowExcludedOverride = true
-                });
+            string expandUrl = $"/api/tasks/{task.Id}/governance/expand-scope?repoId={Uri.EscapeDataString(repo.Id)}";
+            object expandPayload = new
+            {
+                paths = new[] { "Src/Shared.cs" },
+                approvalText = "人工通过 UI 放行 Src/Shared.cs",
+                allowExcludedOverride = true
+            };
+
+            // 1) 无凭证裸 HTTP（模拟施工代理本地 curl 直连）必须被拦截返回 403 UI_OR_ORCHESTRATOR_AUTH_REQUIRED
+            using (HttpResponseMessage bareResp = await client.PostAsJsonAsync(expandUrl, expandPayload))
+            {
+                string bareBody = await bareResp.Content.ReadAsStringAsync();
+                Assert.Equal(HttpStatusCode.Forbidden, bareResp.StatusCode);
+                Assert.Contains(CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED, bareBody, StringComparison.Ordinal);
+            }
+
+            // 2) 携带本机受信任 UI Cookie + UI Token 放行并完成黑名单精确豁免与非 Git 水合
+            using HttpRequestMessage uiReq = new(HttpMethod.Post, expandUrl)
+            {
+                Content = JsonContent.Create(expandPayload)
+            };
+            uiTrustGuard.AttachTrustedUiCredentials(uiReq, app.Urls.First());
+            using HttpResponseMessage resp = await client.SendAsync(uiReq);
             string body = await resp.Content.ReadAsStringAsync();
             Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {resp.StatusCode}: {body}");
             Assert.Contains("Src/Shared.cs", ctx.GovernanceService.GetApprovedExcludedScopeExemptions(task.Id));

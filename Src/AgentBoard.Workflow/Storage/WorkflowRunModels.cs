@@ -131,6 +131,10 @@ public sealed class WorkflowRunRecord
     public string? SessionId { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
+    public string? CreatorSessionId { get; set; }
+    public string? CreatorAdapterName { get; set; }
+    [JsonIgnore]
+    public string? OrchestratorTokenHash { get; set; }
     public string? LastError { get; set; }
     public string? OutcomeSummary { get; set; }
     public string? ParentRunId { get; set; }
@@ -188,6 +192,9 @@ public sealed class WorkflowStepExecutionRecord
     public Enum_ReworkCauseKind ReworkCauseKind { get; set; } = Enum_ReworkCauseKind.Unknown;
     public Enum_CauseConfidence ReworkCauseConfidence { get; set; } = Enum_CauseConfidence.Unknown;
     public string? ReworkCauseNote { get; set; }
+    public bool FlakyAutoRetried { get; set; }
+    public DateTimeOffset? IdleNudgedAtUtc { get; set; }
+    public DateTimeOffset? IdleEscalatedAtUtc { get; set; }
     public DateTimeOffset StartedAtUtc { get; set; }
     public DateTimeOffset? EndedAtUtc { get; set; }
 }

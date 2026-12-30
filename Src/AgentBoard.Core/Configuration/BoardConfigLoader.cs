@@ -145,6 +145,35 @@ public static class BoardConfigLoader
             config.OrphanDispatchGraceSeconds = 0;
         }
 
+        if (config.ChildIdleNudgeAfterSeconds < 0)
+        {
+            config.ChildIdleNudgeAfterSeconds = 90;
+        }
+        else if (config.ChildIdleNudgeAfterSeconds > 0 && config.ChildIdleNudgeAfterSeconds < 30)
+        {
+            config.ChildIdleNudgeAfterSeconds = 30;
+        }
+
+        if (config.ChildIdleEscalateAfterSeconds < 0)
+        {
+            config.ChildIdleEscalateAfterSeconds = 180;
+        }
+        else if (config.ChildIdleEscalateAfterSeconds > 0)
+        {
+            int minEscalate = config.ChildIdleNudgeAfterSeconds > 0
+                ? config.ChildIdleNudgeAfterSeconds + 30
+                : 30;
+            if (config.ChildIdleEscalateAfterSeconds < minEscalate)
+            {
+                config.ChildIdleEscalateAfterSeconds = minEscalate;
+            }
+        }
+
+        if (config.OrchestratorEventDebounceSeconds < 0)
+        {
+            config.OrchestratorEventDebounceSeconds = 10;
+        }
+
         string? externalSmartTestPath = null;
         string? externalLoadError = null;
         if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))

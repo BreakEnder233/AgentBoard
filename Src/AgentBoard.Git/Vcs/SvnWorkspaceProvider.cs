@@ -1369,6 +1369,12 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             }
         }
 
+        string? currentSvnRev = await TryGetSvnRevisionAsync(cancellationToken).ConfigureAwait(false);
+        bool revisionConsistent = !string.IsNullOrWhiteSpace(manifest.SvnRevision) &&
+                                  !string.IsNullOrWhiteSpace(currentSvnRev) &&
+                                  string.Equals(manifest.SvnRevision.Trim(), currentSvnRev.Trim(), StringComparison.Ordinal);
+        bool isFingerprintReliable = svnStatusReliable && !manifest.StatIndexTruncated && revisionConsistent;
+
         string fingerprint = VcsFileSystemHelper.ComputeSnapshotFingerprint(diffFiles.Values);
 
         return new VcsCandidateSnapshot
@@ -1378,7 +1384,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
             CommitOrRevision = manifest.BaselineId,
             Files = diffFiles,
             ChangedPaths = changedPaths,
-            IsClean = true
+            IsClean = true,
+            IsFingerprintReliable = isFingerprintReliable
         };
     }
 

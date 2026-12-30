@@ -702,7 +702,13 @@ internal static class CommandRouter
         long? envelopeTaskIdOverride = action is "approve_expand" or "reject_expand" or "grant_scale_waiver" or "retry_child"
             ? null
             : taskId;
-        CliInvokeCallResult res = await client.InvokeToolAsync("board_manage_governance", payload, ct, taskIdOverride: envelopeTaskIdOverride).ConfigureAwait(false);
+        string? orchestratorTokenOverride = args.GetRawString("orchestrator-token");
+        CliInvokeCallResult res = await client.InvokeToolAsync(
+            "board_manage_governance",
+            payload,
+            ct,
+            taskIdOverride: envelopeTaskIdOverride,
+            orchestratorTokenOverride: orchestratorTokenOverride).ConfigureAwait(false);
         return PrintInvokeResult(res, context);
     }
 
@@ -1056,7 +1062,7 @@ internal static class CommandRouter
     {
         if (args.Positionals.Count < 2)
         {
-            throw new CliUsageException("用法：agentboard wf <delegate|delegations|delegate-cancel|start|status|prompt|advance|cancel|splice|bricks|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
+            throw new CliUsageException("用法：agentboard wf <delegate|delegations|delegate-cancel|start|status|prompt|advance|cancel|splice|retry-step|resolve-approval|steer|bricks|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics|lesson-lifecycle|promote-lesson|retire-lesson> ...");
         }
 
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
@@ -1113,6 +1119,8 @@ internal static class CommandRouter
                 AdapterName = args.GetRawString("adapter", "adapter-name"),
                 Model = args.GetRawString("model"),
                 SessionId = args.GetRawString("session-id"),
+                CreatorSessionId = context.SessionId,
+                CreatorAdapterName = context.AdapterName,
                 TimeoutSeconds = timeoutSeconds
             };
 
@@ -1186,7 +1194,8 @@ internal static class CommandRouter
         if (sub == "splice")
         {
             payload["action"] = "splice";
-            ParsedCommandArgs.SetIfNotNull(payload, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            string? spliceRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            ParsedCommandArgs.SetIfNotNull(payload, "runId", spliceRunId);
             ParsedCommandArgs.SetIfNotNull(payload, "ifGraphVersion", args.GetInt("if-graph-version", "graph-version"));
             ParsedCommandArgs.SetIfNotNull(payload, "op", args.GetRawString("op", "operation"));
             ParsedCommandArgs.SetIfNotNull(payload, "anchorStepId", args.GetRawString("anchor-step", "anchor-step-id", "anchor"));
@@ -1217,7 +1226,97 @@ internal static class CommandRouter
                 payload["ifRevision"] = context.IfRevision.Value;
             }
 
-            return PrintInvokeResult(await client.InvokeToolAsync("board_workflow_run", payload, ct).ConfigureAwait(false), context);
+            return PrintInvokeResult(
+                await client.InvokeToolAsync(
+                    "board_workflow_run",
+                    payload,
+                    ct,
+                    orchestratorTokenOverride: args.GetRawString("orchestrator-token"),
+                    runIdHint: spliceRunId).ConfigureAwait(false),
+                context);
+        }
+
+        // 协调者重试祖先/当前步骤 -> board_workflow_run(action: "retry_step")
+        if (sub is "retry-step" or "retry_step")
+        {
+            string? retryRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            if (string.IsNullOrWhiteSpace(retryRunId))
+            {
+                throw new CliUsageException("用法：agentboard wf retry-step <wftId> [--step <stepId>] [--reason <r|@file>] [--if-revision N]");
+            }
+
+            payload["action"] = "retry_step";
+            payload["runId"] = retryRunId.Trim();
+            ParsedCommandArgs.SetIfNotNull(payload, "stepId", args.GetRawString("step", "step-id"));
+            ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason", "message", "summary"));
+            if (context.IfRevision.HasValue)
+            {
+                payload["ifRevision"] = context.IfRevision.Value;
+            }
+
+            return PrintInvokeResult(
+                await client.InvokeToolAsync(
+                    "board_workflow_run",
+                    payload,
+                    ct,
+                    orchestratorTokenOverride: args.GetRawString("orchestrator-token"),
+                    runIdHint: retryRunId).ConfigureAwait(false),
+                context);
+        }
+
+        // 协调者审批放行/驳回 -> board_workflow_run(action: "resolve_approval")
+        if (sub is "resolve-approval" or "resolve_approval")
+        {
+            string? approvalRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            bool? approved = args.GetBool("approved");
+            if (string.IsNullOrWhiteSpace(approvalRunId) || !approved.HasValue)
+            {
+                throw new CliUsageException("用法：agentboard wf resolve-approval <wftId> --approved true|false --note <n|@file> [--approved-scopes s1,s2] [--if-revision N]");
+            }
+
+            payload["action"] = "resolve_approval";
+            payload["runId"] = approvalRunId.Trim();
+            payload["approved"] = approved.Value;
+            ParsedCommandArgs.SetIfNotNull(payload, "note", args.GetText("note", "reason", "message", "summary"));
+            ParsedCommandArgs.SetIfNotNull(payload, "approvedScopes", args.GetStringList("approved-scopes", "scopes"));
+            if (context.IfRevision.HasValue)
+            {
+                payload["ifRevision"] = context.IfRevision.Value;
+            }
+
+            return PrintInvokeResult(
+                await client.InvokeToolAsync(
+                    "board_workflow_run",
+                    payload,
+                    ct,
+                    orchestratorTokenOverride: args.GetRawString("orchestrator-token"),
+                    runIdHint: approvalRunId).ConfigureAwait(false),
+                context);
+        }
+
+        // 只读委派运行热插话 -> board_workflow_run(action: "steer")
+        if (sub == "steer")
+        {
+            string? steerRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            string? steerMsg = args.GetText("message", "summary", "content");
+            if (string.IsNullOrWhiteSpace(steerRunId) || string.IsNullOrWhiteSpace(steerMsg))
+            {
+                throw new CliUsageException("用法：agentboard wf steer <wfdId> -m <msg|@file> [--live]");
+            }
+
+            payload["action"] = "steer";
+            payload["runId"] = steerRunId.Trim();
+            payload["summary"] = steerMsg;
+            ParsedCommandArgs.SetIfNotNull(payload, "live", args.GetBool("live"));
+
+            return PrintInvokeResult(
+                await client.InvokeToolAsync(
+                    "board_workflow_run",
+                    payload,
+                    ct,
+                    orchestratorTokenOverride: args.GetRawString("orchestrator-token"),
+                    runIdHint: steerRunId).ConfigureAwait(false),
+                context);
         }
 
         // Brick 目录投影 -> board_manage_workflows(action: "list_bricks")
@@ -1348,6 +1447,7 @@ internal static class CommandRouter
             ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
             ParsedCommandArgs.SetIfNotNull(payload, "activeOnly", args.GetBool("active-only", "active"));
             ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+            ParsedCommandArgs.SetIfNotNull(payload, "faultKind", args.GetRawString("fault-kind"));
 
             return PrintInvokeResult(await client.InvokeToolAsync("board_workflow_run", payload, ct).ConfigureAwait(false), context);
         }
@@ -1725,6 +1825,7 @@ internal static class CommandRouter
 
             case "create-batch":
                 ParsedCommandArgs.SetIfNotNull(payload, "tasks", args.GetJsonNode("tasks"));
+                ParsedCommandArgs.SetIfNotNull(payload, "parentTaskId", args.GetLong("parent-task-id", "parent"));
                 ResolveBatchTaskRecipeFiles(payload);
                 return PrintInvokeResult(await client.InvokeToolAsync("board_create_task_batch", payload, ct).ConfigureAwait(false), context);
 

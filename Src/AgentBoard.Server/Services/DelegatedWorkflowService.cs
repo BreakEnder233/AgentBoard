@@ -27,6 +27,9 @@ public sealed class DelegatedWorkflowStartRequest
     public string? AdapterName { get; init; }
     public string? Model { get; init; }
     public string? SessionId { get; init; }
+    public string? CreatorSessionId { get; init; }
+    public string? CreatorAdapterName { get; init; }
+    public string? OrchestratorTokenHash { get; init; }
     public long? MaxTokens { get; init; }
     public decimal? MaxCostUsd { get; init; }
     public bool AllowDirtyInPlace { get; init; }
@@ -98,6 +101,18 @@ public sealed record DelegatedStartupRecoveryReport(
     int CascadeCancelledRuns,
     int CleanedRoWorktrees);
 
+public sealed record DelegatedWorkflowSteerResult(
+    bool Succeeded,
+    string RunId,
+    int AmendmentSequence,
+    string AmendmentsFilePath,
+    bool LiveRequested,
+    bool DeliveredLive,
+    string DeliveryMode,
+    string? DegradedReason = null,
+    string? TargetSessionId = null,
+    string? TargetAdapterName = null);
+
 public sealed record DelegatedStepLaunchContext(
     WorkflowRunRecord Run,
     WorkflowStepExecutionRecord Execution,
@@ -159,6 +174,11 @@ public sealed class DelegatedWorkflowService
     private readonly ConcurrentDictionary<string, DelegatedRunRuntimeState> _runtimeStates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SharedRoWorktreeEntry> _sharedRoWorktrees = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceGuardService> _readOnlyGuards = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lock> _amendmentLocks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _terminalNotificationSent = new(StringComparer.Ordinal);
+
+    public const string AmendmentsFileName = "amendments.md";
+    private const int MaxInjectedAmendmentsBytes = 4096;
 
     public DelegatedWorkflowService(
         UserBoardConfigStore userConfigStore,
@@ -388,7 +408,14 @@ public sealed class DelegatedWorkflowService
         WorkspaceAcquisitionOutcome? acquiredWorkspace = null;
         try
         {
-            // 3) 启动状态机生成 wfd_* 运行记录与初始执行记录
+            // 3) 启动状态机生成 wfd_* 运行记录与初始执行记录（持久化 CreatorSessionId / CreatorAdapterName / OrchestratorTokenHash）
+            string? effectiveCreatorSessionId = !string.IsNullOrWhiteSpace(request.CreatorSessionId)
+                ? request.CreatorSessionId.Trim()
+                : (!string.IsNullOrWhiteSpace(request.SessionId) ? request.SessionId.Trim() : null);
+            string? effectiveCreatorAdapterName = !string.IsNullOrWhiteSpace(request.CreatorAdapterName)
+                ? request.CreatorAdapterName.Trim()
+                : null;
+
             WorkflowStartResult startResult = _engine.StartRun(compiledGraph, new WorkflowStartOptions
             {
                 CarrierKind = WorkflowCarrierKind.Delegated,
@@ -397,6 +424,9 @@ public sealed class DelegatedWorkflowService
                 SessionId = request.SessionId,
                 AdapterName = request.AdapterName,
                 Model = request.Model,
+                CreatorSessionId = effectiveCreatorSessionId,
+                CreatorAdapterName = effectiveCreatorAdapterName,
+                OrchestratorTokenHash = request.OrchestratorTokenHash,
                 NowUtc = now,
                 SkillResolver = CreateSkillStore(effectiveRepoRoot)
             });
@@ -512,6 +542,7 @@ public sealed class DelegatedWorkflowService
             {
                 await ReleaseRunResourcesAsync(run.RunId, cancellationToken).ConfigureAwait(false);
                 await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+                await TryNotifyCreatorOnTerminalAsync(run, cancellationToken).ConfigureAwait(false);
                 _waitHub.NotifyRunChanged(run.RunId, effectiveRootRunId);
                 _notifier?.NotifyChanged($"delegated_run_completed:{run.RunId}");
             }
@@ -781,6 +812,10 @@ public sealed class DelegatedWorkflowService
             await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, cancellationToken).ConfigureAwait(false);
             await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
             await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+            if (result.Run is not null)
+            {
+                await TryNotifyCreatorOnTerminalAsync(result.Run, cancellationToken).ConfigureAwait(false);
+            }
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_terminal:{runId}");
         }
@@ -1076,9 +1111,147 @@ public sealed class DelegatedWorkflowService
             cancellationToken).ConfigureAwait(false);
         await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
         await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+        WorkflowRunRecord? failedRunSnap = GetRun(runId);
+        if (failedRunSnap is not null)
+        {
+            await TryNotifyCreatorOnTerminalAsync(failedRunSnap, cancellationToken).ConfigureAwait(false);
+        }
         _waitHub.NotifyRunChanged(runId, rootRunId);
         _notifier?.NotifyChanged($"delegated_run_failed:{runId}");
         return true;
+    }
+
+    /// <summary>
+    /// 向活跃只读委派运行（<c>wfd_*</c>）追加仓外补充需求（<c>{artifactsDir}/amendments.md</c>），并按需原地热插话（<c>--live</c>）。
+    /// 严禁向仓库工作区写任何文件（防 <see cref="ReadOnlyWorkspaceGuardService"/> 误报）；
+    /// 原地追发严格区分 <c>Running</c>（仅 <c>SupportsLiveSteering</c> 调 <c>SendLiveSteeringPromptAsync</c>）与
+    /// <c>Idle</c>（仅 <c>SupportsSessionResume</c> 调 <c>SendPromptToSessionAsync</c>），不支持时安全降级为 <c>NextStepBoundary</c>。
+    /// </summary>
+    public async Task<DelegatedWorkflowSteerResult> SteerDelegationAsync(
+        string runId,
+        string message,
+        bool live = false,
+        string actor = "orchestrator",
+        CancellationToken cancellationToken = default)
+    {
+        ValidateDelegatedRunId(runId);
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            throw new ArgumentException("补充需求内容（message）不能为空。", nameof(message));
+        }
+
+        string normalizedRunId = runId.Trim();
+        string trimmedMessage = message.Trim();
+        string effectiveActor = string.IsNullOrWhiteSpace(actor) ? "orchestrator" : actor.Trim();
+
+        WorkflowRunRecord run;
+        string? activeAdapterName;
+        string? activeSessionId;
+        lock (_syncRoot)
+        {
+            run = _repository.GetRun(normalizedRunId)
+                ?? throw new KeyNotFoundException($"找不到 delegated 工作流运行 '{normalizedRunId}'。");
+            if (run.CarrierKind != WorkflowCarrierKind.Delegated)
+            {
+                throw new InvalidOperationException($"运行 '{normalizedRunId}' 不是 delegated（wfd_*）运行。");
+            }
+
+            if (run.IsTerminal)
+            {
+                throw new GovernanceGateException(
+                    "DELEGATION_ALREADY_TERMINAL",
+                    0,
+                    $"委派运行 '{normalizedRunId}' 已处于终态（{run.Status}），无法继续追加补充需求。");
+            }
+
+            (activeAdapterName, activeSessionId) = ResolveActiveAdapterAndSessionInTransaction(run);
+        }
+
+        _runtimeStates.TryGetValue(normalizedRunId, out DelegatedRunRuntimeState? runtimeState);
+        BoardRepositoryContext? repoCtx = ResolveRepositoryContext(run.RepoId);
+
+        string artifactsDir = !string.IsNullOrWhiteSpace(run.StorageDirPath)
+            ? Path.GetFullPath(run.StorageDirPath)
+            : Path.GetFullPath(ResolveDelegationArtifactsDirectory(normalizedRunId));
+        string amendmentsPath = Path.GetFullPath(Path.Combine(artifactsDir, AmendmentsFileName));
+
+        // 强制仓外断言：amendments.md 必须位于 DelegationsRootDirectory 下且绝不落在 WorkspacePath / RepoRoot 内
+        EnsureAmendmentsPathOutsideWorkspace(
+            amendmentsPath,
+            runtimeState?.WorkspacePath,
+            runtimeState?.RepoRoot,
+            repoCtx?.Config.RepositoryRoot);
+
+        int sequence = AppendAmendmentAtomically(normalizedRunId, artifactsDir, amendmentsPath, trimmedMessage, effectiveActor);
+        _notifier?.NotifyChanged($"delegated_run_steered:{normalizedRunId}");
+
+        if (!live)
+        {
+            return new DelegatedWorkflowSteerResult(
+                Succeeded: true,
+                RunId: normalizedRunId,
+                AmendmentSequence: sequence,
+                AmendmentsFilePath: amendmentsPath,
+                LiveRequested: false,
+                DeliveredLive: false,
+                DeliveryMode: "NextStepBoundary",
+                DegradedReason: null,
+                TargetSessionId: activeSessionId,
+                TargetAdapterName: activeAdapterName);
+        }
+
+        if (string.IsNullOrWhiteSpace(activeSessionId) || string.IsNullOrWhiteSpace(activeAdapterName) || _adapterRegistry is null)
+        {
+            return new DelegatedWorkflowSteerResult(
+                Succeeded: true,
+                RunId: normalizedRunId,
+                AmendmentSequence: sequence,
+                AmendmentsFilePath: amendmentsPath,
+                LiveRequested: true,
+                DeliveredLive: false,
+                DeliveryMode: "NextStepBoundary",
+                DegradedReason: "NO_ACTIVE_STEP_SESSION",
+                TargetSessionId: activeSessionId,
+                TargetAdapterName: activeAdapterName);
+        }
+
+        if (!_adapterRegistry.TryResolve(activeAdapterName, out IHarnessAdapter? adapter) || adapter is null || !adapter.IsAvailable)
+        {
+            return new DelegatedWorkflowSteerResult(
+                Succeeded: true,
+                RunId: normalizedRunId,
+                AmendmentSequence: sequence,
+                AmendmentsFilePath: amendmentsPath,
+                LiveRequested: true,
+                DeliveredLive: false,
+                DeliveryMode: "NextStepBoundary",
+                DegradedReason: "ADAPTER_UNAVAILABLE",
+                TargetSessionId: activeSessionId,
+                TargetAdapterName: activeAdapterName);
+        }
+
+        string livePrompt =
+            $"[DELEGATION_AMENDMENT #{sequence} | {normalizedRunId}]\n" +
+            $"补充需求（来自 {effectiveActor}）：{trimmedMessage}\n" +
+            $"已持久化至仓外文件：`{amendmentsPath}`（请在不修改仓库源码的前提下吸收该补充要求并继续推进）。";
+
+        (bool delivered, string deliveryMode, string? degradedReason) = await TryDeliverToAdapterSessionAsync(
+            adapter,
+            activeSessionId,
+            livePrompt,
+            cancellationToken).ConfigureAwait(false);
+
+        return new DelegatedWorkflowSteerResult(
+            Succeeded: true,
+            RunId: normalizedRunId,
+            AmendmentSequence: sequence,
+            AmendmentsFilePath: amendmentsPath,
+            LiveRequested: true,
+            DeliveredLive: delivered,
+            DeliveryMode: deliveryMode,
+            DegradedReason: degradedReason,
+            TargetSessionId: activeSessionId,
+            TargetAdapterName: adapter.Name);
     }
 
     public WorkflowRunRecord? GetRun(string runId)
@@ -2982,6 +3155,7 @@ public sealed class DelegatedWorkflowService
         (string? stepAdapter, _) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
         string? effectiveAdapter = !string.IsNullOrWhiteSpace(stepAdapter) ? stepAdapter : run.AdapterName;
         HarnessPromptProfile profile = ResolvePromptProfile(effectiveAdapter);
+        IReadOnlyList<TaskSteeringNote>? amendmentNotes = LoadDelegationAmendmentsAsSteeringNotes(run);
 
         return new WorkflowPromptComposeOptions
         {
@@ -2989,8 +3163,376 @@ public sealed class DelegatedWorkflowService
                 ? profile.AuditSubagentGuidance
                 : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
             SubagentGuidance = profile.SubagentGuidance ?? string.Empty,
-            TaskWorktreePath = runtimeState?.WorkspacePath
+            TaskWorktreePath = runtimeState?.WorkspacePath,
+            SteeringNotes = amendmentNotes
         };
+    }
+
+    private void EnsureAmendmentsPathOutsideWorkspace(
+        string amendmentsPath,
+        string? workspacePath,
+        string? repoRoot,
+        string? ctxRepoRoot)
+    {
+        if (!OrchestratorAccessGuard.IsPathWithinDirectory(amendmentsPath, DelegationsRootDirectory))
+        {
+            throw new InvalidOperationException(
+                $"AMENDMENTS_PATH_OUTSIDE_DELEGATIONS_ROOT: 补充需求文件 '{amendmentsPath}' 必须位于仓外委派目录 '{DelegationsRootDirectory}' 内。");
+        }
+
+        string?[] forbiddenDirs = [workspacePath, repoRoot, ctxRepoRoot];
+        foreach (string? forbidden in forbiddenDirs)
+        {
+            if (!string.IsNullOrWhiteSpace(forbidden)
+                && OrchestratorAccessGuard.IsPathWithinDirectory(amendmentsPath, forbidden))
+            {
+                throw new InvalidOperationException(
+                    $"AMENDMENTS_PATH_INSIDE_WORKSPACE: 禁止将补充需求文件 '{amendmentsPath}' 写入仓库工作区 '{forbidden}' 内（防止破坏只读工作区基线）。");
+            }
+        }
+    }
+
+    private int AppendAmendmentAtomically(
+        string runId,
+        string artifactsDir,
+        string amendmentsPath,
+        string message,
+        string actor)
+    {
+        Lock fileLock = _amendmentLocks.GetOrAdd(runId, static _ => new Lock());
+        lock (fileLock)
+        {
+            Directory.CreateDirectory(artifactsDir);
+            string existing = File.Exists(amendmentsPath)
+                ? File.ReadAllText(amendmentsPath, Encoding.UTF8)
+                : string.Empty;
+
+            int sequence = CountAmendmentEntries(existing) + 1;
+            string timestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+            StringBuilder sb = new(existing.Length + message.Length + 128);
+            if (!string.IsNullOrWhiteSpace(existing))
+            {
+                sb.Append(existing.TrimEnd());
+                sb.AppendLine();
+                sb.AppendLine();
+            }
+
+            sb.Append("### [Amendment #")
+                .Append(sequence)
+                .Append("] ")
+                .Append(timestamp)
+                .Append(" | actor: ")
+                .AppendLine(actor);
+            sb.AppendLine(message);
+
+            string tmpPath = $"{amendmentsPath}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmpPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmpPath, amendmentsPath, overwrite: true);
+            return sequence;
+        }
+    }
+
+    private static int CountAmendmentEntries(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            return 0;
+        }
+
+        int count = 0;
+        const string marker = "### [Amendment #";
+        int idx = 0;
+        while ((idx = content.IndexOf(marker, idx, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            idx += marker.Length;
+        }
+
+        return count;
+    }
+
+    private IReadOnlyList<TaskSteeringNote>? LoadDelegationAmendmentsAsSteeringNotes(WorkflowRunRecord run)
+    {
+        List<TaskSteeringNote> notes = [];
+
+        // Depth 2 子委派同时继承父级委派运行的 amendments.md（放在自身补充需求之前，保持时间序）
+        if (!string.IsNullOrWhiteSpace(run.ParentRunId))
+        {
+            string? parentAmendments = TryReadBoundedAmendmentsFile(ResolveDelegationArtifactsDirectory(run.ParentRunId));
+            if (!string.IsNullOrWhiteSpace(parentAmendments))
+            {
+                notes.Add(new TaskSteeringNote
+                {
+                    Id = 1,
+                    WorkflowRunId = run.ParentRunId,
+                    Author = $"delegation:{run.ParentRunId}",
+                    Content = $"[父委派 {run.ParentRunId} 补充需求]\n{parentAmendments}",
+                    CreatedAtUtc = DateTimeOffset.UtcNow
+                });
+            }
+        }
+
+        string selfArtifactsDir = !string.IsNullOrWhiteSpace(run.StorageDirPath)
+            ? run.StorageDirPath
+            : ResolveDelegationArtifactsDirectory(run.RunId);
+        string? selfAmendments = TryReadBoundedAmendmentsFile(selfArtifactsDir);
+        if (!string.IsNullOrWhiteSpace(selfAmendments))
+        {
+            notes.Add(new TaskSteeringNote
+            {
+                Id = notes.Count + 1,
+                WorkflowRunId = run.RunId,
+                Author = $"delegation:{run.RunId}",
+                Content = selfAmendments,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+        }
+
+        return notes.Count > 0 ? notes : null;
+    }
+
+    private static string? TryReadBoundedAmendmentsFile(string? artifactsDir)
+    {
+        if (string.IsNullOrWhiteSpace(artifactsDir))
+        {
+            return null;
+        }
+
+        try
+        {
+            string path = Path.Combine(artifactsDir, AmendmentsFileName);
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            string text = File.ReadAllText(path, Encoding.UTF8).Trim();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return null;
+            }
+
+            if (Encoding.UTF8.GetByteCount(text) <= MaxInjectedAmendmentsBytes)
+            {
+                return text;
+            }
+
+            // 超预算时保留最新尾部补充需求，确保最新纠偏不丢
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            int start = Math.Max(0, bytes.Length - MaxInjectedAmendmentsBytes);
+            while (start < bytes.Length && (bytes[start] & 0b1100_0000) == 0b1000_0000)
+            {
+                start++;
+            }
+
+            return "...(较早补充需求已省略)\n" + Encoding.UTF8.GetString(bytes, start, bytes.Length - start).Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task TryNotifyCreatorOnTerminalAsync(WorkflowRunRecord run, CancellationToken cancellationToken)
+    {
+        if (run.Status is not (WorkflowRunStatus.Completed or WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated))
+        {
+            return;
+        }
+
+        string? creatorSessionId = string.IsNullOrWhiteSpace(run.CreatorSessionId)
+            ? null
+            : run.CreatorSessionId.Trim();
+        if (creatorSessionId is null || _adapterRegistry is null)
+        {
+            return;
+        }
+
+        // 防止 caller_driven 场景向当前运行自身会话重复自投
+        if (!string.IsNullOrWhiteSpace(run.SessionId)
+            && string.Equals(creatorSessionId, run.SessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!_terminalNotificationSent.TryAdd(run.RunId, 0))
+        {
+            return;
+        }
+
+        IHarnessAdapter? adapter = ResolveCreatorAdapter(run);
+        if (adapter is null || !adapter.IsAvailable)
+        {
+            _logger?.LogInformation(
+                "委派运行 {RunId} 到达终态（{Status}），但发起者适配器 '{Adapter}' 不可用，已安全降级跳过直投通知。",
+                run.RunId,
+                run.Status,
+                run.CreatorAdapterName ?? "(unspecified)");
+            return;
+        }
+
+        if (!adapter.Capabilities.SupportsLiveSteering && !adapter.Capabilities.SupportsSessionResume)
+        {
+            _logger?.LogInformation(
+                "委派运行 {RunId} 到达终态（{Status}），适配器 '{Adapter}' 不支持原地追发或会话续发，已安全降级跳过直投通知。",
+                run.RunId,
+                run.Status,
+                adapter.Name);
+            return;
+        }
+
+        string? decisionBriefPath = null;
+        if (!string.IsNullOrWhiteSpace(run.StorageDirPath))
+        {
+            string candidateBrief = Path.Combine(run.StorageDirPath, "decision-brief.md");
+            if (File.Exists(candidateBrief))
+            {
+                decisionBriefPath = candidateBrief;
+            }
+        }
+
+        string summarySnippet = !string.IsNullOrWhiteSpace(run.OutcomeSummary)
+            ? run.OutcomeSummary.Trim()
+            : (!string.IsNullOrWhiteSpace(run.LastError) ? run.LastError.Trim() : run.Status.ToString());
+        if (summarySnippet.Length > 200)
+        {
+            summarySnippet = summarySnippet[..200] + "...";
+        }
+
+        StringBuilder msg = new();
+        msg.Append("[DELEGATION_COMPLETED] 委派运行 `").Append(run.RunId)
+            .Append("` 已终结（状态：").Append(run.Status).AppendLine("）。");
+        msg.Append("摘要：").AppendLine(summarySnippet);
+        if (!string.IsNullOrWhiteSpace(decisionBriefPath))
+        {
+            msg.Append("Decision Brief：`").Append(decisionBriefPath).AppendLine("`");
+        }
+        else if (!string.IsNullOrWhiteSpace(run.StorageDirPath))
+        {
+            msg.Append("产物目录：`").Append(run.StorageDirPath).AppendLine("`");
+        }
+        msg.Append("查看详情：`agentboard wf status ").Append(run.RunId).Append('`');
+
+        try
+        {
+            (bool delivered, string mode, string? degradedReason) = await TryDeliverToAdapterSessionAsync(
+                adapter,
+                creatorSessionId,
+                msg.ToString(),
+                cancellationToken).ConfigureAwait(false);
+            if (!delivered)
+            {
+                _logger?.LogInformation(
+                    "委派运行 {RunId} 终态直投通知未送达（Session={SessionId}, Adapter={Adapter}, Mode={Mode}, Reason={Reason}），已安全降级。",
+                    run.RunId,
+                    creatorSessionId,
+                    adapter.Name,
+                    mode,
+                    degradedReason ?? "-");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogWarning(
+                ex,
+                "委派运行 {RunId} 向发起者会话 {SessionId}（{Adapter}）直投 DELEGATION_COMPLETED 失败，已安全降级。",
+                run.RunId,
+                creatorSessionId,
+                adapter.Name);
+        }
+    }
+
+    private IHarnessAdapter? ResolveCreatorAdapter(WorkflowRunRecord run)
+    {
+        if (_adapterRegistry is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(run.CreatorAdapterName))
+        {
+            return _adapterRegistry.TryResolve(run.CreatorAdapterName.Trim(), out IHarnessAdapter? explicitAdapter)
+                ? explicitAdapter
+                : null;
+        }
+
+        BoardRepositoryContext? repoCtx = ResolveRepositoryContext(run.RepoId);
+        if (!string.IsNullOrWhiteSpace(repoCtx?.Config.DefaultAdapter)
+            && !string.Equals(repoCtx.Config.DefaultAdapter, "auto", StringComparison.OrdinalIgnoreCase)
+            && _adapterRegistry.TryResolve(repoCtx.Config.DefaultAdapter.Trim(), out IHarnessAdapter? defaultAdapter))
+        {
+            return defaultAdapter;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 统一适配器会话投递助手：严格区分 Running（仅 SupportsLiveSteering 走 SendLiveSteeringPromptAsync）与
+    /// Idle（仅 SupportsSessionResume 走 SendPromptToSessionAsync），绝不对 Running 态调用 SendPromptToSessionAsync。
+    /// </summary>
+    private async Task<(bool Delivered, string DeliveryMode, string? DegradedReason)> TryDeliverToAdapterSessionAsync(
+        IHarnessAdapter adapter,
+        string sessionId,
+        string prompt,
+        CancellationToken cancellationToken)
+    {
+        Enum_SessionRunState runState;
+        try
+        {
+            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            runState = status.RunState;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogWarning(ex, "查询会话 {SessionId}（{Adapter}）状态失败，安全降级为 NextStepBoundary。", sessionId, adapter.Name);
+            return (false, "NextStepBoundary", "SESSION_STATUS_QUERY_FAILED");
+        }
+
+        if (runState == Enum_SessionRunState.Running)
+        {
+            if (!adapter.Capabilities.SupportsLiveSteering)
+            {
+                return (false, "NextStepBoundary", "ADAPTER_NO_LIVE_STEERING");
+            }
+
+            try
+            {
+                bool sent = await adapter.SendLiveSteeringPromptAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
+                return sent
+                    ? (true, "LiveSteering", null)
+                    : (false, "NextStepBoundary", "LIVE_STEERING_RETURNED_FALSE");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "向运行中会话 {SessionId}（{Adapter}）发送实时热插话失败，安全降级。", sessionId, adapter.Name);
+                return (false, "NextStepBoundary", "LIVE_STEERING_EXCEPTION");
+            }
+        }
+
+        if (runState == Enum_SessionRunState.Idle)
+        {
+            if (!adapter.Capabilities.SupportsSessionResume)
+            {
+                return (false, "NextStepBoundary", "ADAPTER_NO_SESSION_RESUME");
+            }
+
+            try
+            {
+                bool sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
+                return sent
+                    ? (true, "SessionResume", null)
+                    : (false, "NextStepBoundary", "SESSION_RESUME_RETURNED_FALSE");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "向空闲会话 {SessionId}（{Adapter}）发送续发通知失败，安全降级。", sessionId, adapter.Name);
+                return (false, "NextStepBoundary", "SESSION_RESUME_EXCEPTION");
+            }
+        }
+
+        return (false, "NextStepBoundary", $"SESSION_STATE_{runState.ToString().ToUpperInvariant()}");
     }
 
     private HarnessPromptProfile ResolvePromptProfile(string? adapterName)

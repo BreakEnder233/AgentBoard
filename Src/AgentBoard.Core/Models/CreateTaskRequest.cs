@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 
@@ -31,4 +32,8 @@ public sealed class CreateTaskRequest
     public List<string> AllowedScopes { get; set; } = [];
     public string? SharedContextContent { get; set; }
     public bool PublishImmediately { get; set; } = true;
+    public string? CreatorSessionId { get; set; }
+    public string? CreatorAdapterName { get; set; }
+    [JsonIgnore]
+    public string? OrchestratorTokenHash { get; set; }
 }

@@ -53,6 +53,31 @@ public interface IWorkflowRunRepository
         Enum_ReworkCauseKind causeKind,
         Enum_CauseConfidence confidence,
         string? note);
+
+    /// <summary>
+    /// 原子 CAS 标记步骤已触发过 1 次 Flaky 自动重试（仅 <c>FlakyAutoRetried: 0 -&gt; 1</c> 时返回 true）。
+    /// </summary>
+    bool TryMarkStepFlakyAutoRetried(string runId, string executionId);
+
+    /// <summary>
+    /// 原子 CAS 标记未终结步骤已发送空闲轻推（仅 <c>IdleNudgedAtUtc IS NULL AND EndedAtUtc IS NULL</c> 时返回 true）。
+    /// </summary>
+    bool TryMarkStepIdleNudged(string runId, string executionId, DateTimeOffset utcNow);
+
+    /// <summary>
+    /// 原子 CAS 标记未终结步骤已触发空闲停滞升级唤醒（仅 <c>IdleEscalatedAtUtc IS NULL AND EndedAtUtc IS NULL</c> 时返回 true）。
+    /// </summary>
+    bool TryMarkStepIdleEscalated(string runId, string executionId, DateTimeOffset utcNow);
+
+    /// <summary>
+    /// 原子 CAS 标记未终结步骤的空闲看门狗时间戳（支持单独或同时标记 <c>IdleNudgedAtUtc</c> / <c>IdleEscalatedAtUtc</c>）。
+    /// </summary>
+    bool TryMarkStepIdleWatchdog(
+        string runId,
+        string executionId,
+        DateTimeOffset? nudgedAtUtc,
+        DateTimeOffset? escalatedAtUtc);
+
     WorkflowStepExecutionRecord? GetStepExecution(string executionId);
     IReadOnlyList<WorkflowStepExecutionRecord> GetStepExecutions(string runId);
 

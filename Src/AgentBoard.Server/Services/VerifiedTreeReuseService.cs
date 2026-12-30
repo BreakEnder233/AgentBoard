@@ -51,12 +51,48 @@ public sealed class VerifiedTreeReuseService
             : verifyPreset.Trim().ToLowerInvariant();
     }
 
+    /// <summary>
+    /// 计算生效验证预设命令列表的规范化 SHA-256 哈希；若预设为 skip 或无有效命令则返回 null。
+    /// </summary>
+    public static string? ComputePresetCommandHash(BoardProjectConfig? config, string? verifyPreset)
+    {
+        if (config is null)
+        {
+            return null;
+        }
+
+        string normalizedPreset = NormalizePresetKey(verifyPreset);
+        if (string.Equals(normalizedPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        List<string> commands = config
+            .ResolveVerifyCommands(normalizedPreset)
+            .Select(static c => c?.Trim() ?? string.Empty)
+            .Where(static c => !string.IsNullOrWhiteSpace(c))
+            .ToList();
+        if (commands.Count == 0)
+        {
+            return null;
+        }
+
+        string canonical = string.Join('\n', commands);
+        return TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(canonical));
+    }
+
     public void RestoreVerifiedTreesUnderLock(IReadOnlyList<PersistedVerifiedTree> trees)
     {
         foreach (PersistedVerifiedTree tree in trees)
         {
             _verifiedTrees[(tree.TaskId, NormalizePresetKey(tree.PresetKey))] =
-                new VerifiedTreeRecord(tree.TreeHash, tree.CommitHash, tree.RunId, tree.VerifiedAtUtc, EnqueueSequence: 0);
+                new VerifiedTreeRecord(
+                    tree.TreeHash,
+                    tree.CommitHash,
+                    tree.RunId,
+                    tree.VerifiedAtUtc,
+                    EnqueueSequence: 0,
+                    PresetCommandHash: tree.PresetCommandHash);
         }
     }
 
@@ -65,6 +101,27 @@ public sealed class VerifiedTreeReuseService
         string? verifyPreset,
         string treeHash,
         string? commitHash,
+        string runId,
+        long enqueueSequence,
+        out string presetKey,
+        out DateTimeOffset verifiedAtUtc)
+        => TryRecordVerifiedTreeUnderLock(
+            taskId,
+            verifyPreset,
+            treeHash,
+            commitHash,
+            presetCommandHash: null,
+            runId,
+            enqueueSequence,
+            out presetKey,
+            out verifiedAtUtc);
+
+    public bool TryRecordVerifiedTreeUnderLock(
+        long taskId,
+        string? verifyPreset,
+        string treeHash,
+        string? commitHash,
+        string? presetCommandHash,
         string runId,
         long enqueueSequence,
         out string presetKey,
@@ -84,8 +141,169 @@ public sealed class VerifiedTreeReuseService
             commitHash,
             runId,
             verifiedAtUtc,
-            enqueueSequence);
+            enqueueSequence,
+            string.IsNullOrWhiteSpace(presetCommandHash) ? null : presetCommandHash.Trim());
         return true;
+    }
+
+    /// <summary>
+    /// 全 6-VCS Fail-Closed 同树指纹测试复用判定：严禁仅凭 CommitOrRevision 放行，必须同时满足全部 6 条硬门槛：
+    /// 1) 无 filter / testTarget；
+    /// 2) preSnap 非空且 IsClean == true &amp;&amp; DirtyFiles.Count == 0 &amp;&amp; IsFingerprintReliable == true；
+    /// 3) preSnap.Fingerprint 非空；
+    /// 4) matched.TreeHash == preSnap.Fingerprint（Ordinal 严格相等）；
+    /// 5) 生效 PresetCommandHash 非空且一致，且预设相等或满足 DoesVerifyPresetCover；
+    /// 6) 命中记录属于同任务且为已通过托管测试（具备有效 RunId）。
+    /// </summary>
+    public bool TryFindReusableVerifiedCandidate(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        VcsCandidateSnapshot? candidateSnapshot,
+        BoardProjectConfig? effectiveConfig,
+        [NotNullWhen(true)] out PersistedVerifiedTree? matched)
+        => TryFindReusableVerifiedCandidate(
+            taskId,
+            verifyPreset,
+            filter,
+            testTarget,
+            candidateSnapshot,
+            effectiveConfig,
+            out matched,
+            out _);
+
+    public bool TryFindReusableVerifiedCandidate(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        VcsCandidateSnapshot? candidateSnapshot,
+        BoardProjectConfig? effectiveConfig,
+        [NotNullWhen(true)] out PersistedVerifiedTree? matched,
+        out string? rejectReason)
+    {
+        matched = null;
+        rejectReason = null;
+
+        // 门槛 1：不得带 filter 或 testTarget
+        if (!string.IsNullOrWhiteSpace(filter) || !string.IsNullOrWhiteSpace(testTarget))
+        {
+            rejectReason = "FILTER_OR_TARGET_SPECIFIED";
+            return false;
+        }
+
+        // 门槛 2：候选快照必须干净、无脏文件且指纹可靠
+        if (candidateSnapshot is null)
+        {
+            rejectReason = "CANDIDATE_SNAPSHOT_MISSING";
+            return false;
+        }
+
+        if (!candidateSnapshot.IsFingerprintReliable)
+        {
+            rejectReason = "FINGERPRINT_UNRELIABLE";
+            return false;
+        }
+
+        if (!candidateSnapshot.IsClean || candidateSnapshot.DirtyFiles.Count > 0)
+        {
+            rejectReason = "WORKSPACE_DIRTY";
+            return false;
+        }
+
+        // 门槛 3：非空 Fingerprint
+        string fingerprint = candidateSnapshot.Fingerprint?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(fingerprint))
+        {
+            rejectReason = "FINGERPRINT_EMPTY";
+            return false;
+        }
+
+        BoardProjectConfig dominanceConfig = ResolveEffectiveDominanceConfig(effectiveConfig);
+        string requiredPresetKey = NormalizePresetKey(verifyPreset);
+        if (string.Equals(requiredPresetKey, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            rejectReason = "PRESET_SKIP";
+            return false;
+        }
+
+        string? requiredCommandHash = ComputePresetCommandHash(dominanceConfig, requiredPresetKey);
+        if (string.IsNullOrWhiteSpace(requiredCommandHash))
+        {
+            rejectReason = "PRESET_COMMAND_HASH_UNAVAILABLE";
+            return false;
+        }
+
+        bool sawMatchingTreeWithHashMismatch = false;
+        lock (_syncRoot)
+        {
+            KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord>? best = null;
+            bool bestIsExact = false;
+
+            foreach (KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord> pair in _verifiedTrees)
+            {
+                // 门槛 6：同任务且为有效通过记录
+                if (pair.Key.TaskId != taskId || string.IsNullOrWhiteSpace(pair.Value.RunId))
+                {
+                    continue;
+                }
+
+                // 门槛 4：严禁仅凭 CommitOrRevision 放行，必须 TreeHash == Fingerprint 严格相等
+                if (string.IsNullOrWhiteSpace(pair.Value.TreeHash) ||
+                    !string.Equals(pair.Value.TreeHash, fingerprint, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // 门槛 5：预设相等或覆盖，且非空 PresetCommandHash 与当前生效预设命令哈希完全一致
+                bool isExact = string.Equals(pair.Key.PresetKey, requiredPresetKey, StringComparison.OrdinalIgnoreCase);
+                bool covers = isExact || dominanceConfig.DoesVerifyPresetCover(pair.Key.PresetKey, requiredPresetKey);
+                if (!covers)
+                {
+                    continue;
+                }
+
+                string? expectedMatchedHash = isExact
+                    ? requiredCommandHash
+                    : ComputePresetCommandHash(dominanceConfig, pair.Key.PresetKey);
+                if (string.IsNullOrWhiteSpace(pair.Value.PresetCommandHash) ||
+                    string.IsNullOrWhiteSpace(expectedMatchedHash) ||
+                    !string.Equals(pair.Value.PresetCommandHash, expectedMatchedHash, StringComparison.Ordinal))
+                {
+                    sawMatchingTreeWithHashMismatch = true;
+                    continue;
+                }
+
+                if (best is null ||
+                    (isExact && !bestIsExact) ||
+                    (isExact == bestIsExact && pair.Value.VerifiedAtUtc > best.Value.Value.VerifiedAtUtc))
+                {
+                    best = pair;
+                    bestIsExact = isExact;
+                }
+            }
+
+            if (best is { } hit)
+            {
+                matched = new PersistedVerifiedTree
+                {
+                    TaskId = hit.Key.TaskId,
+                    PresetKey = hit.Key.PresetKey,
+                    TreeHash = hit.Value.TreeHash,
+                    CommitHash = hit.Value.CommitHash,
+                    PresetCommandHash = hit.Value.PresetCommandHash,
+                    RunId = hit.Value.RunId,
+                    VerifiedAtUtc = hit.Value.VerifiedAtUtc
+                };
+                return true;
+            }
+        }
+
+        rejectReason = sawMatchingTreeWithHashMismatch
+            ? "PRESET_COMMAND_HASH_MISMATCH"
+            : "NO_MATCHING_VERIFIED_TREE";
+        return false;
     }
 
     public bool TryFindReusableVerifiedTree(
@@ -169,6 +387,7 @@ public sealed class VerifiedTreeReuseService
                     PresetKey = matched.Key.PresetKey,
                     TreeHash = matched.Value.TreeHash,
                     CommitHash = matched.Value.CommitHash,
+                    PresetCommandHash = matched.Value.PresetCommandHash,
                     RunId = matched.Value.RunId,
                     VerifiedAtUtc = matched.Value.VerifiedAtUtc
                 };
@@ -280,41 +499,49 @@ public sealed class VerifiedTreeReuseService
             return new SubmitTestVerificationCheckResult(IsAllowed: true);
         }
 
-        (bool clean, _, string? treeHash) = await CaptureWorktreeTreeStateAsync(task.WorktreePath, task, cancellationToken).ConfigureAwait(false);
-        if (!clean || string.IsNullOrWhiteSpace(treeHash))
+        IVcsWorkspaceProvider? vcsProvider = _getVcsProvider();
+        bool supportsLocalCommit = vcsProvider is null || vcsProvider.Capabilities.SupportsLocalCommit;
+        (bool clean, _, string? treeHash, bool isFingerprintReliable) = await CaptureWorktreeTreeStateDetailedAsync(
+            task.WorktreePath,
+            task,
+            cancellationToken).ConfigureAwait(false);
+        if (supportsLocalCommit && (!clean || string.IsNullOrWhiteSpace(treeHash)))
         {
-            // 留给后续 git 交付校验给出标准的工作区未提交报错。
+            // Git 模式下工作区脏/未提交时，留给后续 git 交付校验给出标准的工作区未提交报错；
+            // 注意：严禁将非 Git 或仅 IsFingerprintReliable=false 的情况放行（Fail-Closed）。
             return new SubmitTestVerificationCheckResult(IsAllowed: true);
         }
 
-        List<VerifiedTreeRecord> taskRecords;
-        lock (_syncRoot)
+        if (clean && isFingerprintReliable && !string.IsNullOrWhiteSpace(treeHash))
         {
-            taskRecords = _verifiedTrees
-                .Where(pair => pair.Key.TaskId == task.Id)
-                .Select(pair => pair.Value)
-                .ToList();
-        }
-
-        IVcsWorkspaceProvider? vcsProvider = _getVcsProvider();
-        foreach (VerifiedTreeRecord record in taskRecords)
-        {
-            if (string.Equals(record.TreeHash, treeHash, StringComparison.OrdinalIgnoreCase))
+            List<VerifiedTreeRecord> taskRecords;
+            lock (_syncRoot)
             {
-                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+                taskRecords = _verifiedTrees
+                    .Where(pair => pair.Key.TaskId == task.Id)
+                    .Select(pair => pair.Value)
+                    .ToList();
             }
 
-            if ((vcsProvider is null || vcsProvider.Capabilities.SupportsLocalCommit) &&
-                await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
-                    _processRunner,
-                    task.WorktreePath,
-                    record.TreeHash,
-                    treeHash,
-                    cancellationToken,
-                    _boardService.Config.NonCodeDocPatterns,
-                    ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
+            foreach (VerifiedTreeRecord record in taskRecords)
             {
-                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+                if (string.Equals(record.TreeHash, treeHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+                }
+
+                if (supportsLocalCommit &&
+                    await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
+                        _processRunner,
+                        task.WorktreePath,
+                        record.TreeHash,
+                        treeHash,
+                        cancellationToken,
+                        _boardService.Config.NonCodeDocPatterns,
+                        ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
+                {
+                    return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+                }
             }
         }
 
@@ -331,11 +558,14 @@ public sealed class VerifiedTreeReuseService
         string recommendedPreset = _boardService.Config.VerifyPresets.ContainsKey("affected")
             ? "affected"
             : BoardCoreConsts.VERIFY_PRESET_DEFAULT;
+        string treeSummary = string.IsNullOrWhiteSpace(treeHash)
+            ? "unknown"
+            : treeHash[..Math.Min(12, treeHash.Length)];
         return new SubmitTestVerificationCheckResult(
             IsAllowed: false,
             HeadTreeHash: treeHash,
             RecommendedPreset: recommendedPreset,
-            BlockReason: $"提交前校验未通过：当前提交（tree {treeHash[..Math.Min(12, treeHash.Length)]}）尚未通过任何托管测试预设。请先执行 `agentboard test run {task.Id} --preset \"{recommendedPreset}\" --wait`（或默认预设）验证并修复受影响的旧测试后再提交。");
+            BlockReason: $"提交前校验未通过：当前提交（tree {treeSummary}）尚未通过任何托管测试预设。请先执行 `agentboard test run {task.Id} --preset \"{recommendedPreset}\" --wait`（或默认预设）验证并修复受影响的旧测试后再提交。");
     }
 
     public async Task PrepareCandidateIfEnabledAsync(
@@ -383,6 +613,16 @@ public sealed class VerifiedTreeReuseService
         TaskItem? task = null,
         CancellationToken cancellationToken = default)
     {
+        (bool clean, string? commitHash, string? treeHash, bool isFingerprintReliable) =
+            await CaptureWorktreeTreeStateDetailedAsync(worktreePath, task, cancellationToken).ConfigureAwait(false);
+        return (clean && isFingerprintReliable, commitHash, treeHash);
+    }
+
+    private async Task<(bool IsClean, string? CommitHash, string? TreeHash, bool IsFingerprintReliable)> CaptureWorktreeTreeStateDetailedAsync(
+        string worktreePath,
+        TaskItem? task = null,
+        CancellationToken cancellationToken = default)
+    {
         IVcsWorkspaceProvider? vcsProvider = _getVcsProvider();
         if (vcsProvider is not null && (!vcsProvider.Capabilities.SupportsLocalCommit || vcsProvider.Capabilities.UsesInPlaceWorkspace))
         {
@@ -390,7 +630,8 @@ public sealed class VerifiedTreeReuseService
             {
                 TaskItem targetTask = task ?? new TaskItem { WorktreePath = worktreePath };
                 VcsCandidateSnapshot snap = await vcsProvider.CaptureCandidateAsync(targetTask, cancellationToken).ConfigureAwait(false);
-                return (snap.IsClean, snap.CommitOrRevision, snap.Fingerprint);
+                bool clean = snap.IsClean && snap.DirtyFiles.Count == 0;
+                return (clean, snap.CommitOrRevision, snap.Fingerprint, snap.IsFingerprintReliable);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -398,7 +639,7 @@ public sealed class VerifiedTreeReuseService
             }
             catch
             {
-                return (false, null, null);
+                return (false, null, null, false);
             }
         }
 
@@ -430,7 +671,8 @@ public sealed class VerifiedTreeReuseService
 
             string? commitHash = headRes.Succeeded ? headRes.StandardOutput.Trim() : null;
             string? treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : null;
-            return (clean, commitHash, treeHash);
+            bool reliable = clean && !string.IsNullOrWhiteSpace(treeHash);
+            return (clean, commitHash, treeHash, reliable);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -438,7 +680,7 @@ public sealed class VerifiedTreeReuseService
         }
         catch
         {
-            return (false, null, null);
+            return (false, null, null, false);
         }
     }
 
@@ -799,7 +1041,8 @@ public sealed class VerifiedTreeReuseService
         string? CommitHash,
         string RunId,
         DateTimeOffset VerifiedAtUtc,
-        long EnqueueSequence = 0);
+        long EnqueueSequence = 0,
+        string? PresetCommandHash = null);
 }
 
 public sealed record DocsOnlyShortcutResult(

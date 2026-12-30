@@ -470,7 +470,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             {
                 BaselineId = task.BaselineCommitHash ?? string.Empty,
                 Fingerprint = "empty",
-                IsClean = true
+                IsClean = true,
+                IsFingerprintReliable = false
             });
         }
 
@@ -574,7 +575,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             CommitOrRevision = manifest.BaselineId,
             Files = diffFiles,
             ChangedPaths = changedPaths,
-            IsClean = true
+            IsClean = true,
+            IsFingerprintReliable = !manifest.StatIndexTruncated
         });
     }
 
@@ -1652,7 +1654,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             CommitOrRevision = manifest.BaselineId,
             Files = diffFiles,
             ChangedPaths = changedPaths,
-            IsClean = true
+            IsClean = true,
+            IsFingerprintReliable = !manifest.StatIndexTruncated
         };
     }
 

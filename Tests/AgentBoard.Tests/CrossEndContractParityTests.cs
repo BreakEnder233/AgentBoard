@@ -285,6 +285,57 @@ public sealed class CrossEndContractParityTests : IDisposable
         Assert.Equal(CliExitCodes.ConflictOrGovernanceGate, CliExitCodes.FromHttpStatusAndErrorCode(409, CliErrorCodes.NO_ACTIVE_REPOSITORY));
     }
 
+    // 行为: v0.13.0 新增 5 个 403 权限/能力令牌错误码在全表面统一映射 HTTP 403 与 CliExitCodes.Forbidden (5)，同时保持 51 工具与四层 Schema 预算红线
+    [Fact]
+    public void V013ForbiddenErrorCodes_MapToHttp403AndCliExitCodeForbidden_WhilePreserving51ToolsAndBudget()
+    {
+        string[] v013ForbiddenCodes =
+        [
+            CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN,
+            CliErrorCodes.APPROVAL_REQUIRES_HUMAN,
+            CliErrorCodes.ORCHESTRATOR_SESSION_REQUIRED,
+            CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID,
+            CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED
+        ];
+
+        Assert.Equal(5, CliExitCodes.Forbidden);
+
+        foreach (string code in v013ForbiddenCodes)
+        {
+            Assert.Equal(CliExitCodes.Forbidden, CliExitCodes.FromHttpStatusAndErrorCode(403, code));
+            Assert.Equal(CliExitCodes.Forbidden, CliExitCodes.FromHttpStatusAndErrorCode(400, code));
+
+            GovernanceGateException govEx = new(code, taskId: 77, message: $"denied ({code})");
+            InvalidOperationException opEx = new($"[{code}] denied");
+
+            foreach (BoardExceptionSurface surface in Enum.GetValues<BoardExceptionSurface>())
+            {
+                BoardClassifiedException cGov = BoardExceptionClassifier.Classify(govEx, surface);
+                Assert.Equal(StatusCodes.Status403Forbidden, cGov.HttpStatusCode);
+                Assert.Equal(code, cGov.Code);
+                Assert.Equal(77, cGov.BoundTaskId);
+
+                BoardClassifiedException cOp = BoardExceptionClassifier.Classify(opEx, surface);
+                Assert.Equal(StatusCodes.Status403Forbidden, cOp.HttpStatusCode);
+                Assert.Equal(code, cOp.Code);
+            }
+
+            Assert.Equal((code, StatusCodes.Status403Forbidden), MultiRepoMcpDispatcher.ClassifyException(govEx));
+            Assert.Equal((code, StatusCodes.Status403Forbidden), MultiRepoMcpDispatcher.ClassifyException(opEx));
+        }
+
+        // 同步守护 51 工具与四层 Schema 体积预算（确保新特性扩展不破预算红线）
+        McpTieredSchemaBudgetSnapshot snapshot = McpToolCatalog.GetSchemaBudgetSnapshot();
+        Assert.Equal(51, snapshot.TotalToolCount);
+        Assert.Equal(39, snapshot.ModelVisibleToolCount);
+        Assert.Equal(12, snapshot.AppOnlyToolCount);
+        Assert.True(snapshot.MaxSingleToolBytes <= McpToolCatalog.MAX_SINGLE_TOOL_SCHEMA_BYTES);
+        Assert.True(snapshot.EagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES);
+        Assert.True(snapshot.ModelVisibleSchemaBytes <= 23_100);
+        Assert.True(snapshot.AppOnlySchemaBytes <= McpToolCatalog.MAX_APP_ONLY_TOOLS_SCHEMA_BYTES);
+        Assert.True(snapshot.TotalSchemaBytes <= McpToolCatalog.MAX_TOTAL_TOOLS_SCHEMA_BYTES);
+    }
+
     // 行为: 无激活仓库时 REST / Checkpoint / Extension / CLI / MCP 均统一返回 409 NO_ACTIVE_REPOSITORY
     [Fact]
     public async Task NoActiveRepository_ReturnsHttp409_AcrossRestAndMcpChannels()

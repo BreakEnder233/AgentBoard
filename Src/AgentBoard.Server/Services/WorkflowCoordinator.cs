@@ -76,7 +76,25 @@ public sealed record WorkflowPendingApprovalSnapshot(
     string ApprovalNonce,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    long? TaskRevision = null);
+    long? TaskRevision = null,
+    WorkflowApprovalMode ApprovalMode = WorkflowApprovalMode.RequiredHuman);
+
+public sealed class WorkflowRetryStepRequest
+{
+    public string? StepId { get; init; }
+    public string? Reason { get; init; }
+    public OrchestratorCallerIdentity? Caller { get; init; }
+    public long? ExpectedTaskRevision { get; init; }
+}
+
+public sealed class WorkflowOrchestratorApprovalRequest
+{
+    public required bool Approved { get; init; }
+    public string? Note { get; init; }
+    public IReadOnlyList<string>? ApprovedScopes { get; init; }
+    public required OrchestratorCallerIdentity Caller { get; init; }
+    public long? ExpectedTaskRevision { get; init; }
+}
 
 /// <summary>
 /// task_bound 工作流运行时协调器：
@@ -258,6 +276,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     public WorkflowWaitHub WaitHub { get; }
     public WorkflowResourceLockManager ResourceLockManager => _resourceLockManager;
     public IWorkflowRunRepository RunRepository => _workflowRepository;
+
+    /// <summary>
+    /// 协调者升级/唤醒事件（R2-P0-1 事件解耦）：在进入 WaitingApproval、Escalated、Failed 或子代理上报 tool_script 工具故障时
+    /// 于事务锁外发射结构化事件，供上层事件总线订阅唤醒协调者，零编译依赖 ParentEscalationCoordinator。
+    /// </summary>
+    public event Action<ParentEscalationEvent>? OrchestratorEscalationRaised;
 
     private CompiledTaskWorkflowRecipe CompileTaskWorkflowRecipe(string recipeJson, TaskItem? existingTask)
     {
@@ -653,7 +677,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             ApprovalNonce: run.ApprovalNonce,
             CreatedAtUtc: run.CreatedAtUtc,
             UpdatedAtUtc: run.UpdatedAtUtc,
-            TaskRevision: task?.Revision);
+            TaskRevision: task?.Revision,
+            ApprovalMode: step.ApprovalMode);
     }
 
     public async Task<WorkflowTaskOperationResult> DispatchClaimedWorkflowTaskAsync(
@@ -843,10 +868,19 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         WorkflowAdvanceRequest request,
         CancellationToken cancellationToken)
     {
+        return AdvanceFromAgentAsync(runId, request, faultKind: null, cancellationToken);
+    }
+
+    public Task<WorkflowTaskOperationResult> AdvanceFromAgentAsync(
+        string runId,
+        WorkflowAdvanceRequest request,
+        string? faultKind,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(request);
         return ExecuteUnderAdvanceGateAsync(
             runId,
-            gate => AdvanceFromAgentUnderGateAsync(runId, request, gate, cancellationToken),
+            gate => AdvanceFromAgentUnderGateAsync(runId, request, faultKind, gate, cancellationToken),
             cancellationToken);
     }
 
@@ -855,11 +889,46 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         WorkflowSpliceRequest request,
         CancellationToken cancellationToken = default)
     {
+        return SpliceAsync(runId, request, caller: null, cancellationToken);
+    }
+
+    public Task<WorkflowSpliceOperationResult> SpliceAsync(
+        string runId,
+        WorkflowSpliceRequest request,
+        OrchestratorCallerIdentity? caller,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
         ArgumentNullException.ThrowIfNull(request);
         return ExecuteUnderAdvanceGateAsync(
             runId.Trim(),
-            gate => SpliceUnderGateAsync(runId.Trim(), request, gate, cancellationToken),
+            gate => SpliceUnderGateAsync(runId.Trim(), request, caller, gate, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<WorkflowTaskOperationResult> RetryStepAsync(
+        string runId,
+        WorkflowRetryStepRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+        return ExecuteUnderAdvanceGateAsync(
+            runId.Trim(),
+            gate => RetryStepUnderGateAsync(runId.Trim(), request, gate, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<WorkflowTaskOperationResult> ResolveApprovalByOrchestratorAsync(
+        string runId,
+        WorkflowOrchestratorApprovalRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+        return ExecuteUnderAdvanceGateAsync(
+            runId.Trim(),
+            gate => ResolveApprovalByOrchestratorUnderGateAsync(runId.Trim(), request, gate, cancellationToken),
             cancellationToken);
     }
 
@@ -950,6 +1019,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private async Task<WorkflowTaskOperationResult> AdvanceFromAgentUnderGateAsync(
         string runId,
         WorkflowAdvanceRequest request,
+        string? faultKind,
         RunGateToken gate,
         CancellationToken cancellationToken)
     {
@@ -1003,6 +1073,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 graph,
                 currentStep,
                 request,
+                faultKind,
                 gate,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -1021,6 +1092,19 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 "STEP_ID_MISMATCH",
                 $"期望推进步骤 '{request.ExpectedStepId}'，但当前活跃步骤为 '{initialRun.CurrentStepId}'。",
                 currentStep.Id);
+        }
+
+        string? effectiveFaultKind = ResolveEffectiveFaultKind(faultKind, request.Fields);
+        if (string.Equals(effectiveFaultKind, "tool_script", StringComparison.OrdinalIgnoreCase))
+        {
+            return HandleToolScriptFaultHandoffUnderGate(
+                taskId,
+                runId,
+                initialRun,
+                graph,
+                currentStep,
+                request,
+                effectiveFaultKind!);
         }
 
         StateProbe.EnterServerSideTransition(taskId);
@@ -1146,6 +1230,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         ClearRunUsageWatermarks(runId);
                         _promptBuilder.TryIndexTerminalWorkflowRunQuietly(rejectedRun);
                         WaitHub.NotifyExecutionChanged(runId, previousExecIdForReject, taskId);
+                        RaiseTerminalFailureEscalationIfNeeded(taskId, rejectedRun, currentStep.Id, previousExecIdForReject);
                         return new WorkflowTaskOperationResult(
                             false,
                             rejectedRun,
@@ -1351,6 +1436,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                RaiseTerminalFailureEscalationIfNeeded(taskId, updatedRun, currentStep.Id, previousExecutionId);
                 return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
@@ -1369,6 +1455,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep parallelStep,
         WorkflowAdvanceRequest request,
+        string? faultKind,
         RunGateToken gate,
         CancellationToken cancellationToken)
     {
@@ -1399,6 +1486,21 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 "STEP_ID_MISMATCH",
                 $"期望推进并行分支 '{request.ExpectedStepId}'，但 Token 对应 '{activeBranch.CompiledBranchId}'。",
                 activeBranch.CompiledBranchId);
+        }
+
+        string? effectiveFaultKind = ResolveEffectiveFaultKind(faultKind, request.Fields);
+        if (string.Equals(effectiveFaultKind, "tool_script", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleParallelToolScriptFaultHandoffUnderGateAsync(
+                taskId,
+                runId,
+                initialRun,
+                graph,
+                parallelStep,
+                activeBranch,
+                request,
+                effectiveFaultKind!,
+                cancellationToken).ConfigureAwait(false);
         }
 
         CompiledWorkflowParallelBranch branchDef = parallelStep.ParallelBranches.FirstOrDefault(
@@ -1573,6 +1675,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         _promptBuilder.TryIndexTerminalWorkflowRunQuietly(rejectedRun);
                         WaitHub.NotifyExecutionChanged(runId, activeBranch.ExecutionId, taskId);
                         WaitHub.NotifyExecutionChanged(runId, parentExecutionId, taskId);
+                        RaiseTerminalFailureEscalationIfNeeded(taskId, rejectedRun, branchDef.CompiledBranchId, activeBranch.ExecutionId);
                         return new WorkflowTaskOperationResult(
                             false,
                             rejectedRun,
@@ -1907,6 +2010,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                RaiseTerminalFailureEscalationIfNeeded(taskId, updatedRun, parallelStep.Id, parentExecutionId);
                 return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
@@ -2003,8 +2107,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         try
         {
             // 若当前审批步骤属于“交付前人工审批”，预先采集干净候选指纹，审批通过后同步签发 user 评审记录以满足 RequiredHuman。
+            bool isHumanUiChannel = string.Equals(
+                approvalSource,
+                ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI,
+                StringComparison.OrdinalIgnoreCase);
             VcsCandidateSnapshot? humanReviewSnapshot = null;
             bool isPreDeliveryApproval = approved
+                && isHumanUiChannel
                 && _governanceService is not null
                 && TaskDeliveryGateService.IsPreDeliveryHumanApprovalStep(graph, approvalStep);
             if (isPreDeliveryApproval)
@@ -2202,6 +2311,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                RaiseTerminalFailureEscalationIfNeeded(taskId, updatedRun, approvalStep.Id, previousExecutionId);
             }
 
             if (shouldDriveNext && !updatedRun.IsTerminal)
@@ -2215,6 +2325,979 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         {
             StateProbe.ExitServerSideTransition(taskId);
         }
+    }
+
+    private async Task<WorkflowTaskOperationResult> ResolveApprovalByOrchestratorUnderGateAsync(
+        string runId,
+        WorkflowOrchestratorApprovalRequest request,
+        RunGateToken gate,
+        CancellationToken cancellationToken)
+    {
+        WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
+            ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+        if (!initialRun.TaskId.HasValue)
+        {
+            throw new InvalidOperationException($"工作流运行 '{runId}' 未绑定工单。");
+        }
+
+        long taskId = initialRun.TaskId.Value;
+        TaskItem targetTask = _boardService.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem? parentTask = targetTask.ParentTaskId.HasValue
+            ? _boardService.GetTask(targetTask.ParentTaskId.Value)
+            : null;
+        IReadOnlyList<TaskItem> allTasks = _boardService.Repository.GetAllTasks();
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(runId);
+
+        // 安全铁律：先鉴权，防止施工子会话探测审批状态或审批门禁配置
+        OrchestratorIdentity identity = OrchestratorAccessGuard.AuthorizeOrchestratorAction(
+            targetTask,
+            parentTask,
+            request.Caller,
+            allTasksInRepo: allTasks,
+            repositoryRoot: _boardService.Config.RepositoryRoot,
+            stepExecutions: executions,
+            runTokenHash: initialRun.OrchestratorTokenHash,
+            requireHumanApproval: false,
+            actionName: "wf resolve-approval");
+
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
+        if (initialRun.Status != WorkflowRunStatus.WaitingApproval
+            || string.IsNullOrWhiteSpace(initialRun.CurrentStepId)
+            || string.IsNullOrWhiteSpace(initialRun.CurrentExecutionId)
+            || string.IsNullOrWhiteSpace(initialRun.ApprovalNonce))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "NOT_WAITING_APPROVAL",
+                $"工作流运行 '{runId}' 当前未处于等待审批状态（状态：{initialRun.Status}）。");
+        }
+
+        CompiledWorkflowStep approvalStep = graph.GetStepRequired(initialRun.CurrentStepId);
+        bool requiresHuman = approvalStep.ApprovalMode == WorkflowApprovalMode.RequiredHuman
+            || TaskDeliveryGateService.IsPreDeliveryHumanApprovalStep(graph, approvalStep);
+        if (requiresHuman && !identity.IsUi)
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.APPROVAL_REQUIRES_HUMAN,
+                taskId,
+                $"审批步骤 '{approvalStep.Id}' 配置为 RequiredHuman（或属于交付前人工审批门禁），仅允许人类经本机 UI 审批，禁止协调者代批。");
+        }
+
+        if (!identity.IsUi && string.IsNullOrWhiteSpace(request.Note))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "ORCHESTRATOR_APPROVAL_NOTE_REQUIRED",
+                $"协调者对步骤 '{approvalStep.Id}' 执行审批放行/驳回时必须填写非空审批说明（note）。",
+                approvalStep.Id);
+        }
+
+        return await ResolveApprovalUnderGateAsync(
+            runId,
+            request.Approved,
+            initialRun.ApprovalNonce,
+            request.Note,
+            request.ApprovedScopes,
+            approvedBy: identity.Actor,
+            approvalSource: identity.ApprovalSource,
+            gate,
+            cancellationToken,
+            request.ExpectedTaskRevision).ConfigureAwait(false);
+    }
+
+    private async Task<WorkflowTaskOperationResult> RetryStepUnderGateAsync(
+        string runId,
+        WorkflowRetryStepRequest request,
+        RunGateToken gate,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
+            ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+        if (!initialRun.TaskId.HasValue)
+        {
+            throw new InvalidOperationException($"工作流运行 '{runId}' 未绑定工单。");
+        }
+
+        long taskId = initialRun.TaskId.Value;
+        TaskItem targetTask = _boardService.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem? parentTask = targetTask.ParentTaskId.HasValue
+            ? _boardService.GetTask(targetTask.ParentTaskId.Value)
+            : null;
+        IReadOnlyList<TaskItem> allTasks = _boardService.Repository.GetAllTasks();
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(runId);
+
+        OrchestratorIdentity identity = OrchestratorAccessGuard.AuthorizeOrchestratorAction(
+            targetTask,
+            parentTask,
+            request.Caller ?? new OrchestratorCallerIdentity(),
+            allTasksInRepo: allTasks,
+            repositoryRoot: _boardService.Config.RepositoryRoot,
+            stepExecutions: executions,
+            runTokenHash: initialRun.OrchestratorTokenHash,
+            requireHumanApproval: false,
+            actionName: "wf retry-step");
+
+        if (request.ExpectedTaskRevision.HasValue)
+        {
+            _boardService.EnsureExpectedRevision(taskId, request.ExpectedTaskRevision.Value, "workflow_retry_step");
+        }
+
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
+
+        // 1) 状态白名单仅限 { Failed, Escalated, WaitingApproval }
+        if (initialRun.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_INVALID_STATUS",
+                $"wf retry-step 仅允许在 Failed / Escalated / WaitingApproval 状态下执行，当前运行 '{runId}' 状态为 {initialRun.Status}。");
+        }
+
+        string? anchorCurrentStepId = !string.IsNullOrWhiteSpace(initialRun.CurrentStepId)
+            ? initialRun.CurrentStepId.Trim()
+            : executions
+                .OrderByDescending(e => e.Sequence)
+                .Select(e => e.StepId)
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id) && graph.FindStep(id) is not null);
+        if (string.IsNullOrWhiteSpace(anchorCurrentStepId))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_NO_ANCHOR",
+                $"工作流运行 '{runId}' 缺少可定位的当前/最近执行步骤，无法校验祖先拓扑。");
+        }
+
+        string targetStepId = string.IsNullOrWhiteSpace(request.StepId)
+            ? anchorCurrentStepId
+            : request.StepId.Trim();
+
+        // 2) 禁止指定 parallel 内单分支，必须指定父 parallel 步本身
+        if (graph.FindBranch(targetStepId) is not null)
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_PARALLEL_BRANCH_FORBIDDEN",
+                $"禁止对 parallel 内单分支 '{targetStepId}' 执行 wf retry-step，请改为重试父 parallel 步骤。",
+                targetStepId);
+        }
+
+        CompiledWorkflowStep? targetStep = graph.FindStep(targetStepId);
+        if (targetStep is null)
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_NOT_FOUND",
+                $"工作流运行 '{runId}' 中不存在步骤 '{targetStepId}'。",
+                targetStepId);
+        }
+
+        // 3) 禁止重放 deliver / publish 节点
+        if (targetStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_FORBIDDEN_KIND",
+                $"步骤 '{targetStepId}' 类型为 {targetStep.Kind}，禁止通过 wf retry-step 重放交付/发布节点。",
+                targetStepId);
+        }
+
+        // 4) 目标步必须在本次 run 历史中实际执行过且非 Skipped
+        bool executedInHistory = executions.Any(e =>
+            string.Equals(e.StepId, targetStepId, StringComparison.Ordinal)
+            && e.Status != WorkflowStepExecutionStatus.Skipped);
+        if (!executedInHistory)
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_NOT_EXECUTED",
+                $"步骤 '{targetStepId}' 在运行 '{runId}' 历史中从未实际执行过（或仅被 Skipped），禁止跳转重试。",
+                targetStepId);
+        }
+
+        // 5) 编译图中必须存在 targetStepId -> currentStepId 有向路径，且严禁在 WaitingApproval(RequiredHuman) 下前跳至 OnApprove 严格下游
+        if (!HasDirectedPath(graph, targetStepId, anchorCurrentStepId))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_NOT_ANCESTOR",
+                $"步骤 '{targetStepId}' 不是当前步骤 '{anchorCurrentStepId}' 的拓扑祖先（图中不存在 '{targetStepId}' -> '{anchorCurrentStepId}' 有向路径），禁止前跳或跨分支跳转。",
+                targetStepId);
+        }
+
+        CompiledWorkflowStep? anchorStep = graph.FindStep(anchorCurrentStepId);
+        if (initialRun.Status == WorkflowRunStatus.WaitingApproval
+            && anchorStep is { Kind: WorkflowStepKind.Approval }
+            && (anchorStep.ApprovalMode == WorkflowApprovalMode.RequiredHuman
+                || TaskDeliveryGateService.IsPreDeliveryHumanApprovalStep(graph, anchorStep))
+            && !string.Equals(targetStepId, anchorCurrentStepId, StringComparison.Ordinal)
+            && IsStrictPostApprovalDescendant(graph, anchorCurrentStepId, targetStepId))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RETRY_STEP_NOT_ANCESTOR",
+                $"当前正等待人类审批步骤 '{anchorCurrentStepId}'（RequiredHuman），禁止经环路前跳至审批下游步骤 '{targetStepId}' 绕过人类审批。",
+                targetStepId);
+        }
+
+        string effectiveReason = string.IsNullOrWhiteSpace(request.Reason)
+            ? $"协调者（{identity.Actor}）触发 wf retry-step 重试步骤 '{targetStepId}'"
+            : request.Reason.Trim();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        StateProbe.EnterServerSideTransition(taskId);
+        try
+        {
+            (bool transitioned,
+                WorkflowRunRecord? updatedRun,
+                CompiledWorkflowGraph? latestGraph,
+                string? previousExecutionId,
+                List<string> previousBranchExecIds,
+                bool shouldDriveNext,
+                IReadOnlyList<WorkflowDiagnostic> txDiagnostics) =
+                _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            {
+                IReadOnlyList<TaskItem> txAllTasks = repo.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = txAllTasks.ToDictionary(t => t.Id);
+                if (!taskById.TryGetValue(taskId, out TaskItem? txTask))
+                {
+                    throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                }
+
+                if (request.ExpectedTaskRevision.HasValue)
+                {
+                    repo.EnsureTaskRevision(taskId, request.ExpectedTaskRevision.Value, "workflow_retry_step");
+                }
+
+                WorkflowRunRecord run = _workflowRepository.GetRun(runId)
+                    ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                if (run.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval))
+                {
+                    return (
+                        false,
+                        run,
+                        txGraph,
+                        (string?)null,
+                        new List<string>(),
+                        false,
+                        (IReadOnlyList<WorkflowDiagnostic>)[new WorkflowDiagnostic("RETRY_STEP_INVALID_STATUS", $"运行 '{runId}' 状态已变更为 {run.Status}，无法执行 wf retry-step。")]);
+                }
+
+                int expectedGraphVersion = run.GraphVersion;
+                string? prevExecId = run.CurrentExecutionId;
+                List<string> prevBranchIds = [];
+
+                // 终结当前执行记录及活跃并行分支为 Cancelled
+                if (!string.IsNullOrWhiteSpace(prevExecId))
+                {
+                    WorkflowStepExecutionRecord? prevExec = _workflowRepository.GetStepExecution(prevExecId);
+                    if (prevExec is not null && !IsStepExecutionTerminal(prevExec))
+                    {
+                        prevExec.Status = WorkflowStepExecutionStatus.Cancelled;
+                        prevExec.Verdict = "cancelled";
+                        prevExec.Error = effectiveReason;
+                        prevExec.EndedAtUtc = now;
+                        _workflowRepository.UpdateStepExecution(prevExec);
+                    }
+                }
+
+                foreach (WorkflowActiveParallelBranch ab in run.ActiveParallelBranches)
+                {
+                    if (!ab.IsTerminal)
+                    {
+                        prevBranchIds.Add(ab.ExecutionId);
+                        WorkflowStepExecutionRecord? bExec = _workflowRepository.GetStepExecution(ab.ExecutionId);
+                        if (bExec is not null && !IsStepExecutionTerminal(bExec))
+                        {
+                            bExec.Status = WorkflowStepExecutionStatus.Cancelled;
+                            bExec.Verdict = "cancelled";
+                            bExec.Error = effectiveReason;
+                            bExec.EndedAtUtc = now;
+                            _workflowRepository.UpdateStepExecution(bExec);
+                        }
+                    }
+                }
+
+                run.ActiveParallelBranches.Clear();
+                run.ApprovalNonce = null;
+                run.CurrentStepToken = null;
+                run.LastError = null;
+                run.OutcomeSummary = null;
+                run.CompletedAtUtc = null;
+
+                // 清理目标步及其下游可达节点的 ReviewBranchStates
+                HashSet<string> downstreamIds = CollectReachableStepsAndBranches(txGraph, targetStepId);
+                foreach (string key in run.ReviewBranchStates.Keys.Where(downstreamIds.Contains).ToList())
+                {
+                    run.ReviewBranchStates.Remove(key);
+                }
+
+                // 若目标步所在循环域已达上限导致先前 Escalated，清零该域计数以便协调者重试恢复
+                CompiledWorkflowStep txTargetStep = txGraph.GetStepRequired(targetStepId);
+                string targetLoopKey = WorkflowRuntimeEngine.BuildLoopKey(txTargetStep.SubflowDomainId, txTargetStep.Id);
+                if (run.Status == WorkflowRunStatus.Escalated && run.LoopDomainIterations.ContainsKey(targetLoopKey))
+                {
+                    run.LoopDomainIterations[targetLoopKey] = 0;
+                }
+
+                // 复用状态机 ResumeFailedStep 激活目标步（置 Failed 确保严格按 targetStepId 激活而不擅跳 OnFail）
+                IReadOnlyList<WorkflowStepExecutionRecord> txExecs = _workflowRepository.GetStepExecutions(run.RunId);
+                int nextSeq = txExecs.Count > 0 ? txExecs.Max(e => e.Sequence) + 1 : 1;
+                run.Status = WorkflowRunStatus.Failed;
+                run.CurrentStepId = targetStepId;
+                WorkflowStartResult resumed = _engine.ResumeFailedStep(run, txGraph, nextSeq, now, fallbackStepId: targetStepId);
+                if (!resumed.Succeeded || resumed.Run is null || resumed.InitialExecution is null)
+                {
+                    return (
+                        false,
+                        run,
+                        txGraph,
+                        prevExecId,
+                        prevBranchIds,
+                        false,
+                        resumed.Diagnostics);
+                }
+
+                if (txTargetStep.Kind != WorkflowStepKind.Approval)
+                {
+                    resumed.Run.ApprovalNonce = null;
+                }
+
+                _workflowRepository.InsertStepExecution(resumed.InitialExecution);
+                if (resumed.BranchExecutions is { Count: > 0 })
+                {
+                    foreach (WorkflowStepExecutionRecord branchExec in resumed.BranchExecutions)
+                    {
+                        _workflowRepository.InsertStepExecution(branchExec);
+                    }
+                }
+
+                _workflowRepository.UpdateRunWithCasOrThrow(resumed.Run, expectedGraphVersion, prevExecId);
+
+                ClearTaskWaitingFields(txTask);
+                txTask.LastError = null;
+                txTask.UpdatedAtUtc = now;
+
+                bool dispatchPaused = _boardService.Runtime.DispatchPaused;
+                int maxConcurrent = _boardService.Runtime.EffectiveMaxConcurrency;
+                int activeSlots = txAllTasks.Count(t =>
+                    t.Id != taskId
+                    && t.ExecutionMode != Enum_ExecutionMode.ExternalSession
+                    && t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning);
+                bool prereqsOk = TaskBoardService.AreTaskPrerequisitesSatisfied(txTask, txAllTasks, taskById);
+                bool canRunImmediately = prereqsOk && !dispatchPaused && activeSlots < maxConcurrent;
+
+                if (canRunImmediately)
+                {
+                    txTask.Status = Enum_TaskStatus.Running;
+                }
+                else
+                {
+                    txTask.Status = prereqsOk ? Enum_TaskStatus.Queued : Enum_TaskStatus.Blocked;
+                }
+
+                repo.UpdateTask(txTask);
+                repo.RecordStageTransition(txTask.Id, txTask.Status, now, $"协调者重试工作流步骤 '{targetStepId}'");
+                repo.AppendEvent(
+                    txTask.Id,
+                    Enum_EventKind.Retried,
+                    $"协调者（{identity.Actor}）执行 wf retry-step：回退并重试步骤 '{targetStepId}'（原因：{effectiveReason}），工单进入 {txTask.Status}。",
+                    $"RunId={runId}; TargetStepId={targetStepId}; PreviousExecId={prevExecId ?? "-"}; NewExecId={resumed.InitialExecution.ExecutionId}; Actor={identity.ApprovalSource}");
+
+                return (true, resumed.Run, txGraph, prevExecId, prevBranchIds, canRunImmediately, (IReadOnlyList<WorkflowDiagnostic>)[]);
+            }, r => r.Item1 ? $"workflow_retry_step:{taskId}" : null);
+
+            if (!transitioned || updatedRun is null || latestGraph is null)
+            {
+                return new WorkflowTaskOperationResult(
+                    false,
+                    updatedRun ?? initialRun,
+                    latestGraph ?? graph,
+                    _workflowRepository.GetStepExecutions(runId),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun ?? initialRun, latestGraph ?? graph, _boardService.GetTaskDetail(taskId)?.Task),
+                    txDiagnostics.Count > 0
+                        ? txDiagnostics
+                        : [new WorkflowDiagnostic("RETRY_STEP_FAILED", "工作流步骤重试失败。", targetStepId)]);
+            }
+
+            // 事务外释放旧步骤资源锁、只读基线并通知 WaitHub
+            if (!string.IsNullOrWhiteSpace(previousExecutionId))
+            {
+                _resourceLockManager.ReleaseByExecution(runId, previousExecutionId);
+                _governanceService?.ClearReadOnlyWorkspaceBaseline($"wf:{runId}:{previousExecutionId}");
+            }
+
+            foreach (string prevBranchId in previousBranchExecIds)
+            {
+                _resourceLockManager.ReleaseByExecution(runId, prevBranchId);
+                _governanceService?.ClearReadOnlyWorkspaceBaseline($"wf:{runId}:{prevBranchId}");
+            }
+
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
+            WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
+            foreach (string prevBranchId in previousBranchExecIds)
+            {
+                WaitHub.NotifyExecutionChanged(runId, prevBranchId, taskId);
+            }
+
+            bool canDriveNow = shouldDriveNext
+                && !updatedRun.IsTerminal
+                && (_taskCoordinator is not null
+                    || targetStep.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Decision));
+            if (canDriveNow)
+            {
+                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
+            }
+
+            return BuildOperationSuccess(updatedRun, latestGraph, taskId);
+        }
+        finally
+        {
+            StateProbe.ExitServerSideTransition(taskId);
+        }
+    }
+
+    private WorkflowTaskOperationResult HandleToolScriptFaultHandoffUnderGate(
+        long taskId,
+        string runId,
+        WorkflowRunRecord initialRun,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep currentStep,
+        WorkflowAdvanceRequest request,
+        string faultKind)
+    {
+        DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
+        string previousExecutionId = initialRun.CurrentExecutionId!;
+        string detailMessage = !string.IsNullOrWhiteSpace(request.Error)
+            ? request.Error.Trim()
+            : (!string.IsNullOrWhiteSpace(request.Summary)
+                ? request.Summary.Trim()
+                : $"步骤 '{currentStep.Id}' 上报工具/脚本故障（faultKind={faultKind}），需要协调者介入处置。");
+        string faultSummary = $"[TOOL_SCRIPT_FAULT] 步骤 '{currentStep.Id}' 上报工具/脚本故障（faultKind={faultKind}）：{detailMessage}";
+
+        WorkflowRunRecord updatedRun = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        {
+            WorkflowRunRecord run = _workflowRepository.GetRun(runId)
+                ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+            int expectedGraphVersion = run.GraphVersion;
+            string? expectedExecId = run.CurrentExecutionId;
+            WorkflowStepExecutionRecord? exec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                ? _workflowRepository.GetStepExecution(run.CurrentExecutionId)
+                : null;
+
+            Dictionary<string, string> fields = request.Fields is not null
+                ? new Dictionary<string, string>(request.Fields, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            fields["faultKind"] = faultKind;
+
+            if (exec is not null)
+            {
+                exec.Status = WorkflowStepExecutionStatus.Failed;
+                exec.Verdict = "tool_script_fault";
+                exec.Error = faultSummary;
+                exec.EndedAtUtc = now;
+                exec.ReworkCauseKind = request.ReworkCauseKind ?? Enum_ReworkCauseKind.ToolOrEnvError;
+                exec.ReworkCauseConfidence = request.ReworkCauseConfidence ?? Enum_CauseConfidence.Explicit;
+                exec.ReworkCauseNote = string.IsNullOrWhiteSpace(request.ReworkCauseNote)
+                    ? $"faultKind={faultKind}: {detailMessage}"
+                    : request.ReworkCauseNote.Trim();
+                exec.Output = new WorkflowStepOutput
+                {
+                    StepId = currentStep.Id,
+                    GlobalAttempt = exec.GlobalAttempt,
+                    LoopIteration = exec.LoopIteration,
+                    Verdict = "tool_script_fault",
+                    Summary = faultSummary,
+                    ArtifactPath = request.ArtifactPath,
+                    Fields = fields
+                };
+                _workflowRepository.UpdateStepExecution(exec);
+            }
+
+            run.StepOutputs[currentStep.Id] = new WorkflowStepOutput
+            {
+                StepId = currentStep.Id,
+                GlobalAttempt = exec?.GlobalAttempt ?? 1,
+                LoopIteration = exec?.LoopIteration ?? 0,
+                Verdict = "tool_script_fault",
+                Summary = faultSummary,
+                ArtifactPath = request.ArtifactPath,
+                Fields = fields
+            };
+            run.Status = WorkflowRunStatus.Escalated;
+            run.CurrentStepToken = null;
+            run.ApprovalNonce = null;
+            run.LastError = faultSummary;
+            run.OutcomeSummary = faultSummary;
+            run.CompletedAtUtc = now;
+            run.UpdatedAtUtc = now;
+            _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
+
+            TaskItem? task = repo.GetTask(taskId);
+            if (task is not null && !TaskStateMachine.IsTerminal(task.Status))
+            {
+                task.Status = Enum_TaskStatus.Failed;
+                task.LastError = faultSummary;
+                ClearTaskWaitingFields(task);
+                task.UpdatedAtUtc = now;
+                repo.UpdateTask(task);
+                repo.RecordStageTransition(task.Id, Enum_TaskStatus.Failed, now, $"工具/脚本故障转交协调者（{faultKind}）");
+                repo.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.StatusChanged,
+                    faultSummary,
+                    $"RunId={runId}; StepId={currentStep.Id}; ExecId={previousExecutionId}; FaultKind={faultKind}");
+            }
+
+            return run;
+        }, $"workflow_tool_fault_handoff:{taskId}");
+
+        _resourceLockManager.ReleaseAllForRun(runId);
+        _governanceService?.ClearReadOnlyWorkspaceBaseline($"wf:{runId}:{previousExecutionId}");
+        StateProbe.ClearTask(taskId);
+        ClearRunUsageWatermarks(runId);
+        _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+        WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
+
+        TaskItem? taskSnap = _boardService.GetTask(taskId);
+        RaiseOrchestratorEscalation(new ParentEscalationEvent
+        {
+            ParentTaskId = taskSnap?.ParentTaskId ?? 0,
+            ChildTaskId = taskId,
+            ChildTaskTitle = taskSnap?.Title ?? string.Empty,
+            EscalationKind = "CHILD_TOOL_FAULT_HANDOFF",
+            Summary = faultSummary,
+            Reason = detailMessage,
+            StepId = currentStep.Id,
+            RunId = runId,
+            ArtifactPath = request.ArtifactPath,
+            FaultKind = faultKind,
+            EventGroup = "tool_fault",
+            CorrelationId = $"{runId}:{previousExecutionId}"
+        });
+
+        return BuildOperationSuccess(updatedRun, graph, taskId);
+    }
+
+    private async Task<WorkflowTaskOperationResult> HandleParallelToolScriptFaultHandoffUnderGateAsync(
+        long taskId,
+        string runId,
+        WorkflowRunRecord initialRun,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep parallelStep,
+        WorkflowActiveParallelBranch activeBranch,
+        WorkflowAdvanceRequest request,
+        string faultKind,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
+        string parentExecutionId = initialRun.CurrentExecutionId!;
+        string detailMessage = !string.IsNullOrWhiteSpace(request.Error)
+            ? request.Error.Trim()
+            : (!string.IsNullOrWhiteSpace(request.Summary)
+                ? request.Summary.Trim()
+                : $"并行分支 '{activeBranch.CompiledBranchId}' 上报工具/脚本故障（faultKind={faultKind}），需要协调者介入处置。");
+        string faultSummary = $"[TOOL_SCRIPT_FAULT] 并行分支 '{activeBranch.CompiledBranchId}' 上报工具/脚本故障（faultKind={faultKind}）：{detailMessage}";
+
+        List<(string SessionId, string AdapterName)> siblingSessionsToCancel = [];
+        TaskItem? taskPreSnap = _boardService.GetTask(taskId);
+
+        WorkflowRunRecord updatedRun = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        {
+            WorkflowRunRecord run = _workflowRepository.GetRun(runId)
+                ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+            int expectedGraphVersion = run.GraphVersion;
+            string? expectedExecId = run.CurrentExecutionId;
+
+            Dictionary<string, string> fields = request.Fields is not null
+                ? new Dictionary<string, string>(request.Fields, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            fields["faultKind"] = faultKind;
+
+            WorkflowStepExecutionRecord? branchExec = _workflowRepository.GetStepExecution(activeBranch.ExecutionId);
+            if (branchExec is not null)
+            {
+                branchExec.Status = WorkflowStepExecutionStatus.Failed;
+                branchExec.Verdict = "tool_script_fault";
+                branchExec.Error = faultSummary;
+                branchExec.EndedAtUtc = now;
+                branchExec.ReworkCauseKind = request.ReworkCauseKind ?? Enum_ReworkCauseKind.ToolOrEnvError;
+                branchExec.ReworkCauseConfidence = request.ReworkCauseConfidence ?? Enum_CauseConfidence.Explicit;
+                branchExec.ReworkCauseNote = $"faultKind={faultKind}: {detailMessage}";
+                branchExec.Output = new WorkflowStepOutput
+                {
+                    StepId = activeBranch.CompiledBranchId,
+                    GlobalAttempt = branchExec.GlobalAttempt,
+                    LoopIteration = branchExec.LoopIteration,
+                    Verdict = "tool_script_fault",
+                    Summary = faultSummary,
+                    ArtifactPath = request.ArtifactPath,
+                    Fields = fields
+                };
+                _workflowRepository.UpdateStepExecution(branchExec);
+            }
+
+            foreach (WorkflowActiveParallelBranch other in run.ActiveParallelBranches)
+            {
+                if (!other.IsTerminal && !string.Equals(other.ExecutionId, activeBranch.ExecutionId, StringComparison.Ordinal))
+                {
+                    if (!string.IsNullOrWhiteSpace(other.SessionId))
+                    {
+                        siblingSessionsToCancel.Add((other.SessionId, other.AdapterName ?? taskPreSnap?.AdapterName ?? BoardCoreConsts.DEFAULT_ADAPTER_NAME));
+                    }
+
+                    WorkflowStepExecutionRecord? sibExec = _workflowRepository.GetStepExecution(other.ExecutionId);
+                    if (sibExec is not null && !IsStepExecutionTerminal(sibExec))
+                    {
+                        sibExec.Status = WorkflowStepExecutionStatus.Cancelled;
+                        sibExec.Verdict = "cancelled";
+                        sibExec.Error = faultSummary;
+                        sibExec.EndedAtUtc = now;
+                        _workflowRepository.UpdateStepExecution(sibExec);
+                    }
+                }
+            }
+
+            WorkflowStepExecutionRecord? parentExec = _workflowRepository.GetStepExecution(parentExecutionId);
+            if (parentExec is not null && !IsStepExecutionTerminal(parentExec))
+            {
+                parentExec.Status = WorkflowStepExecutionStatus.Failed;
+                parentExec.Verdict = "tool_script_fault";
+                parentExec.Error = faultSummary;
+                parentExec.EndedAtUtc = now;
+                _workflowRepository.UpdateStepExecution(parentExec);
+            }
+
+            run.ActiveParallelBranches.Clear();
+            run.Status = WorkflowRunStatus.Escalated;
+            run.CurrentStepToken = null;
+            run.ApprovalNonce = null;
+            run.LastError = faultSummary;
+            run.OutcomeSummary = faultSummary;
+            run.CompletedAtUtc = now;
+            run.UpdatedAtUtc = now;
+            _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
+
+            TaskItem? task = repo.GetTask(taskId);
+            if (task is not null && !TaskStateMachine.IsTerminal(task.Status))
+            {
+                task.Status = Enum_TaskStatus.Failed;
+                task.LastError = faultSummary;
+                ClearTaskWaitingFields(task);
+                task.UpdatedAtUtc = now;
+                repo.UpdateTask(task);
+                repo.RecordStageTransition(task.Id, Enum_TaskStatus.Failed, now, $"并行分支工具/脚本故障转交协调者（{faultKind}）");
+                repo.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.StatusChanged,
+                    faultSummary,
+                    $"RunId={runId}; StepId={activeBranch.CompiledBranchId}; ExecId={activeBranch.ExecutionId}; FaultKind={faultKind}");
+            }
+
+            return run;
+        }, $"workflow_tool_fault_handoff:{taskId}");
+
+        foreach ((string sid, string adp) in siblingSessionsToCancel)
+        {
+            await TryCancelSessionWithAdapterSafeAsync(taskId, adp, sid, cancellationToken).ConfigureAwait(false);
+        }
+
+        _governanceService?.ClearReadOnlyWorkspaceBaseline($"wf:{runId}:{parentExecutionId}");
+        _resourceLockManager.ReleaseAllForRun(runId);
+        StateProbe.ClearTask(taskId);
+        ClearRunUsageWatermarks(runId);
+        _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+        WaitHub.NotifyExecutionChanged(runId, activeBranch.ExecutionId, taskId);
+        WaitHub.NotifyExecutionChanged(runId, parentExecutionId, taskId);
+
+        TaskItem? taskSnap = _boardService.GetTask(taskId);
+        RaiseOrchestratorEscalation(new ParentEscalationEvent
+        {
+            ParentTaskId = taskSnap?.ParentTaskId ?? 0,
+            ChildTaskId = taskId,
+            ChildTaskTitle = taskSnap?.Title ?? string.Empty,
+            EscalationKind = "CHILD_TOOL_FAULT_HANDOFF",
+            Summary = faultSummary,
+            Reason = detailMessage,
+            StepId = activeBranch.CompiledBranchId,
+            RunId = runId,
+            ArtifactPath = request.ArtifactPath,
+            FaultKind = faultKind,
+            EventGroup = "tool_fault",
+            CorrelationId = $"{runId}:{activeBranch.ExecutionId}"
+        });
+
+        return BuildOperationSuccess(updatedRun, graph, taskId);
+    }
+
+    private static string? ResolveEffectiveFaultKind(string? explicitFaultKind, IReadOnlyDictionary<string, string>? fields)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitFaultKind))
+        {
+            return explicitFaultKind.Trim();
+        }
+
+        if (fields is not null)
+        {
+            if (fields.TryGetValue("faultKind", out string? fk) && !string.IsNullOrWhiteSpace(fk))
+            {
+                return fk.Trim();
+            }
+
+            if (fields.TryGetValue("fault_kind", out string? fkSnake) && !string.IsNullOrWhiteSpace(fkSnake))
+            {
+                return fkSnake.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private void RaiseOrchestratorEscalation(ParentEscalationEvent evt)
+    {
+        Action<ParentEscalationEvent>? handler = OrchestratorEscalationRaised;
+        if (handler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(evt);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "发射协调者升级事件 {Kind}（TaskId=#{TaskId}, RunId={RunId}）时订阅者异常，已安全吞吐",
+                evt.EscalationKind,
+                evt.ChildTaskId,
+                evt.RunId);
+        }
+    }
+
+    private void RaiseTerminalFailureEscalationIfNeeded(
+        long taskId,
+        WorkflowRunRecord run,
+        string? stepId,
+        string? executionId,
+        string? artifactPath = null)
+    {
+        if (run.Status is not (WorkflowRunStatus.Escalated or WorkflowRunStatus.Failed))
+        {
+            return;
+        }
+
+        TaskItem? task = _boardService.GetTask(taskId);
+        string kind = run.Status == WorkflowRunStatus.Escalated ? "CHILD_ESCALATED" : "CHILD_FAILED";
+        string summary = run.LastError ?? run.OutcomeSummary ?? $"工作流运行 '{run.RunId}' 进入 {run.Status} 状态。";
+        string correlationId = !string.IsNullOrWhiteSpace(executionId)
+            ? $"{run.RunId}:{executionId}"
+            : run.RunId;
+
+        RaiseOrchestratorEscalation(new ParentEscalationEvent
+        {
+            ParentTaskId = task?.ParentTaskId ?? 0,
+            ChildTaskId = taskId,
+            ChildTaskTitle = task?.Title ?? string.Empty,
+            EscalationKind = kind,
+            Summary = summary,
+            Reason = run.LastError,
+            StepId = stepId ?? run.CurrentStepId,
+            RunId = run.RunId,
+            ArtifactPath = artifactPath,
+            EventGroup = "terminal_failure",
+            CorrelationId = correlationId
+        });
+    }
+
+    internal static bool HasDirectedPath(CompiledWorkflowGraph graph, string fromStepId, string toStepId)
+    {
+        if (string.Equals(fromStepId, toStepId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        HashSet<string> visited = new(StringComparer.Ordinal) { fromStepId };
+        Queue<string> queue = new();
+        queue.Enqueue(fromStepId);
+
+        while (queue.Count > 0)
+        {
+            string current = queue.Dequeue();
+            CompiledWorkflowStep? step = graph.FindStep(current);
+            if (step is null)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (string.IsNullOrWhiteSpace(edge.ToStepId) || WorkflowTargets.IsBuiltinTerminal(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                if (string.Equals(edge.ToStepId, toStepId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                if (visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 检测在存在环路的图中，目标步是否属于当前审批节点 <c>OnApprove</c> 的严格下游
+    /// （即不走回边时位于审批之后、且从目标步不走回边无法到达该审批节点），防止经环路回边前跳绕过 <c>RequiredHuman</c>。
+    /// </summary>
+    private static bool IsStrictPostApprovalDescendant(
+        CompiledWorkflowGraph graph,
+        string approvalStepId,
+        string candidateTargetStepId)
+    {
+        CompiledWorkflowStep? approvalStep = graph.FindStep(approvalStepId);
+        if (approvalStep is null)
+        {
+            return false;
+        }
+
+        // 1) 从 approvalStep 的 OnApprove 边沿非回边出发，检查能否到达 candidateTargetStepId
+        HashSet<string> postApprovalForward = new(StringComparer.Ordinal);
+        Queue<string> q = new();
+        foreach (CompiledWorkflowEdge edge in approvalStep.OutgoingEdges)
+        {
+            if (edge.Kind == WorkflowEdgeKind.OnApprove
+                && !string.IsNullOrWhiteSpace(edge.ToStepId)
+                && !WorkflowTargets.IsBuiltinTerminal(edge.ToStepId)
+                && postApprovalForward.Add(edge.ToStepId))
+            {
+                q.Enqueue(edge.ToStepId);
+            }
+        }
+
+        while (q.Count > 0)
+        {
+            string cur = q.Dequeue();
+            CompiledWorkflowStep? step = graph.FindStep(cur);
+            if (step is null)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (edge.IsLoopEdge
+                    || string.IsNullOrWhiteSpace(edge.ToStepId)
+                    || WorkflowTargets.IsBuiltinTerminal(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                if (postApprovalForward.Add(edge.ToStepId))
+                {
+                    q.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        if (!postApprovalForward.Contains(candidateTargetStepId))
+        {
+            return false;
+        }
+
+        // 2) 检查从 candidateTargetStepId 沿非回边能否到达 approvalStepId；若不能，则 candidate 严格位于审批下游
+        HashSet<string> visited = new(StringComparer.Ordinal) { candidateTargetStepId };
+        Queue<string> forwardToApproval = new();
+        forwardToApproval.Enqueue(candidateTargetStepId);
+        while (forwardToApproval.Count > 0)
+        {
+            string cur = forwardToApproval.Dequeue();
+            CompiledWorkflowStep? step = graph.FindStep(cur);
+            if (step is null)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (edge.IsLoopEdge
+                    || string.IsNullOrWhiteSpace(edge.ToStepId)
+                    || WorkflowTargets.IsBuiltinTerminal(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                if (string.Equals(edge.ToStepId, approvalStepId, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                if (visited.Add(edge.ToStepId))
+                {
+                    forwardToApproval.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static HashSet<string> CollectReachableStepsAndBranches(CompiledWorkflowGraph graph, string startStepId)
+    {
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        Queue<string> queue = new();
+        if (visited.Add(startStepId))
+        {
+            queue.Enqueue(startStepId);
+        }
+
+        while (queue.Count > 0)
+        {
+            string current = queue.Dequeue();
+            CompiledWorkflowStep? step = graph.FindStep(current);
+            if (step is null)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                visited.Add(branch.CompiledBranchId);
+            }
+
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (!string.IsNullOrWhiteSpace(edge.ToStepId)
+                    && !WorkflowTargets.IsBuiltinTerminal(edge.ToStepId)
+                    && visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return visited;
     }
 
     public async Task<WorkflowStepWaitSignal?> WaitForStepExecutionAsync(
@@ -2549,10 +3632,42 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private Task<WorkflowSpliceOperationResult> SpliceUnderGateAsync(
         string runId,
         WorkflowSpliceRequest request,
+        OrchestratorCallerIdentity? caller,
         RunGateToken gate,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        // 若调用方传入了身份上下文，在任何幂等查重与状态探针之前先做三权分立硬鉴权
+        string? authorizedActor = null;
+        if (caller is not null)
+        {
+            WorkflowRunRecord authRun = _workflowRepository.GetRun(runId)
+                ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+            if (!authRun.TaskId.HasValue)
+            {
+                throw new InvalidOperationException($"工作流运行 '{runId}' 未绑定工单。");
+            }
+
+            TaskItem authTask = _boardService.GetTask(authRun.TaskId.Value)
+                ?? throw new KeyNotFoundException($"找不到工单 #{authRun.TaskId.Value}。");
+            TaskItem? authParent = authTask.ParentTaskId.HasValue
+                ? _boardService.GetTask(authTask.ParentTaskId.Value)
+                : null;
+            IReadOnlyList<TaskItem> allTasksForAuth = _boardService.Repository.GetAllTasks();
+            IReadOnlyList<WorkflowStepExecutionRecord> execsForAuth = _workflowRepository.GetStepExecutions(runId);
+            OrchestratorIdentity identity = OrchestratorAccessGuard.AuthorizeOrchestratorAction(
+                authTask,
+                authParent,
+                caller,
+                allTasksInRepo: allTasksForAuth,
+                repositoryRoot: _boardService.Config.RepositoryRoot,
+                stepExecutions: execsForAuth,
+                runTokenHash: authRun.OrchestratorTokenHash,
+                requireHumanApproval: false,
+                actionName: "wf splice");
+            authorizedActor = identity.Actor;
+        }
 
         string idempotencyKey = (request.IdempotencyKey ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(idempotencyKey) || !ProtocolConsts.IsValidIdempotencyKey(idempotencyKey))
@@ -2701,7 +3816,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             InsertedStepIds = [.. spliceRes.InsertedStepIds],
             Reason = request.Reason.Trim(),
             IdempotencyKey = idempotencyKey,
-            Actor = string.IsNullOrWhiteSpace(request.Actor) ? "orchestrator" : request.Actor.Trim(),
+            Actor = !string.IsNullOrWhiteSpace(authorizedActor)
+                ? authorizedActor
+                : (string.IsNullOrWhiteSpace(request.Actor) ? "orchestrator" : request.Actor.Trim()),
             CreatedAtUtc = now
         };
 
@@ -3586,11 +4703,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (slotResolution.ReusableSlot is { } reusableSlot && !string.IsNullOrWhiteSpace(slotResolution.ResolvedSlotKey))
             {
+                string reuseDeltaBodyPrompt = BuildReuseDeltaBodyForStep(
+                    composed,
+                    stepActionFooter,
+                    run.CurrentStepToken,
+                    resumeContextFooter);
                 string reuseDeltaPrompt = BuildReuseDeltaPrompt(
                     slotResolution.ResolvedSlotKey,
                     reusableSlot.TurnCount + 1,
                     slotResolution.EffectiveMaxTurns,
-                    volatileStepBodyPrompt,
+                    reuseDeltaBodyPrompt,
                     step.Workspace != WorkflowWorkspaceMode.ReadOnly ? injectedUnreadMessages : null);
 
                 bool sent;
@@ -4266,6 +5388,38 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, slot, null, null);
     }
 
+    private static string BuildReuseDeltaBodyForStep(
+        ComposedWorkflowStepPrompt composed,
+        string stepActionFooter,
+        string? expectedStepToken,
+        string? resumeContextFooter)
+    {
+        string core = !string.IsNullOrWhiteSpace(composed.ReuseDeltaVolatileStepPrompt)
+            ? composed.ReuseDeltaVolatileStepPrompt
+            : composed.VolatileStepPrompt;
+
+        StringBuilder sb = new();
+        sb.Append(core.Trim());
+        if (!string.IsNullOrWhiteSpace(resumeContextFooter))
+        {
+            sb.AppendLine();
+            sb.AppendLine();
+            sb.AppendLine("## 休眠断点续跑摘要");
+            sb.Append(resumeContextFooter.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedStepToken)
+            && !core.Contains(expectedStepToken, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(stepActionFooter))
+        {
+            sb.AppendLine();
+            sb.AppendLine();
+            sb.Append(stepActionFooter.Trim());
+        }
+
+        return sb.ToString();
+    }
+
     private static string BuildReuseDeltaPrompt(
         string slotKey,
         int nextTurnNumber,
@@ -4617,7 +5771,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         branchSlotResolution.ResolvedSlotKey,
                         branchReusableSlot.TurnCount + 1,
                         branchSlotResolution.EffectiveMaxTurns,
-                        volatileBranchPrompt)
+                        BuildReuseDeltaBodyForStep(composed, branchActionFooter, rb.ActiveBranch.StepToken, resumeContextFooter))
                     : null;
 
                 plans.Add(new ParallelBranchLaunchPlan(
@@ -5086,6 +6240,23 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         StateProbe.UpdateFromRun(taskId, run, graph);
         WaitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
+
+        TaskItem? waitingTaskSnap = _boardService.GetTask(taskId) ?? taskSnapshot;
+        RaiseOrchestratorEscalation(new ParentEscalationEvent
+        {
+            ParentTaskId = waitingTaskSnap?.ParentTaskId ?? 0,
+            ChildTaskId = taskId,
+            ChildTaskTitle = waitingTaskSnap?.Title ?? string.Empty,
+            EscalationKind = "CHILD_WAITING_APPROVAL",
+            Summary = $"工作流步骤 '{step.Id}' 等待审批（mode={step.ApprovalMode}）：{composed.StepTitle}",
+            StepId = step.Id,
+            RunId = run.RunId,
+            ArtifactPath = composed.RenderedArtifactPaths.FirstOrDefault(),
+            ApprovalMode = step.ApprovalMode.ToString(),
+            EventGroup = "waiting_approval",
+            CorrelationId = $"{run.RunId}:{exec.ExecutionId}"
+        });
+
         return BuildOperationSuccess(run, graph, taskId, composed);
     }
 
@@ -5296,6 +6467,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _resourceLockManager.ReleaseAllForRun(runId);
                 ClearRunUsageWatermarks(runId);
                 _promptBuilder.TryIndexTerminalWorkflowRunQuietly(updatedRun);
+                RaiseTerminalFailureEscalationIfNeeded(taskId, updatedRun, updatedRun.CurrentStepId, executionId, artifactPath);
             }
             WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         }
@@ -5542,6 +6714,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         foreach (string bExecId in failedBranchExecIds)
         {
             WaitHub.NotifyExecutionChanged(runId, bExecId, taskId);
+        }
+
+        if (failedRunSnapshot is not null)
+        {
+            RaiseTerminalFailureEscalationIfNeeded(taskId, failedRunSnapshot, failedRunSnapshot.CurrentStepId, executionId);
         }
     }
 

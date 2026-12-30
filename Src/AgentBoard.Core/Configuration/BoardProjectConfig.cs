@@ -140,6 +140,9 @@ public sealed class BoardProjectConfig
     }
     public int MaxArbitrationTurnsPerSession { get; set; } = 6;
     public int ArbitrationBurstCooldownSeconds { get; set; } = 15;
+    public int ChildIdleNudgeAfterSeconds { get; set; } = 90;
+    public int ChildIdleEscalateAfterSeconds { get; set; } = 180;
+    public int OrchestratorEventDebounceSeconds { get; set; } = 10;
     public int MaxSubtaskDepth { get; set; } = BoardCoreConsts.MAX_SUBTASK_DEPTH;
     public int MaxSubtasksPerParent { get; set; } = BoardCoreConsts.MAX_SUBTASKS_PER_PARENT;
     public int DefaultWaitTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_WAIT_TIMEOUT_SECONDS;

@@ -433,8 +433,8 @@ public sealed class WorkflowPromptEconomyAndHygieneTests : IDisposable
             })
             .ToList();
 
-        // 25 个大型前置已完成工单（未折叠总计 > 40 KB，必然触发全部 4 级 32 KB 尾部折叠）
-        List<PrerequisiteHandoff> prerequisites = Enumerable.Range(101, 25)
+        // 160 个大型前置已完成工单（即使采用 1 行紧凑前置交付格式，总计仍 > 32 KB，必然触发全部 4 级 32 KB 尾部折叠）
+        List<PrerequisiteHandoff> prerequisites = Enumerable.Range(101, 160)
             .Select(id => new PrerequisiteHandoff
             {
                 TaskId = id,
@@ -506,7 +506,7 @@ public sealed class WorkflowPromptEconomyAndHygieneTests : IDisposable
         Assert.DoesNotContain("未读指令 #01", mediumPrompt);
         Assert.Contains("较早的 10 条未读消息已折叠", mediumPrompt);
 
-        // Part B：叠加 25 个超大 Prerequisites（未折叠 > 40 KB）-> 触发 32 KB 尾部折叠兜底
+        // Part B：叠加 160 个超大 Prerequisites（未折叠 > 32 KB）-> 触发 32 KB 尾部折叠兜底
         TaskDetailSnapshot hugeDetail = new()
         {
             Task = task,
@@ -687,15 +687,15 @@ public sealed class WorkflowPromptEconomyAndHygieneTests : IDisposable
             Assert.DoesNotContain(".internal", prompt, StringComparison.OrdinalIgnoreCase);
         }
 
-        // HydratedContext 自带的 dispatch-context.md 磁盘包指针必须继续保留（兼容 Phase1CollaborationAndReviewTests）
-        string bigFile = Path.Combine(_tempDir, "Src", "BigFile.cs");
+        // HydratedContext 自带的 dispatch-context.md 磁盘包指针必须继续保留（改用非代码纯文本文档触发全文水合溢写，兼容 Phase1CollaborationAndReviewTests）
+        string bigFile = Path.Combine(_tempDir, "Docs", "BigFile.txt");
         Directory.CreateDirectory(Path.GetDirectoryName(bigFile)!);
-        File.WriteAllLines(bigFile, Enumerable.Range(1, 90).Select(i => $"// line {i:D2} " + new string('X', 40)));
+        File.WriteAllLines(bigFile, Enumerable.Range(1, 90).Select(i => $"line {i:D2} " + new string('X', 40)));
         string storageDir = Path.Combine(_tempDir, "hydrate-disk-pack");
 
         HydratedContextPack pack = TaskContextHydrator.Hydrate(
             _tempDir,
-            ["Src/BigFile.cs"],
+            ["Docs/BigFile.txt"],
             new BoardProjectConfig
             {
                 RepositoryRoot = _tempDir,

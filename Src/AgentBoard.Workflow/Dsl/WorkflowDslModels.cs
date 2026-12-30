@@ -312,6 +312,12 @@ public enum WorkflowStepKind
     Parallel = 7
 }
 
+public enum WorkflowApprovalMode
+{
+    RequiredHuman = 0,
+    OrchestratorOrHuman = 1
+}
+
 public enum WorkflowParallelJoinMode
 {
     All = 0,
@@ -781,6 +787,7 @@ public sealed class WorkflowStepDefinition
     public bool StartsNewRound { get; set; }
 
     // Approval fields
+    public string? ApprovalMode { get; set; }
     public List<string> ArtifactPaths { get; set; } = [];
     public string? OnApprove { get; set; }
     public string? OnReject { get; set; }

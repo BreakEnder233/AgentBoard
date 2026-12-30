@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Protocol;
@@ -214,7 +216,16 @@ public static class WorkflowApiEndpoints
             SpliceWorkflowRunApiRequest request,
             HttpContext httpContext,
             CancellationToken cancellationToken) =>
-            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+        {
+            if (!UiTrustGuard.TryResolveHighRiskHttpCaller(
+                httpContext,
+                out OrchestratorCallerIdentity? caller,
+                out IResult? forbiddenResult))
+            {
+                return forbiddenResult!;
+            }
+
+            return await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
                 long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(httpContext, request.ExpectedTaskRevision ?? request.IfRevision);
@@ -243,12 +254,85 @@ public static class WorkflowApiEndpoints
                         Exits = request.Exits,
                         Reason = request.Reason ?? string.Empty,
                         IdempotencyKey = effectiveKey,
-                        Actor = request.Actor ?? "http_api"
+                        Actor = request.Actor ?? (caller!.IsTrustedUiChannel ? "user" : "http_api")
+                    },
+                    repoSelector,
+                    caller,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(res);
+            }).ConfigureAwait(false);
+        });
+
+        app.MapPost("/api/workflows/runs/{runId}/retry-step", async (
+            string runId,
+            RetryWorkflowStepApiRequest? request,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+        {
+            if (!UiTrustGuard.TryResolveHighRiskHttpCaller(
+                httpContext,
+                out OrchestratorCallerIdentity? caller,
+                out IResult? forbiddenResult))
+            {
+                return forbiddenResult!;
+            }
+
+            return await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(
+                    httpContext,
+                    request?.ExpectedTaskRevision ?? request?.IfRevision);
+                object res = await workflowApp.RetryStepAsync(
+                    runId,
+                    new WorkflowRetryStepRequest
+                    {
+                        StepId = request?.StepId,
+                        Reason = request?.Reason,
+                        Caller = caller,
+                        ExpectedTaskRevision = expectedRevision
                     },
                     repoSelector,
                     cancellationToken).ConfigureAwait(false);
                 return Results.Ok(res);
-            }).ConfigureAwait(false));
+            }).ConfigureAwait(false);
+        });
+
+        app.MapPost("/api/workflows/runs/{runId}/resolve-approval-orchestrator", async (
+            string runId,
+            ResolveWorkflowApprovalByOrchestratorApiRequest request,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+        {
+            if (!UiTrustGuard.TryResolveHighRiskHttpCaller(
+                httpContext,
+                out OrchestratorCallerIdentity? caller,
+                out IResult? forbiddenResult))
+            {
+                return forbiddenResult!;
+            }
+
+            return await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(
+                    httpContext,
+                    request.ExpectedTaskRevision ?? request.IfRevision);
+                object res = await workflowApp.ResolveApprovalByOrchestratorAsync(
+                    runId,
+                    new WorkflowOrchestratorApprovalRequest
+                    {
+                        Approved = request.Approved,
+                        Note = request.Note,
+                        ApprovedScopes = request.ApprovedScopes,
+                        Caller = caller!,
+                        ExpectedTaskRevision = expectedRevision
+                    },
+                    repoSelector,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(res);
+            }).ConfigureAwait(false);
+        });
 
         app.MapGet("/api/workflows/item", (
             HttpContext httpContext) =>
@@ -627,11 +711,23 @@ public static class WorkflowApiEndpoints
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                DelegatedWorkflowStartRequest startReq = BuildDelegatedStartRequest(request);
+                string? fallbackSessionId = BoardApiEndpoints.ExtractOptionalHeaderOrQuery(
+                    httpContext.Request,
+                    ProtocolConsts.HEADER_SESSION,
+                    ProtocolConsts.QUERY_SESSION_ID);
+                string? fallbackAdapterName = BoardApiEndpoints.ExtractOptionalHeaderOrQuery(
+                    httpContext.Request,
+                    ProtocolConsts.HEADER_ADAPTER,
+                    ProtocolConsts.QUERY_ADAPTER);
+                DelegatedWorkflowStartRequest startReq = BuildDelegatedStartRequest(
+                    request,
+                    fallbackSessionId,
+                    fallbackAdapterName,
+                    out string? issuedOrchestratorToken);
                 object result = await workflowApp
                     .StartDelegationAsync(startReq, repoSelector, cancellationToken)
                     .ConfigureAwait(false);
-                return Results.Ok(result);
+                return Results.Ok(AttachOrchestratorTokenToPayload(result, issuedOrchestratorToken));
             }).ConfigureAwait(false));
 
         app.MapGet(ProtocolConsts.ROUTE_WF_DELEGATIONS, (
@@ -645,6 +741,29 @@ public static class WorkflowApiEndpoints
 
         app.MapGet($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}", (string runId) =>
             BoardApiEndpoints.ExecuteSafe(() => Results.Ok(workflowApp.GetDelegationSnapshot(runId.Trim()))));
+
+        app.MapPost($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}/steer", async (
+            string runId,
+            SteerDelegationApiRequest request,
+            HttpContext httpContext,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string message = !string.IsNullOrWhiteSpace(request.Message)
+                    ? request.Message
+                    : (!string.IsNullOrWhiteSpace(request.Summary) ? request.Summary : (request.Output ?? string.Empty));
+                OrchestratorCallerIdentity? caller = UiTrustGuard.ExtractOptionalCallerIdentity(httpContext);
+                object result = await workflowApp
+                    .SteerDelegationAsync(
+                        runId.Trim(),
+                        message,
+                        request.Live ?? false,
+                        request.Actor,
+                        caller,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
 
         app.MapPost($"{ProtocolConsts.ROUTE_WF_DELEGATIONS}/{{runId}}/cancel", async (
             string runId,
@@ -786,6 +905,7 @@ public static class WorkflowApiEndpoints
                                 ReworkCauseKind = WorkflowApplicationService.ParseReworkCauseKindOptional(request.ReworkCauseKind),
                                 ReworkCauseNote = request.ReworkCauseNote
                             },
+                            request.FaultKind,
                             cancellationToken)
                         .ConfigureAwait(false);
 
@@ -1128,7 +1248,35 @@ public static class WorkflowApiEndpoints
         });
     }
 
+    private static readonly JsonSerializerOptions PayloadMutationJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    internal static object AttachOrchestratorTokenToPayload(object payload, string? orchestratorToken)
+    {
+        if (string.IsNullOrWhiteSpace(orchestratorToken))
+        {
+            return payload;
+        }
+
+        if (JsonSerializer.SerializeToNode(payload, PayloadMutationJsonOptions) is JsonObject obj)
+        {
+            obj["orchestratorToken"] = orchestratorToken;
+            return obj;
+        }
+
+        return payload;
+    }
+
     internal static DelegatedWorkflowStartRequest BuildDelegatedStartRequest(CliWorkflowDelegateRequest request)
+        => BuildDelegatedStartRequest(request, fallbackCreatorSessionId: null, fallbackCreatorAdapterName: null, out _);
+
+    internal static DelegatedWorkflowStartRequest BuildDelegatedStartRequest(
+        CliWorkflowDelegateRequest request,
+        string? fallbackCreatorSessionId,
+        string? fallbackCreatorAdapterName,
+        out string? issuedOrchestratorToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         string workflowRef = !string.IsNullOrWhiteSpace(request.Workflow)
@@ -1183,6 +1331,14 @@ public static class WorkflowApiEndpoints
         }
 
         bool forceCallerDriven = string.Equals(dispatchMode, "caller_driven", StringComparison.Ordinal);
+        string? effectiveCreatorSessionId = !string.IsNullOrWhiteSpace(request.CreatorSessionId)
+            ? request.CreatorSessionId.Trim()
+            : (!string.IsNullOrWhiteSpace(fallbackCreatorSessionId) ? fallbackCreatorSessionId.Trim() : null);
+        string? effectiveCreatorAdapterName = !string.IsNullOrWhiteSpace(request.CreatorAdapterName)
+            ? request.CreatorAdapterName.Trim()
+            : (!string.IsNullOrWhiteSpace(fallbackCreatorAdapterName) ? fallbackCreatorAdapterName.Trim() : null);
+        (string plaintextToken, string tokenHash) = OrchestratorTokenHelper.IssueToken();
+        issuedOrchestratorToken = plaintextToken;
 
         return new DelegatedWorkflowStartRequest
         {
@@ -1198,6 +1354,9 @@ public static class WorkflowApiEndpoints
             AdapterName = string.IsNullOrWhiteSpace(request.AdapterName) ? null : request.AdapterName.Trim(),
             Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
             SessionId = string.IsNullOrWhiteSpace(request.SessionId) ? null : request.SessionId.Trim(),
+            CreatorSessionId = effectiveCreatorSessionId,
+            CreatorAdapterName = effectiveCreatorAdapterName,
+            OrchestratorTokenHash = tokenHash,
             HardTimeout = request.TimeoutSeconds is > 0 ? TimeSpan.FromSeconds(request.TimeoutSeconds.Value) : null
         };
     }

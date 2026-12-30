@@ -105,7 +105,8 @@ public sealed class TestQueuePersistenceWorker : IAsyncDisposable
         string treeHash,
         string? commitHash,
         string runId,
-        DateTimeOffset verifiedAtUtc)
+        DateTimeOffset verifiedAtUtc,
+        string? presetCommandHash = null)
     {
         if (_stateRepository is null || _persistenceChannel is null)
         {
@@ -124,6 +125,7 @@ public sealed class TestQueuePersistenceWorker : IAsyncDisposable
                 PresetKey = presetKey,
                 TreeHash = treeHash,
                 CommitHash = commitHash,
+                PresetCommandHash = string.IsNullOrWhiteSpace(presetCommandHash) ? null : presetCommandHash.Trim(),
                 RunId = runId,
                 VerifiedAtUtc = verifiedAtUtc
             }));

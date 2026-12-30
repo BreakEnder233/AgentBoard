@@ -287,8 +287,11 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             GovernanceService,
             StorageService,
             VcsProvider,
-            TaskLedgerService);
+            TaskLedgerService,
+            WorkflowRunRepository,
+            SteeringService);
         GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
+        WorkflowCoordinator.OrchestratorEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
         MessageService.MessageSent += ParentEscalationCoordinator.OnTaskMessageSent;
 
         SnapshotPayloadBuilder = new BoardSnapshotPayloadBuilder(
@@ -399,7 +402,11 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 TestQueueService,
                 scopedLoggerFactory.CreateLogger<ExternalSessionMonitorBackgroundService>(),
                 VcsProvider,
-                WakeHub)
+                WakeHub,
+                GovernanceService,
+                ParentEscalationCoordinator,
+                WorkflowRunRepository,
+                adapterRegistry)
         ];
 
         scopedLoggerFactory.CreateLogger<BoardRepositoryContext>().LogInformation(
@@ -764,6 +771,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             _disposed = true;
             RuntimeController.SetManualRuntimeSettingsReconciler(null);
             GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
+            WorkflowCoordinator.OrchestratorEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
             MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
             // 严格停机顺序：
             // 1) 停止全部后台 Worker

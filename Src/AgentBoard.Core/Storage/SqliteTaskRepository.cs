@@ -20,7 +20,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256
+        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256,
+        CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
         """;
 
     private readonly string _connectionString;
@@ -90,7 +91,10 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     LastMergeConflictBaseHash TEXT NULL,
                     UpstreamConflictRetryCount INTEGER NOT NULL DEFAULT 0,
                     ScheduledIssueKey TEXT NULL,
-                    Revision INTEGER NOT NULL DEFAULT 1
+                    Revision INTEGER NOT NULL DEFAULT 1,
+                    CreatorSessionId TEXT NULL,
+                    CreatorAdapterName TEXT NULL,
+                    OrchestratorTokenHash TEXT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS TaskDependencies (
@@ -526,6 +530,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "Revision", "INTEGER NOT NULL DEFAULT 1");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "HasWorkflowRecipe", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CompiledRecipeSha256", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CreatorSessionId", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CreatorAdapterName", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "OrchestratorTokenHash", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
@@ -699,7 +706,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256
+                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256,
+                        CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -711,7 +719,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
-                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision, $hasWorkflowRecipe, $compiledRecipeSha256
+                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision, $hasWorkflowRecipe, $compiledRecipeSha256,
+                        $creatorSessionId, $creatorAdapterName, $orchestratorTokenHash
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -798,6 +807,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         SessionLaunchedReadOnly = $sessionLaunchedReadOnly,
                         HasWorkflowRecipe = $hasWorkflowRecipe,
                         CompiledRecipeSha256 = $compiledRecipeSha256,
+                        CreatorSessionId = $creatorSessionId,
+                        CreatorAdapterName = $creatorAdapterName,
+                        OrchestratorTokenHash = $orchestratorTokenHash,
                         Revision = Revision + 1
                     WHERE Id = $id;
                     """);
@@ -1398,6 +1410,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$sessionLaunchedReadOnly", item.SessionLaunchedReadOnly ? 1 : 0);
         command.Parameters.AddWithValue("$hasWorkflowRecipe", item.HasWorkflowRecipe ? 1 : 0);
         command.Parameters.AddWithValue("$compiledRecipeSha256", (object?)item.CompiledRecipeSha256 ?? DBNull.Value);
+        command.Parameters.AddWithValue("$creatorSessionId", (object?)item.CreatorSessionId ?? DBNull.Value);
+        command.Parameters.AddWithValue("$creatorAdapterName", (object?)item.CreatorAdapterName ?? DBNull.Value);
+        command.Parameters.AddWithValue("$orchestratorTokenHash", (object?)item.OrchestratorTokenHash ?? DBNull.Value);
     }
 
     private TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1521,7 +1536,10 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SessionLaunchedReadOnly = !reader.IsDBNull(59) && reader.GetInt32(59) != 0,
             Revision = reader.IsDBNull(60) ? 1L : Math.Max(1L, reader.GetInt64(60)),
             HasWorkflowRecipe = !reader.IsDBNull(61) && reader.GetInt32(61) != 0,
-            CompiledRecipeSha256 = reader.IsDBNull(62) ? null : reader.GetString(62)
+            CompiledRecipeSha256 = reader.IsDBNull(62) ? null : reader.GetString(62),
+            CreatorSessionId = reader.IsDBNull(63) ? null : reader.GetString(63),
+            CreatorAdapterName = reader.IsDBNull(64) ? null : reader.GetString(64),
+            OrchestratorTokenHash = reader.IsDBNull(65) ? null : reader.GetString(65)
         };
     }
 

@@ -489,6 +489,9 @@ public sealed class TaskBoardService
     }
 
     public TaskItem CreateTask(CreateTaskRequest request)
+        => CreateTask(request, out _);
+
+    public TaskItem CreateTask(CreateTaskRequest request, out string? issuedOrchestratorToken)
     {
         ValidateTitleAndPriority(request.Title, request.Priority);
         bool hasAttachments = request.AttachmentIds.Count > 0 || request.AttachmentPaths.Count > 0;
@@ -501,6 +504,19 @@ public sealed class TaskBoardService
             _attachmentService.ValidateBeforeTaskAttach(null, request.AttachmentIds, request.AttachmentPaths);
         }
 
+        string? resolvedTokenHash;
+        if (string.IsNullOrWhiteSpace(request.OrchestratorTokenHash))
+        {
+            (string plaintextToken, string tokenHash) = OrchestratorTokenHelper.IssueToken();
+            issuedOrchestratorToken = plaintextToken;
+            resolvedTokenHash = tokenHash;
+        }
+        else
+        {
+            issuedOrchestratorToken = null;
+            resolvedTokenHash = request.OrchestratorTokenHash.Trim();
+        }
+
         TaskItem created;
         List<TaskItem> readyManualTasks;
         lock (_mutationLock)
@@ -508,7 +524,7 @@ public sealed class TaskBoardService
             _pendingHumanActionNotifications.Clear();
             try
             {
-                created = CreateTaskUnderLock(request);
+                created = CreateTaskUnderLock(request, resolvedTokenHash);
                 readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
             }
             catch
@@ -548,6 +564,17 @@ public sealed class TaskBoardService
     }
 
     public IReadOnlyList<TaskItem> CreateTaskBatch(IReadOnlyList<BatchTaskSpec> specs)
+        => CreateTaskBatch(specs, defaultParentTaskId: null, out _, creatorSessionId: null, creatorAdapterName: null);
+
+    public IReadOnlyList<TaskItem> CreateTaskBatch(IReadOnlyList<BatchTaskSpec> specs, long? defaultParentTaskId)
+        => CreateTaskBatch(specs, defaultParentTaskId, out _, creatorSessionId: null, creatorAdapterName: null);
+
+    public IReadOnlyList<TaskItem> CreateTaskBatch(
+        IReadOnlyList<BatchTaskSpec> specs,
+        long? defaultParentTaskId,
+        out string? issuedOrchestratorToken,
+        string? creatorSessionId = null,
+        string? creatorAdapterName = null)
     {
         IReadOnlyList<BatchTaskSpec> orderedSpecs = DependencyGraphValidator.TopologicalSortBatch(specs);
         foreach (BatchTaskSpec spec in orderedSpecs)
@@ -563,6 +590,9 @@ public sealed class TaskBoardService
                 _attachmentService.ValidateBeforeTaskAttach(null, spec.AttachmentIds, spec.AttachmentPaths);
             }
         }
+
+        (string batchPlaintextToken, string batchTokenHash) = OrchestratorTokenHelper.IssueToken();
+        issuedOrchestratorToken = batchPlaintextToken;
 
         List<(TaskItem Task, BatchTaskSpec Spec)> createdPairs = [];
         List<TaskItem> createdItems = [];
@@ -588,6 +618,20 @@ public sealed class TaskBoardService
                         {
                             resolvedParentId = createdIdsByKey[spec.ParentTempKey.Trim()];
                         }
+                        if (!resolvedParentId.HasValue && defaultParentTaskId.HasValue)
+                        {
+                            resolvedParentId = defaultParentTaskId.Value;
+                        }
+
+                        string? resolvedCreatorSessionId = !string.IsNullOrWhiteSpace(spec.CreatorSessionId)
+                            ? spec.CreatorSessionId
+                            : creatorSessionId;
+                        string? resolvedCreatorAdapterName = !string.IsNullOrWhiteSpace(spec.CreatorAdapterName)
+                            ? spec.CreatorAdapterName
+                            : creatorAdapterName;
+                        string resolvedTokenHash = !string.IsNullOrWhiteSpace(spec.OrchestratorTokenHash)
+                            ? spec.OrchestratorTokenHash.Trim()
+                            : batchTokenHash;
 
                         TaskItem created = CreateTaskUnderLock(new CreateTaskRequest
                         {
@@ -611,8 +655,11 @@ public sealed class TaskBoardService
                             ExcludedScopes = [.. spec.ExcludedScopes],
                             AllowedScopes = [.. spec.AllowedScopes],
                             SharedContextContent = spec.SharedContextContent,
-                            PublishImmediately = spec.PublishImmediately
-                        });
+                            PublishImmediately = spec.PublishImmediately,
+                            CreatorSessionId = resolvedCreatorSessionId,
+                            CreatorAdapterName = resolvedCreatorAdapterName,
+                            OrchestratorTokenHash = resolvedTokenHash
+                        }, resolvedTokenHash);
 
                         createdIdsByKey[spec.TempKey] = created.Id;
                         createdItems.Add(created);
@@ -674,9 +721,13 @@ public sealed class TaskBoardService
     }
 
     public TaskItem PublishTask(long taskId)
+        => PublishTask(taskId, out _);
+
+    public TaskItem PublishTask(long taskId, out string? warning)
     {
         TaskItem updated;
         List<TaskItem> readyManualTasks;
+        warning = null;
         lock (_mutationLock)
         {
             _pendingHumanActionNotifications.Clear();
@@ -690,6 +741,9 @@ public sealed class TaskBoardService
                     throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能执行发布操作。");
                 }
 
+                string? zeroSubtaskWarning = BuildZeroSubtaskPlanOnlyWarning(task, allTasks);
+                warning = zeroSubtaskWarning;
+
                 DateTimeOffset now = DateTimeOffset.UtcNow;
                 bool prereqsSatisfied = AreTaskPrerequisitesSatisfied(task, allTasks, taskById);
                 ApplyPublishedStatusUnderLock(task, prereqsSatisfied, now);
@@ -702,6 +756,10 @@ public sealed class TaskBoardService
                         ? "人工参与工单已发布，前置已满足，进入待人工处理状态。"
                         : $"工单已发布，进入状态：{task.Status}";
                     _repository.AppendEvent(task.Id, Enum_EventKind.Published, publishMsg);
+                    if (!string.IsNullOrWhiteSpace(zeroSubtaskWarning))
+                    {
+                        _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, zeroSubtaskWarning);
+                    }
                 });
                 updated = task;
                 readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
@@ -4104,6 +4162,15 @@ public sealed class TaskBoardService
         string sessionId,
         string? sessionTitle = null,
         string? adapterName = null)
+        => RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName, out _, out _);
+
+    public TaskItem RegisterSourceSessionForWrapUp(
+        long taskId,
+        string sessionId,
+        string? sessionTitle,
+        string? adapterName,
+        out string? issuedOrchestratorToken,
+        out string? warning)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4111,9 +4178,15 @@ public sealed class TaskBoardService
         }
 
         TaskItem updated;
+        warning = null;
+        (string plaintextToken, string tokenHash) = OrchestratorTokenHelper.IssueToken();
+        issuedOrchestratorToken = plaintextToken;
+
         lock (_mutationLock)
         {
-            TaskItem task = RequireTask(taskId);
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            TaskItem task = RequireTask(taskById, taskId);
             if (!TaskStateMachine.CanEditDependencies(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能登记原设计会话。");
@@ -4131,11 +4204,15 @@ public sealed class TaskBoardService
             RecordAssociatedSession(task, task.SessionId);
             RecordAssociatedSession(task, trimmedId);
             UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "SourceDesign");
+            task.OrchestratorTokenHash = tokenHash;
             if (!string.IsNullOrWhiteSpace(sessionTitle))
             {
                 task.SessionTitle = sessionTitle.Trim();
             }
             task.UpdatedAtUtc = now;
+
+            string? zeroSubtaskWarning = BuildZeroSubtaskPlanOnlyWarning(task, allTasks);
+            warning = zeroSubtaskWarning;
 
             _repository.ExecuteInTransaction(() =>
             {
@@ -4145,6 +4222,10 @@ public sealed class TaskBoardService
                     Enum_EventKind.SystemNotice,
                     $"已登记原设计会话：{trimmedId}（全部前置完成后将自动拉起干净的收尾会话，新旧会话均记入本工单下以便一并归档）。",
                     $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=SourceDesign");
+                if (!string.IsNullOrWhiteSpace(zeroSubtaskWarning))
+                {
+                    _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, zeroSubtaskWarning);
+                }
             });
 
             updated = task;
@@ -4155,6 +4236,15 @@ public sealed class TaskBoardService
     }
 
     public TaskItem BindWaitingSession(long taskId, string sessionId, string? sessionTitle, string? adapterName = null)
+        => BindWaitingSession(taskId, sessionId, sessionTitle, adapterName, out _, out _);
+
+    public TaskItem BindWaitingSession(
+        long taskId,
+        string sessionId,
+        string? sessionTitle,
+        string? adapterName,
+        out string? issuedOrchestratorToken,
+        out string? warning)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4162,9 +4252,15 @@ public sealed class TaskBoardService
         }
 
         TaskItem updated;
+        warning = null;
+        (string plaintextToken, string tokenHash) = OrchestratorTokenHelper.IssueToken();
+        issuedOrchestratorToken = plaintextToken;
+
         lock (_mutationLock)
         {
-            TaskItem task = RequireTask(taskId);
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            TaskItem task = RequireTask(taskById, taskId);
             if (!TaskStateMachine.CanEditDependencies(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能绑定等待唤醒会话。");
@@ -4176,20 +4272,24 @@ public sealed class TaskBoardService
             }
 
             string trimmedId = sessionId.Trim();
+            string resolvedAdapter = !string.IsNullOrWhiteSpace(adapterName)
+                ? adapterName.Trim()
+                : task.AdapterName;
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.DispatchMode = Enum_SessionDispatchMode.WakeBoundSession;
             RecordAssociatedSession(task, task.SessionId);
             task.SessionId = trimmedId;
             task.SessionLaunchedReadOnly = false;
             RecordAssociatedSession(task, task.SessionId);
-            if (!string.IsNullOrWhiteSpace(adapterName))
-            {
-                UpsertSessionRecord(task, trimmedId, adapterName.Trim(), task.Model, stepId: null, now);
-            }
+            UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "OrchestratorBindWait");
+            task.OrchestratorTokenHash = tokenHash;
             task.SessionTitle = string.IsNullOrWhiteSpace(sessionTitle)
                 ? $"[#{task.Id}][等待唤醒] {task.Title}"
                 : sessionTitle.Trim();
             task.UpdatedAtUtc = now;
+
+            string? zeroSubtaskWarning = BuildZeroSubtaskPlanOnlyWarning(task, allTasks);
+            warning = zeroSubtaskWarning;
 
             _repository.ExecuteInTransaction(() =>
             {
@@ -4197,7 +4297,12 @@ public sealed class TaskBoardService
                 _repository.AppendEvent(
                     task.Id,
                     Enum_EventKind.SystemNotice,
-                    $"已绑定现有会话等待唤醒：{task.SessionId}（前置满足后将直接唤醒该会话，不再新开会话）。");
+                    $"已绑定现有会话等待唤醒：{task.SessionId}（前置满足后将直接唤醒该会话，不再新开会话）。",
+                    $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=OrchestratorBindWait");
+                if (!string.IsNullOrWhiteSpace(zeroSubtaskWarning))
+                {
+                    _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, zeroSubtaskWarning);
+                }
             });
 
             updated = task;
@@ -4205,6 +4310,32 @@ public sealed class TaskBoardService
 
         _notifier.NotifyChanged($"task_wait_bound:{updated.Id}");
         return updated;
+    }
+
+    public string? GetPlanOnlyZeroSubtaskWarning(long taskId)
+    {
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            TaskItem? task = allTasks.FirstOrDefault(item => item.Id == taskId);
+            return task is null ? null : BuildZeroSubtaskPlanOnlyWarning(task, allTasks);
+        }
+    }
+
+    private static string? BuildZeroSubtaskPlanOnlyWarning(TaskItem task, IReadOnlyList<TaskItem> allTasks)
+    {
+        if (task.ExecutionMode != Enum_ExecutionMode.PlanOnly)
+        {
+            return null;
+        }
+
+        int activeSubtaskCount = allTasks.Count(t => t.ParentTaskId == task.Id && !t.IsArchived);
+        if (activeSubtaskCount > 0)
+        {
+            return null;
+        }
+
+        return $"警告：PlanOnly 工单 #{task.Id} 当前未挂接任何子工单（subtasks == 0），若意图作为父单汇总等待子单完成，请确认子单已正确设置 parentTaskId。";
     }
 
     public TaskItem SwitchDispatchToNewSession(long taskId)
@@ -4575,7 +4706,7 @@ public sealed class TaskBoardService
         return string.Concat(detail.AsSpan(0, sliceLen), suffix);
     }
 
-    private TaskItem CreateTaskUnderLock(CreateTaskRequest request)
+    private TaskItem CreateTaskUnderLock(CreateTaskRequest request, string? orchestratorTokenHashOverride = null)
     {
         List<TaskItem> allTasks = _repository.GetAllTasks().ToList();
         Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
@@ -4710,6 +4841,11 @@ public sealed class TaskBoardService
             Model = resolvedModel,
             ModelSource = resolvedModelSource,
             VerifyPreset = resolvedPreset,
+            CreatorSessionId = string.IsNullOrWhiteSpace(request.CreatorSessionId) ? null : request.CreatorSessionId.Trim(),
+            CreatorAdapterName = string.IsNullOrWhiteSpace(request.CreatorAdapterName) ? null : request.CreatorAdapterName.Trim(),
+            OrchestratorTokenHash = !string.IsNullOrWhiteSpace(orchestratorTokenHashOverride)
+                ? orchestratorTokenHashOverride.Trim()
+                : (string.IsNullOrWhiteSpace(request.OrchestratorTokenHash) ? null : request.OrchestratorTokenHash.Trim()),
             BaseBranchOverride = normalizedBaseBranchOverride,
             DependencyIds = distinctDeps,
             TagIds = distinctTags,

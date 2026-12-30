@@ -237,78 +237,127 @@ public static class TaskPromptBuilder
             {
                 bottomSb.AppendLine($"- 工作区：**独立隔离工作区（isolated）**，目录 `{worktreePath}`{branchPart}；严禁改动主目录 `{config.RepositoryRoot}`。");
             }
+
+            if (task.AllowedScopes.Count > 0)
+            {
+                string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+                bottomSb.AppendLine($"- 严禁越界强改；扩范围执行 `agentboard scope expand{ctxFlags} --paths \"...\" --reason \"...\"`。");
+            }
+            else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
+            {
+                bottomSb.AppendLine("- 修改代码前须通过方案审批或 `agentboard scope expand` 获得批准路径。");
+            }
         }
 
         bottomSb.AppendLine($"- 当前步骤：**`{stepId}`**；生命周期由工作流引擎统一编排，专注完成当前步骤后简明汇报并结束本轮。");
 
+        string trimmedStepPrompt = string.IsNullOrWhiteSpace(stepPrompt)
+            ? "（请按当前步骤上下文与目标推进执行。）"
+            : stepPrompt.Trim();
         bottomSb.AppendLine();
-        bottomSb.AppendLine($"## 当前工作流步骤指令（{stepId}）");
-        bottomSb.AppendLine(string.IsNullOrWhiteSpace(stepPrompt) ? "（请按当前步骤上下文与目标推进执行。）" : stepPrompt.Trim());
+        if (!trimmedStepPrompt.StartsWith("## ", StringComparison.Ordinal))
+        {
+            bottomSb.AppendLine($"## 当前工作流步骤指令（{stepId}）");
+        }
+        bottomSb.AppendLine(trimmedStepPrompt);
         string immutableBottomFooter = bottomSb.ToString();
 
-        string prereqBlock = BuildPrerequisiteHandoffsBlock(detail, config, profile, folded: false);
-        string attachmentsBlock = BuildAttachmentsBlock(detail, config, profile, folded: false, compactRelativePaths: true);
-        string workspaceFilesBlock = shouldShowStorage
-            ? BuildStorageAndWorkspaceFilesBlock(detail, config, profile, folded: false, compactRelativePaths: true)
-            : string.Empty;
-        string unreadMessagesBlock = BuildUnreadMessagesBlock(detail, config, profile, includeMessageAttachments: false, folded: false);
+        bool foldWorkspaceFiles = false;
+        bool foldAttachments = false;
+        string prereqBlock = BuildPrerequisiteHandoffsBlock(detail, config, profile, folded: false, compactOneLine: true);
+        string storageAndAttachmentsBlock = BuildUnifiedStorageAndAttachmentsBlock(
+            detail,
+            config,
+            profile,
+            shouldShowStorage,
+            foldWorkspaceFiles,
+            foldAttachments,
+            compactRelativePaths: true);
+        string unreadMessagesBlock = BuildUnreadMessagesBlock(
+            detail,
+            config,
+            profile,
+            includeMessageAttachments: false,
+            folded: false,
+            excludeSystemNotices: isReadOnlyStep);
 
         int maxBytes = BoardCoreConsts.DEFAULT_WORKFLOW_INITIAL_PROMPT_MAX_BYTES;
         int currentBytes = MeasureTotalUtf8Bytes(
             immutableTopPrefix,
             prereqBlock,
-            attachmentsBlock,
-            workspaceFilesBlock,
+            storageAndAttachmentsBlock,
+            string.Empty,
             unreadMessagesBlock,
             immutableBottomFooter);
 
         // 32 KB 安全兜底折叠优先级：WorkspaceFiles → 附件清单 → 未读消息 → PrerequisiteHandoffs
-        if (currentBytes > maxBytes && !string.IsNullOrEmpty(workspaceFilesBlock))
+        if (currentBytes > maxBytes && shouldShowStorage && GetVisibleUnshownWorkspaceFiles(detail).Count > 0)
         {
-            workspaceFilesBlock = BuildStorageAndWorkspaceFilesBlock(detail, config, profile, folded: true, compactRelativePaths: true);
+            foldWorkspaceFiles = true;
+            storageAndAttachmentsBlock = BuildUnifiedStorageAndAttachmentsBlock(
+                detail,
+                config,
+                profile,
+                shouldShowStorage,
+                foldWorkspaceFiles,
+                foldAttachments,
+                compactRelativePaths: true);
             currentBytes = MeasureTotalUtf8Bytes(
                 immutableTopPrefix,
                 prereqBlock,
-                attachmentsBlock,
-                workspaceFilesBlock,
+                storageAndAttachmentsBlock,
+                string.Empty,
                 unreadMessagesBlock,
                 immutableBottomFooter);
         }
 
-        if (currentBytes > maxBytes && !string.IsNullOrEmpty(attachmentsBlock))
+        if (currentBytes > maxBytes && hasVisibleAttachments)
         {
-            attachmentsBlock = BuildAttachmentsBlock(detail, config, profile, folded: true, compactRelativePaths: true);
+            foldAttachments = true;
+            storageAndAttachmentsBlock = BuildUnifiedStorageAndAttachmentsBlock(
+                detail,
+                config,
+                profile,
+                shouldShowStorage,
+                foldWorkspaceFiles,
+                foldAttachments,
+                compactRelativePaths: true);
             currentBytes = MeasureTotalUtf8Bytes(
                 immutableTopPrefix,
                 prereqBlock,
-                attachmentsBlock,
-                workspaceFilesBlock,
+                storageAndAttachmentsBlock,
+                string.Empty,
                 unreadMessagesBlock,
                 immutableBottomFooter);
         }
 
         if (currentBytes > maxBytes && !string.IsNullOrEmpty(unreadMessagesBlock))
         {
-            unreadMessagesBlock = BuildUnreadMessagesBlock(detail, config, profile, includeMessageAttachments: false, folded: true);
+            unreadMessagesBlock = BuildUnreadMessagesBlock(
+                detail,
+                config,
+                profile,
+                includeMessageAttachments: false,
+                folded: true,
+                excludeSystemNotices: isReadOnlyStep);
             currentBytes = MeasureTotalUtf8Bytes(
                 immutableTopPrefix,
                 prereqBlock,
-                attachmentsBlock,
-                workspaceFilesBlock,
+                storageAndAttachmentsBlock,
+                string.Empty,
                 unreadMessagesBlock,
                 immutableBottomFooter);
         }
 
         if (currentBytes > maxBytes && !string.IsNullOrEmpty(prereqBlock))
         {
-            prereqBlock = BuildPrerequisiteHandoffsBlock(detail, config, profile, folded: true);
+            prereqBlock = BuildPrerequisiteHandoffsBlock(detail, config, profile, folded: true, compactOneLine: true);
         }
 
         return string.Concat(
             immutableTopPrefix,
             prereqBlock,
-            attachmentsBlock,
-            workspaceFilesBlock,
+            storageAndAttachmentsBlock,
             unreadMessagesBlock,
             immutableBottomFooter);
     }
@@ -524,7 +573,7 @@ public static class TaskPromptBuilder
             config: config,
             progressiveDescription: true,
             externalTaskSpecPath: externalTaskSpecPath);
-        AppendGovernanceSection(sb, detail.Task, config, profile, includeLegacySubmitHints: false);
+        AppendWorkflowGovernanceScopesOnly(sb, detail.Task, config);
 
         if (detail.Task.ExcludedScopes.Count > 0)
         {
@@ -1056,6 +1105,120 @@ public static class TaskPromptBuilder
         return sb.ToString();
     }
 
+    private static string BuildUnifiedStorageAndAttachmentsBlock(
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        HarnessPromptProfile profile,
+        bool shouldShowStorage,
+        bool foldWorkspaceFiles,
+        bool foldAttachments,
+        bool compactRelativePaths)
+    {
+        List<TaskAttachment> visibleAttachments = detail.Attachments
+            .Where(a => !IsInternalStorageArtifact(a.RelativePath, a.FileName))
+            .ToList();
+        List<TaskStorageFileInfo> unshownFiles = shouldShowStorage
+            ? GetVisibleUnshownWorkspaceFiles(detail)
+            : [];
+
+        bool hasStorageDir = !string.IsNullOrWhiteSpace(detail.StorageDirPath);
+        if (visibleAttachments.Count == 0 && !shouldShowStorage)
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new();
+        sb.AppendLine();
+        sb.AppendLine("## 工单存储与附件");
+        if (hasStorageDir)
+        {
+            string normalizedStorageDir = detail.StorageDirPath!.Trim().Replace('\\', '/');
+            sb.AppendLine($"- 存储目录：`{normalizedStorageDir}`（独立于代码工作区；用{FormatFileReadToolInline(profile)}或 `agentboard file` 按相对路径读写，绝对路径条目直接读取）");
+        }
+        else if (visibleAttachments.Count > 0)
+        {
+            sb.AppendLine($"- 请使用{FormatFileReadToolDescription(profile)}读取对应路径：");
+        }
+
+        if (visibleAttachments.Count > 0)
+        {
+            if (foldAttachments)
+            {
+                string ctxFlags = BuildCliContextFlags(detail.Task.Id, config.RepositoryId, profile);
+                sb.AppendLine($"- **工单附件与参考图**：共 {visibleAttachments.Count} 项（已按 32 KB 预算折叠，可用 `agentboard file list{ctxFlags}` 查看完整清单）。");
+            }
+            else
+            {
+                IReadOnlyList<TaskAttachment> selected = SelectAttachmentsForPrompt(visibleAttachments);
+                foreach (TaskAttachment att in selected)
+                {
+                    string kindTag = att.IsImage ? "图片" : "文件";
+                    string displayPath = compactRelativePaths
+                        ? ResolveCompactDisplayPath(att.StoragePath, detail.StorageDirPath, att.RelativePath, att.FileName)
+                        : (att.StoragePath ?? att.RelativePath ?? att.FileName);
+                    string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（{att.Caption}）";
+                    bool pathIncludesFileName = string.IsNullOrWhiteSpace(att.FileName)
+                        || displayPath.Equals(att.FileName, StringComparison.OrdinalIgnoreCase)
+                        || displayPath.EndsWith("/" + att.FileName, StringComparison.OrdinalIgnoreCase);
+                    if (pathIncludesFileName)
+                    {
+                        sb.AppendLine($"- [{kindTag}] `{displayPath}`（{FormatFileSize(att.SizeBytes)}）{captionPart}");
+                    }
+                    else
+                    {
+                        sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）{captionPart} — `{displayPath}`");
+                    }
+                }
+
+                int hiddenAttCount = visibleAttachments.Count - selected.Count;
+                if (hiddenAttCount > 0)
+                {
+                    string ctxFlags = BuildCliContextFlags(detail.Task.Id, config.RepositoryId, profile);
+                    sb.AppendLine($"- ... 另有 {hiddenAttCount} 个附件已折叠（可用 `agentboard file list{ctxFlags}` 查看完整清单）。");
+                }
+            }
+        }
+
+        if (shouldShowStorage && unshownFiles.Count > 0)
+        {
+            if (foldWorkspaceFiles)
+            {
+                string ctxFlags = BuildCliContextFlags(detail.Task.Id, config.RepositoryId, profile);
+                sb.AppendLine($"  - （存储文件清单共 {unshownFiles.Count} 项已按 32 KB 预算折叠，可用 `agentboard file list{ctxFlags}` 查看）");
+            }
+            else
+            {
+                List<TaskStorageFileInfo> selectedFiles = SelectWorkspaceFilesForPrompt(unshownFiles);
+                foreach (TaskStorageFileInfo file in selectedFiles)
+                {
+                    string roleBadge = file.Role switch
+                    {
+                        "walkthrough" => "Walkthrough",
+                        "plan" => "方案文档",
+                        "markdown" => "Markdown",
+                        "image" => "图片",
+                        "text" => "文本",
+                        _ => "文件"
+                    };
+                    string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（{file.Caption}）";
+                    string displayPath = compactRelativePaths
+                        ? ResolveCompactDisplayPath(file.StoragePath, detail.StorageDirPath, file.RelativePath, file.FileName)
+                        : file.RelativePath;
+                    sb.AppendLine($"  - [{roleBadge}] `{displayPath}`（{FormatFileSize(file.SizeBytes)}）{captionPart}");
+                }
+
+                int hiddenWsCount = unshownFiles.Count - selectedFiles.Count;
+                if (hiddenWsCount > 0)
+                {
+                    string ctxFlags = BuildCliContextFlags(detail.Task.Id, config.RepositoryId, profile);
+                    sb.AppendLine($"  - ... 另有 {hiddenWsCount} 个存储文件已折叠（可用 `agentboard file list{ctxFlags}` 查看完整清单）。");
+                }
+            }
+        }
+
+        return sb.ToString();
+    }
+
     private static List<TaskStorageFileInfo> GetVisibleUnshownWorkspaceFiles(TaskDetailSnapshot detail)
     {
         HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
@@ -1225,15 +1388,20 @@ public static class TaskPromptBuilder
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
         HarnessPromptProfile profile,
-        bool includeMessageAttachments)
+        bool includeMessageAttachments,
+        bool excludeSystemNotices = false)
     {
-        int totalUnreadCount = detail.Messages.Count(m => m is not null && m.ReadAtUtc is null);
+        List<TaskMessage> eligibleMessages = detail.Messages
+            .Where(m => m is not null && m.ReadAtUtc is null)
+            .Where(m => !(excludeSystemNotices && m.SenderRole == Enum_MessageSenderRole.System && m.Kind == Enum_MessageKind.Notice))
+            .ToList();
+        int totalUnreadCount = eligibleMessages.Count;
         if (totalUnreadCount == 0)
         {
             return;
         }
 
-        IReadOnlyList<TaskMessage> selectedMessages = SelectUnreadMessagesWithinBudget(detail.Messages);
+        IReadOnlyList<TaskMessage> selectedMessages = SelectUnreadMessagesWithinBudget(eligibleMessages);
         if (selectedMessages.Count == 0)
         {
             return;
@@ -1271,9 +1439,12 @@ public static class TaskPromptBuilder
         BoardProjectConfig config,
         HarnessPromptProfile profile,
         bool includeMessageAttachments,
-        bool folded)
+        bool folded,
+        bool excludeSystemNotices = false)
     {
-        int totalUnreadCount = detail.Messages.Count(m => m is not null && m.ReadAtUtc is null);
+        int totalUnreadCount = detail.Messages
+            .Count(m => m is not null && m.ReadAtUtc is null
+                && !(excludeSystemNotices && m.SenderRole == Enum_MessageSenderRole.System && m.Kind == Enum_MessageKind.Notice));
         if (totalUnreadCount == 0)
         {
             return string.Empty;
@@ -1288,7 +1459,7 @@ public static class TaskPromptBuilder
             return sb.ToString();
         }
 
-        AppendUnreadMessagesSection(sb, detail, config, profile, includeMessageAttachments);
+        AppendUnreadMessagesSection(sb, detail, config, profile, includeMessageAttachments, excludeSystemNotices);
         return sb.ToString();
     }
 
@@ -1479,6 +1650,38 @@ public static class TaskPromptBuilder
         }
     }
 
+    private static void AppendWorkflowGovernanceScopesOnly(
+        StringBuilder sb,
+        TaskItem task,
+        BoardProjectConfig config)
+    {
+        if (task.AllowedScopes.Count == 0 &&
+            config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope)
+        {
+            return;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 批准修改范围与治理约束");
+        if (task.AllowedScopes.Count > 0)
+        {
+            const int maxScopePreview = 20;
+            sb.AppendLine($"- **批准范围（Scope Rev.{task.CurrentScopeRevision}）**：");
+            foreach (string scope in task.AllowedScopes.Take(maxScopePreview))
+            {
+                sb.AppendLine($"  - `{scope}`");
+            }
+            if (task.AllowedScopes.Count > maxScopePreview)
+            {
+                sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
+            }
+        }
+        else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
+        {
+            sb.AppendLine("- **强制范围校验（RequireScope）**：代码改动须处于已批准路径范围内。");
+        }
+    }
+
     private static void AppendParentReferenceFiles(StringBuilder sb, ParentContextSnapshot parentCtx, HarnessPromptProfile profile)
     {
         if (parentCtx.ReferenceFiles.Count == 0)
@@ -1503,17 +1706,29 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 预水合代码上下文（基于最新工作区实时切片）");
         if (pack.Snippets.Count > 0)
         {
-            sb.AppendLine($"- 共 {pack.Snippets.Count} 段（{FormatFileSize(pack.TotalBytes)}），可直接作为修改基准：");
+            bool allIndexOnly = pack.Snippets.All(s => s.IsIndexOnly);
+            sb.AppendLine(allIndexOnly
+                ? $"- 共 {pack.Snippets.Count} 项索引（{FormatFileSize(pack.TotalBytes)}，按行号用{FormatFileReadToolInline(profile)}精准读取）："
+                : $"- 共 {pack.Snippets.Count} 段（{FormatFileSize(pack.TotalBytes)}），可直接作为修改基准：");
             foreach (HydratedContextSnippet snippet in pack.Snippets)
             {
-                string symbolPart = string.IsNullOrWhiteSpace(snippet.SymbolName) ? string.Empty : $"，符号：`{snippet.SymbolName}`";
-                string truncatedPart = snippet.Truncated ? "，已截断" : string.Empty;
-                string notePart = string.IsNullOrWhiteSpace(snippet.Note) ? string.Empty : $" — {snippet.Note}";
-                sb.AppendLine();
-                sb.AppendLine($"### `{snippet.RelativePath}`（L{snippet.StartLine}-L{snippet.EndLine} / 共 {snippet.TotalFileLines} 行{symbolPart}{truncatedPart}）{notePart}");
-                sb.AppendLine($"```{snippet.Language}");
-                sb.AppendLine(snippet.Content);
-                sb.AppendLine("```");
+                if (snippet.IsIndexOnly)
+                {
+                    string symSuffix = string.IsNullOrWhiteSpace(snippet.SymbolName) ? string.Empty : $"#{snippet.SymbolName}";
+                    string notePart = string.IsNullOrWhiteSpace(snippet.Note) ? string.Empty : $" — {snippet.Note}";
+                    sb.AppendLine($"- `{snippet.RelativePath}{symSuffix}` {snippet.Content}{notePart}");
+                }
+                else
+                {
+                    string symbolPart = string.IsNullOrWhiteSpace(snippet.SymbolName) ? string.Empty : $"，符号：`{snippet.SymbolName}`";
+                    string truncatedPart = snippet.Truncated ? "，已截断" : string.Empty;
+                    string notePart = string.IsNullOrWhiteSpace(snippet.Note) ? string.Empty : $" — {snippet.Note}";
+                    sb.AppendLine();
+                    sb.AppendLine($"### `{snippet.RelativePath}`（L{snippet.StartLine}-L{snippet.EndLine} / 共 {snippet.TotalFileLines} 行{symbolPart}{truncatedPart}）{notePart}");
+                    sb.AppendLine($"```{snippet.Language}");
+                    sb.AppendLine(snippet.Content);
+                    sb.AppendLine("```");
+                }
             }
         }
 
@@ -1567,7 +1782,8 @@ public static class TaskPromptBuilder
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
         HarnessPromptProfile profile,
-        bool folded)
+        bool folded,
+        bool compactOneLine = false)
     {
         if (detail.Prerequisites.Count == 0)
         {
@@ -1586,8 +1802,75 @@ public static class TaskPromptBuilder
             return sb.ToString();
         }
 
-        AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
+        if (compactOneLine)
+        {
+            AppendCompactPrerequisiteHandoffsSection(sb, detail.Prerequisites);
+        }
+        else
+        {
+            AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
+        }
         return sb.ToString();
+    }
+
+    private static void AppendCompactPrerequisiteHandoffsSection(
+        StringBuilder sb,
+        IReadOnlyList<PrerequisiteHandoff> prerequisites)
+    {
+        sb.AppendLine();
+        sb.AppendLine("## 前置已完成工单交付记录");
+        foreach (PrerequisiteHandoff pre in prerequisites)
+        {
+            string shortCommit = string.IsNullOrWhiteSpace(pre.MergedCommitHash)
+                ? "无"
+                : pre.MergedCommitHash[..Math.Min(8, pre.MergedCommitHash.Length)];
+            string mainDir = ResolvePrimaryChangedDirectory(pre.ChangedFiles);
+            string dirPart = string.IsNullOrEmpty(mainDir) ? string.Empty : $" | 主目录：{mainDir}";
+            string reviewPart = string.Empty;
+            if (!string.IsNullOrWhiteSpace(pre.ReviewSummary))
+            {
+                string brief = pre.ReviewSummary.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+                if (brief.Length > 120)
+                {
+                    brief = brief[..120] + "…";
+                }
+                reviewPart = $" | 审查：{brief}";
+            }
+            sb.AppendLine($"- #{pre.TaskId}《{pre.Title}》| {shortCommit} | {pre.ChangedFiles.Count} 文件{dirPart}{reviewPart}");
+        }
+    }
+
+    private static string ResolvePrimaryChangedDirectory(IReadOnlyList<string>? changedFiles)
+    {
+        if (changedFiles is null || changedFiles.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
+        string? bestDir = null;
+        int bestCount = 0;
+
+        foreach (string rawPath in changedFiles)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                continue;
+            }
+
+            string normalized = rawPath.Trim().Replace('\\', '/').TrimStart('/');
+            int lastSlash = normalized.LastIndexOf('/');
+            string dir = lastSlash > 0 ? normalized[..lastSlash] : ".";
+            int nextCount = counts.TryGetValue(dir, out int existing) ? existing + 1 : 1;
+            counts[dir] = nextCount;
+            if (nextCount > bestCount)
+            {
+                bestCount = nextCount;
+                bestDir = dir;
+            }
+        }
+
+        return bestDir ?? string.Empty;
     }
 
     private static void AppendPrerequisiteHandoffsSection(

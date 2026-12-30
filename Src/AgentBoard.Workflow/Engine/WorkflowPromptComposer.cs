@@ -41,6 +41,10 @@ public sealed class WorkflowPromptComposeOptions
     public string? DiffMarkdown { get; init; }
     public string? StepTokenOverride { get; init; }
     /// <summary>
+    /// 可选单行步骤推进指令（由 WorkflowStepPromptBuilder 注入），供 ReuseDeltaVolatileStepPrompt 合并 StepToken 与 wf advance。
+    /// </summary>
+    public string? StepAdvanceLine { get; init; }
+    /// <summary>
     /// 运行中人类补充指令（Mid-flight Steering）：严格追加在动态尾部 VolatileStepPrompt，严禁写入 StablePrefix 破坏 Prefix Cache。
     /// </summary>
     public IReadOnlyList<TaskSteeringNote>? SteeringNotes { get; init; }
@@ -80,7 +84,8 @@ public sealed record ComposedWorkflowStepPrompt(
     string VolatileStepPrompt = "",
     string? RenderedResourceLock = null,
     string? RenderedCheckpointLabel = null,
-    int SteeringNoteCount = 0);
+    int SteeringNoteCount = 0,
+    string ReuseDeltaVolatileStepPrompt = "");
 
 /// <summary>
 /// 工作流步骤提示词与上下文组装器：
@@ -622,16 +627,17 @@ public static class WorkflowPromptComposer
 
         StringBuilder volatileSb = new();
         volatileSb.Append("## 工作流步骤：").Append(title).Append(" (`").Append(step.Id).AppendLine("`)");
-        volatileSb.Append("- 工作流：`").Append(graph.WorkflowId).Append("`（RunId：`").Append(run.RunId).AppendLine("`）");
-        volatileSb.Append("- 步骤类型：`").Append(step.Kind)
-            .Append("` | 轮次：`R").Append(ctx.RunRound)
-            .Append("` | 全局尝试：`#").Append(ctx.StepGlobalAttempt)
-            .Append("` | 域循环计数：`").Append(ctx.StepLoopIteration).AppendLine("`");
+        volatileSb.Append("- `").Append(graph.WorkflowId).Append("` / `").Append(run.RunId)
+            .Append("` | `").Append(step.Kind)
+            .Append("` | `R").Append(ctx.RunRound)
+            .Append("` `#").Append(ctx.StepGlobalAttempt)
+            .Append("` (loop=").Append(ctx.StepLoopIteration).Append(')');
         if (!string.IsNullOrWhiteSpace(effectiveStepToken)
             && step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
         {
-            volatileSb.Append("- StepToken：`").Append(effectiveStepToken).AppendLine("`");
+            volatileSb.Append(" | StepToken: `").Append(effectiveStepToken).Append('`');
         }
+        volatileSb.AppendLine();
 
         if (appliedFallback.HasValue)
         {
@@ -796,9 +802,10 @@ public static class WorkflowPromptComposer
 
         // 运行中人类补充指令（严格置于动态尾部，绝不触碰 StablePrefix / contextPrefix 以保护 Prefix Cache）
         int steeringNoteCount = 0;
+        string? steeringMarkdown = null;
         if (options.SteeringNotes is { Count: > 0 })
         {
-            string steeringMarkdown = TaskSteeringService.FormatSteeringUpdatesMarkdown(options.SteeringNotes);
+            steeringMarkdown = TaskSteeringService.FormatSteeringUpdatesMarkdown(options.SteeringNotes);
             if (!string.IsNullOrWhiteSpace(steeringMarkdown))
             {
                 steeringNoteCount = options.SteeringNotes.Count;
@@ -808,6 +815,17 @@ public static class WorkflowPromptComposer
         }
 
         string volatilePrompt = volatileSb.ToString().TrimEnd();
+        string reuseDeltaVolatilePrompt = BuildReuseDeltaVolatileStepPrompt(
+            run,
+            step,
+            title,
+            ctx,
+            effectiveStepToken,
+            renderedPrompt,
+            renderedOutputs,
+            options.DiffMarkdown,
+            steeringMarkdown,
+            options.StepAdvanceLine);
         string fullPrompt = string.IsNullOrEmpty(stablePrefix)
             ? volatilePrompt
             : $"{stablePrefix}\n\n{volatilePrompt}";
@@ -840,7 +858,140 @@ public static class WorkflowPromptComposer
             volatilePrompt,
             renderedResourceLock,
             renderedCheckpointLabel,
-            steeringNoteCount);
+            steeringNoteCount,
+            reuseDeltaVolatilePrompt);
+    }
+
+    private static string BuildReuseDeltaVolatileStepPrompt(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep step,
+        string title,
+        WorkflowTemplateContext ctx,
+        string? effectiveStepToken,
+        string renderedPrompt,
+        IReadOnlyList<RenderedWorkflowArtifact> renderedOutputs,
+        string? diffMarkdown,
+        string? steeringMarkdown,
+        string? stepAdvanceLine)
+    {
+        // U2 不可变瘦身版（专供槽位复用 R2+ 追发）：
+        // 省略 R1 已发防嵌套约束、固定审查准则样板、详述退出条件、步级 Skills 与检索知识，
+        // 仅保留轮次头 + 增量动态指令（新指纹/产物/驳回摘要）+ 增量 Diff + 补充指令 + 单行 StepToken/wf advance。
+        StringBuilder sb = new();
+        sb.Append("## R").Append(ctx.RunRound)
+            .Append(" #").Append(ctx.StepGlobalAttempt)
+            .Append("：`").Append(step.Id).Append("`（").Append(title).AppendLine("）");
+
+        string deltaDirective = ExtractReuseDeltaDirective(renderedPrompt);
+        if (!string.IsNullOrWhiteSpace(deltaDirective))
+        {
+            sb.AppendLine(deltaDirective);
+        }
+
+        if (renderedOutputs.Count > 0)
+        {
+            sb.Append("- 产物：").AppendLine(string.Join("、", renderedOutputs.Select(o => $"`{o.Path}`")));
+        }
+
+        if (step.Kind == WorkflowStepKind.Decision && step.Branches.Count > 0)
+        {
+            sb.Append("- 分支：").AppendLine(string.Join(" | ", step.Branches.Select(b => $"`{b.Name}`->{b.Target}")));
+        }
+
+        if (!string.IsNullOrWhiteSpace(diffMarkdown))
+        {
+            sb.AppendLine();
+            sb.AppendLine("### 变更差异上下文（Diff）");
+            sb.AppendLine(diffMarkdown.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(steeringMarkdown))
+        {
+            sb.AppendLine();
+            sb.AppendLine(steeringMarkdown.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveStepToken)
+            && step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
+        {
+            if (!string.IsNullOrWhiteSpace(stepAdvanceLine))
+            {
+                sb.AppendLine(stepAdvanceLine.Trim());
+            }
+            else if (step.Kind == WorkflowStepKind.Decision)
+            {
+                sb.Append("- **完成回传**（StepToken=`").Append(effectiveStepToken)
+                    .Append("`）：`agentboard wf advance ").Append(run.RunId)
+                    .Append(" --token \"").Append(effectiveStepToken)
+                    .AppendLine("\" --branch \"<所选分支>\" -m \"决策摘要\"`");
+            }
+            else
+            {
+                sb.Append("- **完成回传**（StepToken=`").Append(effectiveStepToken)
+                    .Append("`）：`agentboard wf advance ").Append(run.RunId)
+                    .Append(" --token \"").Append(effectiveStepToken)
+                    .AppendLine("\" -m \"产出摘要\"`");
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string ExtractReuseDeltaDirective(string renderedPrompt)
+    {
+        if (string.IsNullOrWhiteSpace(renderedPrompt))
+        {
+            return string.Empty;
+        }
+
+        const int maxDirectiveBytes = 480;
+        StringBuilder sb = new();
+        int usedBytes = 0;
+
+        foreach (string rawLine in renderedPrompt.Replace("\r\n", "\n").Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line.StartsWith("要求：", StringComparison.Ordinal) ||
+                line.StartsWith("要求:", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            if (line.StartsWith("审查准则：", StringComparison.Ordinal) ||
+                line.StartsWith("审查准则:", StringComparison.Ordinal) ||
+                line.StartsWith("报告首部必须包含", StringComparison.Ordinal) ||
+                line.StartsWith("`Verdict:", StringComparison.Ordinal) ||
+                line.StartsWith("`blockingFindings:", StringComparison.Ordinal) ||
+                line.StartsWith("`p0Findings:", StringComparison.Ordinal) ||
+                line.StartsWith("并逐条以", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int lineBytes = Encoding.UTF8.GetByteCount(line) + (sb.Length > 0 ? 1 : 0);
+            if (usedBytes + lineBytes > maxDirectiveBytes)
+            {
+                if (sb.Length == 0)
+                {
+                    sb.Append(TruncateUtf8Bytes(line, maxDirectiveBytes));
+                }
+                break;
+            }
+
+            if (sb.Length > 0)
+            {
+                sb.Append('\n');
+            }
+            sb.Append(line);
+            usedBytes += lineBytes;
+        }
+
+        return sb.ToString();
     }
 
     public static (string Markdown, int IncludedCount) FormatKnowledgeWithinBudget(

@@ -1443,7 +1443,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         Enum_CancelCascadePolicy cascadePolicy,
         bool cleanupWorktree,
         string? reason,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? callerSessionId = null)
     {
         IReadOnlyList<TaskItem> cancelledTasks = _boardService.CancelTask(taskId, cascadePolicy, reason);
 
@@ -1465,11 +1466,17 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
             _mergeWaitHub?.NotifyCancelled(item.Id, reason ?? "工单已撤销");
 
-            string? skipBoundSessionId = item.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession &&
-                                         !string.IsNullOrWhiteSpace(item.SessionId)
-                ? item.SessionId.Trim()
-                : null;
-            List<string> sessionIdsToCancel = CollectAssociatedSessionIdsForCancel(item, skipBoundSessionId);
+            List<string> sessionIdsToCancel = CollectAssociatedSessionIdsForCancel(
+                item,
+                callerSessionId,
+                out List<string> protectedSessionIds);
+            if (protectedSessionIds.Count > 0)
+            {
+                _boardService.AppendTaskNotice(
+                    item.Id,
+                    $"取消工单时已保护并跳过 {protectedSessionIds.Count} 个发起者/协调者会话（仅解除关联，未中止原会话）：{string.Join(", ", protectedSessionIds)}");
+            }
+
             bool cancelledAnySession = false;
             foreach (string sid in sessionIdsToCancel)
             {
@@ -1809,10 +1816,55 @@ public sealed class TaskExecutionCoordinator : IDisposable
         return claimed;
     }
 
-    private static List<string> CollectAssociatedSessionIdsForCancel(TaskItem item, string? skipBoundSessionId)
+    private static List<string> CollectAssociatedSessionIdsForCancel(
+        TaskItem item,
+        string? callerSessionId,
+        out List<string> protectedSessionIds)
     {
+        HashSet<string> excludedSessionIds = new(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(callerSessionId))
+        {
+            excludedSessionIds.Add(callerSessionId.Trim());
+        }
+
+        foreach (TaskSessionRecord rec in item.SessionRecords)
+        {
+            if (string.IsNullOrWhiteSpace(rec.SessionId))
+            {
+                continue;
+            }
+
+            if (string.Equals(rec.Purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rec.Purpose, "OrchestratorBindWait", StringComparison.OrdinalIgnoreCase))
+            {
+                excludedSessionIds.Add(rec.SessionId.Trim());
+            }
+        }
+
+        if (item.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
+            && !string.IsNullOrWhiteSpace(item.SessionId))
+        {
+            excludedSessionIds.Add(item.SessionId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.CreatorSessionId))
+        {
+            string creatorSid = item.CreatorSessionId.Trim();
+            bool isDispatchedPrimaryWorkerSession = item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession
+                && !string.IsNullOrWhiteSpace(item.SessionId)
+                && string.Equals(item.SessionId.Trim(), creatorSid, StringComparison.OrdinalIgnoreCase)
+                && !excludedSessionIds.Contains(creatorSid);
+            if (!isDispatchedPrimaryWorkerSession)
+            {
+                excludedSessionIds.Add(creatorSid);
+            }
+        }
+
         List<string> result = [];
+        List<string> skippedProtected = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenProtected = new(StringComparer.OrdinalIgnoreCase);
 
         void TryAdd(string? rawSid)
         {
@@ -1822,9 +1874,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
 
             string trimmed = rawSid.Trim();
-            if (!string.IsNullOrWhiteSpace(skipBoundSessionId) &&
-                string.Equals(trimmed, skipBoundSessionId, StringComparison.OrdinalIgnoreCase))
+            if (excludedSessionIds.Contains(trimmed))
             {
+                if (seenProtected.Add(trimmed))
+                {
+                    skippedProtected.Add(trimmed);
+                }
                 return;
             }
 
@@ -1844,6 +1899,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             TryAdd(rec.SessionId);
         }
 
+        protectedSessionIds = skippedProtected;
         return result;
     }
 

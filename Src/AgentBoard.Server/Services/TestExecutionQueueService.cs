@@ -22,6 +22,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 {
     private const int STEP_SNIPPET_LIMIT = 2400;
 
+    private static readonly HashSet<string> EmptyFlakySnapshot = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly TaskBoardService _boardService;
     private readonly IProcessRunner _processRunner;
     private readonly BoardChangeNotifier _notifier;
@@ -40,6 +42,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private readonly Dictionary<string, long> _runEnqueueSequence = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _completedOrder = [];
     private readonly Dictionary<long, TestFailureEvidence> _latestFailureEvidence = [];
+    private readonly Dictionary<string, TestRunFailureAnalysis> _runFailureAnalysis = new(StringComparer.OrdinalIgnoreCase);
     private long _nextEnqueueSequence;
 
     public TestExecutionQueueService(
@@ -505,6 +508,42 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         out string? verifiedRunId)
         => _verifiedTreeService.TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, effectiveConfig, out verifiedRunId);
 
+    public bool TryFindReusableVerifiedCandidate(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        VcsCandidateSnapshot? candidateSnapshot,
+        BoardProjectConfig? effectiveConfig,
+        [NotNullWhen(true)] out PersistedVerifiedTree? matched)
+        => _verifiedTreeService.TryFindReusableVerifiedCandidate(
+            taskId,
+            verifyPreset,
+            filter,
+            testTarget,
+            candidateSnapshot,
+            effectiveConfig,
+            out matched);
+
+    public bool TryFindReusableVerifiedCandidate(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        VcsCandidateSnapshot? candidateSnapshot,
+        BoardProjectConfig? effectiveConfig,
+        [NotNullWhen(true)] out PersistedVerifiedTree? matched,
+        out string? rejectReason)
+        => _verifiedTreeService.TryFindReusableVerifiedCandidate(
+            taskId,
+            verifyPreset,
+            filter,
+            testTarget,
+            candidateSnapshot,
+            effectiveConfig,
+            out matched,
+            out rejectReason);
+
     public bool TryGetVerifiedTreeRecord(
         long taskId,
         string? verifyPreset,
@@ -658,7 +697,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             int pos = GetQueuePositionUnderLock(entry.RunId);
             long? waitEst = pos > 0 ? ComputeQueuedWaitEstimatesUnderLock(cpuCores).GetValueOrDefault(entry.RunId) : null;
-            return entry.ToRecord(pos, _durationStats, cpuCores, waitEst);
+            return EnrichRecordUnderLock(entry.ToRecord(pos, _durationStats, cpuCores, waitEst));
         }
     }
 
@@ -682,7 +721,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 .FirstOrDefault();
             if (running is not null)
             {
-                return running.ToRecord(0, _durationStats, cpuCores);
+                return EnrichRecordUnderLock(running.ToRecord(0, _durationStats, cpuCores));
             }
 
             for (int i = 0; i < _queued.Count; i++)
@@ -690,7 +729,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 if (_queued[i].TaskId == taskId)
                 {
                     long? waitEst = ComputeQueuedWaitEstimatesUnderLock(cpuCores).GetValueOrDefault(_queued[i].RunId);
-                    return _queued[i].ToRecord(i + 1, _durationStats, cpuCores, waitEst);
+                    return EnrichRecordUnderLock(_queued[i].ToRecord(i + 1, _durationStats, cpuCores, waitEst));
                 }
             }
 
@@ -698,7 +737,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 if (_allRuns.TryGetValue(id, out TestQueueEntry? item) && item.TaskId == taskId)
                 {
-                    return item.ToRecord(0, _durationStats, cpuCores);
+                    return EnrichRecordUnderLock(item.ToRecord(0, _durationStats, cpuCores));
                 }
             }
 
@@ -718,7 +757,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             if (entry.IsTerminal)
             {
-                return entry.ToRecord(0);
+                return EnrichRecordUnderLock(entry.ToRecord(0));
             }
         }
 
@@ -1004,11 +1043,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             List<TestRunRecord> running = _running.Values
                 .OrderBy(item => item.StartedAtUtc)
-                .Select(item => item.ToRecord(0, _durationStats, cpuCores))
+                .Select(item => EnrichRecordUnderLock(item.ToRecord(0, _durationStats, cpuCores)))
                 .ToList();
 
             List<TestRunRecord> queued = _queued
-                .Select((item, idx) => item.ToRecord(idx + 1, _durationStats, cpuCores, waitEstimates.GetValueOrDefault(item.RunId)))
+                .Select((item, idx) => EnrichRecordUnderLock(item.ToRecord(idx + 1, _durationStats, cpuCores, waitEstimates.GetValueOrDefault(item.RunId))))
                 .ToList();
 
             List<TestRunRecord> recentCompleted = [];
@@ -1016,7 +1055,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 if (_allRuns.TryGetValue(id, out TestQueueEntry? item))
                 {
-                    recentCompleted.Add(item.ToRecord(0, _durationStats, cpuCores));
+                    recentCompleted.Add(EnrichRecordUnderLock(item.ToRecord(0, _durationStats, cpuCores)));
                 }
             }
 
@@ -1818,6 +1857,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 return;
             }
 
+            // 严格在调用 _testProfiler.RecordRunResults 之前采样历史双态波动 Flaky 快照，
+            // 彻底杜绝“历史一直绿、本轮首败”被当场计入 Flaky 后误判重试。
+            IReadOnlySet<string> priorKnownFlakyKeys = _testProfiler?.GetKnownFlakySnapshotBeforeRecord()
+                ?? EmptyFlakySnapshot;
+
             TestRunProfileSummary? capturedProfile = null;
             if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0)
             {
@@ -1892,6 +1936,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
 
             string fullLogText = fullLog.ToString();
+            TestRunFailureAnalysis? failureAnalysis = allSucceeded
+                ? null
+                : AnalyzeRunFailure(stepResults, coverageDropTripped, failureMessage, fullLogText, priorKnownFlakyKeys);
             TestFailureEvidence? capturedFailureEvidence = null;
             if (!allSucceeded)
             {
@@ -1922,8 +1969,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
 
             Enum_TestRunStatus finalStatus = allSucceeded ? Enum_TestRunStatus.Succeeded : Enum_TestRunStatus.Failed;
+            string? presetCommandHash = allSucceeded && reusableForMerge && !string.IsNullOrWhiteSpace(verifiedTreeHash)
+                ? VerifiedTreeReuseService.ComputePresetCommandHash(effectiveConfig, entry.VerifyPreset)
+                : null;
             bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
             DateTimeOffset endedAtUtc;
+            TestRunRecord completedRecord;
             lock (_syncRoot)
             {
                 _running.Remove(entry.RunId);
@@ -1931,6 +1982,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 entry.StepResults = [.. stepResults];
                 entry.MarkCompleted(finalStatus, summary, allSucceeded ? null : failureMessage, reusableForMerge);
                 endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
+
+                if (failureAnalysis is not null)
+                {
+                    _runFailureAnalysis[entry.RunId] = failureAnalysis;
+                }
+                else
+                {
+                    _runFailureAnalysis.Remove(entry.RunId);
+                }
 
                 if (allSucceeded)
                 {
@@ -1943,6 +2003,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                                 entry.VerifyPreset,
                                 verifiedTreeHash,
                                 verifiedCommitHash,
+                                presetCommandHash,
                                 entry.RunId,
                                 currentSeq,
                                 out string presetKey,
@@ -1954,7 +2015,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                                 verifiedTreeHash,
                                 verifiedCommitHash,
                                 entry.RunId,
-                                verifiedAtUtc);
+                                verifiedAtUtc,
+                                presetCommandHash);
                         }
                     }
                 }
@@ -1966,11 +2028,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 RecordCompletedUnderLock(entry);
                 _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
                 PumpQueueUnderLock(hasExecutableMergeWork);
+                completedRecord = EnrichRecordUnderLock(entry.ToRecord(0));
             }
 
             entry.DisposeCancellation();
             await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
-            entry.SignalCompleted();
+            entry.CompletionTcs.TrySetResult(completedRecord);
             _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}", _boardService.Config.RepositoryId);
             finalized = true;
         }
@@ -1991,24 +2054,34 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             if (!finalized)
             {
                 fullLog.AppendLine($"[FatalException] {ex}");
-                string? errLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fullLog.ToString());
+                string fatalLogText = fullLog.ToString();
+                TestRunFailureAnalysis fatalAnalysis = AnalyzeRunFailure(
+                    entry.AccumulatedStepResults,
+                    coverageDropTripped: false,
+                    ex.Message,
+                    fatalLogText,
+                    EmptyFlakySnapshot);
+                string? errLogPath = _persistenceWorker.TryPersistLogFile(_boardService.Config, entry.RunId, fatalLogText);
                 bool hasExecutableMergeWorkOnError = _boardService.HasExecutableMergeWork();
                 DateTimeOffset endedAtUtc;
+                TestRunRecord fatalRecord;
                 lock (_syncRoot)
                 {
                     _running.Remove(entry.RunId);
                     entry.LogFilePath = errLogPath;
                     entry.StepResults = [.. entry.AccumulatedStepResults];
                     entry.MarkCompleted(Enum_TestRunStatus.Failed, $"托管测试异常终止：{ex.Message}", ex.Message, reusableForMerge: false);
+                    _runFailureAnalysis[entry.RunId] = fatalAnalysis;
                     endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
                     RecordCompletedUnderLock(entry);
                     _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Failed, endedAtUtc);
                     PumpQueueUnderLock(hasExecutableMergeWorkOnError);
+                    fatalRecord = EnrichRecordUnderLock(entry.ToRecord(0));
                 }
 
                 entry.DisposeCancellation();
                 await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
-                entry.SignalCompleted();
+                entry.CompletionTcs.TrySetResult(fatalRecord);
                 _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}", _boardService.Config.RepositoryId);
                 finalized = true;
             }
@@ -2125,9 +2198,116 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             {
                 _allRuns.Remove(oldest);
                 _runEnqueueSequence.Remove(oldest);
+                _runFailureAnalysis.Remove(oldest);
             }
         }
     }
+
+    private TestRunRecord EnrichRecordUnderLock(TestRunRecord record)
+    {
+        if (_runFailureAnalysis.TryGetValue(record.RunId, out TestRunFailureAnalysis? analysis))
+        {
+            return record.WithFailureAnalysis(
+                analysis.FailedCases,
+                analysis.HasCompileError,
+                analysis.AllFailuresKnownFlakyPriorToRun,
+                analysis.PriorFlakyMatchedCases);
+        }
+
+        return record;
+    }
+
+    public static TestRunFailureAnalysis AnalyzeRunFailure(
+        IReadOnlyList<TestRunStepResult> stepResults,
+        bool coverageDropTripped,
+        string? failureMessage,
+        string? fullLogText,
+        IReadOnlySet<string> priorKnownFlakyKeys)
+    {
+        List<TestRunFailedCaseSummary> allFailedCases = [];
+        HashSet<string> seenCaseKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (TestRunStepResult step in stepResults)
+        {
+            if (step.CollectedReport is null || step.CollectedReport.Cases.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (ParsedTestCaseResult tc in step.CollectedReport.Cases)
+            {
+                if (!string.Equals(tc.Outcome, "Failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string suite = string.IsNullOrWhiteSpace(tc.SuiteKey) ? "default" : tc.SuiteKey.Trim();
+                string name = tc.CaseName?.Trim() ?? string.Empty;
+                string caseKey = TestProfilerService.BuildFlakyCaseKey(suite, name);
+                if (!seenCaseKeys.Add(caseKey))
+                {
+                    continue;
+                }
+
+                allFailedCases.Add(new TestRunFailedCaseSummary
+                {
+                    SuiteKey = suite,
+                    CaseName = name,
+                    ErrorFirstLine = TestRunRecord.ExtractFirstErrorLine(tc.ErrorSummary, TestRunRecord.MAX_FAILED_CASE_LINE_CHARS)
+                });
+            }
+        }
+
+        bool hasCompileError = TestRunRecord.DetectHasCompileError(stepResults, failureMessage, fullLogText);
+        List<TestRunFailedCaseSummary> topFailedCases = allFailedCases
+            .Take(TestRunRecord.MAX_FAILED_CASES_TOP)
+            .ToList();
+
+        List<string> matchedPriorFlaky = [];
+        foreach (TestRunFailedCaseSummary fc in allFailedCases)
+        {
+            if (priorKnownFlakyKeys.Contains(fc.CaseKey))
+            {
+                matchedPriorFlaky.Add(fc.CaseKey);
+            }
+        }
+
+        // 5 重 Fail-Closed 判定：
+        // 1) 无编译错误且非覆盖率骤降拦截；
+        // 2) StepResults.Count > 0 且至少存在 1 个失败/非零步骤；
+        // 3) 所有非零步均产出了结构化报告（CollectedReports > 0 && TotalCases > 0 && FailedCases > 0）；
+        // 4) 1 <= 全部失败用例总数 <= 5（FailedCases.Count == 0 恒为 false）；
+        // 5) 全部失败用例 100% 命中运行前采样的历史 Flaky 快照。
+        List<TestRunStepResult> nonZeroSteps = stepResults
+            .Where(static s => s.ExitCode != 0 || !s.Succeeded)
+            .ToList();
+        bool allNonZeroStepsHaveStructuredFailures = nonZeroSteps.Count > 0 &&
+            nonZeroSteps.All(static s =>
+                s.CollectedReport is not null &&
+                s.CollectedReport.Cases.Count > 0 &&
+                s.CollectedReport.Cases.Any(static c => string.Equals(c.Outcome, "Failed", StringComparison.OrdinalIgnoreCase)));
+
+        bool allFailuresKnownFlakyPriorToRun =
+            !coverageDropTripped &&
+            !hasCompileError &&
+            stepResults.Count > 0 &&
+            allNonZeroStepsHaveStructuredFailures &&
+            allFailedCases.Count >= 1 &&
+            allFailedCases.Count <= 5 &&
+            matchedPriorFlaky.Count == allFailedCases.Count;
+
+        return new TestRunFailureAnalysis(
+            topFailedCases,
+            hasCompileError,
+            allFailuresKnownFlakyPriorToRun,
+            matchedPriorFlaky);
+    }
+
+    public sealed record TestRunFailureAnalysis(
+        IReadOnlyList<TestRunFailedCaseSummary> FailedCases,
+        bool HasCompileError,
+        bool AllFailuresKnownFlakyPriorToRun,
+        IReadOnlyList<string> PriorFlakyMatchedCases);
 
     private static string BuildRunId(long taskId, string prefix = "t")
     {

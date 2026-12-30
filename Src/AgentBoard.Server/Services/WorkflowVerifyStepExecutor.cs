@@ -347,38 +347,37 @@ public sealed class WorkflowVerifyStepExecutor
             return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken).ConfigureAwait(false);
         }
 
-        // 托管测试门禁前先按范围自动提交未提交改动（严格在检查 preSnap.IsClean 之前）
+        // 托管测试门禁前先按范围自动提交未提交改动（严格在采集 preSnap 与检查 preSnap.IsClean 之前）
         await _callbacks.TryPrepareCandidateAsync(task, $"verify:test_queue:{step.Id}", cancellationToken)
             .ConfigureAwait(false);
 
-        if (step.RequireCleanCandidate)
-        {
-            VcsCandidateSnapshot preSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-            if (!preSnap.IsClean)
-            {
-                string dirtyList = preSnap.DirtyFiles.Count > 0
-                    ? string.Join(", ", preSnap.DirtyFiles.Take(8))
-                    : (_vcsProvider.Capabilities.SupportsLocalCommit ? "存在未提交变更" : "存在未清理变更");
-                string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
-                    ? $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。"
-                    : $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先清理或确认工作区改动后再重测。";
-                await _callbacks.AdvanceServerStepUnderGateAsync(
-                    taskId,
-                    run.RunId,
-                    exec.ExecutionId,
-                    run.CurrentStepToken!,
-                    graph,
-                    succeeded: false,
-                    verdict: "fail",
-                    summary: dirtySummary,
-                    error: "WORKSPACE_DIRTY_BEFORE_TEST",
-                    candidateFingerprint: null,
-                    testRunId: null,
-                    artifactPath: null,
-                    gate).ConfigureAwait(false);
+        // 全 6-VCS 统一在 PrepareCandidateAsync 之后采集候选快照，同时服务 RequireCleanCandidate 与 Fail-Closed 同树指纹复用
+        VcsCandidateSnapshot preSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
 
-                return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken).ConfigureAwait(false);
-            }
+        if (step.RequireCleanCandidate && !preSnap.IsClean)
+        {
+            string dirtyList = preSnap.DirtyFiles.Count > 0
+                ? string.Join(", ", preSnap.DirtyFiles.Take(8))
+                : (_vcsProvider.Capabilities.SupportsLocalCommit ? "存在未提交变更" : "存在未清理变更");
+            string dirtySummary = _vcsProvider.Capabilities.SupportsLocalCommit
+                ? $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先 git commit 后再重测。"
+                : $"执行托管测试前工作区不干净（requireCleanCandidate=true）：{dirtyList}，请先清理或确认工作区改动后再重测。";
+            await _callbacks.AdvanceServerStepUnderGateAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: dirtySummary,
+                error: "WORKSPACE_DIRTY_BEFORE_TEST",
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null,
+                gate).ConfigureAwait(false);
+
+            return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken).ConfigureAwait(false);
         }
 
         ComposedWorkflowStepPrompt composed = _promptBuilder.ComposeStepPrompt(run, graph, step, task);
@@ -387,6 +386,61 @@ public sealed class WorkflowVerifyStepExecutor
             : composed.RenderedVerifyPreset.Trim();
         string? filter = string.IsNullOrWhiteSpace(composed.RenderedFilter) ? null : composed.RenderedFilter.Trim();
         string? testTarget = string.IsNullOrWhiteSpace(composed.RenderedTestTarget) ? null : composed.RenderedTestTarget.Trim();
+
+        // 全 6-VCS Fail-Closed 同树指纹测试复用：命中时直接沿 onPass 短路推进并写回 candidateFingerprint 与 testRunId
+        BoardProjectConfig effectiveVerifyConfig = BoardConfigHotReloader
+            .ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath)
+            .EffectiveConfig;
+        if (_testQueueService.TryFindReusableVerifiedCandidate(
+            taskId,
+            verifyPreset,
+            filter,
+            testTarget,
+            preSnap,
+            effectiveVerifyConfig,
+            out PersistedVerifiedTree? matchedVerified,
+            out _))
+        {
+            string shortFp = preSnap.Fingerprint[..Math.Min(12, preSnap.Fingerprint.Length)];
+            string reuseSummary =
+                $"reused_clean_commit_test_pass: 当前工作区干净且精确候选指纹（{shortFp}）与预设命令哈希已通过托管测试（preset={matchedVerified.PresetKey}, testRunId={matchedVerified.RunId}），短路跳过重复测试。";
+            Dictionary<string, string> reuseFields = new(StringComparer.Ordinal)
+            {
+                ["reusedCleanCommitTestPass"] = "true",
+                ["reusedTestRunId"] = matchedVerified.RunId,
+                ["verifiedPreset"] = matchedVerified.PresetKey,
+                ["candidateFingerprint"] = preSnap.Fingerprint
+            };
+
+            _boardService.AppendTaskNotice(
+                taskId,
+                $"工作流验证步骤 '{step.Id}' 命中同树指纹测试复用（reused_clean_commit_test_pass，Fingerprint={shortFp}, ReusedTestRunId={matchedVerified.RunId}, Preset={matchedVerified.PresetKey}）。");
+
+            bool advanced = await _callbacks.AdvanceServerStepUnderGateAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: true,
+                verdict: "pass",
+                summary: reuseSummary,
+                error: null,
+                candidateFingerprint: preSnap.Fingerprint,
+                testRunId: matchedVerified.RunId,
+                artifactPath: null,
+                gate,
+                fields: reuseFields).ConfigureAwait(false);
+
+            if (advanced)
+            {
+                return await _callbacks.DriveCurrentStepUnderGateAsync(taskId, run.RunId, gate, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            WorkflowRunRecord latestAfterReuse = _workflowRepository.GetRun(run.RunId) ?? run;
+            return _callbacks.BuildOperationSuccess(latestAfterReuse, graph, taskId, composed);
+        }
 
         // 先落盘 WaitingVerify 状态并更新探针，防止入队瞬间有外部测试请求顶替；
         // 异步检查工作区/指纹期间若工作流已被取消或步骤已切换，严禁写回旧状态或继续入队测试。
@@ -1296,8 +1350,111 @@ public sealed class WorkflowVerifyStepExecutor
             }
         }
 
-        string summary = extraError ?? finished.Summary ?? (passed ? "托管测试验证通过。" : "托管测试验证未通过。");
-        string? error = passed ? null : (extraError ?? finished.ErrorMessage ?? summary);
+        // 原子 Flaky 自动重试（硬上限 1 次，先 SQLite CAS 落库 FlakyAutoRetried=1 后在事务外重入队；不耗 LoopDomainIterations、不推进失败边）
+        if (!passed
+            && extraError is null
+            && finished.AllFailuresKnownFlakyPriorToRun
+            && _testQueueService is not null
+            && task is not null)
+        {
+            string matchedCasesText = finished.PriorFlakyMatchedCases.Count > 0
+                ? string.Join(", ", finished.PriorFlakyMatchedCases.Take(5))
+                : string.Join(", ", finished.FailedCases.Take(5).Select(static fc => fc.DisplayName));
+
+            bool markedForFlakyRetry = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            {
+                WorkflowRunRecord? txRun = _workflowRepository.GetRun(runId);
+                if (txRun is null
+                    || txRun.IsTerminal
+                    || !string.Equals(txRun.CurrentStepToken, stepToken, StringComparison.Ordinal)
+                    || !string.Equals(txRun.CurrentExecutionId, executionId, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                if (!_workflowRepository.TryMarkStepFlakyAutoRetried(runId, executionId))
+                {
+                    return false;
+                }
+
+                repo.AppendEvent(
+                    taskId,
+                    Enum_EventKind.SystemNotice,
+                    $"[FLAKY_TEST_DETECTED] 托管测试 {testRunId} 的全部失败用例均命中运行前历史波动快照（{matchedCasesText}），已自动触发唯一 1 次 Flaky 重试（不消耗循环轮次、不推进失败边；请后续治理该不稳定用例技术债）。",
+                    $"RunId={runId}; StepId={step.Id}; ExecId={executionId}; TestRunId={testRunId}; FlakyAutoRetried=1");
+                return true;
+            }, r => r ? $"workflow_flaky_auto_retry:{taskId}" : null);
+
+            if (markedForFlakyRetry)
+            {
+                ComposedWorkflowStepPrompt retryComposed = _promptBuilder.ComposeStepPrompt(latestRun, graph, step, task);
+                string? retryPreset = string.IsNullOrWhiteSpace(retryComposed.RenderedVerifyPreset)
+                    ? task.VerifyPreset
+                    : retryComposed.RenderedVerifyPreset.Trim();
+                string? retryFilter = string.IsNullOrWhiteSpace(retryComposed.RenderedFilter)
+                    ? null
+                    : retryComposed.RenderedFilter.Trim();
+                string? retryTarget = string.IsNullOrWhiteSpace(retryComposed.RenderedTestTarget)
+                    ? null
+                    : retryComposed.RenderedTestTarget.Trim();
+
+                try
+                {
+                    TestRunRecord retryTestRun = await _testQueueService
+                        .EnqueueWorkflowManagedTestRunAsync(taskId, retryPreset, retryFilter, retryTarget, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    bool shouldObserveRetry = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                    {
+                        WorkflowRunRecord? txRun = _workflowRepository.GetRun(runId);
+                        WorkflowStepExecutionRecord? txExec = _workflowRepository.GetStepExecution(executionId);
+                        if (txRun is null
+                            || txRun.IsTerminal
+                            || !string.Equals(txRun.CurrentExecutionId, executionId, StringComparison.Ordinal)
+                            || !string.Equals(txRun.CurrentStepToken, stepToken, StringComparison.Ordinal)
+                            || txExec is null
+                            || txExec.Status != WorkflowStepExecutionStatus.WaitingVerify)
+                        {
+                            return false;
+                        }
+
+                        txExec.TestRunId = retryTestRun.RunId;
+                        _workflowRepository.UpdateStepExecution(txExec);
+                        repo.AppendEvent(
+                            taskId,
+                            Enum_EventKind.SystemNotice,
+                            $"工作流验证步骤 '{step.Id}' 已提交 Flaky 自动重试托管测试（TestRunId={retryTestRun.RunId}，前次失败 TestRunId={testRunId}）。",
+                            $"RunId={runId}; StepId={step.Id}; RetryTestRunId={retryTestRun.RunId}; PreviousTestRunId={testRunId}");
+                        return true;
+                    }, r => r ? $"workflow_flaky_retry_enqueued:{taskId}" : null);
+
+                    if (shouldObserveRetry)
+                    {
+                        StartManagedTestObserver(taskId, runId, executionId, stepToken, retryTestRun.RunId);
+                        return;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "工单 #{TaskId} 工作流验证步骤 '{StepId}'（Exec={ExecId}）Flaky 自动重试重入队失败，回退常规失败推进",
+                        taskId,
+                        step.Id,
+                        executionId);
+                }
+            }
+        }
+
+        string? failureDiagnostic = passed ? null : finished.BuildFailureDiagnosticSummary();
+        string summary = passed
+            ? (finished.Summary ?? "托管测试验证通过。")
+            : (extraError is not null
+                ? (string.IsNullOrWhiteSpace(finished.LogFilePath)
+                    ? extraError
+                    : $"{extraError}\n完整日志：{finished.LogFilePath.Trim()}")
+                : failureDiagnostic!);
+        string? error = passed ? null : (extraError ?? failureDiagnostic);
 
         _stateProbe.EnterServerSideTransition(taskId);
         try

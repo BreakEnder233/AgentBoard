@@ -51,6 +51,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     PresetKey TEXT NOT NULL,
                     TreeHash TEXT NOT NULL,
                     CommitHash TEXT NULL,
+                    PresetCommandHash TEXT NULL,
                     RunId TEXT NOT NULL,
                     VerifiedAtUtc TEXT NOT NULL,
                     PRIMARY KEY (TaskId, PresetKey)
@@ -115,6 +116,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             command.ExecuteNonQuery();
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "CommitHash", "TEXT NULL", tx);
+            SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "PresetCommandHash", "TEXT NULL", tx);
 
             using SqliteCommand pruneFlaky = SqliteConnectionHelper.CreateCommand(
                 connection,
@@ -214,11 +216,12 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
         SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
-                INSERT INTO VerifiedTestTrees (TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc)
-                VALUES ($taskId, $presetKey, $treeHash, $commitHash, $runId, $verifiedAtUtc)
+                INSERT INTO VerifiedTestTrees (TaskId, PresetKey, TreeHash, CommitHash, PresetCommandHash, RunId, VerifiedAtUtc)
+                VALUES ($taskId, $presetKey, $treeHash, $commitHash, $presetCommandHash, $runId, $verifiedAtUtc)
                 ON CONFLICT(TaskId, PresetKey) DO UPDATE SET
                     TreeHash = excluded.TreeHash,
                     CommitHash = excluded.CommitHash,
+                    PresetCommandHash = excluded.PresetCommandHash,
                     RunId = excluded.RunId,
                     VerifiedAtUtc = excluded.VerifiedAtUtc;
                 """);
@@ -226,6 +229,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             command.Parameters.AddWithValue("$presetKey", record.PresetKey);
             command.Parameters.AddWithValue("$treeHash", record.TreeHash);
             command.Parameters.AddWithValue("$commitHash", (object?)record.CommitHash ?? DBNull.Value);
+            command.Parameters.AddWithValue("$presetCommandHash", (object?)record.PresetCommandHash ?? DBNull.Value);
             command.Parameters.AddWithValue("$runId", record.RunId);
             command.Parameters.AddWithValue("$verifiedAtUtc", record.VerifiedAtUtc.ToString("O", CultureInfo.InvariantCulture));
             command.ExecuteNonQuery();
@@ -238,7 +242,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
         {
             List<PersistedVerifiedTree> rows = [];
             using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
-                SELECT TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc
+                SELECT TaskId, PresetKey, TreeHash, CommitHash, PresetCommandHash, RunId, VerifiedAtUtc
                 FROM VerifiedTestTrees;
                 """);
             using SqliteDataReader reader = command.ExecuteReader();
@@ -250,8 +254,9 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     PresetKey = reader.GetString(1),
                     TreeHash = reader.GetString(2),
                     CommitHash = reader.IsDBNull(3) ? null : reader.GetString(3),
-                    RunId = reader.GetString(4),
-                    VerifiedAtUtc = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                    PresetCommandHash = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    RunId = reader.GetString(5),
+                    VerifiedAtUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
                 });
             }
 

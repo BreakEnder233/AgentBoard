@@ -50,6 +50,9 @@ public sealed class WorkflowStartOptions
     public string? SessionId { get; init; }
     public string? AdapterName { get; init; }
     public string? Model { get; init; }
+    public string? CreatorSessionId { get; init; }
+    public string? CreatorAdapterName { get; init; }
+    public string? OrchestratorTokenHash { get; init; }
     public IReadOnlyDictionary<string, string>? Inputs { get; init; }
     public DateTimeOffset? NowUtc { get; init; }
     public IWorkflowSkillResolver? SkillResolver { get; init; }
@@ -171,6 +174,80 @@ public sealed class WorkflowRuntimeEngine
         return step.MaxIterations;
     }
 
+    /// <summary>
+    /// 解析步骤执行期生效的模型名：若 <see cref="CompiledWorkflowStep.Model"/> 含 <c>{{...}}</c> 模板占位符，
+    /// 则结合运行期输入渲染；渲染结果为空、仍含未解析模板符或异常时安全回退至 <see cref="WorkflowRunRecord.Model"/>。
+    /// </summary>
+    public static string? ResolveStepExecutionModel(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.Model))
+        {
+            return run.Model;
+        }
+
+        string rawModel = step.Model.Trim();
+        if (!WorkflowTemplateRenderer.ContainsTemplateToken(rawModel))
+        {
+            return rawModel;
+        }
+
+        try
+        {
+            Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(run, graph);
+            WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+                graph,
+                step,
+                rootInputs,
+                Math.Max(1, run.CurrentRound));
+            string rendered = WorkflowTemplateRenderer.Render(rawModel, ctx).Trim();
+            if (!string.IsNullOrWhiteSpace(rendered) && !WorkflowTemplateRenderer.ContainsTemplateToken(rendered))
+            {
+                return rendered;
+            }
+        }
+        catch
+        {
+            // 模板渲染异常时安全回退至运行级默认模型。
+        }
+
+        return run.Model;
+    }
+
+    /// <summary>
+    /// 解析并行分支执行期生效的模型名（复用 <see cref="ResolveStepExecutionModel"/> 模板渲染与回退策略）。
+    /// </summary>
+    public static string? ResolveParallelBranchExecutionModel(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep parallelStep,
+        CompiledWorkflowParallelBranch branch)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(parallelStep);
+        ArgumentNullException.ThrowIfNull(branch);
+
+        if (string.IsNullOrWhiteSpace(branch.Model))
+        {
+            return run.Model;
+        }
+
+        string rawModel = branch.Model.Trim();
+        if (!WorkflowTemplateRenderer.ContainsTemplateToken(rawModel))
+        {
+            return rawModel;
+        }
+
+        return ResolveStepExecutionModel(run, graph, branch.ToSyntheticAgentStep(parallelStep.Next));
+    }
+
     public WorkflowStartResult StartRun(CompiledWorkflowGraph graph, WorkflowStartOptions options)
     {
         ArgumentNullException.ThrowIfNull(graph);
@@ -258,6 +335,9 @@ public sealed class WorkflowRuntimeEngine
             SessionId = options.SessionId,
             AdapterName = options.AdapterName,
             Model = options.Model,
+            CreatorSessionId = string.IsNullOrWhiteSpace(options.CreatorSessionId) ? null : options.CreatorSessionId.Trim(),
+            CreatorAdapterName = string.IsNullOrWhiteSpace(options.CreatorAdapterName) ? null : options.CreatorAdapterName.Trim(),
+            OrchestratorTokenHash = string.IsNullOrWhiteSpace(options.OrchestratorTokenHash) ? null : options.OrchestratorTokenHash.Trim(),
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -330,7 +410,7 @@ public sealed class WorkflowRuntimeEngine
                     Status = MapStepToExecutionStatus(step),
                     SessionId = initialSessionId,
                     AdapterName = step.Adapter ?? run.AdapterName,
-                    Model = step.Model ?? run.Model,
+                    Model = ResolveStepExecutionModel(run, graph, step),
                     StartedAtUtc = now
                 };
 
@@ -382,7 +462,7 @@ public sealed class WorkflowRuntimeEngine
             }
 
             (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDir) =
-                ActivateParallelStep(run, step, activeBranches, ref sequence, now);
+                ActivateParallelStep(run, graph, step, activeBranches, ref sequence, now);
             return (true, parentExec, branchExecs, parallelDir, null);
         }
 
@@ -1037,7 +1117,7 @@ public sealed class WorkflowRuntimeEngine
                     StepToken = nextStepToken,
                     Status = MapStepToExecutionStatus(nextStep),
                     AdapterName = nextStep.Adapter ?? run.AdapterName,
-                    Model = nextStep.Model ?? run.Model,
+                    Model = ResolveStepExecutionModel(run, graph, nextStep),
                     StartedAtUtc = now
                 };
 
@@ -1121,7 +1201,7 @@ public sealed class WorkflowRuntimeEngine
 
             int seqRef = nextSequence;
             (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDirective) =
-                ActivateParallelStep(run, nextStep, activeBranches, ref seqRef, now);
+                ActivateParallelStep(run, graph, nextStep, activeBranches, ref seqRef, now);
 
             return new WorkflowAdvanceResult(
                 true,
@@ -1144,6 +1224,7 @@ public sealed class WorkflowRuntimeEngine
     private static (WorkflowStepExecutionRecord ParentExec, List<WorkflowStepExecutionRecord> BranchExecs, WorkflowStepDirective Directive)
         ActivateParallelStep(
             WorkflowRunRecord run,
+            CompiledWorkflowGraph graph,
             CompiledWorkflowStep parallelStep,
             IReadOnlyList<CompiledWorkflowParallelBranch> activeBranches,
             ref int sequence,
@@ -1200,7 +1281,7 @@ public sealed class WorkflowRuntimeEngine
                 StepToken = branchToken,
                 Status = WorkflowStepExecutionStatus.Running,
                 AdapterName = branch.Adapter ?? run.AdapterName,
-                Model = branch.Model ?? run.Model,
+                Model = ResolveParallelBranchExecutionModel(run, graph, parallelStep, branch),
                 StartedAtUtc = now
             };
             branchExecs.Add(bExec);
@@ -1489,6 +1570,11 @@ public sealed class WorkflowRuntimeEngine
 
         currentExecution.Status = WorkflowStepExecutionStatus.Skipped;
         currentExecution.Verdict = "skipped";
+        if (string.IsNullOrWhiteSpace(currentExecution.Model)
+            || WorkflowTemplateRenderer.ContainsTemplateToken(currentExecution.Model))
+        {
+            currentExecution.Model = ResolveStepExecutionModel(run, graph, currentStep);
+        }
         currentExecution.Output = skippedOutput;
         currentExecution.NextStepId = skipEdge.ToStepId;
         currentExecution.TransitionEdgeKind = WorkflowEdgeKind.Skip.ToString();
@@ -1745,7 +1831,7 @@ public sealed class WorkflowRuntimeEngine
             run.CompletedAtUtc = null;
             int seqRef = Math.Max(1, nextSequence);
             (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDir) =
-                ActivateParallelStep(run, step, activeBranches, ref seqRef, now);
+                ActivateParallelStep(run, graph, step, activeBranches, ref seqRef, now);
 
             return new WorkflowStartResult(true, run, parentExec, parallelDir, [], branchExecs);
         }
@@ -1784,7 +1870,7 @@ public sealed class WorkflowRuntimeEngine
             StepToken = token,
             Status = MapStepToExecutionStatus(step),
             AdapterName = step.Adapter ?? run.AdapterName,
-            Model = step.Model ?? run.Model,
+            Model = ResolveStepExecutionModel(run, graph, step),
             StartedAtUtc = now
         };
 

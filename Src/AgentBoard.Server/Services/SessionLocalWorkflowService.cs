@@ -66,7 +66,8 @@ public sealed record SessionLocalPendingApproval(
     bool RequireNoteOnReject,
     string ApprovalNonce,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    WorkflowApprovalMode ApprovalMode = WorkflowApprovalMode.RequiredHuman);
 
 /// <summary>
 /// 全局 session_local 工作流运行服务：
@@ -658,7 +659,8 @@ public sealed class SessionLocalWorkflowService
                 RequireNoteOnReject: step.RequireNoteOnReject,
                 ApprovalNonce: run.ApprovalNonce,
                 CreatedAtUtc: run.CreatedAtUtc,
-                UpdatedAtUtc: run.UpdatedAtUtc);
+                UpdatedAtUtc: run.UpdatedAtUtc,
+                ApprovalMode: step.ApprovalMode);
         }
     }
 

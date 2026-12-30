@@ -14,6 +14,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
@@ -223,7 +224,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             vcsProvider,
             governanceService,
             reportExportService,
-            parentAuditService);
+            parentAuditService,
+            parentEscalationCoordinator);
         _logStore = logStore;
         _logger = logger ?? NullLogger<BoardMcpToolDispatcher>.Instance;
     }
@@ -345,15 +347,15 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
-                "board_create_task" => HandleCreateTask(args),
-                "board_create_task_batch" => HandleCreateTaskBatch(args),
+                "board_create_task" => HandleCreateTask(args, context),
+                "board_create_task_batch" => HandleCreateTaskBatch(args, context),
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
                 "board_complete_task" => await HandleCompleteTaskAsync(args, context, cancellationToken).ConfigureAwait(false),
-                "board_bind_wait_session" => HandleBindWaitSession(args),
+                "board_bind_wait_session" => HandleBindWaitSession(args, context),
                 "board_switch_to_new_session" => HandleSwitchToNewSession(args),
                 "board_publish_task" => HandlePublishTask(args),
-                "board_cancel_task" => await HandleCancelTaskAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_cancel_task" => await HandleCancelTaskAsync(args, context, cancellationToken).ConfigureAwait(false),
                 "board_submit_plan" => HandleSubmitPlan(args, defaultTaskId),
                 "board_start_implementation" => await HandleStartImplementationAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_submit_for_merge" => await HandleSubmitForMergeAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
@@ -372,7 +374,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
-                "board_manage_governance" => await _governanceHandler.HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel).ConfigureAwait(false),
+                "board_manage_governance" => await _governanceHandler.HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel, context).ConfigureAwait(false),
                 "board_manage_checkpoints" => await HandleManageCheckpointsAsync(args, cancellationToken, context).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_search_knowledge" => HandleSearchKnowledge(args, context.Channel),
@@ -682,17 +684,23 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             cancellationToken).ConfigureAwait(false);
     }
 
-    private object HandleBindWaitSession(JsonElement args)
+    private object HandleBindWaitSession(JsonElement args, McpToolCallContext context)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string sessionId = McpJsonArgReader.RequireString(args, "sessionId");
         string? sessionTitle = McpJsonArgReader.GetString(args, "sessionTitle");
-        string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
+        string? adapterName = McpJsonArgReader.GetString(args, "adapterName") ?? context.CallerAdapterName;
         bool wakeExistingSession = McpJsonArgReader.GetBool(args, "wakeExistingSession") ?? false;
 
         if (!wakeExistingSession)
         {
-            TaskItem registered = _boardService.RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName);
+            TaskItem registered = _boardService.RegisterSourceSessionForWrapUp(
+                taskId,
+                sessionId,
+                sessionTitle,
+                adapterName,
+                out string? issuedToken,
+                out string? warning);
             return new
             {
                 registered.Id,
@@ -700,12 +708,20 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 dispatchMode = registered.DispatchMode.ToString(),
                 registered.SessionId,
                 registered.SessionIds,
+                orchestratorToken = issuedToken,
+                warning,
                 waitCommand = (string?)null,
                 instruction = "已将当前原设计会话登记至父工单关联会话列表（归档时将一并归档）。发布全部子单与父单后，请直接向用户汇报并结束本轮，无需运行后台等待命令（避免长时间挂起触发宿主平台空闲提醒消耗冷缓存 Token）；全部子单完成后，AgentBoard 会自动拉起干净的收尾会话并附上全部子单交付摘要，新旧会话均记录在本父单下。"
             };
         }
 
-        TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle, adapterName);
+        TaskItem updated = _boardService.BindWaitingSession(
+            taskId,
+            sessionId,
+            sessionTitle,
+            adapterName,
+            out string? issuedWaitToken,
+            out string? waitWarning);
         string waitCommand = ServerHostCommandResolver.FormatWaitCommand(
             "task",
             [updated.Id.ToString(CultureInfo.InvariantCulture)],
@@ -719,6 +735,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             dispatchMode = updated.DispatchMode.ToString(),
             updated.SessionId,
             updated.SessionIds,
+            orchestratorToken = issuedWaitToken,
+            warning = waitWarning,
             waitCommand,
             instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
                 waitProfile,
@@ -1015,7 +1033,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         throw new ArgumentException("workflowRecipe/recipe 必须为 JSON 对象或合法 JSON 字符串。");
     }
 
-    private object HandleCreateTask(JsonElement args)
+    private object HandleCreateTask(JsonElement args, McpToolCallContext context)
     {
         CreateTaskRequest request = new()
         {
@@ -1043,10 +1061,12 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
-            BaseBranchOverride = McpJsonArgReader.GetString(args, "baseBranchOverride")
+            BaseBranchOverride = McpJsonArgReader.GetString(args, "baseBranchOverride"),
+            CreatorSessionId = McpJsonArgReader.GetString(args, "creatorSessionId") ?? context.CallerSessionId,
+            CreatorAdapterName = McpJsonArgReader.GetString(args, "creatorAdapterName") ?? context.CallerAdapterName
         };
 
-        TaskItem created = _boardService.CreateTask(request);
+        TaskItem created = _boardService.CreateTask(request, out string? issuedOrchestratorToken);
         return new
         {
             created.Id,
@@ -1072,16 +1092,42 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             created.ContextRefs,
             created.ExcludedScopes,
             created.AllowedScopes,
-            created.CurrentScopeRevision
+            created.CurrentScopeRevision,
+            orchestratorToken = issuedOrchestratorToken
         };
     }
 
-    private object HandleCreateTaskBatch(JsonElement args)
+    private object HandleCreateTaskBatch(JsonElement args, McpToolCallContext context)
     {
-        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty("tasks", out JsonElement tasksEl) || tasksEl.ValueKind != JsonValueKind.Array)
+        if (args.ValueKind != JsonValueKind.Object)
         {
             throw new ArgumentException("缺少 tasks 数组参数。");
         }
+
+        // 大小写不敏感顶层字段白名单校验（复用 CreateTaskBatchApiRequest.AllowedTopLevelKeys，未知字段 400 INVALID_ARGUMENTS）
+        List<string> disallowedFields = [];
+        foreach (JsonProperty prop in args.EnumerateObject())
+        {
+            if (!CreateTaskBatchApiRequest.AllowedTopLevelKeys.Contains(prop.Name))
+            {
+                disallowedFields.Add(prop.Name);
+            }
+        }
+        if (disallowedFields.Count > 0)
+        {
+            disallowedFields.Sort(StringComparer.OrdinalIgnoreCase);
+            throw new ArgumentException(
+                $"create-batch 顶层包含未识别字段：{string.Join(", ", disallowedFields)}。允许的顶层字段仅限：{string.Join(", ", CreateTaskBatchApiRequest.AllowedTopLevelKeys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))}。");
+        }
+
+        if (!args.TryGetProperty("tasks", out JsonElement tasksEl) || tasksEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new ArgumentException("缺少 tasks 数组参数。");
+        }
+
+        long? defaultParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId");
+        string? creatorSessionId = McpJsonArgReader.GetString(args, "creatorSessionId") ?? context.CallerSessionId;
+        string? creatorAdapterName = McpJsonArgReader.GetString(args, "creatorAdapterName") ?? context.CallerAdapterName;
 
         List<BatchTaskSpec> specs = [];
         foreach (JsonElement itemEl in tasksEl.EnumerateArray())
@@ -1119,10 +1165,16 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             });
         }
 
-        IReadOnlyList<TaskItem> created = _boardService.CreateTaskBatch(specs);
+        IReadOnlyList<TaskItem> created = _boardService.CreateTaskBatch(
+            specs,
+            defaultParentTaskId,
+            out string? issuedOrchestratorToken,
+            creatorSessionId,
+            creatorAdapterName);
         return new
         {
             count = created.Count,
+            orchestratorToken = issuedOrchestratorToken,
             tasks = created.Select(item => new
             {
                 item.Id,
@@ -1156,19 +1208,22 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "publish_task");
-        TaskItem published = _boardService.PublishTask(taskId);
-        return new { published.Id, published.Revision, status = published.Status.ToString() };
+        TaskItem published = _boardService.PublishTask(taskId, out string? warning);
+        return new { published.Id, published.Revision, status = published.Status.ToString(), warning };
     }
 
-    private async Task<object> HandleCancelTaskAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleCancelTaskAsync(JsonElement args, McpToolCallContext context, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "cancel_task");
         Enum_CancelCascadePolicy policy = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "cascadePolicy"), Enum_CancelCascadePolicy.KeepDependentsBlocked);
         bool cleanupWorktree = McpJsonArgReader.GetBool(args, "cleanupWorktree") ?? false;
         string? reason = McpJsonArgReader.GetString(args, "reason");
+        string? callerSessionId = McpJsonArgReader.GetString(args, "callerSessionId") ?? context.CallerSessionId;
 
-        IReadOnlyList<TaskItem> cancelled = await _coordinator.CancelTaskAsync(taskId, policy, cleanupWorktree, reason, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<TaskItem> cancelled = await _coordinator
+            .CancelTaskAsync(taskId, policy, cleanupWorktree, reason, cancellationToken, callerSessionId)
+            .ConfigureAwait(false);
         return new { cancelledIds = cancelled.Select(item => item.Id).ToList() };
     }
 

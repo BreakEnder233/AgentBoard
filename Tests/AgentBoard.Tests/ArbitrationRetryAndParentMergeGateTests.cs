@@ -262,6 +262,7 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         (BoardProjectConfig config, TaskBoardService board, TaskMessageService msg, TaskGovernanceService gov, CollaborationWaitHub collabHub, SessionWakeHub wakeHub) =
             CreateCoreServices("busy-vs-dead");
         config.ArbitrationBurstCooldownSeconds = 0;
+        config.OrchestratorEventDebounceSeconds = 0;
 
         TaskItem parent = board.CreateTask(new CreateTaskRequest
         {
@@ -333,6 +334,7 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         (BoardProjectConfig config, TaskBoardService board, TaskMessageService msg, TaskGovernanceService gov, CollaborationWaitHub collabHub, SessionWakeHub wakeHub) =
             CreateCoreServices("turn-limit");
         config.ArbitrationBurstCooldownSeconds = 0;
+        config.OrchestratorEventDebounceSeconds = 0;
         Assert.Equal(6, config.MaxArbitrationTurnsPerSession);
 
         TaskItem parent = board.CreateTask(new CreateTaskRequest
@@ -444,8 +446,18 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
             PublishImmediately = true
         });
 
-        ControlledHarnessAdapter agAdapter = new("antigravity") { SendPromptResult = true };
-        ControlledHarnessAdapter paseoAdapter = new("paseo") { SendPromptResult = true };
+        ControlledHarnessAdapter agAdapter = new("antigravity")
+        {
+            SendPromptResult = true,
+            SupportsSessionResume = false,
+            SupportsLiveSteering = false
+        };
+        ControlledHarnessAdapter paseoAdapter = new("paseo")
+        {
+            SendPromptResult = true,
+            SupportsSessionResume = true,
+            SupportsLiveSteering = false
+        };
         HarnessAdapterRegistry registry = new([agAdapter, paseoAdapter]);
 
         TaskExecutionCoordinator execCoord = new(board, null, registry, wakeHub, NullLogger<TaskExecutionCoordinator>.Instance, messageService: msg, governanceService: gov);
@@ -516,6 +528,48 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
             SessionRecords = [new TaskSessionRecord("ag-conv-003", "antigravity", "pro", Purpose: "SourceDesign")]
         };
         Assert.Equal("ag-conv-003", ParentEscalationCoordinator.ResolveDesignerSessionId(wakeMatch, "antigravity"));
+
+        // R1-P0-3 正例：Paseo SourceDesign（SupportsSessionResume = true）直接追发原设计会话，不新开仲裁会话且超过 6 轮永不触发轮换
+        config.ArbitrationBurstCooldownSeconds = 0;
+        config.OrchestratorEventDebounceSeconds = 0;
+        TaskItem paseoDesignParent = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Paseo设计常驻父单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "paseo",
+            PublishImmediately = false
+        });
+        board.RegisterSourceSessionForWrapUp(paseoDesignParent.Id, "paseo-src-001", "Paseo 原设计会话", adapterName: "paseo");
+        TaskItem paseoDesignChild = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "Paseo设计子单",
+            ParentTaskId = paseoDesignParent.Id,
+            PublishImmediately = true
+        });
+
+        OrchestratorSessionResolution? resolvedPaseo = escalation.ResolveOrchestratorSession(paseoDesignChild);
+        Assert.NotNull(resolvedPaseo);
+        Assert.Equal("paseo-src-001", resolvedPaseo!.SessionId);
+        Assert.Equal("paseo", resolvedPaseo.AdapterName);
+        Assert.Equal("SourceDesign", resolvedPaseo.SourceKind);
+        Assert.True(resolvedPaseo.IsPersistentOrchestrator);
+
+        int launchesBeforePaseoDesign = paseoAdapter.LaunchedRequests.Count;
+        for (int turn = 1; turn <= 8; turn++)
+        {
+            bool wokePaseo = await escalation.TryWakeParentDesignerAsync(new ParentEscalationEvent
+            {
+                ParentTaskId = paseoDesignParent.Id,
+                ChildTaskId = paseoDesignChild.Id,
+                ChildTaskTitle = paseoDesignChild.Title,
+                EscalationKind = "ChildQuestion",
+                Summary = $"第 {turn} 轮请示"
+            }, CancellationToken.None);
+            Assert.True(wokePaseo);
+        }
+
+        Assert.Equal(launchesBeforePaseoDesign, paseoAdapter.LaunchedRequests.Count);
+        Assert.Equal(8, paseoAdapter.SentPrompts.Count(p => p.SessionId == "paseo-src-001"));
 
         // RegisterAssociatedSession（Purpose == null）保持可追发兼容
         TaskItem legacyParent = board.CreateTask(new CreateTaskRequest
@@ -1287,12 +1341,21 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         public string Name => name;
         public bool IsAvailable => true;
         public string StatusSummary => "ready";
+        public bool SupportsSessionResume { get; set; } = true;
+        public bool SupportsLiveSteering { get; set; } = false;
+        public HarnessCapabilities Capabilities => new()
+        {
+            DisplayName = name,
+            SupportsSessionResume = SupportsSessionResume,
+            SupportsLiveSteering = SupportsLiveSteering
+        };
         public bool SendPromptResult { get; set; } = true;
         public Enum_SessionRunState DefaultRunState { get; set; } = Enum_SessionRunState.Idle;
         public Func<string, Enum_SessionRunState>? OnGetStatus { get; set; }
         public Func<AdapterLaunchRequest, CancellationToken, Task>? OnLaunchAsync { get; set; }
 
         public List<(string SessionId, string Prompt)> SentPrompts { get; } = [];
+        public List<(string SessionId, string Prompt)> LiveSteeringPrompts { get; } = [];
         public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
         public List<string> LaunchedSessionIds { get; } = [];
 
@@ -1317,6 +1380,12 @@ public sealed class ArbitrationRetryAndParentMergeGateTests : IDisposable
         public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
         {
             SentPrompts.Add((sessionId, prompt));
+            return Task.FromResult(SendPromptResult);
+        }
+
+        public Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default)
+        {
+            LiveSteeringPrompts.Add((sessionId, prompt));
             return Task.FromResult(SendPromptResult);
         }
 

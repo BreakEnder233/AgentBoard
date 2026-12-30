@@ -9,6 +9,7 @@ public sealed class PersistedVerifiedTree
     public required string PresetKey { get; init; }
     public required string TreeHash { get; init; }
     public string? CommitHash { get; init; }
+    public string? PresetCommandHash { get; init; }
     public required string RunId { get; init; }
     public required DateTimeOffset VerifiedAtUtc { get; init; }
 }

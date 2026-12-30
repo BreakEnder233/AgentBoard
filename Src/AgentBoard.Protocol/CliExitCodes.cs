@@ -35,7 +35,12 @@ public static class CliExitCodes
                 or CliErrorCodes.HUMAN_ACTION_REQUIRED
                 or CliErrorCodes.UI_TOOL_FORBIDDEN
                 or CliErrorCodes.EXTENSION_FORBIDDEN
-                or CliErrorCodes.DRAFT_BRICK_UNAPPROVED)
+                or CliErrorCodes.DRAFT_BRICK_UNAPPROVED
+                or CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN
+                or CliErrorCodes.APPROVAL_REQUIRES_HUMAN
+                or CliErrorCodes.ORCHESTRATOR_SESSION_REQUIRED
+                or CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID
+                or CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED)
             {
                 return Forbidden;
             }
@@ -124,5 +129,10 @@ public static class CliErrorCodes
     public const string DELEGATION_DEPTH1_SLOT_LIMIT_REACHED = "DELEGATION_DEPTH1_SLOT_LIMIT_REACHED";
     public const string DELEGATION_BUDGET_EXCEEDED = "DELEGATION_BUDGET_EXCEEDED";
     public const string DELEGATED_ADAPTER_UNAVAILABLE = "DELEGATED_ADAPTER_UNAVAILABLE";
+    public const string WORKER_FLOW_CONTROL_FORBIDDEN = "WORKER_FLOW_CONTROL_FORBIDDEN";
+    public const string APPROVAL_REQUIRES_HUMAN = "APPROVAL_REQUIRES_HUMAN";
+    public const string ORCHESTRATOR_SESSION_REQUIRED = "ORCHESTRATOR_SESSION_REQUIRED";
+    public const string ORCHESTRATOR_TOKEN_INVALID = "ORCHESTRATOR_TOKEN_INVALID";
+    public const string UI_OR_ORCHESTRATOR_AUTH_REQUIRED = "UI_OR_ORCHESTRATOR_AUTH_REQUIRED";
     public const string INTERNAL_ERROR = "INTERNAL_ERROR";
 }

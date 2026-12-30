@@ -4,6 +4,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -102,6 +103,9 @@ public sealed class WorkflowApplicationService
             AdapterName = effectiveAdapterName,
             Model = effectiveModel,
             SessionId = request.SessionId,
+            CreatorSessionId = request.CreatorSessionId,
+            CreatorAdapterName = request.CreatorAdapterName,
+            OrchestratorTokenHash = request.OrchestratorTokenHash,
             MaxTokens = request.MaxTokens,
             MaxCostUsd = request.MaxCostUsd,
             AllowDirtyInPlace = request.AllowDirtyInPlace,
@@ -234,6 +238,52 @@ public sealed class WorkflowApplicationService
     {
         DelegatedWorkflowService delegatedService = RequireDelegatedService();
         return delegatedService.WaitForTerminalAsync(runId, cancellationToken);
+    }
+
+    public async Task<object> SteerDelegationAsync(
+        string runId,
+        string message,
+        bool live = false,
+        string? actor = null,
+        OrchestratorCallerIdentity? caller = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (caller is not null
+            && !caller.IsTrustedUiChannel
+            && string.Equals(caller.CallerRole?.Trim(), ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN,
+                0,
+                "施工子会话（role=worker）禁止向只读委派运行发起热插话（wf steer）。");
+        }
+
+        DelegatedWorkflowService delegatedService = RequireDelegatedService();
+        string effectiveActor = !string.IsNullOrWhiteSpace(actor)
+            ? actor.Trim()
+            : (caller?.IsTrustedUiChannel == true
+                ? "user:ui"
+                : (!string.IsNullOrWhiteSpace(caller?.CallerSessionId)
+                    ? $"orchestrator:{caller.CallerSessionId.Trim()}"
+                    : "orchestrator"));
+
+        DelegatedWorkflowSteerResult steerResult = await delegatedService
+            .SteerDelegationAsync(runId, message, live, effectiveActor, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new
+        {
+            succeeded = steerResult.Succeeded,
+            runId = steerResult.RunId,
+            amendmentSequence = steerResult.AmendmentSequence,
+            amendmentsFilePath = steerResult.AmendmentsFilePath,
+            liveRequested = steerResult.LiveRequested,
+            deliveredLive = steerResult.DeliveredLive,
+            deliveryMode = steerResult.DeliveryMode,
+            degradedReason = steerResult.DegradedReason,
+            targetSessionId = steerResult.TargetSessionId,
+            targetAdapterName = steerResult.TargetAdapterName
+        };
     }
 
     public object ListWorkflows(
@@ -572,11 +622,21 @@ public sealed class WorkflowApplicationService
         };
     }
 
-    public async Task<object> SpliceWorkflowRunAsync(
+    public Task<object> SpliceWorkflowRunAsync(
         string runId,
         WorkflowSpliceRequest request,
         string? repoSelector,
         CancellationToken cancellationToken)
+    {
+        return SpliceWorkflowRunAsync(runId, request, repoSelector, caller: null, cancellationToken);
+    }
+
+    public async Task<object> SpliceWorkflowRunAsync(
+        string runId,
+        WorkflowSpliceRequest request,
+        string? repoSelector,
+        OrchestratorCallerIdentity? caller,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
         ArgumentNullException.ThrowIfNull(request);
@@ -589,7 +649,7 @@ public sealed class WorkflowApplicationService
 
         BoardRepositoryContext ctx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
         WorkflowSpliceOperationResult result = await ctx.WorkflowCoordinator
-            .SpliceAsync(normalizedRunId, request, cancellationToken)
+            .SpliceAsync(normalizedRunId, request, caller, cancellationToken)
             .ConfigureAwait(false);
 
         if (!result.Succeeded)
@@ -620,6 +680,70 @@ public sealed class WorkflowApplicationService
             diagnostics = result.Diagnostics,
             run = result.Run is null ? null : BuildSanitizedRunSummary(result.Run)
         };
+    }
+
+    public async Task<object> RetryStepAsync(
+        string runId,
+        WorkflowRetryStepRequest request,
+        string? repoSelector,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+
+        string normalizedRunId = runId.Trim();
+        if (!normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"步骤重试（wf retry-step）仅支持 task_bound 运行（以 '{TaskBoundRunIdPrefix}' 开头），实际收到：'{normalizedRunId}'。");
+        }
+
+        BoardRepositoryContext ctx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+        WorkflowTaskOperationResult result = await ctx.WorkflowCoordinator
+            .RetryStepAsync(normalizedRunId, request, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!result.Succeeded)
+        {
+            string primaryCode = result.Diagnostics.FirstOrDefault(d => !d.IsWarning)?.Code ?? "RETRY_STEP_FAILED";
+            throw new GovernanceGateException(
+                primaryCode,
+                result.Run?.TaskId ?? 0,
+                FormatDiagnostics(result.Diagnostics));
+        }
+
+        return BuildSanitizedTaskBoundOperationPayload(result, ctx.RepoId);
+    }
+
+    public async Task<object> ResolveApprovalByOrchestratorAsync(
+        string runId,
+        WorkflowOrchestratorApprovalRequest request,
+        string? repoSelector,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(request);
+
+        string normalizedRunId = runId.Trim();
+        if (!normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"协调者审批（wf resolve-approval）仅支持 task_bound 运行（以 '{TaskBoundRunIdPrefix}' 开头），实际收到：'{normalizedRunId}'。");
+        }
+
+        BoardRepositoryContext ctx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+        WorkflowTaskOperationResult result = await ctx.WorkflowCoordinator
+            .ResolveApprovalByOrchestratorAsync(normalizedRunId, request, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!result.Succeeded)
+        {
+            string primaryCode = result.Diagnostics.FirstOrDefault(d => !d.IsWarning)?.Code ?? "APPROVAL_FAILED";
+            throw new GovernanceGateException(
+                primaryCode,
+                result.Run?.TaskId ?? 0,
+                FormatDiagnostics(result.Diagnostics));
+        }
+
+        return BuildSanitizedTaskBoundOperationPayload(result, ctx.RepoId);
     }
 
     private static WorkflowDraftAssetKind ParseDraftAssetKind(string? rawKind)
@@ -2371,6 +2495,7 @@ public sealed class WorkflowApplicationService
             artifactPaths = pending.ArtifactPaths,
             storageDirPath = pending.StorageDirPath,
             requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalMode = pending.ApprovalMode,
             approvalNonce = pending.ApprovalNonce,
             auditSource,
             createdAtUtc = pending.CreatedAtUtc,
@@ -2396,6 +2521,7 @@ public sealed class WorkflowApplicationService
             artifactPaths = pending.ArtifactPaths,
             storageDirPath = pending.StorageDirPath,
             requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalMode = pending.ApprovalMode,
             approvalNonce = pending.ApprovalNonce,
             auditSource,
             createdAtUtc = pending.CreatedAtUtc,

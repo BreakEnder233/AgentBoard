@@ -69,14 +69,7 @@ internal sealed class TempDirectoryScope : IDisposable
             return;
         }
 
-        try
-        {
-            SqliteConnection.ClearAllPools();
-        }
-        catch
-        {
-            // 忽略 SQLite 池清理异常。
-        }
+        ClearSqlitePoolsUnderDirectory(directoryPath);
 
         for (int attempt = 0; attempt < 3; attempt++)
         {
@@ -92,6 +85,58 @@ internal sealed class TempDirectoryScope : IDisposable
                 {
                     Thread.Sleep(40);
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 仅清理指定临时目录下 SQLite 数据库文件的连接池（严禁 ClearAllPools 误伤并发测试中的其他连接池）。
+    /// </summary>
+    internal static void ClearSqlitePoolsUnderDirectory(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
+            {
+                if (!file.EndsWith(".db", StringComparison.OrdinalIgnoreCase)
+                    && !file.EndsWith(".sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !file.EndsWith(".sqlite3", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                ClearSingleDatabasePool(file);
+            }
+        }
+        catch
+        {
+            // 忽略目录枚举异常。
+        }
+    }
+
+    private static void ClearSingleDatabasePool(string databasePath)
+    {
+        foreach (SqliteCacheMode cacheMode in new[] { SqliteCacheMode.Shared, SqliteCacheMode.Default })
+        {
+            try
+            {
+                string connStr = new SqliteConnectionStringBuilder
+                {
+                    DataSource = databasePath,
+                    Mode = SqliteOpenMode.ReadWriteCreate,
+                    Cache = cacheMode
+                }.ToString();
+                using SqliteConnection poolHandle = new(connStr);
+                SqliteConnection.ClearPool(poolHandle);
+            }
+            catch
+            {
+                // 忽略单池清理异常。
             }
         }
     }

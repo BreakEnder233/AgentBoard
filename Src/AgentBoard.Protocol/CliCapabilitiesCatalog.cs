@@ -464,6 +464,41 @@ public static class CliCapabilitiesCatalog
             ExitCode = CliExitCodes.ConflictOrGovernanceGate,
             Retryable = true,
             Description = "No managed harness adapter is available to host this delegated run and caller-driven fallback is disabled."
+        },
+        [CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Worker session or isolated worktree caller is forbidden from orchestrator flow-control actions."
+        },
+        [CliErrorCodes.APPROVAL_REQUIRES_HUMAN] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Approval step requires human UI approval (RequiredHuman) and cannot be resolved by an orchestrator session."
+        },
+        [CliErrorCodes.ORCHESTRATOR_SESSION_REQUIRED] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Orchestrator flow-control action requires an authenticated orchestrator session ID."
+        },
+        [CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "Missing or invalid orchestrator capability token (X-AgentBoard-Orchestrator-Token)."
+        },
+        [CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED] = new()
+        {
+            HttpStatus = 403,
+            ExitCode = CliExitCodes.Forbidden,
+            Retryable = false,
+            Description = "High-risk HTTP endpoint requires trusted local UI credentials or an authenticated orchestrator capability token."
         }
     };
 
@@ -547,7 +582,8 @@ public static class CliCapabilitiesCatalog
             "Create multiple tasks atomically with DAG dependencies (each task supports optional recipe/workflowRecipe)",
             Schema(["tasks"], new()
             {
-                ["tasks"] = Prop("array", "--tasks", description: "Array of task specs; each item may include recipe or workflowRecipe object")
+                ["tasks"] = Prop("array", "--tasks", description: "Array of task specs; each item may include recipe or workflowRecipe object"),
+                ["parentTaskId"] = Prop("integer", "--parent-task-id|--parent", description: "Optional default parentTaskId inherited by batch items without explicit parentTaskId/parentTempKey")
             }),
             "agentboard task create-batch --input batch.json --key batch-61"),
 
@@ -852,12 +888,13 @@ public static class CliCapabilitiesCatalog
 
         // wf
         Cmd("wf", "wf start|status|prompt|advance|cancel", "board_workflow_run", RolesWorkerAll, true, true, "none", true,
-            "Run and advance workflow state machine",
+            "Run and advance workflow state machine (supports --fault-kind tool_script on advance)",
             Schema(["action"], new()
             {
                 ["action"] = Prop("string", "positional[1]", enumVals: ["start", "status", "current_prompt", "advance", "cancel"]),
                 ["runId"] = Prop("string", "--run-id|positional[2]"),
-                ["stepToken"] = Prop("string", "--step-token")
+                ["stepToken"] = Prop("string", "--step-token|--token"),
+                ["faultKind"] = Prop("string", "--fault-kind", description: "Optional fault classification on advance (e.g. tool_script) to escalate to orchestrator")
             }),
             "agentboard wf status wfrun_123 --brief"),
 
@@ -943,6 +980,39 @@ public static class CliCapabilitiesCatalog
                 ["idempotencyKey"] = Prop("string", "--key|--idempotency-key")
             }),
             "agentboard wf splice wft_123 --if-graph-version 1 --op insert_before --anchor-step deliver --brick builtin:test-verify-loop --reason \"Add extra verify gate\" --key splice-1"),
+
+        Cmd("wf", "wf retry-step <runId>", "board_workflow_run", RolesOrchOps, true, false, "optional", false,
+            "Retry the current or a verified ancestor step on a Failed/Escalated/WaitingApproval task_bound run (requires orchestrator capability token)",
+            Schema(["runId"], new()
+            {
+                ["runId"] = Prop("string", "positional[2]|--run-id"),
+                ["stepId"] = Prop("string", "--step|--step-id", description: "Optional ancestor step ID (defaults to current step)"),
+                ["reason"] = Prop("string", "--reason|-r|-m|--message"),
+                ["ifRevision"] = Prop("integer", "--if-revision")
+            }),
+            "agentboard wf retry-step wft_123 --step implement --reason \"Script fixed, re-run implement\""),
+
+        Cmd("wf", "wf resolve-approval <runId>", "board_workflow_run", RolesOrchOps, true, false, "optional", false,
+            "Resolve an OrchestratorOrHuman workflow approval gate as an authenticated orchestrator (RequiredHuman gates still return 403 APPROVAL_REQUIRES_HUMAN)",
+            Schema(["runId", "approved"], new()
+            {
+                ["runId"] = Prop("string", "positional[2]|--run-id"),
+                ["approved"] = Prop("boolean", "--approved"),
+                ["note"] = Prop("string", "--note|--reason|-m|--message"),
+                ["approvedScopes"] = Prop("array", "--approved-scopes|--scopes"),
+                ["ifRevision"] = Prop("integer", "--if-revision")
+            }),
+            "agentboard wf resolve-approval wft_123 --approved true --note \"Verified by orchestrator\""),
+
+        Cmd("wf", "wf steer <wfdId>", "board_workflow_run", RolesOrchOps, true, false, "none", false,
+            "Append an out-of-repo amendment to an active delegated workflow run (wfd_*) and optionally deliver live steering",
+            Schema(["runId", "summary"], new()
+            {
+                ["runId"] = Prop("string", "positional[2]|--run-id"),
+                ["summary"] = Prop("string", "-m|--message|--summary|--content"),
+                ["live"] = Prop("boolean", "--live", defaultVal: "false")
+            }),
+            "agentboard wf steer wfd_123 -m \"Also check Windows path handling\" --live"),
 
         // brick (aliases over board_manage_workflows Brick & Draft catalog)
         Cmd("brick", "brick list", "board_manage_workflows", RolesOrchOps, false, true, "none", false,

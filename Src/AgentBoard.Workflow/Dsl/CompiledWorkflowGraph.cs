@@ -592,6 +592,7 @@ public sealed class CompiledWorkflowStep
     public bool StartsNewRound { get; set; }
 
     // Approval properties
+    public WorkflowApprovalMode ApprovalMode { get; set; } = WorkflowApprovalMode.RequiredHuman;
     public List<string> ArtifactPaths { get; set; } = [];
     public string? OnApprove { get; set; }
     public string? OnReject { get; set; }

@@ -62,7 +62,7 @@ public static class BoardExceptionClassifier
 
             GovernanceGateException gex => new BoardClassifiedException(
                 Code: string.IsNullOrWhiteSpace(gex.Code) ? CliErrorCodes.GOVERNANCE_GATE : gex.Code,
-                HttpStatusCode: string.Equals(gex.Code, CliErrorCodes.DRAFT_BRICK_UNAPPROVED, StringComparison.OrdinalIgnoreCase)
+                HttpStatusCode: IsForbiddenGovernanceCode(gex.Code)
                     ? StatusCodes.Status403Forbidden
                     : StatusCodes.Status409Conflict,
                 Message: gex.Message,
@@ -108,6 +108,14 @@ public static class BoardExceptionClassifier
                 Payload: null,
                 IsKnownException: true),
 
+            UnauthorizedAccessException when TryExtractExplicitForbiddenCode(ex.Message, out string explicitUnauthCode) =>
+                new BoardClassifiedException(
+                    Code: explicitUnauthCode,
+                    HttpStatusCode: StatusCodes.Status403Forbidden,
+                    Message: ex.Message,
+                    Payload: null,
+                    IsKnownException: true),
+
             UnauthorizedAccessException => new BoardClassifiedException(
                 Code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
                 HttpStatusCode: StatusCodes.Status403Forbidden,
@@ -115,25 +123,9 @@ public static class BoardExceptionClassifier
                 Payload: null,
                 IsKnownException: true),
 
-            InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.HUMAN_ACTION_REQUIRED}]", StringComparison.Ordinal) =>
+            InvalidOperationException when TryExtractExplicitForbiddenCode(ex.Message, out string explicitForbiddenCode) =>
                 new BoardClassifiedException(
-                    Code: CliErrorCodes.HUMAN_ACTION_REQUIRED,
-                    HttpStatusCode: StatusCodes.Status403Forbidden,
-                    Message: ex.Message,
-                    Payload: null,
-                    IsKnownException: true),
-
-            InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.UI_CAPABILITY_REQUIRED}]", StringComparison.Ordinal) =>
-                new BoardClassifiedException(
-                    Code: CliErrorCodes.UI_CAPABILITY_REQUIRED,
-                    HttpStatusCode: StatusCodes.Status403Forbidden,
-                    Message: ex.Message,
-                    Payload: null,
-                    IsKnownException: true),
-
-            InvalidOperationException when ex.Message.Contains($"[{CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED}]", StringComparison.Ordinal) =>
-                new BoardClassifiedException(
-                    Code: CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED,
+                    Code: explicitForbiddenCode,
                     HttpStatusCode: StatusCodes.Status403Forbidden,
                     Message: ex.Message,
                     Payload: null,
@@ -207,5 +199,53 @@ public static class BoardExceptionClassifier
         };
         result = Results.Json(body, statusCode: classified.HttpStatusCode);
         return true;
+    }
+
+    private static bool IsForbiddenGovernanceCode(string? code)
+    {
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            return false;
+        }
+
+        string normalized = code.Trim().ToUpperInvariant();
+        return normalized is CliErrorCodes.DRAFT_BRICK_UNAPPROVED
+            or CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN
+            or CliErrorCodes.APPROVAL_REQUIRES_HUMAN
+            or CliErrorCodes.ORCHESTRATOR_SESSION_REQUIRED
+            or CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID
+            or CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED;
+    }
+
+    private static readonly string[] ExplicitForbiddenCodes =
+    [
+        CliErrorCodes.HUMAN_ACTION_REQUIRED,
+        CliErrorCodes.UI_CAPABILITY_REQUIRED,
+        CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED,
+        CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN,
+        CliErrorCodes.APPROVAL_REQUIRES_HUMAN,
+        CliErrorCodes.ORCHESTRATOR_SESSION_REQUIRED,
+        CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID,
+        CliErrorCodes.UI_OR_ORCHESTRATOR_AUTH_REQUIRED
+    ];
+
+    private static bool TryExtractExplicitForbiddenCode(string? message, out string code)
+    {
+        code = string.Empty;
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        foreach (string candidate in ExplicitForbiddenCodes)
+        {
+            if (message.Contains($"[{candidate}]", StringComparison.Ordinal))
+            {
+                code = candidate;
+                return true;
+            }
+        }
+
+        return false;
     }
 }

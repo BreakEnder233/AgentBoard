@@ -136,19 +136,25 @@ public sealed class TaskContextHydrationTests : IDisposable
         Assert.Empty(pack.DeferredRefs);
 
         Assert.Equal("Src/Sample.cs", pack.Snippets[0].RelativePath);
+        Assert.Equal("Src/Sample.cs:1-4", pack.Snippets[0].OriginalRef);
         Assert.Equal(1, pack.Snippets[0].StartLine);
         Assert.Equal(4, pack.Snippets[0].EndLine);
         Assert.Equal("类头声明", pack.Snippets[0].Note);
         Assert.Equal("csharp", pack.Snippets[0].Language);
-        Assert.Contains("3: public sealed class SampleService", pack.Snippets[0].Content);
+        Assert.True(pack.Snippets[0].IsIndexOnly);
+        Assert.Contains("SampleService L3-L15", pack.Snippets[0].Content);
+        Assert.InRange(pack.Snippets[0].ContentBytes, 1, 250);
 
         Assert.Equal("Src/Sample.cs", pack.Snippets[1].RelativePath);
+        Assert.Equal("Src/Sample.cs#Greet", pack.Snippets[1].OriginalRef);
         Assert.Equal("Greet", pack.Snippets[1].SymbolName);
-        Assert.Contains("11:     public string Greet(string name)", pack.Snippets[1].Content);
-        Assert.Contains("14:     }", pack.Snippets[1].Content);
+        Assert.True(pack.Snippets[1].IsIndexOnly);
+        Assert.Contains("Greet L11-L14", pack.Snippets[1].Content);
+        Assert.InRange(pack.Snippets[1].ContentBytes, 1, 250);
 
         Assert.Equal("docs/note.md", pack.Snippets[2].RelativePath);
         Assert.Equal("markdown", pack.Snippets[2].Language);
+        Assert.False(pack.Snippets[2].IsIndexOnly);
         Assert.Contains("2: Core contract", pack.Snippets[2].Content);
     }
 
@@ -205,7 +211,8 @@ public sealed class TaskContextHydrationTests : IDisposable
             Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == ".env" && r.Reason.Contains("敏感"));
             Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == "bin.dat" && r.Reason.Contains("二进制"));
             Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == "../outside.txt" && r.Reason.Contains("越界"));
-            Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == outsideFile && r.Reason.Contains("拒绝"));
+            Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == outsideFile.Replace('\\', '/') && r.Reason.Contains("拒绝"));
+            Assert.Contains(pack.DeferredRefs, r => r.OriginalRef == "Missing/NotCreatedYet.cs:1-20" && r.Note == "待新建");
         }
         finally
         {
@@ -216,9 +223,9 @@ public sealed class TaskContextHydrationTests : IDisposable
     [Fact]
     public void Hydrate_RespectsSnippetAndTotalByteBudgets()
     {
-        string big1 = Path.Combine(_tempDir, "Src", "Big1.cs");
-        string big2 = Path.Combine(_tempDir, "Src", "Big2.cs");
-        string big3 = Path.Combine(_tempDir, "Src", "Big3.cs");
+        string big1 = Path.Combine(_tempDir, "Docs", "Big1.txt");
+        string big2 = Path.Combine(_tempDir, "Docs", "Big2.txt");
+        string big3 = Path.Combine(_tempDir, "Docs", "Big3.txt");
         Directory.CreateDirectory(Path.GetDirectoryName(big1)!);
         File.WriteAllLines(big1, Enumerable.Range(1, 200).Select(i => $"// line {i} " + new string('A', 60)));
         File.WriteAllLines(big2, Enumerable.Range(1, 200).Select(i => $"// line {i} " + new string('B', 60)));
@@ -235,7 +242,7 @@ public sealed class TaskContextHydrationTests : IDisposable
         string packDir = Path.Combine(_tempDir, "task-storage-budget");
         HydratedContextPack pack = TaskContextHydrator.Hydrate(
             _tempDir,
-            ["Src/Big1.cs", "Src/Big2.cs", "Src/Big3.cs"],
+            ["Docs/Big1.txt", "Docs/Big2.txt", "Docs/Big3.txt"],
             tightConfig,
             storageDirPath: packDir,
             repositoryRootFallback: null);
@@ -245,15 +252,43 @@ public sealed class TaskContextHydrationTests : IDisposable
         Assert.Equal(2, pack.Snippets.Count);
         Assert.All(pack.Snippets, s =>
         {
+            Assert.False(s.IsIndexOnly);
             Assert.True(s.Truncated);
             Assert.True(s.ContentBytes <= 1024);
         });
         Assert.True(pack.TotalBytes <= 1400);
         Assert.Single(pack.DeferredRefs);
-        Assert.Equal("Src/Big3.cs", pack.DeferredRefs[0].RelativePath);
+        Assert.Equal("Docs/Big3.txt", pack.DeferredRefs[0].RelativePath);
         Assert.Contains("超出上下文内联预算", pack.DeferredRefs[0].Reason);
         Assert.False(string.IsNullOrWhiteSpace(pack.DiskPackPath));
         Assert.True(File.Exists(pack.DiskPackPath!));
+
+        // 代码文件（.cs）生成紧凑符号+行号地图（IsIndexOnly=true，<=250B），不内联大段源码且不生成无用 dispatch-context.md
+        string codeFile = Path.Combine(_tempDir, "Src", "BigCode.cs");
+        Directory.CreateDirectory(Path.GetDirectoryName(codeFile)!);
+        File.WriteAllLines(codeFile,
+        [
+            "namespace Demo;",
+            "public sealed class BigCodeService",
+            "{",
+            "    public int Alpha(int x) { return x + 1; }",
+            "    public int Beta(int x) { return x + 2; }",
+            "}"
+        ]);
+        string codePackDir = Path.Combine(_tempDir, "task-storage-code-index");
+        HydratedContextPack codePack = TaskContextHydrator.Hydrate(
+            _tempDir,
+            ["Src/BigCode.cs | 核心服务"],
+            tightConfig,
+            repositoryRootFallback: null,
+            storageDirPath: codePackDir);
+        Assert.Single(codePack.Snippets);
+        Assert.True(codePack.Snippets[0].IsIndexOnly);
+        Assert.False(codePack.BudgetTruncated);
+        Assert.Null(codePack.DiskPackPath);
+        Assert.InRange(codePack.Snippets[0].ContentBytes, 1, 250);
+        Assert.Contains("BigCodeService L2-L6", codePack.Snippets[0].Content);
+        Assert.Contains("Alpha L4-L4", codePack.Snippets[0].Content);
     }
 
     [Fact]
@@ -336,8 +371,10 @@ public sealed class TaskContextHydrationTests : IDisposable
             prompt1.Replace("\r\n", "\n")[..idx1],
             prompt2.Replace("\r\n", "\n")[..idx2]);
 
+        Assert.True(pack1.Snippets[0].IsIndexOnly);
         Assert.Contains("预水合代码上下文", prompt1);
-        Assert.Contains("4:     public void Run() {}", prompt1);
+        Assert.Contains("Src/Core.cs#Run", prompt1);
+        Assert.Contains("Run L4-L4", prompt1);
         Assert.Contains("已排除区域", prompt1);
         Assert.Contains("McpAppUi/", prompt1);
         Assert.Contains("严禁重复全仓探索", prompt1);
@@ -401,7 +438,9 @@ public sealed class TaskContextHydrationTests : IDisposable
         await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
 
         Assert.NotNull(_adapter.LastLaunchRequest);
-        Assert.Contains("1: public class Engine { public int Version => 42; }", _adapter.LastLaunchRequest!.Prompt);
+        Assert.Contains("Src/Engine.cs", _adapter.LastLaunchRequest!.Prompt);
+        Assert.Contains("Engine L1-L1", _adapter.LastLaunchRequest.Prompt);
+        Assert.Contains("版本属性", _adapter.LastLaunchRequest.Prompt);
         Assert.Contains("Docs/", _adapter.LastLaunchRequest.Prompt);
 
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(task.Id)!;

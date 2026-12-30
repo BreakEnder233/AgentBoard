@@ -8,8 +8,9 @@ namespace AgentBoard.Core.Services;
 
 /// <summary>
 /// 服务端上下文水合器：在工单派发时根据设计师填写的 contextRefs，
-/// 从最新 Worktree（或主仓库）本地实时提取带行号的精准代码切片，
-/// 控制体积预算并自动合并重叠行段、过滤二进制与敏感文件。
+/// 为代码文件生成零 Roslyn 轻量符号+行号索引地图（100–250 B），
+/// 为小非代码文档直接内联、大结构化文档生成大纲、大纯文本文档按需溢写 Tier-2 磁盘包，
+/// 自动合并重叠/相邻行段、过滤二进制与敏感文件。
 /// </summary>
 public static partial class TaskContextHydrator
 {
@@ -19,6 +20,11 @@ public static partial class TaskContextHydrator
     private const int SINGLE_LINE_WINDOW_BEFORE = 5;
     private const int SINGLE_LINE_WINDOW_AFTER = 25;
     private const int RANGE_MERGE_GAP_LINES = 3;
+    private const int CODE_INDEX_MAX_BYTES = 250;
+    private const int MAX_INDEX_SYMBOLS = 12;
+    private const int NON_CODE_INLINE_MAX_BYTES = 1536;
+    private const int DOC_OUTLINE_MAX_BYTES = 300;
+    private const int MAX_OUTLINE_ENTRIES = 12;
 
     public const string DIRECTORY_REF_REASON = "目录参考（目录本身不全文内联，请按需读取其中目标文件）";
 
@@ -26,8 +32,23 @@ public static partial class TaskContextHydrator
         item is not null &&
         string.Equals(item.Reason, DIRECTORY_REF_REASON, StringComparison.Ordinal);
 
-    [GeneratedRegex(@":(\d+)(?:-(\d+))?$", RegexOptions.Compiled)]
-    private static partial Regex TrailingLineRangeRegex();
+    [GeneratedRegex(@":(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)$", RegexOptions.Compiled)]
+    private static partial Regex TrailingLineRangesRegex();
+
+    [GeneratedRegex(@"^(#{1,3})\s+(.+?)\s*#*$", RegexOptions.Compiled)]
+    private static partial Regex MarkdownHeadingRegex();
+
+    [GeneratedRegex(@"^\s*""([^""]+)""\s*:", RegexOptions.Compiled)]
+    private static partial Regex JsonTopKeyRegex();
+
+    [GeneratedRegex(@"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:", RegexOptions.Compiled)]
+    private static partial Regex YamlTopKeyRegex();
+
+    [GeneratedRegex(@"^(?:\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_.-]*)\s*=)", RegexOptions.Compiled)]
+    private static partial Regex TomlOutlineRegex();
+
+    [GeneratedRegex(@"^\s*<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s|>|/>)", RegexOptions.Compiled)]
+    private static partial Regex XmlElementRegex();
 
     public static HydratedContextPack Hydrate(
         string workspaceRoot,
@@ -69,6 +90,7 @@ public static partial class TaskContextHydrator
         List<DeferredContextRef> deferred = [];
         List<ResolvedSegment> resolvedSegments = [];
         Dictionary<string, string[]> fileLinesCache = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, IReadOnlyList<CodeSymbolEntry>> symbolCache = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> seenDirectoryRefs = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (string rawEntry in contextRefs)
@@ -80,11 +102,15 @@ public static partial class TaskContextHydrator
 
             string trimmed = rawEntry.Trim();
             ParsedContextRef parsed = ParseContextRef(trimmed);
+            string cleanOriginalRef = string.IsNullOrWhiteSpace(parsed.CleanLocator)
+                ? trimmed.Replace('\\', '/')
+                : parsed.CleanLocator;
+
             if (string.IsNullOrWhiteSpace(parsed.RawPath))
             {
                 deferred.Add(new DeferredContextRef
                 {
-                    OriginalRef = trimmed,
+                    OriginalRef = cleanOriginalRef,
                     Note = parsed.Note,
                     Reason = "引用格式无法解析"
                 });
@@ -95,8 +121,8 @@ public static partial class TaskContextHydrator
             {
                 deferred.Add(new DeferredContextRef
                 {
-                    OriginalRef = trimmed,
-                    RelativePath = parsed.RawPath,
+                    OriginalRef = cleanOriginalRef,
+                    RelativePath = parsed.RawPath.Replace('\\', '/'),
                     Note = parsed.Note,
                     Reason = pathError ?? "路径无效或超出工作区边界"
                 });
@@ -107,7 +133,7 @@ public static partial class TaskContextHydrator
             {
                 deferred.Add(new DeferredContextRef
                 {
-                    OriginalRef = trimmed,
+                    OriginalRef = cleanOriginalRef,
                     RelativePath = relativePath,
                     Note = parsed.Note,
                     Reason = "敏感凭据文件已跳过自动内联"
@@ -122,7 +148,7 @@ public static partial class TaskContextHydrator
                 {
                     deferred.Add(new DeferredContextRef
                     {
-                        OriginalRef = trimmed,
+                        OriginalRef = cleanOriginalRef,
                         RelativePath = dirRel,
                         Note = parsed.Note,
                         Reason = DIRECTORY_REF_REASON
@@ -135,7 +161,7 @@ public static partial class TaskContextHydrator
             {
                 deferred.Add(new DeferredContextRef
                 {
-                    OriginalRef = trimmed,
+                    OriginalRef = cleanOriginalRef,
                     RelativePath = relativePath,
                     Note = parsed.Note,
                     Reason = "当前工作区未找到该文件（可能是待新建文件或已被重命名）"
@@ -149,7 +175,7 @@ public static partial class TaskContextHydrator
                 {
                     deferred.Add(new DeferredContextRef
                     {
-                        OriginalRef = trimmed,
+                        OriginalRef = cleanOriginalRef,
                         RelativePath = relativePath,
                         Note = parsed.Note,
                         Reason = readError ?? "无法读取文本内容"
@@ -164,7 +190,7 @@ public static partial class TaskContextHydrator
             {
                 deferred.Add(new DeferredContextRef
                 {
-                    OriginalRef = trimmed,
+                    OriginalRef = cleanOriginalRef,
                     RelativePath = relativePath,
                     Note = parsed.Note,
                     Reason = "文件为空"
@@ -172,114 +198,243 @@ public static partial class TaskContextHydrator
                 continue;
             }
 
-            int startLine;
-            int endLine;
-            string? resolvedSymbol = parsed.Symbol;
-            bool isBareFile = false;
-
             if (!string.IsNullOrWhiteSpace(parsed.Symbol))
             {
-                if (!TryLocateSymbolRange(lines, parsed.Symbol, out startLine, out endLine))
+                if (!TryLocateSymbolRange(lines, parsed.Symbol, out int symStart, out int symEnd))
                 {
                     deferred.Add(new DeferredContextRef
                     {
-                        OriginalRef = trimmed,
+                        OriginalRef = cleanOriginalRef,
                         RelativePath = relativePath,
                         Note = parsed.Note,
                         Reason = $"文件内未定位到符号 `{parsed.Symbol}`（请定向检索该文件）"
                     });
                     continue;
                 }
+
+                resolvedSegments.Add(new ResolvedSegment
+                {
+                    RelativePath = relativePath,
+                    OriginalRef = cleanOriginalRef,
+                    StartLine = symStart,
+                    EndLine = symEnd,
+                    TotalFileLines = lines.Length,
+                    SymbolName = parsed.Symbol,
+                    Note = parsed.Note,
+                    IsBareFile = false
+                });
             }
-            else if (parsed.StartLine.HasValue)
+            else if (parsed.LineRanges.Count > 0)
             {
-                if (parsed.EndLine.HasValue)
+                foreach ((int rawStart, int? rawEnd) in parsed.LineRanges)
                 {
-                    int rawStart = Math.Min(parsed.StartLine.Value, parsed.EndLine.Value);
-                    int rawEnd = Math.Max(parsed.StartLine.Value, parsed.EndLine.Value);
-                    startLine = Math.Clamp(rawStart, 1, lines.Length);
-                    endLine = Math.Clamp(rawEnd, startLine, lines.Length);
-                }
-                else
-                {
-                    int anchor = Math.Clamp(parsed.StartLine.Value, 1, lines.Length);
-                    startLine = Math.Max(1, anchor - SINGLE_LINE_WINDOW_BEFORE);
-                    endLine = Math.Min(lines.Length, anchor + SINGLE_LINE_WINDOW_AFTER);
+                    int startLine;
+                    int endLine;
+                    if (rawEnd.HasValue)
+                    {
+                        int minLine = Math.Min(rawStart, rawEnd.Value);
+                        int maxLine = Math.Max(rawStart, rawEnd.Value);
+                        startLine = Math.Clamp(minLine, 1, lines.Length);
+                        endLine = Math.Clamp(maxLine, startLine, lines.Length);
+                    }
+                    else
+                    {
+                        int anchor = Math.Clamp(rawStart, 1, lines.Length);
+                        startLine = Math.Max(1, anchor - SINGLE_LINE_WINDOW_BEFORE);
+                        endLine = Math.Min(lines.Length, anchor + SINGLE_LINE_WINDOW_AFTER);
+                    }
+
+                    resolvedSegments.Add(new ResolvedSegment
+                    {
+                        RelativePath = relativePath,
+                        OriginalRef = cleanOriginalRef,
+                        StartLine = startLine,
+                        EndLine = endLine,
+                        TotalFileLines = lines.Length,
+                        SymbolName = null,
+                        Note = parsed.Note,
+                        IsBareFile = false
+                    });
                 }
             }
             else
             {
-                isBareFile = true;
-                startLine = 1;
-                endLine = lines.Length;
+                resolvedSegments.Add(new ResolvedSegment
+                {
+                    RelativePath = relativePath,
+                    OriginalRef = cleanOriginalRef,
+                    StartLine = 1,
+                    EndLine = lines.Length,
+                    TotalFileLines = lines.Length,
+                    SymbolName = null,
+                    Note = parsed.Note,
+                    IsBareFile = true
+                });
             }
-
-            resolvedSegments.Add(new ResolvedSegment
-            {
-                RelativePath = relativePath,
-                OriginalRef = trimmed,
-                StartLine = startLine,
-                EndLine = endLine,
-                TotalFileLines = lines.Length,
-                SymbolName = resolvedSymbol,
-                Note = parsed.Note,
-                IsBareFile = isBareFile
-            });
         }
 
         List<ResolvedSegment> mergedSegments = MergeOverlappingSegments(resolvedSegments);
 
-        // Two-Pass 公平配额水合：
-        // 1) 超出 maxRefs 或按 MIN_REMAINING_BUDGET_BYTES 无法分配保底额度的引用延后到 DiskPack/按需读取；
-        // 2) Pass 1 均摊总预算，裸文件路径内联上限收口到前 50 行，Pass 2 将小引用富余预算再分配给需要更多字节的片段；
-        // 3) 发生截断或延后时写出 Tier-2 磁盘包 dispatch-context.md（最高 48 KB）。
-        int eligibleCount = Math.Min(mergedSegments.Count, maxRefs);
-        int fitCount = eligibleCount == 0
-            ? 0
-            : Math.Min(eligibleCount, Math.Max(1, maxTotalBytes / MIN_REMAINING_BUDGET_BYTES));
-
         bool budgetTruncated = false;
-        for (int i = fitCount; i < mergedSegments.Count; i++)
+        int eligibleCount = Math.Min(mergedSegments.Count, maxRefs);
+        for (int i = eligibleCount; i < mergedSegments.Count; i++)
+        {
+            ResolvedSegment overflowSeg = mergedSegments[i];
+            if (!CodeSymbolIndexScanner.TryGetFamily(overflowSeg.RelativePath, out _))
+            {
+                budgetTruncated = true;
+            }
+
+            deferred.Add(new DeferredContextRef
+            {
+                OriginalRef = overflowSeg.OriginalRef,
+                RelativePath = overflowSeg.RelativePath,
+                Note = overflowSeg.Note,
+                Reason = $"超出上下文内联引用上限（最多 {maxRefs} 条，range L{overflowSeg.StartLine}-L{overflowSeg.EndLine}）"
+            });
+        }
+
+        // 分类处理：
+        // 1) 代码文件（3 语法家族）：零 Roslyn 轻量符号+行号地图（<= 250 B，IsIndexOnly = true，不内联源码、不写无用 dispatch-context.md）；
+        // 2) 非代码文档：<= 1536 B 直接内联；> 1536 B 且具结构大纲输出大纲（<= 300 B，IsIndexOnly = true）；
+        //    无结构大纲的大纯文本文档走 Two-Pass 公平配额内联（裸文件前 50 行）并按需溢写 dispatch-context.md。
+        Dictionary<int, HydratedContextSnippet> orderedSnippets = new();
+        List<(int OrderIndex, ResolvedSegment Seg)> inlineDocEntries = [];
+        int usedBytes = 0;
+
+        for (int i = 0; i < eligibleCount; i++)
         {
             ResolvedSegment seg = mergedSegments[i];
+            string[] lines = fileLinesCache[seg.RelativePath];
+
+            if (CodeSymbolIndexScanner.TryGetFamily(seg.RelativePath, out CodeSyntaxFamily family))
+            {
+                if (!symbolCache.TryGetValue(seg.RelativePath, out IReadOnlyList<CodeSymbolEntry>? fileSymbols))
+                {
+                    fileSymbols = CodeSymbolIndexScanner.Scan(lines, family, Path.GetExtension(seg.RelativePath));
+                    symbolCache[seg.RelativePath] = fileSymbols;
+                }
+
+                string indexContent = FormatCodeSymbolIndex(seg, fileSymbols);
+                int indexBytes = Encoding.UTF8.GetByteCount(indexContent);
+                if (usedBytes + indexBytes > maxTotalBytes)
+                {
+                    deferred.Add(new DeferredContextRef
+                    {
+                        OriginalRef = seg.OriginalRef,
+                        RelativePath = seg.RelativePath,
+                        Note = seg.Note,
+                        Reason = $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
+                    });
+                    continue;
+                }
+
+                usedBytes += indexBytes;
+                orderedSnippets[i] = new HydratedContextSnippet
+                {
+                    RelativePath = seg.RelativePath,
+                    OriginalRef = seg.OriginalRef,
+                    StartLine = seg.StartLine,
+                    EndLine = seg.EndLine,
+                    TotalFileLines = seg.TotalFileLines,
+                    SymbolName = seg.SymbolName,
+                    Note = seg.Note,
+                    Language = InferFenceLanguage(seg.RelativePath),
+                    Content = indexContent,
+                    ContentBytes = indexBytes,
+                    Truncated = false,
+                    IsIndexOnly = true
+                };
+                continue;
+            }
+
+            int rawSegmentBytes = MeasureLinesUtf8Bytes(lines, seg.StartLine, seg.EndLine);
+            if (rawSegmentBytes > NON_CODE_INLINE_MAX_BYTES &&
+                TryFormatDocumentOutline(seg.RelativePath, lines, seg.StartLine, seg.EndLine, seg.TotalFileLines, out string docOutline))
+            {
+                int outlineBytes = Encoding.UTF8.GetByteCount(docOutline);
+                if (usedBytes + outlineBytes > maxTotalBytes)
+                {
+                    budgetTruncated = true;
+                    deferred.Add(new DeferredContextRef
+                    {
+                        OriginalRef = seg.OriginalRef,
+                        RelativePath = seg.RelativePath,
+                        Note = seg.Note,
+                        Reason = $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
+                    });
+                    continue;
+                }
+
+                usedBytes += outlineBytes;
+                orderedSnippets[i] = new HydratedContextSnippet
+                {
+                    RelativePath = seg.RelativePath,
+                    OriginalRef = seg.OriginalRef,
+                    StartLine = seg.StartLine,
+                    EndLine = seg.EndLine,
+                    TotalFileLines = seg.TotalFileLines,
+                    SymbolName = seg.SymbolName,
+                    Note = seg.Note,
+                    Language = InferFenceLanguage(seg.RelativePath),
+                    Content = docOutline,
+                    ContentBytes = outlineBytes,
+                    Truncated = false,
+                    IsIndexOnly = true
+                };
+                continue;
+            }
+
+            inlineDocEntries.Add((i, seg));
+        }
+
+        // Two-Pass 公平配额水合（仅针对需要正文内联的非代码文档）
+        int remainingDocBudget = Math.Max(0, maxTotalBytes - usedBytes);
+        int fitDocCount = inlineDocEntries.Count == 0
+            ? 0
+            : remainingDocBudget < MIN_REMAINING_BUDGET_BYTES && orderedSnippets.Count > 0
+                ? 0
+                : Math.Min(inlineDocEntries.Count, Math.Max(1, remainingDocBudget / MIN_REMAINING_BUDGET_BYTES));
+
+        for (int i = fitDocCount; i < inlineDocEntries.Count; i++)
+        {
+            ResolvedSegment seg = inlineDocEntries[i].Seg;
             budgetTruncated = true;
             deferred.Add(new DeferredContextRef
             {
                 OriginalRef = seg.OriginalRef,
                 RelativePath = seg.RelativePath,
                 Note = seg.Note,
-                Reason = i >= maxRefs
-                    ? $"超出上下文内联引用上限（最多 {maxRefs} 条，range L{seg.StartLine}-L{seg.EndLine}）"
-                    : $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
+                Reason = $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
             });
         }
 
-        List<(ResolvedSegment Seg, int InlineEndLine, bool BareCapped, string Formatted, int ActualEndLine, int BytesUsed, bool ByteTruncated)> allocated = [];
-        int usedBytes = 0;
+        List<(int OrderIndex, ResolvedSegment Seg, int InlineEndLine, bool BareCapped, string Formatted, int ActualEndLine, int BytesUsed, bool ByteTruncated)> allocated = [];
+        int docUsedBytes = 0;
 
-        if (fitCount > 0)
+        if (fitDocCount > 0)
         {
-            int pass1Budget = Math.Min(maxSnippetBytes, Math.Max(MIN_REMAINING_BUDGET_BYTES, maxTotalBytes / fitCount));
-            for (int i = 0; i < fitCount; i++)
+            int pass1Budget = Math.Min(maxSnippetBytes, Math.Max(MIN_REMAINING_BUDGET_BYTES, remainingDocBudget / fitDocCount));
+            for (int i = 0; i < fitDocCount; i++)
             {
-                ResolvedSegment seg = mergedSegments[i];
+                (int orderIdx, ResolvedSegment seg) = inlineDocEntries[i];
                 string[] lines = fileLinesCache[seg.RelativePath];
                 int inlineEnd = seg.IsBareFile
                     ? Math.Min(seg.EndLine, seg.StartLine + BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_BARE_FILE_MAX_LINES - 1)
                     : seg.EndLine;
                 bool bareCapped = seg.IsBareFile && inlineEnd < seg.EndLine;
-                int effectiveBudget = Math.Min(pass1Budget, Math.Max(0, maxTotalBytes - usedBytes));
+                int effectiveBudget = Math.Min(pass1Budget, Math.Max(0, remainingDocBudget - docUsedBytes));
                 (string formatted, int actualEndLine, int bytesUsed, bool byteTruncated) = FormatNumberedLines(
                     lines,
                     seg.StartLine,
                     inlineEnd,
                     effectiveBudget);
 
-                usedBytes += bytesUsed;
-                allocated.Add((seg, inlineEnd, bareCapped, formatted, actualEndLine, bytesUsed, byteTruncated));
+                docUsedBytes += bytesUsed;
+                allocated.Add((orderIdx, seg, inlineEnd, bareCapped, formatted, actualEndLine, bytesUsed, byteTruncated));
             }
 
-            int remainingSlack = Math.Max(0, maxTotalBytes - usedBytes);
+            int remainingSlack = Math.Max(0, remainingDocBudget - docUsedBytes);
             if (remainingSlack >= 128)
             {
                 List<int> hungryIndices = allocated
@@ -309,15 +464,15 @@ public static partial class TaskContextHydrator
                     int delta = bytesUsed - item.BytesUsed;
                     if (delta > 0 && delta <= remainingSlack)
                     {
-                        usedBytes += delta;
+                        docUsedBytes += delta;
                         remainingSlack -= delta;
-                        allocated[idx] = (item.Seg, item.InlineEndLine, item.BareCapped, formatted, actualEndLine, bytesUsed, byteTruncated);
+                        allocated[idx] = (item.OrderIndex, item.Seg, item.InlineEndLine, item.BareCapped, formatted, actualEndLine, bytesUsed, byteTruncated);
                     }
                 }
             }
         }
 
-        List<HydratedContextSnippet> snippets = [];
+        usedBytes += docUsedBytes;
         foreach (var item in allocated)
         {
             bool snippetTruncated = item.ByteTruncated || item.BareCapped;
@@ -326,7 +481,7 @@ public static partial class TaskContextHydrator
                 budgetTruncated = true;
             }
 
-            snippets.Add(new HydratedContextSnippet
+            orderedSnippets[item.OrderIndex] = new HydratedContextSnippet
             {
                 RelativePath = item.Seg.RelativePath,
                 OriginalRef = item.Seg.OriginalRef,
@@ -338,17 +493,27 @@ public static partial class TaskContextHydrator
                 Language = InferFenceLanguage(item.Seg.RelativePath),
                 Content = item.Formatted,
                 ContentBytes = item.BytesUsed,
-                Truncated = snippetTruncated
-            });
+                Truncated = snippetTruncated,
+                IsIndexOnly = false
+            };
         }
+
+        List<HydratedContextSnippet> snippets = orderedSnippets
+            .OrderBy(kv => kv.Key)
+            .Select(kv => kv.Value)
+            .ToList();
+
+        List<ResolvedSegment> nonCodeSpillSegments = mergedSegments
+            .Where(s => !CodeSymbolIndexScanner.TryGetFamily(s.RelativePath, out _))
+            .ToList();
 
         string? diskPackPath = null;
         int diskPackBytes = 0;
-        if (budgetTruncated && !string.IsNullOrWhiteSpace(storageDirPath) && mergedSegments.Count > 0)
+        if (budgetTruncated && !string.IsNullOrWhiteSpace(storageDirPath) && nonCodeSpillSegments.Count > 0)
         {
             (diskPackPath, diskPackBytes) = TryWriteDiskContextPack(
                 storageDirPath,
-                mergedSegments,
+                nonCodeSpillSegments,
                 fileLinesCache,
                 effectiveDiskPackMaxBytes);
         }
@@ -416,9 +581,9 @@ public static partial class TaskContextHydrator
 
     private sealed class ParsedContextRef
     {
+        public string CleanLocator { get; init; } = string.Empty;
         public string RawPath { get; init; } = string.Empty;
-        public int? StartLine { get; init; }
-        public int? EndLine { get; init; }
+        public IReadOnlyList<(int Start, int? End)> LineRanges { get; init; } = [];
         public string? Symbol { get; init; }
         public string? Note { get; init; }
     }
@@ -433,6 +598,258 @@ public static partial class TaskContextHydrator
         public string? SymbolName { get; set; }
         public string? Note { get; set; }
         public bool IsBareFile { get; set; }
+    }
+
+    private static string FormatCodeSymbolIndex(ResolvedSegment seg, IReadOnlyList<CodeSymbolEntry> allSymbols)
+    {
+        string header = $"({seg.TotalFileLines}L) [L{seg.StartLine}-L{seg.EndLine}]";
+
+        List<CodeSymbolEntry> matched = [];
+        if (!string.IsNullOrWhiteSpace(seg.SymbolName))
+        {
+            foreach (CodeSymbolEntry entry in allSymbols)
+            {
+                if (string.Equals(entry.Name, seg.SymbolName, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched.Add(entry);
+                }
+            }
+
+            if (matched.Count == 0)
+            {
+                matched.Add(new CodeSymbolEntry(seg.SymbolName.Trim(), seg.StartLine, seg.EndLine, false));
+            }
+            else
+            {
+                foreach (CodeSymbolEntry entry in allSymbols)
+                {
+                    if (entry.StartLine <= seg.EndLine && entry.EndLine >= seg.StartLine &&
+                        !matched.Contains(entry))
+                    {
+                        matched.Add(entry);
+                    }
+                }
+            }
+        }
+        else if (!seg.IsBareFile)
+        {
+            foreach (CodeSymbolEntry entry in allSymbols)
+            {
+                if (entry.StartLine <= seg.EndLine && entry.EndLine >= seg.StartLine)
+                {
+                    matched.Add(entry);
+                }
+            }
+        }
+        else
+        {
+            matched.AddRange(allSymbols);
+        }
+
+        if (matched.Count == 0)
+        {
+            return header;
+        }
+
+        return FormatBoundedIndexEntries(
+            header,
+            matched.Select(s => $"{s.Name} L{s.StartLine}-L{s.EndLine}").ToList(),
+            MAX_INDEX_SYMBOLS,
+            CODE_INDEX_MAX_BYTES);
+    }
+
+    private static bool TryFormatDocumentOutline(
+        string relativePath,
+        string[] lines,
+        int startLine,
+        int endLine,
+        int totalFileLines,
+        out string outline)
+    {
+        outline = string.Empty;
+        string ext = Path.GetExtension(relativePath).ToLowerInvariant();
+        if (ext is not (".md" or ".json" or ".yaml" or ".yml" or ".toml" or ".xml"))
+        {
+            return false;
+        }
+
+        List<string> entries = [];
+        bool inCodeFence = false;
+        int jsonDepth = 0;
+        bool inBlockComment = false;
+
+        int clampedStart = Math.Clamp(startLine, 1, lines.Length);
+        int clampedEnd = Math.Clamp(endLine, clampedStart, lines.Length);
+
+        for (int i = clampedStart - 1; i < clampedEnd; i++)
+        {
+            string line = lines[i];
+            int lineNo = i + 1;
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0)
+            {
+                continue;
+            }
+
+            switch (ext)
+            {
+                case ".md":
+                    if (trimmed.StartsWith("```", StringComparison.Ordinal))
+                    {
+                        inCodeFence = !inCodeFence;
+                        break;
+                    }
+                    if (!inCodeFence)
+                    {
+                        Match mdMatch = MarkdownHeadingRegex().Match(trimmed);
+                        if (mdMatch.Success)
+                        {
+                            string heading = mdMatch.Groups[2].Value.Trim();
+                            if (heading.Length > 32) heading = heading[..32] + "…";
+                            entries.Add($"{mdMatch.Groups[1].Value} {heading} L{lineNo}");
+                        }
+                    }
+                    break;
+
+                case ".json":
+                    if (jsonDepth == 1)
+                    {
+                        Match jsonMatch = JsonTopKeyRegex().Match(line);
+                        if (jsonMatch.Success)
+                        {
+                            entries.Add($"{jsonMatch.Groups[1].Value} L{lineNo}");
+                        }
+                    }
+                    CodeSymbolIndexScanner.CountBracesSimple(line, ref inBlockComment, out int opens, out int closes);
+                    jsonDepth = Math.Max(0, jsonDepth + opens - closes);
+                    break;
+
+                case ".yaml" or ".yml":
+                    if (!trimmed.StartsWith('#') && !char.IsWhiteSpace(line[0]))
+                    {
+                        Match yamlMatch = YamlTopKeyRegex().Match(line);
+                        if (yamlMatch.Success)
+                        {
+                            entries.Add($"{yamlMatch.Groups[1].Value} L{lineNo}");
+                        }
+                    }
+                    break;
+
+                case ".toml":
+                    if (!trimmed.StartsWith('#') && !char.IsWhiteSpace(line[0]))
+                    {
+                        Match tomlMatch = TomlOutlineRegex().Match(line);
+                        if (tomlMatch.Success)
+                        {
+                            string label = tomlMatch.Groups[1].Success
+                                ? $"[{tomlMatch.Groups[1].Value.Trim()}]"
+                                : tomlMatch.Groups[2].Value.Trim();
+                            entries.Add($"{label} L{lineNo}");
+                        }
+                    }
+                    break;
+
+                case ".xml":
+                    if (!trimmed.StartsWith("<?", StringComparison.Ordinal) &&
+                        !trimmed.StartsWith("<!--", StringComparison.Ordinal) &&
+                        !trimmed.StartsWith("</", StringComparison.Ordinal))
+                    {
+                        int leadingSpaces = 0;
+                        while (leadingSpaces < line.Length && (line[leadingSpaces] == ' ' || line[leadingSpaces] == '\t'))
+                        {
+                            leadingSpaces++;
+                        }
+                        if (leadingSpaces <= 4)
+                        {
+                            Match xmlMatch = XmlElementRegex().Match(line);
+                            if (xmlMatch.Success)
+                            {
+                                entries.Add($"<{xmlMatch.Groups[1].Value}> L{lineNo}");
+                            }
+                        }
+                    }
+                    break;
+            }
+        }
+
+        if (entries.Count == 0)
+        {
+            return false;
+        }
+
+        string header = $"({totalFileLines}L) [L{clampedStart}-L{clampedEnd}]";
+        outline = FormatBoundedIndexEntries(header, entries, MAX_OUTLINE_ENTRIES, DOC_OUTLINE_MAX_BYTES);
+        return true;
+    }
+
+    private static string FormatBoundedIndexEntries(
+        string header,
+        IReadOnlyList<string> entries,
+        int maxEntries,
+        int maxBytes)
+    {
+        if (entries.Count == 0)
+        {
+            return header;
+        }
+
+        StringBuilder sb = new();
+        sb.Append(header).Append(": ");
+        int usedBytes = Encoding.UTF8.GetByteCount(sb.ToString());
+        int included = 0;
+        int limit = Math.Min(entries.Count, maxEntries);
+
+        for (int i = 0; i < limit; i++)
+        {
+            string token = entries[i];
+            string sep = included == 0 ? string.Empty : ", ";
+            int remainingAfterThis = entries.Count - (i + 1);
+            int overflowReserve = remainingAfterThis > 0
+                ? Encoding.UTF8.GetByteCount($", ... +{remainingAfterThis}")
+                : 0;
+            int candidateBytes = Encoding.UTF8.GetByteCount(sep) + Encoding.UTF8.GetByteCount(token);
+
+            if (usedBytes + candidateBytes + overflowReserve > maxBytes)
+            {
+                if (included == 0)
+                {
+                    int avail = Math.Max(16, maxBytes - usedBytes - overflowReserve);
+                    string clipped = TruncateUtf8(token, avail);
+                    sb.Append(clipped);
+                    usedBytes += Encoding.UTF8.GetByteCount(clipped);
+                    included = 1;
+                }
+                break;
+            }
+
+            sb.Append(sep).Append(token);
+            usedBytes += candidateBytes;
+            included++;
+        }
+
+        int omitted = entries.Count - included;
+        if (omitted > 0)
+        {
+            string suffix = $", ... +{omitted}";
+            if (usedBytes + Encoding.UTF8.GetByteCount(suffix) <= maxBytes)
+            {
+                sb.Append(suffix);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static int MeasureLinesUtf8Bytes(string[] lines, int startLine, int endLine)
+    {
+        int clampedStart = Math.Clamp(startLine, 1, lines.Length);
+        int clampedEnd = Math.Clamp(endLine, clampedStart, lines.Length);
+        int total = 0;
+        for (int i = clampedStart - 1; i < clampedEnd; i++)
+        {
+            total += Encoding.UTF8.GetByteCount(lines[i]) + 1;
+        }
+        return total;
     }
 
     private static (string? Path, int Bytes) TryWriteDiskContextPack(
@@ -485,7 +902,6 @@ public static partial class TaskContextHydrator
                 int blockBytes = Encoding.UTF8.GetByteCount(block);
                 if (usedBytes + blockBytes > maxDiskPackBytes)
                 {
-                    // 若极长行/多位数行号导致提示微超余量，按剩余精确预算重裁一次（无条件预留最大截断提示字节，避免二次触发截断后再次超限）。
                     int maxTruncNoticeBytes = Encoding.UTF8.GetByteCount($"> 注：该文件更大，仅导出 L{seg.StartLine}-L{seg.EndLine}。\n") + 8;
                     int strictBudget = remaining - wrapperBytes - maxTruncNoticeBytes;
                     if (strictBudget < 64)
@@ -558,9 +974,10 @@ public static partial class TaskContextHydrator
         }
 
         locator = locator.Trim().Trim('`', '"', '\'');
+        string cleanLocator = locator.Replace('\\', '/');
         if (string.IsNullOrWhiteSpace(locator))
         {
-            return new ParsedContextRef { Note = note };
+            return new ParsedContextRef { CleanLocator = cleanLocator, Note = note };
         }
 
         string? symbol = null;
@@ -575,32 +992,62 @@ public static partial class TaskContextHydrator
             }
         }
 
-        int? startLine = null;
-        int? endLine = null;
+        List<(int Start, int? End)> lineRanges = [];
         if (symbol is null)
         {
-            Match match = TrailingLineRangeRegex().Match(locator);
-            if (match.Success)
+            Match match = TrailingLineRangesRegex().Match(locator);
+            // Windows 盘符守卫：如 D:123 中冒号位于索引 1 且首字符为字母，跳过行号剥离
+            if (match.Success && !(match.Index == 1 && char.IsLetter(locator[0])))
             {
                 string pathPart = locator[..match.Index].Trim();
-                if (!string.IsNullOrWhiteSpace(pathPart) &&
-                    int.TryParse(match.Groups[1].Value, out int parsedStart))
+                if (!string.IsNullOrWhiteSpace(pathPart))
                 {
-                    startLine = parsedStart;
-                    if (match.Groups[2].Success && int.TryParse(match.Groups[2].Value, out int parsedEnd))
+                    string rangesSpec = match.Groups[1].Value;
+                    bool allValid = true;
+                    foreach (string rawRange in rangesSpec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     {
-                        endLine = parsedEnd;
+                        int dashIdx = rawRange.IndexOf('-');
+                        if (dashIdx < 0)
+                        {
+                            if (int.TryParse(rawRange, out int single))
+                            {
+                                lineRanges.Add((single, null));
+                            }
+                            else
+                            {
+                                allValid = false;
+                                break;
+                            }
+                        }
+                        else if (int.TryParse(rawRange[..dashIdx], out int s) &&
+                                 int.TryParse(rawRange[(dashIdx + 1)..], out int e))
+                        {
+                            lineRanges.Add((s, e));
+                        }
+                        else
+                        {
+                            allValid = false;
+                            break;
+                        }
                     }
-                    locator = pathPart;
+
+                    if (allValid && lineRanges.Count > 0)
+                    {
+                        locator = pathPart;
+                    }
+                    else
+                    {
+                        lineRanges.Clear();
+                    }
                 }
             }
         }
 
         return new ParsedContextRef
         {
+            CleanLocator = cleanLocator,
             RawPath = locator.Trim(),
-            StartLine = startLine,
-            EndLine = endLine,
+            LineRanges = lineRanges,
             Symbol = symbol,
             Note = note
         };
@@ -729,8 +1176,12 @@ public static partial class TaskContextHydrator
 
             fs.Position = 0;
             using StreamReader reader = new(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            string text = reader.ReadToEnd();
-            lines = text.Replace("\r\n", "\n").Split('\n');
+            List<string> readLines = [];
+            while (reader.ReadLine() is { } line)
+            {
+                readLines.Add(line);
+            }
+            lines = readLines.ToArray();
             return true;
         }
         catch (Exception ex)
@@ -818,7 +1269,6 @@ public static partial class TaskContextHydrator
 
             if (lines[i].TrimEnd().EndsWith(';') && !lines[i].Contains("=>"))
             {
-                // 单行声明/属性/接口方法
                 startLine = startIdx + 1;
                 endLine = Math.Min(lines.Length, i + 1 + 10);
                 return true;
@@ -1060,16 +1510,270 @@ public static partial class TaskContextHydrator
             ".md" => "markdown",
             ".ps1" => "powershell",
             ".py" => "python",
+            ".gd" => "gdscript",
+            ".lua" => "lua",
+            ".rb" => "ruby",
             ".css" => "css",
             ".html" or ".htm" => "html",
             ".xml" or ".csproj" or ".props" or ".targets" or ".sln" => "xml",
             ".yml" or ".yaml" => "yaml",
+            ".toml" => "toml",
             ".sql" => "sql",
             ".sh" or ".bash" => "bash",
             ".go" => "go",
             ".rs" => "rust",
-            ".cpp" or ".cc" or ".cxx" or ".h" or ".hpp" => "cpp",
+            ".java" => "java",
+            ".kt" => "kotlin",
+            ".swift" => "swift",
+            ".php" => "php",
+            ".cpp" or ".cc" or ".cxx" or ".c" or ".h" or ".hpp" => "cpp",
             _ => string.Empty
         };
+    }
+
+    private enum CodeSyntaxFamily
+    {
+        Brace = 0,
+        Indent = 1,
+        ScriptKeyword = 2
+    }
+
+    private sealed record CodeSymbolEntry(string Name, int StartLine, int EndLine, bool IsType);
+
+    /// <summary>
+    /// 零 Roslyn 三语法家族轻量符号行号扫描器（<= 250 行，单趟 [GeneratedRegex] 扫描）。
+    /// </summary>
+    private static partial class CodeSymbolIndexScanner
+    {
+        private static readonly HashSet<string> ControlKeywords = new(StringComparer.Ordinal)
+        {
+            "if", "else", "for", "foreach", "while", "switch", "catch", "lock", "using",
+            "return", "throw", "new", "case", "yield", "await", "sizeof", "typeof", "nameof",
+            "default", "where", "when", "assert", "super", "this", "base", "try", "do", "fixed"
+        };
+
+        [GeneratedRegex(@"\b(?:(?:class|struct|record(?:\s+(?:class|struct))?|interface|enum|trait)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)|impl(?:<[^>\n]+>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?(?<name>[A-Za-z_][A-Za-z0-9_]*)|type\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b)", RegexOptions.Compiled)]
+        private static partial Regex BraceTypeRegex();
+        [GeneratedRegex(@"\b(?:func\s*\([^)]*\)\s*(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?:function|fn|func|fun)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\(|(?:export\s+)?(?:const|let|var)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>)", RegexOptions.Compiled)]
+        private static partial Regex BraceKeywordFuncRegex();
+        [GeneratedRegex(@"^(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|readonly|extern|unsafe|partial|export|inline|constexpr|final|synchronized|open|suspend|new)\s+)+(?:[A-Za-z_~][A-Za-z0-9_<>,\.\[\]\?\*&\s:]*?\s+)?(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\(", RegexOptions.Compiled)]
+        private static partial Regex BraceMemberMethodRegex();
+        [GeneratedRegex(@"^(?:(?:async|get|set)\s+|(?:[A-Za-z_][A-Za-z0-9_<>*&:\[\]\?]*\s+))?(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\([^;]*\)\s*(?::\s*[^={\n]+)?(?:const\s*)?\{?\s*$", RegexOptions.Compiled)]
+        private static partial Regex BraceImplicitMethodRegex();
+        [GeneratedRegex(@"^(?<indent>[ \t]*)(?:async\s+)?(?<kind>class|def|func)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Compiled)]
+        private static partial Regex IndentDeclRegex();
+        [GeneratedRegex(@"^\s*(?:class|function|filter)\s+(?:(?:global|script|private|local):)?(?<name>[A-Za-z_][A-Za-z0-9_-]*)", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+        private static partial Regex Ps1DeclRegex();
+        [GeneratedRegex(@"^\s*(?:function\s+(?<name>[A-Za-z_][A-Za-z0-9_-]*)|(?<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{?)", RegexOptions.Compiled)]
+        private static partial Regex ShellDeclRegex();
+        [GeneratedRegex(@"^\s*(?:local\s+)?function\s+(?<name>[A-Za-z_][A-Za-z0-9_.:]*)", RegexOptions.Compiled)]
+        private static partial Regex LuaDeclRegex();
+        [GeneratedRegex(@"^\s*(?<kind>class|module|def)\s+(?<name>[A-Za-z_][A-Za-z0-9_.:!?=]*)", RegexOptions.Compiled)]
+        private static partial Regex RubyDeclRegex();
+        [GeneratedRegex(@"\b(?:function|if|for|while|repeat)\b", RegexOptions.Compiled)]
+        private static partial Regex LuaBlockOpenRegex();
+        [GeneratedRegex(@"\b(?:end|until)\b", RegexOptions.Compiled)]
+        private static partial Regex LuaBlockCloseRegex();
+        [GeneratedRegex(@"\b(?:class|module|def|if|unless|case|while|until|for|begin|do)\b", RegexOptions.Compiled)]
+        private static partial Regex RubyBlockOpenRegex();
+        [GeneratedRegex(@"\bend\b", RegexOptions.Compiled)]
+        private static partial Regex RubyBlockCloseRegex();
+
+        public static bool TryGetFamily(string relativePath, out CodeSyntaxFamily family)
+        {
+            switch (Path.GetExtension(relativePath).ToLowerInvariant())
+            {
+                case ".cs" or ".ts" or ".tsx" or ".js" or ".jsx" or ".mjs" or ".cjs" or ".java" or ".kt" or
+                     ".go" or ".rs" or ".cpp" or ".cc" or ".cxx" or ".c" or ".h" or ".hpp" or ".swift" or ".php":
+                    family = CodeSyntaxFamily.Brace; return true;
+                case ".py" or ".gd":
+                    family = CodeSyntaxFamily.Indent; return true;
+                case ".ps1" or ".sh" or ".bash" or ".lua" or ".rb":
+                    family = CodeSyntaxFamily.ScriptKeyword; return true;
+                default:
+                    family = default; return false;
+            }
+        }
+
+        public static IReadOnlyList<CodeSymbolEntry> Scan(string[] lines, CodeSyntaxFamily family, string extension) =>
+            family switch
+            {
+                CodeSyntaxFamily.Brace => ScanBraceFamily(lines),
+                CodeSyntaxFamily.Indent => ScanIndentFamily(lines),
+                CodeSyntaxFamily.ScriptKeyword => ScanScriptKeywordFamily(lines, extension.ToLowerInvariant()),
+                _ => []
+            };
+
+        private static List<CodeSymbolEntry> ScanBraceFamily(string[] lines)
+        {
+            List<CodeSymbolEntry> results = [];
+            List<(string Name, int StartLine, int OpenDepth, bool IsType)> active = [];
+            (string Name, int StartLine, int WaitLines, bool IsType)? pending = null;
+            int depth = 0;
+            bool inBlockComment = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int lineNo = i + 1;
+                string code = StripCommentsAndCountBraces(lines[i], hashComment: false, ref inBlockComment, out int opens, out int closes, out bool hasOpen, out bool hasSemi);
+                string trimmed = code.Trim();
+                if (pending is { } p)
+                {
+                    if (hasOpen)
+                    {
+                        if (depth + opens - closes <= depth) results.Add(new(p.Name, p.StartLine, lineNo, p.IsType));
+                        else active.Add((p.Name, p.StartLine, depth, p.IsType));
+                        pending = null;
+                    }
+                    else if (hasSemi || p.WaitLines <= 0)
+                    {
+                        results.Add(new(p.Name, p.StartLine, hasSemi ? lineNo : p.StartLine, p.IsType));
+                        pending = null;
+                    }
+                    else pending = (p.Name, p.StartLine, p.WaitLines - 1, p.IsType);
+                }
+                if (trimmed.Length > 0 && depth <= 2 && pending is null && TryMatchBraceDecl(trimmed, depth, hasSemi, out string name, out bool isType))
+                {
+                    int nextDepth = Math.Max(0, depth + opens - closes);
+                    if (hasOpen && nextDepth <= depth) results.Add(new(name, lineNo, lineNo, isType));
+                    else if (hasOpen) active.Add((name, lineNo, depth, isType));
+                    else if (hasSemi) results.Add(new(name, lineNo, lineNo, isType));
+                    else pending = (name, lineNo, 3, isType);
+                }
+                depth = Math.Max(0, depth + opens - closes);
+                for (int k = active.Count - 1; k >= 0; k--)
+                {
+                    if (active[k].OpenDepth >= depth) { results.Add(new(active[k].Name, active[k].StartLine, lineNo, active[k].IsType)); active.RemoveAt(k); }
+                }
+            }
+            if (pending is { } lp) results.Add(new(lp.Name, lp.StartLine, lp.StartLine, lp.IsType));
+            foreach (var open in active) results.Add(new(open.Name, open.StartLine, lines.Length, open.IsType));
+            return SortSymbols(results);
+        }
+
+        private static bool TryMatchBraceDecl(string trimmed, int depth, bool hasSemi, out string name, out bool isType)
+        {
+            name = string.Empty; isType = false;
+            Match m = BraceTypeRegex().Match(trimmed);
+            if (m.Success) { name = m.Groups["name"].Value; isType = true; return !ControlKeywords.Contains(name); }
+            m = BraceKeywordFuncRegex().Match(trimmed);
+            if (m.Success) { name = m.Groups["name"].Value; return !ControlKeywords.Contains(name); }
+            m = BraceMemberMethodRegex().Match(trimmed);
+            if (m.Success)
+            {
+                string c = m.Groups["name"].Value;
+                int parenIdx = trimmed.IndexOf('('), eqIdx = trimmed.IndexOf('=');
+                if (!ControlKeywords.Contains(c) && (eqIdx < 0 || eqIdx > parenIdx || trimmed.Contains("=>", StringComparison.Ordinal))) { name = c; return true; }
+            }
+            if (!hasSemi && depth <= 1 && !trimmed.Contains('='))
+            {
+                m = BraceImplicitMethodRegex().Match(trimmed);
+                if (m.Success && !ControlKeywords.Contains(m.Groups["name"].Value)) { name = m.Groups["name"].Value; return true; }
+            }
+            return false;
+        }
+
+        private static List<CodeSymbolEntry> ScanIndentFamily(string[] lines)
+        {
+            List<CodeSymbolEntry> results = [];
+            List<(string Name, int StartLine, int Indent, bool IsType)> stack = [];
+            int lastCodeLine = 0;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int lineNo = i + 1;
+                string line = lines[i], trimmed = line.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+                int indent = 0;
+                foreach (char ch in line) { if (ch == ' ') indent++; else if (ch == '\t') indent += 4; else break; }
+                while (stack.Count > 0 && indent <= stack[^1].Indent)
+                {
+                    var top = stack[^1]; stack.RemoveAt(stack.Count - 1);
+                    results.Add(new(top.Name, top.StartLine, Math.Max(top.StartLine, lastCodeLine), top.IsType));
+                }
+                Match m = IndentDeclRegex().Match(line);
+                if (m.Success) stack.Add((m.Groups["name"].Value, lineNo, indent, string.Equals(m.Groups["kind"].Value, "class", StringComparison.Ordinal)));
+                lastCodeLine = lineNo;
+            }
+            while (stack.Count > 0)
+            {
+                var top = stack[^1]; stack.RemoveAt(stack.Count - 1);
+                results.Add(new(top.Name, top.StartLine, Math.Max(top.StartLine, lastCodeLine), top.IsType));
+            }
+            return SortSymbols(results);
+        }
+
+        private static List<CodeSymbolEntry> ScanScriptKeywordFamily(string[] lines, string ext)
+        {
+            List<CodeSymbolEntry> results = [];
+            List<(string Name, int StartLine, int OpenDepth, bool IsType)> active = [];
+            int depth = 0;
+            bool dummyBlock = false;
+            bool braceScript = ext is ".ps1" or ".sh" or ".bash";
+            bool isPs1 = ext == ".ps1", isLua = ext == ".lua";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int lineNo = i + 1;
+                string code = isLua
+                    ? (lines[i].IndexOf("--", StringComparison.Ordinal) is int ci and >= 0 ? lines[i][..ci] : lines[i])
+                    : StripCommentsAndCountBraces(lines[i], hashComment: true, ref dummyBlock, out _, out _, out _, out _);
+                if (string.IsNullOrWhiteSpace(code)) continue;
+                int opens = 0, closes = 0; bool hasOpen = false;
+                if (braceScript) StripCommentsAndCountBraces(lines[i], hashComment: true, ref dummyBlock, out opens, out closes, out hasOpen, out _);
+                Match decl = braceScript ? (isPs1 ? Ps1DeclRegex().Match(code) : ShellDeclRegex().Match(code)) : (isLua ? LuaDeclRegex().Match(code) : RubyDeclRegex().Match(code));
+                if (decl.Success)
+                {
+                    bool isType = !braceScript && !isLua && decl.Groups["kind"].Value is "class" or "module";
+                    if (braceScript && hasOpen && depth + opens - closes <= depth) results.Add(new(decl.Groups["name"].Value, lineNo, lineNo, false));
+                    else active.Add((decl.Groups["name"].Value, lineNo, depth, isType));
+                }
+                if (!braceScript)
+                {
+                    opens = isLua ? LuaBlockOpenRegex().Matches(code).Count : RubyBlockOpenRegex().Matches(code).Count;
+                    closes = isLua ? LuaBlockCloseRegex().Matches(code).Count : RubyBlockCloseRegex().Matches(code).Count;
+                }
+                depth = Math.Max(0, depth + opens - closes);
+                for (int k = active.Count - 1; k >= 0; k--)
+                {
+                    if (active[k].OpenDepth >= depth && (!braceScript || opens > 0 || closes > 0))
+                    {
+                        results.Add(new(active[k].Name, active[k].StartLine, lineNo, active[k].IsType));
+                        active.RemoveAt(k);
+                    }
+                }
+            }
+            foreach (var open in active) results.Add(new(open.Name, open.StartLine, lines.Length, open.IsType));
+            return SortSymbols(results);
+        }
+
+        public static void CountBracesSimple(string line, ref bool inBlockComment, out int opens, out int closes) =>
+            StripCommentsAndCountBraces(line, hashComment: false, ref inBlockComment, out opens, out closes, out _, out _);
+
+        private static string StripCommentsAndCountBraces(string line, bool hashComment, ref bool inBlockComment, out int opens, out int closes, out bool hasOpenBrace, out bool hasSemicolon)
+        {
+            opens = 0; closes = 0; hasOpenBrace = false; hasSemicolon = false;
+            StringBuilder sb = new(line.Length);
+            bool inDouble = false, inSingle = false, escaped = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (!hashComment && inBlockComment) { if (c == '*' && i + 1 < line.Length && line[i + 1] == '/') { inBlockComment = false; i++; } continue; }
+                if (escaped) { escaped = false; continue; }
+                if (c == '\\' && (inDouble || inSingle)) { escaped = true; continue; }
+                if (!inSingle && c == '"') { inDouble = !inDouble; continue; }
+                if (!inDouble && c == '\'') { inSingle = !inSingle; continue; }
+                if (inDouble || inSingle) continue;
+                if (hashComment && c == '#') break;
+                if (!hashComment && c == '/' && i + 1 < line.Length && line[i + 1] == '/') break;
+                if (!hashComment && c == '/' && i + 1 < line.Length && line[i + 1] == '*') { inBlockComment = true; i++; continue; }
+                if (c == '{') { opens++; hasOpenBrace = true; } else if (c == '}') closes++; else if (c == ';') hasSemicolon = true;
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static List<CodeSymbolEntry> SortSymbols(List<CodeSymbolEntry> results)
+        {
+            results.Sort((a, b) => a.StartLine != b.StartLine ? a.StartLine.CompareTo(b.StartLine) : b.EndLine.CompareTo(a.EndLine));
+            return results;
+        }
     }
 }

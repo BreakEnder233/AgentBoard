@@ -18,7 +18,8 @@ public sealed record McpSessionState(
     string? ToolProfile = null,
     long? DefaultTaskId = null,
     string? RootAdapterSessionId = null,
-    McpExposureMode? ExposureMode = null);
+    McpExposureMode? ExposureMode = null,
+    string? BoundAdapterName = null);
 
 public sealed record McpRequestContext(
     string? RepoId = null,
@@ -28,7 +29,9 @@ public sealed record McpRequestContext(
     long? TaskId = null,
     string? RootAdapterSessionId = null,
     string? Role = null,
-    McpExposureMode? ExposureMode = null);
+    McpExposureMode? ExposureMode = null,
+    string? AdapterName = null,
+    string? OrchestratorToken = null);
 
 public sealed record McpJsonRpcHttpResult(
     int StatusCode,
@@ -47,6 +50,8 @@ public sealed class McpSessionStore
     public const string REPO_HEADER_NAME = ProtocolConsts.HEADER_REPO;
     public const string TASK_HEADER_NAME = ProtocolConsts.HEADER_TASK;
     public const string ADAPTER_SESSION_HEADER_NAME = ProtocolConsts.HEADER_SESSION;
+    public const string ADAPTER_HEADER_NAME = ProtocolConsts.HEADER_ADAPTER;
+    public const string ORCHESTRATOR_TOKEN_HEADER_NAME = ProtocolConsts.HEADER_ORCHESTRATOR_TOKEN;
     public const string ROOT_SESSION_HEADER_NAME = ProtocolConsts.HEADER_ROOT_SESSION;
     public const string CWD_HEADER_NAME = ProtocolConsts.HEADER_CWD;
     public const string ROLE_HEADER_NAME = ProtocolConsts.HEADER_ROLE;
@@ -59,6 +64,35 @@ public sealed class McpSessionStore
     private readonly ConcurrentDictionary<string, McpSessionEntry> _sessions = new(StringComparer.Ordinal);
     private readonly Func<DateTimeOffset> _clock;
     private readonly TimeSpan _slidingExpiration;
+
+    private static readonly AsyncLocal<AmbientMcpHeaders> AmbientHeaders = new();
+
+    public readonly record struct AmbientMcpHeaders(string? AdapterName, string? OrchestratorToken);
+
+    public static AmbientMcpHeaders CurrentAmbientHeaders => AmbientHeaders.Value;
+
+    public static IDisposable BeginAmbientHeaderScope(string? adapterName, string? orchestratorToken)
+    {
+        AmbientMcpHeaders previous = AmbientHeaders.Value;
+        AmbientHeaders.Value = new AmbientMcpHeaders(
+            string.IsNullOrWhiteSpace(adapterName) ? null : adapterName.Trim(),
+            string.IsNullOrWhiteSpace(orchestratorToken) ? null : orchestratorToken.Trim());
+        return new AmbientHeaderScope(previous);
+    }
+
+    private sealed class AmbientHeaderScope(AmbientMcpHeaders previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            AmbientHeaders.Value = previous;
+        }
+    }
 
     public McpSessionStore(
         TimeSpan? slidingExpiration = null,
@@ -95,7 +129,8 @@ public sealed class McpSessionStore
         string? toolProfile = null,
         long? defaultTaskId = null,
         string? rootAdapterSessionId = null,
-        McpExposureMode? exposureMode = null)
+        McpExposureMode? exposureMode = null,
+        string? boundAdapterName = null)
     {
         DateTimeOffset now = _clock();
         PruneExpired(now);
@@ -116,7 +151,8 @@ public sealed class McpSessionStore
             string.IsNullOrWhiteSpace(toolProfile) ? null : toolProfile.Trim(),
             normalizedTaskId,
             string.IsNullOrWhiteSpace(rootAdapterSessionId) ? null : rootAdapterSessionId.Trim(),
-            exposureMode);
+            exposureMode,
+            string.IsNullOrWhiteSpace(boundAdapterName) ? null : boundAdapterName.Trim());
 
         _sessions[sessionId] = entry;
         return entry.ToSnapshot();
@@ -303,6 +339,7 @@ public sealed class McpSessionStore
         private readonly long? _defaultTaskId;
         private readonly string? _rootAdapterSessionId;
         private readonly McpExposureMode? _exposureMode;
+        private readonly string? _boundAdapterName;
         private DateTimeOffset _lastAccessedAtUtc;
 
         public McpSessionEntry(
@@ -319,7 +356,8 @@ public sealed class McpSessionStore
             string? toolProfile,
             long? defaultTaskId,
             string? rootAdapterSessionId,
-            McpExposureMode? exposureMode)
+            McpExposureMode? exposureMode,
+            string? boundAdapterName)
         {
             _sessionId = sessionId;
             _supportsMcpAppUi = supportsMcpAppUi;
@@ -335,6 +373,7 @@ public sealed class McpSessionStore
             _defaultTaskId = defaultTaskId;
             _rootAdapterSessionId = rootAdapterSessionId;
             _exposureMode = exposureMode;
+            _boundAdapterName = boundAdapterName;
         }
 
         public bool IsExpired(DateTimeOffset now, TimeSpan slidingExpiration)
@@ -370,7 +409,8 @@ public sealed class McpSessionStore
                     _toolProfile,
                     _defaultTaskId,
                     _rootAdapterSessionId,
-                    _exposureMode);
+                    _exposureMode,
+                    _boundAdapterName);
                 return true;
             }
         }
@@ -393,7 +433,8 @@ public sealed class McpSessionStore
                     _toolProfile,
                     _defaultTaskId,
                     _rootAdapterSessionId,
-                    _exposureMode);
+                    _exposureMode,
+                    _boundAdapterName);
             }
         }
     }

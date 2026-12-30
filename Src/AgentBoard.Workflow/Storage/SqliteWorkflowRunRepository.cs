@@ -95,6 +95,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     AllocatedMaxCostUsd REAL NULL,
                     EffectiveDispatchMode TEXT NULL,
                     IsolationGuarantee TEXT NULL,
+                    CreatorSessionId TEXT NULL,
+                    CreatorAdapterName TEXT NULL,
+                    OrchestratorTokenHash TEXT NULL,
                     CreatedAtUtc TEXT NOT NULL,
                     UpdatedAtUtc TEXT NOT NULL,
                     CompletedAtUtc TEXT NULL
@@ -142,6 +145,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ReworkCauseKind INTEGER NOT NULL DEFAULT 0,
                     ReworkCauseConfidence INTEGER NOT NULL DEFAULT 0,
                     ReworkCauseNote TEXT NULL,
+                    FlakyAutoRetried INTEGER NOT NULL DEFAULT 0,
+                    IdleNudgedAtUtc TEXT NULL,
+                    IdleEscalatedAtUtc TEXT NULL,
                     StartedAtUtc TEXT NOT NULL,
                     EndedAtUtc TEXT NULL,
                     FOREIGN KEY (RunId) REFERENCES WorkflowRuns(RunId) ON DELETE CASCADE
@@ -216,7 +222,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("IsolationGuarantee", "TEXT NULL"),
             ("SessionSlotsJson", "TEXT NOT NULL DEFAULT '{}'"),
             ("ReviewCheckpointsJson", "TEXT NOT NULL DEFAULT '{}'"),
-            ("ReviewBranchStatesJson", "TEXT NOT NULL DEFAULT '{}'")
+            ("ReviewBranchStatesJson", "TEXT NOT NULL DEFAULT '{}'"),
+            ("CreatorSessionId", "TEXT NULL"),
+            ("CreatorAdapterName", "TEXT NULL"),
+            ("OrchestratorTokenHash", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -262,7 +271,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("AfterCheckpointId", "TEXT NULL"),
             ("ReworkCauseKind", "INTEGER NOT NULL DEFAULT 0"),
             ("ReworkCauseConfidence", "INTEGER NOT NULL DEFAULT 0"),
-            ("ReworkCauseNote", "TEXT NULL")
+            ("ReworkCauseNote", "TEXT NULL"),
+            ("FlakyAutoRetried", "INTEGER NOT NULL DEFAULT 0"),
+            ("IdleNudgedAtUtc", "TEXT NULL"),
+            ("IdleEscalatedAtUtc", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -348,7 +360,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     GraphVersion, SpliceHistoryJson,
                     ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
                     EffectiveDispatchMode, IsolationGuarantee,
-                    SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson
+                    SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson,
+                    CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
@@ -360,7 +373,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $graphVersion, $spliceHistoryJson,
                     $parentRunId, $rootRunId, $delegationDepth, $allocatedMaxTokens, $allocatedMaxCostUsd,
                     $effectiveDispatchMode, $isolationGuarantee,
-                    $sessionSlotsJson, $reviewCheckpointsJson, $reviewBranchStatesJson
+                    $sessionSlotsJson, $reviewCheckpointsJson, $reviewBranchStatesJson,
+                    $creatorSessionId, $creatorAdapterName, $orchestratorTokenHash
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -423,7 +437,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     IsolationGuarantee = $isolationGuarantee,
                     SessionSlotsJson = $sessionSlotsJson,
                     ReviewCheckpointsJson = $reviewCheckpointsJson,
-                    ReviewBranchStatesJson = $reviewBranchStatesJson
+                    ReviewBranchStatesJson = $reviewBranchStatesJson,
+                    CreatorSessionId = $creatorSessionId,
+                    CreatorAdapterName = $creatorAdapterName,
+                    OrchestratorTokenHash = $orchestratorTokenHash
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -499,7 +516,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     IsolationGuarantee = $isolationGuarantee,
                     SessionSlotsJson = $sessionSlotsJson,
                     ReviewCheckpointsJson = $reviewCheckpointsJson,
-                    ReviewBranchStatesJson = $reviewBranchStatesJson
+                    ReviewBranchStatesJson = $reviewBranchStatesJson,
+                    CreatorSessionId = $creatorSessionId,
+                    CreatorAdapterName = $creatorAdapterName,
+                    OrchestratorTokenHash = $orchestratorTokenHash
                 {casCondition};
                 """);
             BindRunParameters(cmd, run);
@@ -804,7 +824,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
                     AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
                     ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId,
-                    ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote
+                    ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote,
+                    FlakyAutoRetried, IdleNudgedAtUtc, IdleEscalatedAtUtc
                 ) VALUES (
                     $executionId, $runId, $sequence, $stepId, $stepKind, $subflowInstanceId, $subflowDomainId,
                     $globalAttempt, $loopIteration, $stepToken, $status, $sessionId, $adapterName, $model,
@@ -812,7 +833,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $error, $inputTokens, $outputTokens, $cachedTokens, $estimatedCostUsd, $usageSource,
                     $advanceRejectionCount, $startedAtUtc, $endedAtUtc,
                     $parentExecutionId, $parallelBranchId, $roundIndex, $metricsJson, $beforeCheckpointId, $afterCheckpointId,
-                    $reworkCauseKind, $reworkCauseConfidence, $reworkCauseNote
+                    $reworkCauseKind, $reworkCauseConfidence, $reworkCauseNote,
+                    $flakyAutoRetried, $idleNudgedAtUtc, $idleEscalatedAtUtc
                 );
                 """);
             BindExecutionParameters(cmd, execution);
@@ -863,7 +885,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     AfterCheckpointId = $afterCheckpointId,
                     ReworkCauseKind = $reworkCauseKind,
                     ReworkCauseConfidence = $reworkCauseConfidence,
-                    ReworkCauseNote = $reworkCauseNote
+                    ReworkCauseNote = $reworkCauseNote,
+                    FlakyAutoRetried = $flakyAutoRetried,
+                    IdleNudgedAtUtc = $idleNudgedAtUtc,
+                    IdleEscalatedAtUtc = $idleEscalatedAtUtc
                 WHERE ExecutionId = $executionId;
                 """);
             BindExecutionParameters(cmd, execution);
@@ -903,6 +928,122 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             cmd.Parameters.AddWithValue("$reworkCauseNote", (object?)normalizedNote ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
             return cmd.ExecuteNonQuery() > 0;
+        });
+    }
+
+    public bool TryMarkStepFlakyAutoRetried(string runId, string executionId)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(executionId))
+        {
+            return false;
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions
+                SET FlakyAutoRetried = 1
+                WHERE RunId = $runId
+                  AND ExecutionId = $executionId
+                  AND FlakyAutoRetried = 0;
+                """);
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
+            return cmd.ExecuteNonQuery() == 1;
+        });
+    }
+
+    public bool TryMarkStepIdleNudged(string runId, string executionId, DateTimeOffset utcNow)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(executionId))
+        {
+            return false;
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions
+                SET IdleNudgedAtUtc = $utcNow
+                WHERE RunId = $runId
+                  AND ExecutionId = $executionId
+                  AND IdleNudgedAtUtc IS NULL
+                  AND EndedAtUtc IS NULL;
+                """);
+            cmd.Parameters.AddWithValue("$utcNow", utcNow.ToString("O"));
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
+            return cmd.ExecuteNonQuery() == 1;
+        });
+    }
+
+    public bool TryMarkStepIdleEscalated(string runId, string executionId, DateTimeOffset utcNow)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(executionId))
+        {
+            return false;
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions
+                SET IdleEscalatedAtUtc = $utcNow
+                WHERE RunId = $runId
+                  AND ExecutionId = $executionId
+                  AND IdleEscalatedAtUtc IS NULL
+                  AND EndedAtUtc IS NULL;
+                """);
+            cmd.Parameters.AddWithValue("$utcNow", utcNow.ToString("O"));
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
+            return cmd.ExecuteNonQuery() == 1;
+        });
+    }
+
+    public bool TryMarkStepIdleWatchdog(
+        string runId,
+        string executionId,
+        DateTimeOffset? nudgedAtUtc,
+        DateTimeOffset? escalatedAtUtc)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(executionId))
+        {
+            return false;
+        }
+
+        if (!nudgedAtUtc.HasValue && !escalatedAtUtc.HasValue)
+        {
+            return false;
+        }
+
+        if (nudgedAtUtc.HasValue && !escalatedAtUtc.HasValue)
+        {
+            return TryMarkStepIdleNudged(runId, executionId, nudgedAtUtc.Value);
+        }
+
+        if (!nudgedAtUtc.HasValue && escalatedAtUtc.HasValue)
+        {
+            return TryMarkStepIdleEscalated(runId, executionId, escalatedAtUtc.Value);
+        }
+
+        return ExecuteWithScopedConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions
+                SET IdleNudgedAtUtc = $nudgedAtUtc,
+                    IdleEscalatedAtUtc = $escalatedAtUtc
+                WHERE RunId = $runId
+                  AND ExecutionId = $executionId
+                  AND IdleNudgedAtUtc IS NULL
+                  AND IdleEscalatedAtUtc IS NULL
+                  AND EndedAtUtc IS NULL;
+                """);
+            cmd.Parameters.AddWithValue("$nudgedAtUtc", nudgedAtUtc!.Value.ToString("O"));
+            cmd.Parameters.AddWithValue("$escalatedAtUtc", escalatedAtUtc!.Value.ToString("O"));
+            cmd.Parameters.AddWithValue("$runId", runId.Trim());
+            cmd.Parameters.AddWithValue("$executionId", executionId.Trim());
+            return cmd.ExecuteNonQuery() == 1;
         });
     }
 
@@ -1022,7 +1163,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         GraphVersion, SpliceHistoryJson,
         ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
         EffectiveDispatchMode, IsolationGuarantee,
-        SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson
+        SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson,
+        CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
         """;
 
     private const string ExecutionSelectColumns = """
@@ -1032,7 +1174,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
         AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
         ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId,
-        ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote
+        ReworkCauseKind, ReworkCauseConfidence, ReworkCauseNote,
+        FlakyAutoRetried, IdleNudgedAtUtc, IdleEscalatedAtUtc
         """;
 
     private static void BindRunParameters(SqliteCommand cmd, WorkflowRunRecord run)
@@ -1086,6 +1229,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$sessionSlotsJson", JsonSerializer.Serialize(run.SessionSlots ?? new Dictionary<string, WorkflowSessionSlot>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
         cmd.Parameters.AddWithValue("$reviewCheckpointsJson", JsonSerializer.Serialize(run.ReviewCheckpoints ?? new Dictionary<string, string>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
         cmd.Parameters.AddWithValue("$reviewBranchStatesJson", JsonSerializer.Serialize(run.ReviewBranchStates ?? new Dictionary<string, WorkflowReviewBranchState>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$creatorSessionId", (object?)run.CreatorSessionId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$creatorAdapterName", (object?)run.CreatorAdapterName ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$orchestratorTokenHash", (object?)run.OrchestratorTokenHash ?? DBNull.Value);
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
@@ -1150,7 +1296,10 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             IsolationGuarantee = reader.IsDBNull(45) ? null : reader.GetString(45),
             SessionSlots = DeserializeDict<WorkflowSessionSlot>(sessionSlotsJson),
             ReviewCheckpoints = DeserializeDict<string>(reviewCheckpointsJson),
-            ReviewBranchStates = DeserializeDict<WorkflowReviewBranchState>(reviewBranchStatesJson)
+            ReviewBranchStates = DeserializeDict<WorkflowReviewBranchState>(reviewBranchStatesJson),
+            CreatorSessionId = reader.IsDBNull(49) ? null : reader.GetString(49),
+            CreatorAdapterName = reader.IsDBNull(50) ? null : reader.GetString(50),
+            OrchestratorTokenHash = reader.IsDBNull(51) ? null : reader.GetString(51)
         };
     }
 
@@ -1196,6 +1345,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$reworkCauseKind", (int)execution.ReworkCauseKind);
         cmd.Parameters.AddWithValue("$reworkCauseConfidence", (int)execution.ReworkCauseConfidence);
         cmd.Parameters.AddWithValue("$reworkCauseNote", (object?)execution.ReworkCauseNote ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$flakyAutoRetried", execution.FlakyAutoRetried ? 1 : 0);
+        cmd.Parameters.AddWithValue("$idleNudgedAtUtc", execution.IdleNudgedAtUtc.HasValue ? execution.IdleNudgedAtUtc.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$idleEscalatedAtUtc", execution.IdleEscalatedAtUtc.HasValue ? execution.IdleEscalatedAtUtc.Value.ToString("O") : DBNull.Value);
     }
 
     private static WorkflowStepExecutionRecord ReadExecution(SqliteDataReader reader)
@@ -1243,7 +1395,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             AfterCheckpointId = reader.IsDBNull(34) ? null : reader.GetString(34),
             ReworkCauseKind = reader.IsDBNull(35) ? Enum_ReworkCauseKind.Unknown : (Enum_ReworkCauseKind)reader.GetInt32(35),
             ReworkCauseConfidence = reader.IsDBNull(36) ? Enum_CauseConfidence.Unknown : (Enum_CauseConfidence)reader.GetInt32(36),
-            ReworkCauseNote = reader.IsDBNull(37) ? null : reader.GetString(37)
+            ReworkCauseNote = reader.IsDBNull(37) ? null : reader.GetString(37),
+            FlakyAutoRetried = !reader.IsDBNull(38) && reader.GetInt32(38) != 0,
+            IdleNudgedAtUtc = reader.IsDBNull(39)
+                ? null
+                : DateTimeOffset.Parse(reader.GetString(39), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            IdleEscalatedAtUtc = reader.IsDBNull(40)
+                ? null
+                : DateTimeOffset.Parse(reader.GetString(40), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
         };
     }
 

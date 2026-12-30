@@ -85,6 +85,14 @@ public sealed class WorkflowStepPromptBuilder
         string? contextPrefixMarkdown = contextPrefixMarkdownOverride
             ?? LoadContextPrefixMarkdown(run, graph, step, worktreePathOverride ?? task?.WorktreePath);
 
+        string? effectiveStepToken = !string.IsNullOrWhiteSpace(stepTokenOverride)
+            ? stepTokenOverride.Trim()
+            : run.CurrentStepToken;
+        string? stepAdvanceLine = !string.IsNullOrWhiteSpace(effectiveStepToken)
+            && step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+            ? BuildStepAdvanceInstruction(run, step, effectiveProfile, effectiveStepToken)
+            : null;
+
         WorkflowPromptComposeOptions finalOptions = new()
         {
             AuditSubagentGuidance = baseOptions.AuditSubagentGuidance,
@@ -103,6 +111,7 @@ public sealed class WorkflowStepPromptBuilder
             ContextPrefixMarkdown = contextPrefixMarkdown,
             DiffMarkdown = diffMarkdownOverride,
             StepTokenOverride = stepTokenOverride,
+            StepAdvanceLine = stepAdvanceLine,
             SteeringNotes = steeringNotesOverride
         };
 
@@ -207,20 +216,10 @@ public sealed class WorkflowStepPromptBuilder
         string effectiveToken = !string.IsNullOrWhiteSpace(stepTokenOverride)
             ? stepTokenOverride.Trim()
             : (run.CurrentStepToken ?? string.Empty);
-        StringBuilder sb = new();
-        sb.AppendLine("### 步骤完成回传约定");
-        if (step.Kind == WorkflowStepKind.Decision)
-        {
-            sb.AppendLine(
-                $"完成决策后请执行 `agentboard wf advance {run.RunId} --token \"{effectiveToken}\" --branch \"<所选分支>\" -m \"决策摘要\"{repoFlag}`。");
-        }
-        else
-        {
-            sb.AppendLine(
-                $"完成本步骤后请执行 `agentboard wf advance {run.RunId} --token \"{effectiveToken}\" -m \"本步产出摘要\"{repoFlag}`（如产出关键文档或审查报告，请附带 `--artifact-path` / `--verdict`）。");
-        }
 
-        return sb.ToString().TrimEnd();
+        return step.Kind == WorkflowStepKind.Decision
+            ? $"- **完成回传**（StepToken=`{effectiveToken}`）：`agentboard wf advance {run.RunId} --token \"{effectiveToken}\" --branch \"<所选分支>\" -m \"决策摘要\"{repoFlag}`"
+            : $"- **完成回传**（StepToken=`{effectiveToken}`）：`agentboard wf advance {run.RunId} --token \"{effectiveToken}\" -m \"产出摘要\"{repoFlag}`（可选 `--artifact-path` / `--verdict`）";
     }
 
     public async Task EnsureBeforeCheckpointAsync(

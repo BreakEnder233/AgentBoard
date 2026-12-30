@@ -22,9 +22,10 @@ description: 画面与视觉调优组组长技能：对齐视觉美学目标与�
 2. 组装视觉调优动态配方（`mode: "chain"` 或基于 `builtin:direct-feature` `mode: "extend"`）：
    - **隔离实现（`workspace: isolated`）**：在隔离工作区完成 UI/样式/渲染改动，并先跑通构建与自动化单测/视觉冒烟验证（`builtin:test-verify-loop`）；
    - **帧/截图采集与对比积木**：运行仓库已批准的视觉截图/帧对比 Brick（或通过 `agentboard file upload` 将改动前 `before` 与改动后 `after` 截图/对比图落盘到工单受管存储目录）；
-   - **强制人工视觉 `approval` 门禁**：
+   - **强制人工视觉 `approval` 门禁与豁免后防回环拓扑**：
      * 必须在 `deliver` 之前放置 `kind: approval` 节点，并在 `artifactPaths` 中列出关键对比截图/帧报告路径；
      * 设置 `requireNoteOnReject: true`，人工打回时必须携带明确视觉修订意见（`HumanIntentOrAestheticChange`），驱动下一轮针对性微调；
+     * **防回环拓扑契约（`POST_APPROVAL_VERIFY_ONFAIL_LOOP_RISK`）**：若 `approval.onApprove` 指向豁免/审批后的托管测试复核步 `verify(mode: test_queue)`（如 `confirm_tests_after_waiver`），其 `onFail` **严禁**回指会再次流经该 `approval` 的前置步骤（否则测试失败或偶发抖动会误触发二次人工视觉审批）；必须指向专用闭环修复步 `fix_tests_after_waiver`（修复后直接 `next` 回到 `confirm_tests_after_waiver`，且严禁破坏已批准视觉效果），通过后再进入 `deliver`；
      * **硬红线**：严禁 AI 仅凭 DOM 文本或代码自评就跳过人工视觉验收，也不得伪造或绕过 `approval` 审批。
 
 ## 三、建单执行与运行期补检

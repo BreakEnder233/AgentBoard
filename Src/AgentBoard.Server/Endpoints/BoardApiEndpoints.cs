@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
@@ -19,6 +21,10 @@ namespace AgentBoard.Server.Endpoints;
 public static class BoardApiEndpoints
 {
     private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions TaskPayloadJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
 
     public static void MapBoardApi(this WebApplication app)
     {
@@ -225,7 +231,17 @@ public static class BoardApiEndpoints
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Ok(ctx.BoardService.BindWaitingSession(taskId, request.SessionId, request.SessionTitle));
+                string? adapterName = !string.IsNullOrWhiteSpace(request.AdapterName)
+                    ? request.AdapterName.Trim()
+                    : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_ADAPTER, ProtocolConsts.QUERY_ADAPTER);
+                TaskItem updated = ctx.BoardService.BindWaitingSession(
+                    taskId,
+                    request.SessionId,
+                    request.SessionTitle,
+                    adapterName,
+                    out string? issuedOrchestratorToken,
+                    out string? warning);
+                return Results.Ok(BuildTaskPayloadWithExtras(updated, issuedOrchestratorToken, warning));
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/switch-new-session", (
@@ -242,7 +258,26 @@ public static class BoardApiEndpoints
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Created("/api/tasks/0", ctx.BoardService.CreateTask(request));
+                if (string.IsNullOrWhiteSpace(request.CreatorSessionId))
+                {
+                    request.CreatorSessionId = ExtractOptionalHeaderOrQuery(
+                        httpContext.Request,
+                        ProtocolConsts.HEADER_SESSION,
+                        ProtocolConsts.QUERY_SESSION_ID);
+                }
+
+                if (string.IsNullOrWhiteSpace(request.CreatorAdapterName))
+                {
+                    request.CreatorAdapterName = ExtractOptionalHeaderOrQuery(
+                        httpContext.Request,
+                        ProtocolConsts.HEADER_ADAPTER,
+                        ProtocolConsts.QUERY_ADAPTER);
+                }
+
+                TaskItem created = ctx.BoardService.CreateTask(request, out string? issuedOrchestratorToken);
+                return Results.Created(
+                    $"/api/tasks/{created.Id}",
+                    BuildTaskPayloadWithExtras(created, issuedOrchestratorToken, warning: null));
             }));
 
         app.MapPost("/api/tasks/attach-session", async (
@@ -260,8 +295,26 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             ExecuteSafe(() =>
             {
+                request.ValidateTopLevelFields();
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Ok(ctx.BoardService.CreateTaskBatch(request.Tasks));
+                string? creatorSessionId = !string.IsNullOrWhiteSpace(request.CreatorSessionId)
+                    ? request.CreatorSessionId.Trim()
+                    : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_SESSION, ProtocolConsts.QUERY_SESSION_ID);
+                string? creatorAdapterName = !string.IsNullOrWhiteSpace(request.CreatorAdapterName)
+                    ? request.CreatorAdapterName.Trim()
+                    : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_ADAPTER, ProtocolConsts.QUERY_ADAPTER);
+                IReadOnlyList<TaskItem> created = ctx.BoardService.CreateTaskBatch(
+                    request.Tasks,
+                    request.ParentTaskId,
+                    out string? issuedOrchestratorToken,
+                    creatorSessionId,
+                    creatorAdapterName);
+                return Results.Ok(new
+                {
+                    count = created.Count,
+                    tasks = created,
+                    orchestratorToken = issuedOrchestratorToken
+                });
             }));
 
         app.MapPut("/api/tasks/{taskId:long}", (long taskId, UpdateTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
@@ -290,7 +343,8 @@ public static class BoardApiEndpoints
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Ok(ctx.BoardService.PublishTask(taskId));
+                TaskItem published = ctx.BoardService.PublishTask(taskId, out string? warning);
+                return Results.Ok(BuildTaskPayloadWithExtras(published, orchestratorToken: null, warning));
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/complete", async (
@@ -483,12 +537,16 @@ public static class BoardApiEndpoints
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 CancelTaskApiRequest payload = request ?? new CancelTaskApiRequest();
+                string? callerSessionId = !string.IsNullOrWhiteSpace(payload.CallerSessionId)
+                    ? payload.CallerSessionId.Trim()
+                    : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_SESSION, ProtocolConsts.QUERY_SESSION_ID);
                 IReadOnlyList<TaskItem> cancelled = await ctx.Coordinator.CancelTaskAsync(
                     taskId,
                     payload.CascadePolicy,
                     payload.CleanupWorktree,
                     payload.Reason,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    callerSessionId).ConfigureAwait(false);
                 return Results.Ok(new { cancelled });
             }).ConfigureAwait(false));
 
@@ -550,9 +608,35 @@ public static class BoardApiEndpoints
             HttpContext httpContext,
             BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
-            await ExecuteSafeAsync(async () =>
+        {
+            if (!UiTrustGuard.TryResolveHighRiskHttpCaller(
+                httpContext,
+                out OrchestratorCallerIdentity? caller,
+                out IResult? forbiddenResult))
+            {
+                return forbiddenResult!;
+            }
+
+            return await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskItem targetTask = ctx.BoardService.GetTask(taskId)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                TaskItem? parentTask = targetTask.ParentTaskId.HasValue
+                    ? ctx.BoardService.GetTask(targetTask.ParentTaskId.Value)
+                    : null;
+                IReadOnlyList<TaskItem> allTasks = ctx.TaskRepository.GetAllTasks();
+                OrchestratorIdentity identity = OrchestratorAccessGuard.AuthorizeOrchestratorAction(
+                    targetTask,
+                    parentTask,
+                    caller!,
+                    allTasksInRepo: allTasks,
+                    repositoryRoot: ctx.Config.RepositoryRoot,
+                    stepExecutions: null,
+                    runTokenHash: null,
+                    requireHumanApproval: false,
+                    actionName: "governance/expand-scope");
+
                 long? expectedRevision = ResolveExpectedRevision(httpContext, request.ExpectedRevision);
                 var (revision, newlyAdded) = ctx.GovernanceService.ApproveExpandScope(
                     taskId,
@@ -560,8 +644,9 @@ public static class BoardApiEndpoints
                     request.Paths,
                     request.Reason,
                     request.ApprovalText,
-                    approvedBy: "user",
-                    approvalSource: ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI,
+                    approvedBy: identity.Actor,
+                    approvalSource: identity.ApprovalSource,
+                    callerFromTaskId: identity.IsUi ? null : identity.ParentTaskId,
                     expectedRevision: expectedRevision,
                     allowExcludedOverride: request.AllowExcludedOverride);
                 IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
@@ -576,8 +661,13 @@ public static class BoardApiEndpoints
                         await ctx.VcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                     }
                 }
-                return Results.Ok(new { revision, newlyAddedPaths = newlyAdded });
-            }).ConfigureAwait(false));
+
+                bool workerWoken = await ctx.ParentEscalationCoordinator
+                    .TryWakeWorkerAfterScopeApprovedAsync(taskId, revision, newlyAdded, cancellationToken)
+                    .ConfigureAwait(false);
+                return Results.Ok(new { revision, newlyAddedPaths = newlyAdded, workerWoken });
+            }).ConfigureAwait(false);
+        });
 
         app.MapPost("/api/tasks/{taskId:long}/governance/grant-scale-waiver", (
             long taskId,
@@ -1189,6 +1279,38 @@ public static class BoardApiEndpoints
         }
 
         return bestEncoded;
+    }
+
+    internal static JsonObject BuildTaskPayloadWithExtras(
+        TaskItem task,
+        string? orchestratorToken,
+        string? warning)
+    {
+        JsonObject node = JsonSerializer.SerializeToNode(task, TaskPayloadJsonOptions)?.AsObject()
+            ?? new JsonObject();
+        if (!string.IsNullOrWhiteSpace(orchestratorToken))
+        {
+            node["orchestratorToken"] = orchestratorToken;
+        }
+
+        if (!string.IsNullOrWhiteSpace(warning))
+        {
+            node["warning"] = warning;
+        }
+
+        return node;
+    }
+
+    internal static string? ExtractOptionalHeaderOrQuery(HttpRequest request, string headerName, string queryName)
+    {
+        string? fromQuery = request.Query[queryName].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(fromQuery))
+        {
+            return fromQuery.Trim();
+        }
+
+        string? fromHeader = request.Headers[headerName].FirstOrDefault();
+        return string.IsNullOrWhiteSpace(fromHeader) ? null : fromHeader.Trim();
     }
 
     internal static IResult ExecuteSafe(Func<IResult> action)

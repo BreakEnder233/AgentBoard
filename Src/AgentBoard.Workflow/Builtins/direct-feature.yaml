@@ -62,6 +62,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:
@@ -72,11 +73,7 @@ steps:
         - kind: has_changes
           description: 隔离分支相对基线分支必须存在有效代码改动
     prompt: |
-      已进入隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）。
-      调研摘要：{{steps.explore.summary}}
-      工单：#{{task.id}} {{task.title}}（需求说明见顶部任务上下文）。
-
-      请严格遵守批准修改范围完成功能实现与单元测试补充，完成后执行 git add / git commit 保持工作区干净。
+      请严格遵守批准修改范围完成功能实现与单元测试补充（如前置调研已产出 `research.md`，请按需参考），完成后执行 git add / git commit 保持工作区干净。
     next: verify_and_review
 
   - id: verify_and_review
@@ -106,6 +103,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.implementModel}}"
     evidenceKind: code
     exitConditions:

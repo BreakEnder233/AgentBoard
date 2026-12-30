@@ -95,6 +95,7 @@ public static partial class WorkflowValidator
         ValidateSubflowDomainLoopClosure(graph, stepMap, diagnostics);
         ValidateUnboundedSubgraphIsDag(graph, stepMap, diagnostics);
         ValidatePostVerificationDeliveryReachability(graph, stepMap, diagnostics);
+        ValidatePostApprovalVerifyOnFailLoopRisk(graph, stepMap, diagnostics);
 
         return diagnostics;
     }
@@ -1596,6 +1597,138 @@ public static partial class WorkflowValidator
             }
         }
     }
+
+    private static void ValidatePostApprovalVerifyOnFailLoopRisk(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        HashSet<(string ApprovalId, string VerifyId)> reported = [];
+
+        foreach (CompiledWorkflowStep approval in graph.Steps)
+        {
+            if (approval.Kind != WorkflowStepKind.Approval || string.IsNullOrWhiteSpace(approval.OnApprove))
+            {
+                continue;
+            }
+
+            Queue<string> postApprovalQueue = new();
+            HashSet<string> postApprovalVisited = new(StringComparer.Ordinal);
+            if (stepMap.ContainsKey(approval.OnApprove) && postApprovalVisited.Add(approval.OnApprove))
+            {
+                postApprovalQueue.Enqueue(approval.OnApprove);
+            }
+
+            while (postApprovalQueue.Count > 0)
+            {
+                string candidateId = postApprovalQueue.Dequeue();
+                if (!stepMap.TryGetValue(candidateId, out CompiledWorkflowStep? candidate))
+                {
+                    continue;
+                }
+
+                if (candidate.Kind == WorkflowStepKind.Verify && candidate.VerifyMode == WorkflowVerifyMode.TestQueue)
+                {
+                    if (!string.IsNullOrWhiteSpace(candidate.OnFail)
+                        && CanVerifyOnFailReachApproval(candidate, approval.Id, stepMap)
+                        && reported.Add((approval.Id, candidate.Id)))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "POST_APPROVAL_VERIFY_ONFAIL_LOOP_RISK",
+                            $"审批步骤 '{approval.Id}' 的 onApprove 指向托管测试验证步骤 '{candidate.Id}'，但 '{candidate.Id}.onFail'（-> '{candidate.OnFail}'）可回环到达审批步骤 '{approval.Id}'，测试失败或抖动时将误触发二次人工审批。建议改用专用修复步骤 `fix_tests_after_waiver`（修复后直接 next 回到 '{candidate.Id}'，如 `confirm_tests_after_waiver`），避免绕回 '{approval.Id}'。",
+                            candidate.Id,
+                            IsWarning: true));
+                    }
+
+                    continue;
+                }
+
+                // 仅穿透 approval 后的轻量非写代码门禁（如 verify(check/command/check_preset)、decision、publish），
+                // 遇到写代码 agent / parallel / 其他 approval / deliver 即停止，避免误报常规方案审批 -> implement -> verify 拓扑。
+                if (candidate.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Parallel or WorkflowStepKind.Approval or WorkflowStepKind.Deliver)
+                {
+                    continue;
+                }
+
+                foreach (CompiledWorkflowEdge edge in candidate.OutgoingEdges)
+                {
+                    if (edge.Kind is WorkflowEdgeKind.OnFail or WorkflowEdgeKind.OnReject or WorkflowEdgeKind.OnMaxIterations or WorkflowEdgeKind.OnMergeFail)
+                    {
+                        continue;
+                    }
+
+                    if (stepMap.ContainsKey(edge.ToStepId) && postApprovalVisited.Add(edge.ToStepId))
+                    {
+                        postApprovalQueue.Enqueue(edge.ToStepId);
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool CanVerifyOnFailReachApproval(
+        CompiledWorkflowStep verifyStep,
+        string approvalStepId,
+        Dictionary<string, CompiledWorkflowStep> stepMap)
+    {
+        if (string.IsNullOrWhiteSpace(verifyStep.OnFail) || !stepMap.ContainsKey(verifyStep.OnFail))
+        {
+            return false;
+        }
+
+        if (string.Equals(verifyStep.OnFail, approvalStepId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        Queue<string> queue = new();
+        HashSet<string> visited = new(StringComparer.Ordinal) { verifyStep.Id };
+        if (visited.Add(verifyStep.OnFail))
+        {
+            queue.Enqueue(verifyStep.OnFail);
+        }
+
+        while (queue.Count > 0)
+        {
+            string currentId = queue.Dequeue();
+            if (string.Equals(currentId, approvalStepId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (!stepMap.TryGetValue(currentId, out CompiledWorkflowStep? current))
+            {
+                continue;
+            }
+
+            if (current.Kind == WorkflowStepKind.Deliver)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in current.OutgoingEdges)
+            {
+                if (string.Equals(edge.ToStepId, approvalStepId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                // 若 onFail 路径直接闭环回到 verifyStep 本身，说明失败修复已收敛于该验证步，不再穿过 onPass 向外扩散。
+                if (string.Equals(edge.ToStepId, verifyStep.Id, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (stepMap.ContainsKey(edge.ToStepId) && visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsValidGraphTarget(
         string targetId,
         CompiledWorkflowGraph graph,

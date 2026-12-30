@@ -746,7 +746,10 @@ public sealed partial class TaskGovernanceService
             escalationKind: "ScopeExpandPending",
             pendingScopeRevisionId: pending.Id,
             requestedPaths: normalizedNew,
-            reason: reason.Trim());
+            reason: reason.Trim(),
+            eventGroup: "scope_expand",
+            correlationId: $"scope-rev:{pending.Id}",
+            runId: latestTaskForNotify.WorkflowRunId);
         _notifier.NotifyChanged($"task_scope_pending:{taskId}", _config.RepositoryId);
         return (pending, false, []);
     }
@@ -1586,21 +1589,94 @@ public sealed partial class TaskGovernanceService
                                  string.Equals(r.TriggerEvent, "SubmittedForDelivery", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// 只读判断指定工单是否存在待审批（Pending）的扩大修改范围申请，供服务端空闲看门狗四重前置守卫调用。
+    /// </summary>
+    public bool HasPendingScopeExpansion(long taskId)
+    {
+        if (taskId <= 0)
+        {
+            return false;
+        }
+
+        return _govRepository
+            .GetScopeRevisions(taskId)
+            .Any(r => r.Status == Enum_ScopeRevisionStatus.Pending);
+    }
+
     public void NotifyParentEscalation(
         TaskItem childTask,
         string message,
         string escalationKind = "Notice",
         long? pendingScopeRevisionId = null,
         IReadOnlyList<string>? requestedPaths = null,
-        string? reason = null)
+        string? reason = null,
+        string? eventGroup = null,
+        string? correlationId = null,
+        string? stepId = null,
+        string? runId = null)
     {
-        if (!childTask.ParentTaskId.HasValue || _messageService is null || string.IsNullOrWhiteSpace(message))
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        string trimmed = message.Trim();
+        IReadOnlyList<string> pathList = requestedPaths is null ? [] : [.. requestedPaths];
+        string effectiveEventGroup = ResolveEscalationEventGroup(escalationKind, eventGroup);
+        string? effectiveRunId = string.IsNullOrWhiteSpace(runId) ? childTask.WorkflowRunId : runId.Trim();
+        string? effectiveCorrelationId = ResolveEscalationCorrelationId(
+            effectiveEventGroup,
+            correlationId,
+            pendingScopeRevisionId,
+            effectiveRunId,
+            stepId);
+
+        if (!childTask.ParentTaskId.HasValue)
+        {
+            if (string.IsNullOrWhiteSpace(childTask.CreatorSessionId) || ParentEscalationRaised is null)
+            {
+                return;
+            }
+
+            try
+            {
+                ParentEscalationRaised.Invoke(new ParentEscalationEvent
+                {
+                    ParentTaskId = 0,
+                    ChildTaskId = childTask.Id,
+                    ChildTaskTitle = childTask.Title,
+                    EscalationKind = escalationKind,
+                    Summary = trimmed,
+                    PendingScopeRevisionId = pendingScopeRevisionId,
+                    RequestedPaths = pathList,
+                    AddedPaths = pathList,
+                    Reason = reason,
+                    StepId = string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
+                    RunId = effectiveRunId,
+                    EventGroup = effectiveEventGroup,
+                    CorrelationId = effectiveCorrelationId
+                });
+            }
+            catch (Exception ex)
+            {
+                // 自动唤醒发起会话失败不阻断核心治理落库。
+                _logger?.LogWarning(
+                    ex,
+                    "触发孤儿工单 #{ChildTaskId} 发起会话升级唤醒事件失败（Kind={EscalationKind}），已忽略以不阻断核心治理落库。",
+                    childTask.Id,
+                    escalationKind);
+            }
+
+            return;
+        }
+
+        if (_messageService is null)
         {
             return;
         }
 
         long parentId = childTask.ParentTaskId.Value;
-        string trimmed = message.Trim();
         bool sentNewMessage = false;
         try
         {
@@ -1641,8 +1717,13 @@ public sealed partial class TaskGovernanceService
                     EscalationKind = escalationKind,
                     Summary = trimmed,
                     PendingScopeRevisionId = pendingScopeRevisionId,
-                    RequestedPaths = requestedPaths is null ? [] : [.. requestedPaths],
-                    Reason = reason
+                    RequestedPaths = pathList,
+                    AddedPaths = pathList,
+                    Reason = reason,
+                    StepId = string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
+                    RunId = effectiveRunId,
+                    EventGroup = effectiveEventGroup,
+                    CorrelationId = effectiveCorrelationId
                 });
             }
             catch (Exception ex)
@@ -1656,6 +1737,60 @@ public sealed partial class TaskGovernanceService
                     escalationKind);
             }
         }
+    }
+
+    private static string ResolveEscalationEventGroup(string? escalationKind, string? explicitEventGroup)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitEventGroup))
+        {
+            return explicitEventGroup.Trim().ToLowerInvariant();
+        }
+
+        return (escalationKind ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "scopeexpandpending" or "child_scope_expand_requested" => "scope_expand",
+            "childwaitingapproval" or "child_waiting_approval" => "waiting_approval",
+            "childfailed" or "child_failed" or "childescalated" or "child_escalated"
+                or "mergefailed" or "dispatchfailed" or "deliveryverificationfailed" => "terminal_failure",
+            "childtoolfaulthandoff" or "child_tool_fault_handoff" => "tool_fault",
+            "childsessionidlestall" or "child_session_idle_stall" => "idle_stall",
+            "allchildrenterminal" or "all_children_terminal" => "all_children_terminal",
+            "childblocked" => "child_blocked",
+            "childquestion" => "child_question",
+            _ => string.IsNullOrWhiteSpace(escalationKind) ? "notice" : escalationKind.Trim().ToLowerInvariant()
+        };
+    }
+
+    private static string? ResolveEscalationCorrelationId(
+        string eventGroup,
+        string? explicitCorrelationId,
+        long? pendingScopeRevisionId,
+        string? runId,
+        string? stepId)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitCorrelationId))
+        {
+            return explicitCorrelationId.Trim();
+        }
+
+        if (pendingScopeRevisionId.HasValue)
+        {
+            return $"scope-rev:{pendingScopeRevisionId.Value}";
+        }
+
+        if (string.Equals(eventGroup, "terminal_failure", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(runId) ? runId.Trim() : null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(runId))
+        {
+            return !string.IsNullOrWhiteSpace(stepId)
+                ? $"{runId.Trim()}:{stepId.Trim()}"
+                : runId.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim();
     }
 
     private void NotifyChildScopeDecision(

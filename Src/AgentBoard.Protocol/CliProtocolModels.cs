@@ -42,12 +42,49 @@ public sealed class CliWorkflowDelegateRequest
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
     public string? SessionId { get; set; }
+    public string? CreatorSessionId { get; set; }
+    public string? CreatorAdapterName { get; set; }
     public int? TimeoutSeconds { get; set; }
 }
 
 public sealed class CliWorkflowDelegateCancelRequest
 {
     public string? Reason { get; set; }
+}
+
+public sealed class CliWorkflowRetryStepRequest
+{
+    public string? StepId { get; set; }
+    public string? Reason { get; set; }
+    public long? IfRevision { get; set; }
+}
+
+public sealed class CliWorkflowResolveApprovalRequest
+{
+    public bool Approved { get; set; }
+    public string? Note { get; set; }
+    public List<string>? ApprovedScopes { get; set; }
+    public long? IfRevision { get; set; }
+}
+
+public sealed class CliWorkflowSteerRequest
+{
+    public string Message { get; set; } = string.Empty;
+    public bool Live { get; set; }
+}
+
+public sealed class CliOrchestratorTokenEntryDto
+{
+    public string Token { get; set; } = string.Empty;
+    public string? RepoId { get; set; }
+    public long? TaskId { get; set; }
+    public string? RunId { get; set; }
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+}
+
+public sealed class CliOrchestratorTokenStoreDto
+{
+    public Dictionary<string, List<CliOrchestratorTokenEntryDto>> BySession { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class CliInvokeMeta
@@ -168,6 +205,11 @@ public class SystemStatusLiteDto
 [JsonSerializable(typeof(CliRetryTaskRequest))]
 [JsonSerializable(typeof(CliWorkflowDelegateRequest))]
 [JsonSerializable(typeof(CliWorkflowDelegateCancelRequest))]
+[JsonSerializable(typeof(CliWorkflowRetryStepRequest))]
+[JsonSerializable(typeof(CliWorkflowResolveApprovalRequest))]
+[JsonSerializable(typeof(CliWorkflowSteerRequest))]
+[JsonSerializable(typeof(CliOrchestratorTokenEntryDto))]
+[JsonSerializable(typeof(CliOrchestratorTokenStoreDto))]
 [JsonSerializable(typeof(CliInvokeMeta))]
 [JsonSerializable(typeof(CliErrorPayload))]
 [JsonSerializable(typeof(CliInvokeResponse))]

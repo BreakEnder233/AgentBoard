@@ -127,6 +127,13 @@ public static class BoardRequestContextResolver
             ? parsedMode
             : null;
 
+        string? adapterName = FirstNonEmpty(
+            request.Query[ProtocolConsts.QUERY_ADAPTER].FirstOrDefault(),
+            request.Headers[ProtocolConsts.HEADER_ADAPTER].FirstOrDefault());
+
+        string? orchestratorToken = FirstNonEmpty(
+            request.Headers[ProtocolConsts.HEADER_ORCHESTRATOR_TOKEN].FirstOrDefault());
+
         return new McpRequestContext(
             RepoId: repoId,
             AdapterSessionId: adapterSessionId,
@@ -135,7 +142,9 @@ public static class BoardRequestContextResolver
             TaskId: taskId,
             RootAdapterSessionId: rootAdapterSessionId,
             Role: role,
-            ExposureMode: exposureMode);
+            ExposureMode: exposureMode,
+            AdapterName: adapterName,
+            OrchestratorToken: orchestratorToken);
     }
 
     public static string? ExtractRepoSelectorFromArgs(JsonElement args)

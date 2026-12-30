@@ -9,7 +9,11 @@ public readonly record struct McpToolCallContext(
     long? DefaultTaskId = null,
     ToolInvocationChannel Channel = ToolInvocationChannel.Mcp,
     string? Role = null,
-    long? BoundTaskId = null);
+    long? BoundTaskId = null,
+    string? CallerSessionId = null,
+    string? CallerAdapterName = null,
+    string? CallerCwd = null,
+    string? OrchestratorToken = null);
 
 /// <summary>
 /// 单仓 MCP 工具直连执行的强类型结果，避免 MultiRepoMcpDispatcher 与 BoardMcpToolDispatcher 之间重复 JSON 编解码。

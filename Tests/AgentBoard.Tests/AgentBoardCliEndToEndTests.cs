@@ -1096,7 +1096,14 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             AllowedScopes = ["Src/A.cs"],
             PublishImmediately = false
         });
-        ctx.BoardService.RegisterSourceSessionForWrapUp(root2.Id, "sess-design-origin", "DesignChat", AdapterConsts.ADAPTER_ANTIGRAVITY);
+        ctx.BoardService.RegisterSourceSessionForWrapUp(
+            root2.Id,
+            "sess-design-origin",
+            "DesignChat",
+            AdapterConsts.ADAPTER_ANTIGRAVITY,
+            out string? designOriginToken,
+            out _);
+        Assert.False(string.IsNullOrWhiteSpace(designOriginToken));
         ctx.BoardService.PublishTask(root2.Id);
         Assert.Equal(root2.Id, ctx.TryResolveTaskIdBySessionOrWorkspace("sess-design-origin", cwd: null));
 
@@ -1122,6 +1129,7 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             {
                 [ProtocolConsts.ENV_TASK_ID] = "",
                 [ProtocolConsts.ENV_SESSION_ID] = "sess-design-origin",
+                [ProtocolConsts.ENV_ORCHESTRATOR_TOKEN] = designOriginToken,
                 [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
                 [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
             });
@@ -1130,7 +1138,7 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
         {
             Assert.True(doc2.RootElement.GetProperty("ok").GetBoolean());
             Assert.Equal(
-                ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI,
+                "orchestrator:creator_session:sess-design-origin",
                 doc2.RootElement.GetProperty("data").GetProperty("revision").GetProperty("approvalSource").GetString());
         }
 
@@ -1152,11 +1160,12 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             {
                 [ProtocolConsts.ENV_TASK_ID] = "",
                 [ProtocolConsts.ENV_SESSION_ID] = "sess-wrapup-worker",
+                [ProtocolConsts.ENV_ORCHESTRATOR_TOKEN] = "",
                 [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
                 [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
             });
-        Assert.NotEqual(CliExitCodes.Success, workerSelfApprove.ExitCode);
-        Assert.Contains("AllowAgentSelfExpandScope=false", workerSelfApprove.StdOut + workerSelfApprove.StdErr, StringComparison.Ordinal);
+        Assert.Equal(CliExitCodes.Forbidden, workerSelfApprove.ExitCode);
+        Assert.Contains(CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN, workerSelfApprove.StdOut + workerSelfApprove.StdErr, StringComparison.Ordinal);
 
         // 4) 绑定父单的 CLI 审批子单时省略 --from-task-id，必须保留父单绑定身份而非被子单 ID 覆盖
         TaskItem parentTask = ctx.BoardService.CreateTask(new CreateTaskRequest
@@ -1230,8 +1239,8 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
                 [ProtocolConsts.ENV_PASEO_AGENT_ID] = "",
                 [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = ""
             });
-        Assert.NotEqual(CliExitCodes.Success, wakeSelfApprove.ExitCode);
-        Assert.Contains("AllowAgentSelfExpandScope=false", wakeSelfApprove.StdOut + wakeSelfApprove.StdErr, StringComparison.Ordinal);
+        Assert.Equal(CliExitCodes.Forbidden, wakeSelfApprove.ExitCode);
+        Assert.Contains(CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN, wakeSelfApprove.StdOut + wakeSelfApprove.StdErr, StringComparison.Ordinal);
     }
 
     private static async Task<FullTestServerHost> StartFullTestHostAsync(string userHome)

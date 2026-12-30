@@ -1,3 +1,4 @@
+using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -6,6 +7,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Constants;
+using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Server.Services;
 
@@ -20,12 +22,17 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     private readonly MergeWaitHub _mergeWaitHub;
     private readonly TestExecutionQueueService _testQueueService;
     private readonly SessionWakeHub? _wakeHub;
+    private readonly TaskGovernanceService? _governanceService;
+    private readonly ParentEscalationCoordinator? _escalationCoordinator;
+    private readonly IWorkflowRunRepository? _workflowRunRepository;
+    private readonly HarnessAdapterRegistry? _adapterRegistry;
     private readonly ILogger<ExternalSessionMonitorBackgroundService> _logger;
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
     private readonly HashSet<long> _missingSessionNotifiedTaskIds = [];
     private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
     private readonly Dictionary<long, (string SessionId, DateTimeOffset SinceUtc)> _managedNoTimestampRunningSinceUtc = [];
     private readonly Dictionary<long, RemoteActivityCacheEntry> _remoteActivityCache = [];
+    private readonly Dictionary<(long TaskId, string ExecutionId), DateTimeOffset> _watchdogIdleSinceUtc = [];
 
     public ExternalSessionMonitorBackgroundService(
         TaskBoardService boardService,
@@ -35,7 +42,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         TestExecutionQueueService testQueueService,
         ILogger<ExternalSessionMonitorBackgroundService> logger,
         IVcsWorkspaceProvider? vcsProvider = null,
-        SessionWakeHub? wakeHub = null)
+        SessionWakeHub? wakeHub = null,
+        TaskGovernanceService? governanceService = null,
+        ParentEscalationCoordinator? escalationCoordinator = null,
+        IWorkflowRunRepository? workflowRunRepository = null,
+        HarnessAdapterRegistry? adapterRegistry = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -45,6 +56,10 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         _testQueueService = testQueueService;
         _logger = logger;
         _wakeHub = wakeHub;
+        _governanceService = governanceService;
+        _escalationCoordinator = escalationCoordinator;
+        _workflowRunRepository = workflowRunRepository;
+        _adapterRegistry = adapterRegistry;
     }
 
     public ExternalSessionMonitorBackgroundService(
@@ -56,7 +71,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         TestExecutionQueueService testQueueService,
         ILogger<ExternalSessionMonitorBackgroundService> logger,
         SessionWakeHub? wakeHub = null,
-        IVcsWorkspaceProvider? vcsProvider = null)
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TaskGovernanceService? governanceService = null,
+        ParentEscalationCoordinator? escalationCoordinator = null,
+        IWorkflowRunRepository? workflowRunRepository = null,
+        HarnessAdapterRegistry? adapterRegistry = null)
         : this(
             boardService,
             coordinator,
@@ -67,7 +86,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             vcsProvider ?? (gitManager is not null
                 ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, new ProcessRunner())
                 : null),
-            wakeHub)
+            wakeHub,
+            governanceService,
+            escalationCoordinator,
+            workflowRunRepository,
+            adapterRegistry)
     {
     }
 
@@ -197,6 +220,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             _managedNoTimestampRunningSinceUtc.Clear();
             _remoteActivityCache.Clear();
             _missingSessionNotifiedTaskIds.Clear();
+            _watchdogIdleSinceUtc.Clear();
             _boardService.Runtime.ReplaceSessionActivities([]);
             return;
         }
@@ -217,6 +241,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         foreach (long cachedId in _remoteActivityCache.Keys.Where(id => !activeIds.Contains(id)).ToList())
         {
             _remoteActivityCache.Remove(cachedId);
+        }
+
+        foreach ((long TaskId, string ExecutionId) key in _watchdogIdleSinceUtc.Keys.Where(k => !activeIds.Contains(k.TaskId)).ToList())
+        {
+            _watchdogIdleSinceUtc.Remove(key);
         }
 
         _missingSessionNotifiedTaskIds.RemoveWhere(id => !activeIds.Contains(id));
@@ -240,6 +269,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
+                RemoveWatchdogTrackingForTask(task.Id);
                 continue;
             }
 
@@ -250,6 +280,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
+                RemoveWatchdogTrackingForTask(task.Id);
                 bool waitingVerify = _boardService.WorkflowStateProbe.IsWaitingVerify(task.Id);
                 activities.Add(new SessionActivityStatus
                 {
@@ -260,19 +291,40 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 continue;
             }
 
+            WorkflowRunRecord? activeRun = _workflowRunRepository?.GetActiveRunByTaskId(task.Id);
+
             // 并行步骤（kind: parallel）存在多个活跃分支会话：聚合全部活跃分支健康状态，严禁因单一分支空闲或主会话切换而误判孤儿/假死。
             IReadOnlyList<string> activeParallelSessions = _boardService.WorkflowStateProbe?.GetActiveParallelSessions(task.Id) ?? [];
+            if (activeParallelSessions.Count == 0 &&
+                activeRun is { Status: WorkflowRunStatus.Running, ActiveParallelBranches.Count: > 0 })
+            {
+                activeParallelSessions = activeRun.ActiveParallelBranches
+                    .Where(b => !b.IsTerminal && !string.IsNullOrWhiteSpace(b.SessionId))
+                    .Select(b => b.SessionId!.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+
             if (activeParallelSessions.Count > 0)
             {
                 _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
+                Dictionary<string, AdapterSessionStatus?> parallelStatuses = new(StringComparer.OrdinalIgnoreCase);
                 SessionActivityStatus parallelActivity = await EvaluateParallelSessionsActivityAsync(
                     task,
                     activeParallelSessions,
                     staleThresholdSeconds,
                     now,
+                    parallelStatuses,
                     cancellationToken).ConfigureAwait(false);
                 activities.Add(parallelActivity);
+                await EvaluateIdleStallWatchdogAsync(
+                    task,
+                    activeRun,
+                    now,
+                    singleStepLiveStatus: null,
+                    parallelStatusesBySessionId: parallelStatuses,
+                    cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -282,6 +334,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
+                RemoveWatchdogTrackingForTask(task.Id);
 
                 if (_coordinator.TryGetDispatchStartedAtUtc(task.Id, out DateTimeOffset startedAtUtc))
                 {
@@ -317,6 +370,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 _managedIdleSinceUtc.Remove(task.Id);
                 _managedNoTimestampRunningSinceUtc.Remove(task.Id);
                 _remoteActivityCache.Remove(task.Id);
+                RemoveWatchdogTrackingForTask(task.Id);
                 activities.Add(new SessionActivityStatus
                 {
                     TaskId = task.Id,
@@ -349,6 +403,14 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
             _remoteActivityCache[task.Id] = new RemoteActivityCacheEntry(task.SessionId, now, evaluated);
             activities.Add(evaluated);
+
+            await EvaluateIdleStallWatchdogAsync(
+                task,
+                activeRun,
+                now,
+                singleStepLiveStatus: liveStatus,
+                parallelStatusesBySessionId: null,
+                cancellationToken).ConfigureAwait(false);
         }
 
         _boardService.Runtime.ReplaceSessionActivities(activities);
@@ -566,6 +628,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         IReadOnlyList<string> activeParallelSessions,
         int staleThresholdSeconds,
         DateTimeOffset now,
+        Dictionary<string, AdapterSessionStatus?>? probedStatuses,
         CancellationToken cancellationToken)
     {
         int total = activeParallelSessions.Count;
@@ -585,6 +648,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             AdapterSessionStatus? liveStatus = await _coordinator
                 .TryGetLiveSessionStatusForSessionAsync(adapterName, sid, cancellationToken)
                 .ConfigureAwait(false);
+            if (probedStatuses is not null)
+            {
+                probedStatuses[sid] = liveStatus;
+            }
+
             if (liveStatus is null)
             {
                 activeCount++;
@@ -657,6 +725,382 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             LastUpdateTimeUtc = latestUpdateUtc,
             Detail = $"并行步骤等待汇合（{total} 活跃分支）"
         };
+    }
+
+    /// <summary>
+    /// 两段式持久化空闲看门狗（R1-P0-4）：
+    /// - 四重前置守卫：task.Status == Running &amp;&amp; !IsServerSideStepActive &amp;&amp; !ResolveLocalWaitingKind.HasValue &amp;&amp; !HasPendingScopeExpansion；
+    /// - 支持 Parallel 逐分支独立计时 (taskId, branch.ExecutionId)，基准时间 max(idleObservedSince, stepExec.StartedAtUtc)；
+    /// - 阶段 1 超 90s 先原子占位 TryMarkStepIdleNudged 后零 Token 轻推 1 次；
+    /// - 阶段 2 超 180s 仍静止先原子占位 TryMarkStepIdleEscalated 后发射 CHILD_SESSION_IDLE_STALL 唤醒协调者（重启幂等防风暴）。
+    /// </summary>
+    private async Task EvaluateIdleStallWatchdogAsync(
+        TaskItem task,
+        WorkflowRunRecord? activeRun,
+        DateTimeOffset now,
+        AdapterSessionStatus? singleStepLiveStatus,
+        Dictionary<string, AdapterSessionStatus?>? parallelStatusesBySessionId,
+        CancellationToken cancellationToken)
+    {
+        if (_workflowRunRepository is null ||
+            task.Status != Enum_TaskStatus.Running ||
+            _boardService.WorkflowStateProbe?.IsServerSideStepActive(task.Id) == true ||
+            ResolveLocalWaitingKind(task.Id).HasValue ||
+            (_governanceService?.HasPendingScopeExpansion(task.Id) ?? false))
+        {
+            RemoveWatchdogTrackingForTask(task.Id);
+            return;
+        }
+
+        if (activeRun is null || activeRun.IsTerminal || activeRun.Status != WorkflowRunStatus.Running)
+        {
+            RemoveWatchdogTrackingForTask(task.Id);
+            return;
+        }
+
+        int nudgeAfterSeconds = _boardService.Config.ChildIdleNudgeAfterSeconds;
+        int escalateAfterSeconds = _boardService.Config.ChildIdleEscalateAfterSeconds;
+        if (nudgeAfterSeconds <= 0 && escalateAfterSeconds <= 0)
+        {
+            return;
+        }
+
+        if (activeRun.ActiveParallelBranches.Count > 0)
+        {
+            List<WorkflowActiveParallelBranch> activeBranches = activeRun.ActiveParallelBranches
+                .Where(b => !b.IsTerminal && !string.IsNullOrWhiteSpace(b.ExecutionId))
+                .ToList();
+            HashSet<string> activeExecIds = activeBranches
+                .Select(b => b.ExecutionId.Trim())
+                .ToHashSet(StringComparer.Ordinal);
+            PruneWatchdogTrackingForTaskExcept(task.Id, activeExecIds);
+
+            foreach (WorkflowActiveParallelBranch branch in activeBranches)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(branch.SessionId))
+                {
+                    continue;
+                }
+
+                string execId = branch.ExecutionId.Trim();
+                string branchSessionId = branch.SessionId.Trim();
+                WorkflowStepExecutionRecord? stepExec = _workflowRunRepository.GetStepExecution(execId);
+                if (stepExec is null || stepExec.EndedAtUtc.HasValue)
+                {
+                    _watchdogIdleSinceUtc.Remove((task.Id, execId));
+                    continue;
+                }
+
+                string adapterName = !string.IsNullOrWhiteSpace(branch.AdapterName)
+                    ? branch.AdapterName.Trim()
+                    : (!string.IsNullOrWhiteSpace(stepExec.AdapterName)
+                        ? stepExec.AdapterName.Trim()
+                        : TaskBoardService.ResolveCurrentSessionAdapter(task, branchSessionId));
+
+                AdapterSessionStatus? liveStatus = null;
+                if (parallelStatusesBySessionId is null ||
+                    !parallelStatusesBySessionId.TryGetValue(branchSessionId, out liveStatus))
+                {
+                    liveStatus = await _coordinator
+                        .TryGetLiveSessionStatusForSessionAsync(adapterName, branchSessionId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                string? stepToken = !string.IsNullOrWhiteSpace(branch.StepToken)
+                    ? branch.StepToken
+                    : stepExec.StepToken;
+
+                await EvaluateSingleExecutionWatchdogAsync(
+                    task,
+                    activeRun,
+                    stepExec,
+                    branchSessionId,
+                    adapterName,
+                    stepToken,
+                    liveStatus,
+                    now,
+                    nudgeAfterSeconds,
+                    escalateAfterSeconds,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        string? currentExecId = activeRun.CurrentExecutionId?.Trim();
+        if (string.IsNullOrWhiteSpace(currentExecId))
+        {
+            RemoveWatchdogTrackingForTask(task.Id);
+            return;
+        }
+
+        PruneWatchdogTrackingForTaskExcept(task.Id, new HashSet<string>(StringComparer.Ordinal) { currentExecId });
+        WorkflowStepExecutionRecord? currentStepExec = _workflowRunRepository.GetStepExecution(currentExecId);
+        if (currentStepExec is null || currentStepExec.EndedAtUtc.HasValue)
+        {
+            RemoveWatchdogTrackingForTask(task.Id);
+            return;
+        }
+
+        string? targetSessionId = !string.IsNullOrWhiteSpace(currentStepExec.SessionId)
+            ? currentStepExec.SessionId.Trim()
+            : (!string.IsNullOrWhiteSpace(activeRun.SessionId)
+                ? activeRun.SessionId.Trim()
+                : task.SessionId?.Trim());
+        if (string.IsNullOrWhiteSpace(targetSessionId))
+        {
+            return;
+        }
+
+        string targetAdapterName = !string.IsNullOrWhiteSpace(currentStepExec.AdapterName)
+            ? currentStepExec.AdapterName.Trim()
+            : (!string.IsNullOrWhiteSpace(activeRun.AdapterName)
+                ? activeRun.AdapterName.Trim()
+                : TaskBoardService.ResolveCurrentSessionAdapter(task, targetSessionId));
+
+        AdapterSessionStatus? stepLiveStatus = singleStepLiveStatus is not null &&
+            string.Equals(targetSessionId, task.SessionId?.Trim(), StringComparison.OrdinalIgnoreCase)
+            ? singleStepLiveStatus
+            : await _coordinator
+                .TryGetLiveSessionStatusForSessionAsync(targetAdapterName, targetSessionId, cancellationToken)
+                .ConfigureAwait(false);
+
+        string? currentToken = !string.IsNullOrWhiteSpace(currentStepExec.StepToken)
+            ? currentStepExec.StepToken
+            : activeRun.CurrentStepToken;
+
+        await EvaluateSingleExecutionWatchdogAsync(
+            task,
+            activeRun,
+            currentStepExec,
+            targetSessionId,
+            targetAdapterName,
+            currentToken,
+            stepLiveStatus,
+            now,
+            nudgeAfterSeconds,
+            escalateAfterSeconds,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EvaluateSingleExecutionWatchdogAsync(
+        TaskItem task,
+        WorkflowRunRecord activeRun,
+        WorkflowStepExecutionRecord stepExec,
+        string sessionId,
+        string adapterName,
+        string? stepToken,
+        AdapterSessionStatus? liveStatus,
+        DateTimeOffset now,
+        int nudgeAfterSeconds,
+        int escalateAfterSeconds,
+        CancellationToken cancellationToken)
+    {
+        (long TaskId, string ExecutionId) trackKey = (task.Id, stepExec.ExecutionId);
+        if (liveStatus is null)
+        {
+            return;
+        }
+
+        if (liveStatus.RunState == Enum_SessionRunState.Running)
+        {
+            _watchdogIdleSinceUtc.Remove(trackKey);
+            return;
+        }
+
+        if (liveStatus.RunState is not (Enum_SessionRunState.Idle or Enum_SessionRunState.Exited or Enum_SessionRunState.NotFound))
+        {
+            _watchdogIdleSinceUtc.Remove(trackKey);
+            return;
+        }
+
+        // 已持久化的阶段 2 升级不再重复触发（防重启风暴）
+        if (stepExec.IdleEscalatedAtUtc.HasValue)
+        {
+            return;
+        }
+
+        if (!_watchdogIdleSinceUtc.TryGetValue(trackKey, out DateTimeOffset idleObservedSince))
+        {
+            idleObservedSince = stepExec.IdleNudgedAtUtc ?? now;
+            _watchdogIdleSinceUtc[trackKey] = idleObservedSince;
+        }
+
+        // 基准时间：max(idleObservedSince, stepExec.StartedAtUtc)（并尊重更新的活动时间戳）
+        DateTimeOffset baselineUtc = idleObservedSince >= stepExec.StartedAtUtc
+            ? idleObservedSince
+            : stepExec.StartedAtUtc;
+        if (liveStatus.UpdateTimeUtc.HasValue && liveStatus.UpdateTimeUtc.Value > baselineUtc)
+        {
+            baselineUtc = liveStatus.UpdateTimeUtc.Value;
+        }
+
+        IHarnessAdapter? adapter = TryResolveAvailableAdapter(adapterName);
+        bool canNudge = liveStatus.RunState == Enum_SessionRunState.Idle &&
+            adapter is not null &&
+            (adapter.Capabilities.SupportsSessionResume || adapter.Capabilities.SupportsLiveSteering);
+
+        // 阶段 1：超 90s 且未轻推 -> 先原子占位 TryMarkStepIdleNudged，成功后再在锁外零 Token 轻推 1 次
+        if (!stepExec.IdleNudgedAtUtc.HasValue && canNudge && nudgeAfterSeconds > 0)
+        {
+            if ((now - baselineUtc).TotalSeconds < nudgeAfterSeconds)
+            {
+                return;
+            }
+
+            bool claimedNudge = _workflowRunRepository!.TryMarkStepIdleNudged(activeRun.RunId, stepExec.ExecutionId, now);
+            if (!claimedNudge)
+            {
+                return;
+            }
+
+            _watchdogIdleSinceUtc[trackKey] = now;
+            string nudgePrompt = BuildIdleWatchdogNudgePrompt(activeRun.RunId, stepExec.StepId, stepToken, nudgeAfterSeconds);
+            try
+            {
+                bool sent = adapter!.Capabilities.SupportsSessionResume
+                    ? await adapter.SendPromptToSessionAsync(sessionId, nudgePrompt, cancellationToken).ConfigureAwait(false)
+                    : await adapter.SendLiveSteeringPromptAsync(sessionId, nudgePrompt, cancellationToken).ConfigureAwait(false);
+                _boardService.AppendTaskNotice(
+                    task.Id,
+                    sent
+                        ? $"空闲看门狗检测到步骤 {stepExec.StepId} 会话（{sessionId}）静止超 {nudgeAfterSeconds}s，已轻推提醒调用 wf advance。"
+                        : $"空闲看门狗检测到步骤 {stepExec.StepId} 会话（{sessionId}）静止超 {nudgeAfterSeconds}s，轻推未投递成功，将继续观察并在超期后升级协调者。",
+                    detail: $"IdleWatchdogNudged; RunId={activeRun.RunId}; ExecutionId={stepExec.ExecutionId}; SessionId={sessionId}; Sent={sent}");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "空闲看门狗向工单 #{TaskId} 步骤 {StepId} 会话 {SessionId} 发送阶段 1 轻推失败",
+                    task.Id,
+                    stepExec.StepId,
+                    sessionId);
+            }
+
+            return;
+        }
+
+        // 阶段 2：超 180s（或轻推后又超宽限窗 / 不可轻推）仍静止 -> 先原子占位 TryMarkStepIdleEscalated，成功后再发射 CHILD_SESSION_IDLE_STALL
+        bool shouldEscalate;
+        if (stepExec.IdleNudgedAtUtc.HasValue)
+        {
+            int postNudgeWindowSeconds = nudgeAfterSeconds > 0 && escalateAfterSeconds > nudgeAfterSeconds
+                ? escalateAfterSeconds - nudgeAfterSeconds
+                : Math.Max(30, escalateAfterSeconds > 0 ? escalateAfterSeconds : nudgeAfterSeconds);
+            DateTimeOffset postNudgeBaseline = baselineUtc >= stepExec.IdleNudgedAtUtc.Value
+                ? baselineUtc
+                : stepExec.IdleNudgedAtUtc.Value;
+            shouldEscalate = escalateAfterSeconds > 0 &&
+                (now - postNudgeBaseline).TotalSeconds >= postNudgeWindowSeconds;
+        }
+        else
+        {
+            int directThreshold = escalateAfterSeconds > 0
+                ? escalateAfterSeconds
+                : Math.Max(30, nudgeAfterSeconds);
+            shouldEscalate = (now - baselineUtc).TotalSeconds >= directThreshold;
+        }
+
+        if (!shouldEscalate)
+        {
+            return;
+        }
+
+        bool claimedEscalate = _workflowRunRepository!.TryMarkStepIdleEscalated(activeRun.RunId, stepExec.ExecutionId, now);
+        if (!claimedEscalate)
+        {
+            return;
+        }
+
+        int idleSeconds = (int)Math.Max(0, (now - baselineUtc).TotalSeconds);
+        _boardService.AppendTaskNotice(
+            task.Id,
+            $"空闲看门狗检测到步骤 {stepExec.StepId} 会话（{sessionId}，状态：{liveStatus.RunState}）持续静止未推进，已升级通知协调者介入。",
+            detail: $"IdleWatchdogEscalated; RunId={activeRun.RunId}; ExecutionId={stepExec.ExecutionId}; SessionId={sessionId}; RunState={liveStatus.RunState}");
+
+        if (_escalationCoordinator is not null)
+        {
+            ParentEscalationEvent stallEvent = new()
+            {
+                ParentTaskId = task.ParentTaskId ?? 0,
+                ChildTaskId = task.Id,
+                ChildTaskTitle = task.Title,
+                EscalationKind = "CHILD_SESSION_IDLE_STALL",
+                Summary = $"工单 #{task.Id}《{task.Title}》步骤 {stepExec.StepId} 会话（{sessionId}，状态 {liveStatus.RunState}）静止超时仍未推进，请协调者检查进度或重试步骤。",
+                Reason = $"RunId={activeRun.RunId}; ExecutionId={stepExec.ExecutionId}; SessionId={sessionId}; RunState={liveStatus.RunState}; IdleSeconds={idleSeconds}",
+                StepId = stepExec.StepId,
+                RunId = activeRun.RunId,
+                EventGroup = "idle_stall",
+                CorrelationId = $"{activeRun.RunId}:{stepExec.ExecutionId}"
+            };
+            try
+            {
+                await _escalationCoordinator
+                    .TryWakeParentDesignerAsync(stallEvent, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "空闲看门狗向工单 #{TaskId} 步骤 {StepId} 协调者发射 CHILD_SESSION_IDLE_STALL 失败",
+                    task.Id,
+                    stepExec.StepId);
+            }
+        }
+    }
+
+    private IHarnessAdapter? TryResolveAvailableAdapter(string adapterName)
+    {
+        HarnessAdapterRegistry? registry = _adapterRegistry ?? _escalationCoordinator?.AdapterRegistry;
+        if (registry is null || string.IsNullOrWhiteSpace(adapterName))
+        {
+            return null;
+        }
+
+        try
+        {
+            IHarnessAdapter resolved = registry.Resolve(adapterName);
+            return resolved.IsAvailable ? resolved : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string BuildIdleWatchdogNudgePrompt(
+        string runId,
+        string stepId,
+        string? stepToken,
+        int nudgeAfterSeconds)
+    {
+        string tokenArg = string.IsNullOrWhiteSpace(stepToken) ? "<stepToken>" : stepToken.Trim();
+        return $"[AgentBoard 空闲提醒] 步骤 `{stepId}` 会话已静止超 {nudgeAfterSeconds}s。若已完成请立即推进：`agentboard wf advance {runId} --token \"{tokenArg}\" -m \"<结果摘要>\"`；若仍在处理请继续执行。";
+    }
+
+    private void RemoveWatchdogTrackingForTask(long taskId)
+    {
+        foreach ((long TaskId, string ExecutionId) key in _watchdogIdleSinceUtc.Keys.Where(k => k.TaskId == taskId).ToList())
+        {
+            _watchdogIdleSinceUtc.Remove(key);
+        }
+    }
+
+    private void PruneWatchdogTrackingForTaskExcept(long taskId, HashSet<string> retainedExecutionIds)
+    {
+        foreach ((long TaskId, string ExecutionId) key in _watchdogIdleSinceUtc.Keys
+            .Where(k => k.TaskId == taskId && !retainedExecutionIds.Contains(k.ExecutionId))
+            .ToList())
+        {
+            _watchdogIdleSinceUtc.Remove(key);
+        }
     }
 
     private static DateTimeOffset? MaxTimestamp(DateTimeOffset? first, DateTimeOffset? second)

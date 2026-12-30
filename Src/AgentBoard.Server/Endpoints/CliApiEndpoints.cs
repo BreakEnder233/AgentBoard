@@ -171,7 +171,7 @@ public static class CliApiEndpoints
             }
 
             // 2. 角色只收窄绝不提权：同时收集 Header 与 Query 全部 role/profile 候选值，取最窄权限且任一非法即 403 拒绝。
-            McpRequestContext reqCtx = BoardRequestContextResolver.ExtractRequestContext(httpContext.Request);
+            McpRequestContext reqCtx = ExtractEnrichedRequestContext(httpContext.Request);
             List<string?> roleCandidates = [];
             foreach (string? v in httpContext.Request.Headers[ProtocolConsts.HEADER_ROLE]) { roleCandidates.Add(v); }
             foreach (string? v in httpContext.Request.Query[ProtocolConsts.QUERY_ROLE]) { roleCandidates.Add(v); }
@@ -188,13 +188,13 @@ public static class CliApiEndpoints
                     message: roleParseError);
             }
 
-            string? roleDenial = ValidateRoleToolPermission(effectiveRole, toolName, argsElement);
+            (string? denialCode, string? roleDenial) = ValidateRoleToolPermission(effectiveRole, toolName, argsElement);
             if (!string.IsNullOrWhiteSpace(roleDenial))
             {
                 return BuildErrorResult(
                     StatusCodes.Status403Forbidden,
                     tool: toolName,
-                    code: CliErrorCodes.CLI_ROLE_FORBIDDEN,
+                    code: denialCode ?? CliErrorCodes.CLI_ROLE_FORBIDDEN,
                     message: roleDenial);
             }
 
@@ -576,7 +576,7 @@ public static class CliApiEndpoints
             }
 
             WorkflowApplicationService workflowApp = ResolveWorkflowApplicationService(httpContext);
-            McpRequestContext reqCtx = BoardRequestContextResolver.ExtractRequestContext(httpContext.Request);
+            McpRequestContext reqCtx = ExtractEnrichedRequestContext(httpContext.Request);
             string? explicitRepo = string.IsNullOrWhiteSpace(request.RepoId) ? null : request.RepoId.Trim();
             RepoRoutingResolution routing = BoardRequestContextResolver.ResolveRepoRouting(
                 repoManager,
@@ -597,10 +597,15 @@ public static class CliApiEndpoints
 
             try
             {
-                DelegatedWorkflowStartRequest startReq = WorkflowApiEndpoints.BuildDelegatedStartRequest(request);
-                object data = await workflowApp
+                DelegatedWorkflowStartRequest startReq = WorkflowApiEndpoints.BuildDelegatedStartRequest(
+                    request,
+                    reqCtx.AdapterSessionId,
+                    reqCtx.AdapterName,
+                    out string? issuedOrchestratorToken);
+                object rawData = await workflowApp
                     .StartDelegationAsync(startReq, routing.RepoSelector, cancellationToken)
                     .ConfigureAwait(false);
+                object data = WorkflowApiEndpoints.AttachOrchestratorTokenToPayload(rawData, issuedOrchestratorToken);
                 sw.Stop();
 
                 object okBody = new
@@ -969,13 +974,37 @@ public static class CliApiEndpoints
         return null;
     }
 
-    private static string? ValidateRoleToolPermission(string? effectiveRole, string toolName, JsonElement args)
+    private static McpRequestContext ExtractEnrichedRequestContext(HttpRequest request)
+    {
+        McpRequestContext baseCtx = BoardRequestContextResolver.ExtractRequestContext(request);
+        string? adapterName = BoardApiEndpoints.ExtractOptionalHeaderOrQuery(
+            request,
+            ProtocolConsts.HEADER_ADAPTER,
+            ProtocolConsts.QUERY_ADAPTER);
+        string? orchestratorToken = request.Headers[ProtocolConsts.HEADER_ORCHESTRATOR_TOKEN].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(orchestratorToken))
+        {
+            orchestratorToken = null;
+        }
+        else
+        {
+            orchestratorToken = orchestratorToken.Trim();
+        }
+
+        return baseCtx with
+        {
+            AdapterName = adapterName ?? baseCtx.AdapterName,
+            OrchestratorToken = orchestratorToken ?? baseCtx.OrchestratorToken
+        };
+    }
+
+    private static (string? ErrorCode, string? Message) ValidateRoleToolPermission(string? effectiveRole, string toolName, JsonElement args)
     {
         if (string.Equals(effectiveRole, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
         {
             if (!McpToolCatalog.IsWorkerTool(toolName))
             {
-                return $"角色 'worker' 仅允许调用 {McpToolCatalog.GetWorkerProfileToolNames().Count} 项施工核心工具，已拒绝越权调用 '{toolName}'。";
+                return (CliErrorCodes.CLI_ROLE_FORBIDDEN, $"角色 'worker' 仅允许调用 {McpToolCatalog.GetWorkerProfileToolNames().Count} 项施工核心工具，已拒绝越权调用 '{toolName}'。");
             }
 
             if (string.Equals(toolName, "board_manage_governance", StringComparison.Ordinal))
@@ -983,7 +1012,7 @@ public static class CliApiEndpoints
                 string? action = McpJsonArgReader.GetString(args, "action")?.Trim().ToLowerInvariant();
                 if (string.IsNullOrWhiteSpace(action) || !McpToolCatalog.WorkerAllowedGovernanceActions.Contains(action))
                 {
-                    return $"角色 'worker' 在 board_manage_governance 下仅允许 action=get|check_scope|request_expand|record_review，已拒绝 '{action ?? "<empty>"}'。";
+                    return (CliErrorCodes.CLI_ROLE_FORBIDDEN, $"角色 'worker' 在 board_manage_governance 下仅允许 action=get|check_scope|request_expand|record_review，已拒绝 '{action ?? "<empty>"}'。");
                 }
             }
 
@@ -992,22 +1021,27 @@ public static class CliApiEndpoints
                 string? action = McpJsonArgReader.GetString(args, "action")?.Trim().ToLowerInvariant();
                 if (string.Equals(action, "splice", StringComparison.OrdinalIgnoreCase))
                 {
-                    return "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。";
+                    return (CliErrorCodes.CLI_ROLE_FORBIDDEN, "角色 'worker' 禁止调用运行期热插桩（wf splice）；仅允许 orchestrator / ops 角色执行。");
+                }
+
+                if (action is "retry_step" or "resolve_approval" or "steer")
+                {
+                    return (CliErrorCodes.WORKER_FLOW_CONTROL_FORBIDDEN, $"角色 'worker' 禁止调用协调者流程控制动作 '{action}'；仅允许持有有效令牌的协调者或本机 UI 执行。");
                 }
             }
 
-            return null;
+            return (null, null);
         }
 
         if (string.Equals(effectiveRole, ProtocolConsts.ROLE_ORCHESTRATOR, StringComparison.OrdinalIgnoreCase))
         {
             if (!McpToolCatalog.IsOrchestratorTool(toolName))
             {
-                return $"角色 'orchestrator' 仅允许调用 {McpToolCatalog.GetOrchestratorToolNames().Count} 项编排/施工工具，已拒绝调用纯运维工具 '{toolName}'。";
+                return (CliErrorCodes.CLI_ROLE_FORBIDDEN, $"角色 'orchestrator' 仅允许调用 {McpToolCatalog.GetOrchestratorToolNames().Count} 项编排/施工工具，已拒绝调用纯运维工具 '{toolName}'。");
             }
         }
 
-        return null;
+        return (null, null);
     }
 
     private static IResult BuildErrorResult(

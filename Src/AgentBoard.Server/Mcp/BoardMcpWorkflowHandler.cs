@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
@@ -187,7 +188,8 @@ public sealed class BoardMcpWorkflowHandler
         string? repoSelector,
         CancellationToken cancellationToken,
         long? ambientIfRevision = null,
-        string? ambientIdempotencyKey = null)
+        string? ambientIdempotencyKey = null,
+        OrchestratorCallerIdentity? caller = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
@@ -389,6 +391,10 @@ public sealed class BoardMcpWorkflowHandler
                     ?? ambientIdempotencyKey
                     ?? string.Empty;
 
+                OrchestratorCallerIdentity? effectiveCaller = ShouldEnforceOrchestratorGuardForSplice(runId, repoSelector, caller)
+                    ? caller
+                    : null;
+
                 return await _workflowApp.SpliceWorkflowRunAsync(
                     runId,
                     new WorkflowSpliceRequest
@@ -408,11 +414,91 @@ public sealed class BoardMcpWorkflowHandler
                         Actor = McpJsonArgReader.GetString(args, "actor") ?? "orchestrator"
                     },
                     repoSelector,
+                    effectiveCaller,
                     cancellationToken).ConfigureAwait(false);
             }
 
+            case "retry_step":
+            {
+                string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
+                string? stepId = McpJsonArgReader.GetString(args, "stepId");
+                string? reason = McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "summary");
+                long? expectedRevision = McpJsonArgReader.GetLong(args, "expectedTaskRevision")
+                    ?? McpJsonArgReader.GetLong(args, "expectedRevision")
+                    ?? McpJsonArgReader.GetLong(args, "ifRevision")
+                    ?? ambientIfRevision
+                    ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
+
+                return await _workflowApp.RetryStepAsync(
+                    runId,
+                    new WorkflowRetryStepRequest
+                    {
+                        StepId = stepId,
+                        Reason = reason,
+                        Caller = caller ?? new OrchestratorCallerIdentity(),
+                        ExpectedTaskRevision = expectedRevision
+                    },
+                    repoSelector,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            case "resolve_approval":
+            {
+                string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
+                bool approved = McpJsonArgReader.GetBool(args, "approved")
+                    ?? throw new ArgumentException("缺少必填布尔参数：approved");
+                string? note = McpJsonArgReader.GetString(args, "note")
+                    ?? McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "summary");
+                IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
+                    ? McpJsonArgReader.GetStringList(args, "approvedScopes")
+                    : null;
+                long? expectedRevision = McpJsonArgReader.GetLong(args, "expectedTaskRevision")
+                    ?? McpJsonArgReader.GetLong(args, "expectedRevision")
+                    ?? McpJsonArgReader.GetLong(args, "ifRevision")
+                    ?? ambientIfRevision
+                    ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
+
+                return await _workflowApp.ResolveApprovalByOrchestratorAsync(
+                    runId,
+                    new WorkflowOrchestratorApprovalRequest
+                    {
+                        Approved = approved,
+                        Note = note,
+                        ApprovedScopes = approvedScopes,
+                        Caller = caller ?? new OrchestratorCallerIdentity(),
+                        ExpectedTaskRevision = expectedRevision
+                    },
+                    repoSelector,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            case "steer":
+            {
+                string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
+                string message = McpJsonArgReader.GetString(args, "summary")
+                    ?? McpJsonArgReader.GetString(args, "output")
+                    ?? McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "message")
+                    ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(message))
+                {
+                    throw new ArgumentException("wf steer 必须提供非空补充说明（summary / output / message）。");
+                }
+
+                bool live = McpJsonArgReader.GetBool(args, "live") ?? false;
+                return await _workflowApp.SteerDelegationAsync(
+                    runId,
+                    message,
+                    live,
+                    actor: null,
+                    caller: caller,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+
             default:
-                throw new ArgumentException($"不支持的工作流运行操作：{action}（支持 start / status / current_prompt / advance / cancel / splice）。");
+                throw new ArgumentException($"不支持的工作流运行操作：{action}（支持 start / status / current_prompt / advance / cancel / splice / retry_step / resolve_approval / steer）。");
         }
     }
 
@@ -755,6 +841,7 @@ public sealed class BoardMcpWorkflowHandler
                                 McpJsonArgReader.GetString(args, "reworkCauseKind")),
                             ReworkCauseNote = McpJsonArgReader.GetString(args, "reworkCauseNote")
                         },
+                        McpJsonArgReader.GetString(args, "faultKind"),
                         cancellationToken)
                     .ConfigureAwait(false);
 
@@ -856,6 +943,86 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         return null;
+    }
+
+    private bool ShouldEnforceOrchestratorGuardForSplice(
+        string runId,
+        string? repoSelector,
+        OrchestratorCallerIdentity? caller)
+    {
+        if (caller is null)
+        {
+            return false;
+        }
+
+        if (caller.IsTrustedUiChannel)
+        {
+            return true;
+        }
+
+        if (string.Equals(caller.CallerRole?.Trim(), ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(caller.CallerSessionId)
+            || !string.IsNullOrWhiteSpace(caller.OrchestratorToken))
+        {
+            return true;
+        }
+
+        if (!runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            BoardRepositoryContext ctx = _workflowApp.ResolveTaskBoundContext(runId, repoSelector);
+            WorkflowRunRecord? run = ctx.WorkflowRunRepository.GetRun(runId);
+            if (run is null || !run.TaskId.HasValue)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(run.CreatorSessionId))
+            {
+                return true;
+            }
+
+            TaskItem? targetTask = ctx.BoardService.GetTask(run.TaskId.Value);
+            if (targetTask is null)
+            {
+                return false;
+            }
+
+            TaskItem? parentTask = targetTask.ParentTaskId.HasValue
+                ? ctx.BoardService.GetTask(targetTask.ParentTaskId.Value)
+                : null;
+
+            if (!string.IsNullOrWhiteSpace(caller.CallerCwd))
+            {
+                if (OrchestratorAccessGuard.IsInsideIsolatedWorktree(caller.CallerCwd, targetTask.WorktreePath, ctx.Config.RepositoryRoot))
+                {
+                    return true;
+                }
+
+                foreach (TaskItem item in ctx.TaskRepository.GetAllTasks())
+                {
+                    if (item.Id == targetTask.Id || item.Id == parentTask?.Id)
+                    {
+                        continue;
+                    }
+
+                    if (OrchestratorAccessGuard.IsInsideIsolatedWorktree(caller.CallerCwd, item.WorktreePath, ctx.Config.RepositoryRoot))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return BoardMcpGovernanceHandler.TaskOrParentHasOrchestratorBinding(targetTask, parentTask);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static WorkflowDraftRef? ReadDraftRef(JsonElement element, string propertyName)

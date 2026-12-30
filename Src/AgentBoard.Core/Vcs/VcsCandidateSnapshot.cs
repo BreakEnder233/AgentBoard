@@ -9,4 +9,5 @@ public sealed class VcsCandidateSnapshot
     public HashSet<string> ChangedPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsClean { get; init; } = true;
     public IReadOnlyList<string> DirtyFiles { get; init; } = [];
+    public bool IsFingerprintReliable { get; init; } = true;
 }

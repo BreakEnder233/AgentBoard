@@ -63,6 +63,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.fixModel}}"
     evidenceKind: code
     exitConditions:

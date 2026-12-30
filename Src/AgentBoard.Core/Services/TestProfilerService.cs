@@ -43,6 +43,39 @@ public sealed class TestProfilerService
         LoadInitialState();
     }
 
+    public static string BuildFlakyCaseKey(string? suiteKey, string? caseName)
+    {
+        string suite = string.IsNullOrWhiteSpace(suiteKey) ? "default" : suiteKey.Trim();
+        string name = string.IsNullOrWhiteSpace(caseName) ? string.Empty : caseName.Trim();
+        return $"{suite}::{name}";
+    }
+
+    /// <summary>
+    /// 只读采样当前已知的历史双态波动（Flaky）用例键快照（<c>SuiteKey::CaseName</c>）。
+    /// 必须在调用 <see cref="RecordRunResults"/> 之前采样，且仅纳入同时满足
+    /// <c>FlakyTransitions &gt;= 1 &amp;&amp; FailCount &gt;= 1 &amp;&amp; PassCount &gt;= 1</c> 的历史记录，
+    /// 杜绝“一直绿、本轮首败”被当场计入 Flaky 而误判重试。
+    /// </summary>
+    public IReadOnlySet<string> GetKnownFlakySnapshotBeforeRecord()
+    {
+        lock (_syncRoot)
+        {
+            HashSet<string> snapshot = new(StringComparer.OrdinalIgnoreCase);
+            foreach (TestFlakyRecord record in _flakyByCaseKey.Values)
+            {
+                if (record.FlakyTransitions >= 1 &&
+                    record.FailCount >= 1 &&
+                    record.PassCount >= 1 &&
+                    !string.IsNullOrWhiteSpace(record.CaseKey))
+                {
+                    snapshot.Add(record.CaseKey);
+                }
+            }
+
+            return snapshot;
+        }
+    }
+
     public IReadOnlyDictionary<string, long> GetHistoricalSuiteMedians()
     {
         lock (_syncRoot)
@@ -279,7 +312,7 @@ public sealed class TestProfilerService
                     continue;
                 }
 
-                string caseKey = $"{c.SuiteKey}::{c.CaseName}";
+                string caseKey = BuildFlakyCaseKey(c.SuiteKey, c.CaseName);
                 bool isFail = string.Equals(c.Outcome, "Failed", StringComparison.Ordinal);
                 if (!_flakyByCaseKey.TryGetValue(caseKey, out TestFlakyRecord? flaky))
                 {

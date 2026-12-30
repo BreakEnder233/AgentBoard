@@ -17,6 +17,7 @@ public static class WorkflowYamlParser
     [
         new SnakeCaseEnumYamlConverter<WorkflowKind>(),
         new SnakeCaseEnumYamlConverter<WorkflowStepKind>(),
+        new SnakeCaseEnumYamlConverter<WorkflowApprovalMode>(),
         new SnakeCaseEnumYamlConverter<WorkflowWorkspaceMode>(),
         new SnakeCaseEnumYamlConverter<WorkflowSessionMode>(),
         new SnakeCaseEnumYamlConverter<WorkflowSessionLocalFallback>(),

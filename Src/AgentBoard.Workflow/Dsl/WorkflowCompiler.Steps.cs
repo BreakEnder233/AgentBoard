@@ -234,7 +234,39 @@ public sealed partial class WorkflowCompiler
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(step.ApprovalMode) && step.Kind != WorkflowStepKind.Approval)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNEXPECTED_APPROVAL_MODE_FIELD",
+                $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 approvalMode 字段（仅 approval 步骤支持）。",
+                compiledId));
+        }
+
         return new StepModeCompilation(verifyMode, deliverMode, publishMode);
+    }
+
+    internal static bool TryParseApprovalMode(string? value, out WorkflowApprovalMode mode)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            mode = WorkflowApprovalMode.RequiredHuman;
+            return false;
+        }
+
+        switch (value.Trim().ToLowerInvariant().Replace('-', '_'))
+        {
+            case "required_human":
+            case "requiredhuman":
+                mode = WorkflowApprovalMode.RequiredHuman;
+                return true;
+            case "orchestrator_or_human":
+            case "orchestratororhuman":
+                mode = WorkflowApprovalMode.OrchestratorOrHuman;
+                return true;
+            default:
+                mode = WorkflowApprovalMode.RequiredHuman;
+                return false;
+        }
     }
 
     private static string? ValidateStepWhen(
@@ -524,6 +556,25 @@ public sealed partial class WorkflowCompiler
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         List<WorkflowDiagnostic> diagnostics)
     {
+        if (!string.IsNullOrWhiteSpace(step.ApprovalMode))
+        {
+            if (TryParseApprovalMode(step.ApprovalMode, out WorkflowApprovalMode parsedApprovalMode))
+            {
+                compiled.ApprovalMode = parsedApprovalMode;
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_APPROVAL_MODE",
+                    $"approval 步骤 '{compiledId}' 的 approvalMode '{step.ApprovalMode}' 无效，允许值：required_human, orchestrator_or_human。",
+                    compiledId));
+            }
+        }
+        else
+        {
+            compiled.ApprovalMode = WorkflowApprovalMode.RequiredHuman;
+        }
+
         if (string.IsNullOrWhiteSpace(step.OnApprove))
         {
             diagnostics.Add(new WorkflowDiagnostic(

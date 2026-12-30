@@ -178,6 +178,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 
 builder.Services.AddSingleton<BoardChangeNotifier>();
+builder.Services.AddSingleton<UiTrustGuard>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
 builder.Services.AddSingleton<ISystemCpuPerformanceController, WindowsCpuPerformanceController>();
 builder.Services.AddSingleton<ISystemNotificationSender, WindowsSystemNotificationSender>();
@@ -331,8 +332,10 @@ foreach (BoardRepositoryContext loadedContext in repositoryManager.GetAllLoadedC
 }
 
 app.UseMiddleware<BoardRequestAuditMiddleware>();
+app.UseUiTrustBootstrap();
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.MapUiTrustApi();
 app.MapRepositoryApi();
 app.MapBoardApi();
 app.MapCheckpointApi();

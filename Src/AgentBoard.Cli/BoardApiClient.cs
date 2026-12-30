@@ -62,7 +62,9 @@ internal sealed class BoardApiClient : IDisposable
         CancellationToken cancellationToken,
         string? repoOverride = null,
         long? taskIdOverride = null,
-        TimeSpan? timeoutOverride = null)
+        TimeSpan? timeoutOverride = null,
+        string? orchestratorTokenOverride = null,
+        string? runIdHint = null)
     {
         CliInvokeRequest payload = new()
         {
@@ -84,7 +86,9 @@ internal sealed class BoardApiClient : IDisposable
                     HttpMethod.Post,
                     ProtocolConsts.ROUTE_CLI_INVOKE,
                     repoOverride,
-                    taskIdOverride);
+                    taskIdOverride,
+                    orchestratorTokenOverride: orchestratorTokenOverride,
+                    runIdHint: runIdHint);
                 req.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
                 return req;
             },
@@ -116,6 +120,11 @@ internal sealed class BoardApiClient : IDisposable
         int exitCode = parsed is not null && parsed.Ok && statusCode is >= 200 and < 300
             ? CliExitCodes.Success
             : CliExitCodes.FromHttpStatusAndErrorCode(statusCode, parsed?.Error?.Code);
+
+        if (exitCode == CliExitCodes.Success && parsed is not null)
+        {
+            TryCacheOrchestratorTokenFromResponse(parsed, repoOverride, taskIdOverride);
+        }
 
         return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
     }
@@ -294,7 +303,78 @@ internal sealed class BoardApiClient : IDisposable
             ? CliExitCodes.Success
             : CliExitCodes.FromHttpStatusAndErrorCode(statusCode, parsed?.Error?.Code);
 
+        if (exitCode == CliExitCodes.Success && parsed is not null)
+        {
+            TryCacheOrchestratorTokenFromResponse(parsed, repoOverride: null, taskIdOverride: null);
+        }
+
         return new CliInvokeCallResult(exitCode, statusCode, parsed, rawBody, bootId);
+    }
+
+    private void TryCacheOrchestratorTokenFromResponse(
+        CliInvokeResponse response,
+        string? repoOverride,
+        long? taskIdOverride)
+    {
+        if (response.Data is not JsonElement dataEl || dataEl.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        if (!dataEl.TryGetProperty("orchestratorToken", out JsonElement tokEl)
+            || tokEl.ValueKind != JsonValueKind.String)
+        {
+            return;
+        }
+
+        string? token = tokEl.GetString();
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+
+        long? taskId = taskIdOverride;
+        if (taskId is null or <= 0)
+        {
+            if (dataEl.TryGetProperty("id", out JsonElement idEl)
+                && idEl.ValueKind == JsonValueKind.Number
+                && idEl.TryGetInt64(out long id)
+                && id > 0)
+            {
+                taskId = id;
+            }
+            else if (dataEl.TryGetProperty("taskId", out JsonElement tidEl)
+                && tidEl.ValueKind == JsonValueKind.Number
+                && tidEl.TryGetInt64(out long tid)
+                && tid > 0)
+            {
+                taskId = tid;
+            }
+            else if (dataEl.TryGetProperty("tasks", out JsonElement tasksEl) && tasksEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement firstTask in tasksEl.EnumerateArray())
+                {
+                    if (firstTask.ValueKind == JsonValueKind.Object
+                        && firstTask.TryGetProperty("id", out JsonElement ftId)
+                        && ftId.ValueKind == JsonValueKind.Number
+                        && ftId.TryGetInt64(out long parsedFirstId)
+                        && parsedFirstId > 0)
+                    {
+                        taskId = parsedFirstId;
+                        break;
+                    }
+                }
+            }
+        }
+
+        string? runId = null;
+        if (dataEl.TryGetProperty("runId", out JsonElement runIdEl) && runIdEl.ValueKind == JsonValueKind.String)
+        {
+            runId = runIdEl.GetString();
+        }
+
+        string? repoId = ResolvedCliContext.FirstNonEmpty(response.Meta?.RepoId, repoOverride, _context.RepoId);
+        _context.SaveOrchestratorToken(token, repoId, taskId, runId);
     }
 
     public async Task<(int ExitCode, string RawBody, int StatusCode)> GetSystemStatusAsync(CancellationToken cancellationToken)

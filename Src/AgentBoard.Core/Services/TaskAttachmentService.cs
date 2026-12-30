@@ -78,16 +78,28 @@ public sealed class TaskAttachmentService
         try
         {
             File.WriteAllBytes(tempPath, data);
-            if (File.Exists(targetFullStoragePath))
+            const int maxMoveAttempts = 6;
+            for (int attempt = 1; ; attempt++)
             {
-                FileAttributes attrs = File.GetAttributes(targetFullStoragePath);
-                if ((attrs & FileAttributes.ReadOnly) != 0)
+                try
                 {
-                    File.SetAttributes(targetFullStoragePath, attrs & ~FileAttributes.ReadOnly);
+                    if (File.Exists(targetFullStoragePath))
+                    {
+                        FileAttributes attrs = File.GetAttributes(targetFullStoragePath);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(targetFullStoragePath, attrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+
+                    File.Move(tempPath, targetFullStoragePath, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when (attempt < maxMoveAttempts && (ex is UnauthorizedAccessException or IOException))
+                {
+                    Thread.Sleep(15 * attempt);
                 }
             }
-
-            File.Move(tempPath, targetFullStoragePath, overwrite: true);
         }
         finally
         {

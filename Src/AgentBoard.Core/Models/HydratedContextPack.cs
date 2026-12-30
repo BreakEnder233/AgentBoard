@@ -13,6 +13,7 @@ public sealed class HydratedContextSnippet
     public string Content { get; init; } = string.Empty;
     public int ContentBytes { get; init; }
     public bool Truncated { get; init; }
+    public bool IsIndexOnly { get; init; }
 }
 
 public sealed class DeferredContextRef

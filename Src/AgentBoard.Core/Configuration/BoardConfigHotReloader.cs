@@ -273,6 +273,9 @@ public static class BoardConfigHotReloader
             config.MaxTransientPushRetries,
             config.MaxArbitrationTurnsPerSession,
             config.ArbitrationBurstCooldownSeconds,
+            config.ChildIdleNudgeAfterSeconds,
+            config.ChildIdleEscalateAfterSeconds,
+            config.OrchestratorEventDebounceSeconds,
             config.IndependentDiffReview,
             config.VerifyFailFastInBatch,
             config.VerifyScalePolicy,
@@ -456,6 +459,15 @@ public static class BoardConfigHotReloader
         target.ArbitrationBurstCooldownSeconds = source.ArbitrationBurstCooldownSeconds >= 0
             ? source.ArbitrationBurstCooldownSeconds
             : 15;
+        target.ChildIdleNudgeAfterSeconds = source.ChildIdleNudgeAfterSeconds >= 0
+            ? source.ChildIdleNudgeAfterSeconds
+            : 90;
+        target.ChildIdleEscalateAfterSeconds = source.ChildIdleEscalateAfterSeconds >= 0
+            ? source.ChildIdleEscalateAfterSeconds
+            : 180;
+        target.OrchestratorEventDebounceSeconds = source.OrchestratorEventDebounceSeconds >= 0
+            ? source.OrchestratorEventDebounceSeconds
+            : 10;
         target.IndependentDiffReview = CloneIndependentDiffReviewConfig(source.IndependentDiffReview);
         target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
         target.VerifyScalePolicy = CloneVerifyScalePolicyConfig(source.VerifyScalePolicy);
