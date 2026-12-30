@@ -57,9 +57,7 @@ steps:
     evidenceKind: artifact
     prompt: |
       请以只读模式完成需求与代码边界调研（严禁修改仓库代码文件）。
-      工单：#{{task.id}} {{task.title}}
-      需求说明：
-      {{task.description}}
+      工单：#{{task.id}} {{task.title}}（需求说明见顶部任务上下文）。
 
       请将关键调研结论、涉及符号锚点与风险点整理到 `research.md`，为下一步起草实施方案提供准确依据。
     outputs:

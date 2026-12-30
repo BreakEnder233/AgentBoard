@@ -57,9 +57,7 @@ steps:
     governanceBridge: submit_plan
     prompt: |
       请以只读模式完成高风险需求调研并编写详细实施方案 `{{inputs.planPath}}`（严禁修改仓库代码）。
-      工单：#{{task.id}} {{task.title}}
-      需求说明：
-      {{task.description}}
+      工单：#{{task.id}} {{task.title}}（需求说明见顶部任务上下文）。
 
       方案须明确：
       1. 核心架构边界、并发安全、向后兼容与回滚方案；

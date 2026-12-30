@@ -179,7 +179,30 @@ public static partial class WorkflowGuardEvaluator
     }
 
     /// <summary>
-    /// 评估步骤的条件跳过表达式 `when`（仅限 agent 与 approval 步骤，仅依赖 inputs.*）。
+    /// 检测 when 表达式是否引用了运行期轮次变量 {{run.round}}。
+    /// 供静态策略与治理预检执行 Fail-Closed 判定：含 {{run.round}} 的写步骤保守纳入写节点集合，
+    /// 含 {{run.round}} 的审批/评审/治理节点保守视为非恒激活。
+    /// </summary>
+    public static bool WhenDependsOnRunRound(string? when)
+    {
+        if (string.IsNullOrWhiteSpace(when) || !WorkflowTemplateRenderer.ContainsTemplateToken(when))
+        {
+            return false;
+        }
+
+        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(when))
+        {
+            if (token.IsClosed && string.Equals(token.Expression, "run.round", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 评估步骤的条件跳过表达式 `when`（仅限 agent、approval 步骤及并行分支/检查项，仅依赖 inputs.* 与只读整型 run.round）。
     /// 返回 true 表示应当执行该步骤；返回 false 表示满足跳过条件（自动无副作用跳过）。
     /// </summary>
     public static bool EvaluateWhenCondition(CompiledWorkflowStep step, WorkflowTemplateContext context)
@@ -197,7 +220,7 @@ public static partial class WorkflowGuardEvaluator
     }
 
     /// <summary>
-    /// 基于运行态 frozen inputs（含子流程 with 逐层绑定）评估步骤 `when` 条件（纯内存、零 I/O）。
+    /// 基于运行态 frozen inputs（含子流程 with 逐层绑定）与当前轮次 run.round 评估步骤 `when` 条件（纯内存、零 I/O）。
     /// </summary>
     public static bool EvaluateWhenCondition(
         WorkflowRunRecord run,
@@ -216,7 +239,8 @@ public static partial class WorkflowGuardEvaluator
         WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
             graph,
             step,
-            WorkflowPromptComposer.ResolveRootInputs(run, graph));
+            WorkflowPromptComposer.ResolveRootInputs(run, graph),
+            Math.Max(1, run.CurrentRound));
         return EvaluateWhenCondition(step, ctx);
     }
 

@@ -39,6 +39,14 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
                 "{{harness.auditSubagentGuidance}}",
                 doc!.YamlContent,
                 StringComparison.Ordinal);
+            Assert.DoesNotContain(
+                "{{task.description}}",
+                doc.YamlContent,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain(
+                "@lessons.json",
+                doc.YamlContent,
+                StringComparison.Ordinal);
 
             WorkflowCompileResult compiled = library.LoadAndCompile(summary.CanonicalRef);
             Assert.True(
@@ -50,8 +58,22 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
             IReadOnlyList<WorkflowDiagnostic> valDiags = WorkflowValidator.Validate(compiled.Graph!);
             Assert.DoesNotContain(valDiags, d => !d.IsWarning);
 
+            WorkflowPolicyEvaluationResult policyEval = WorkflowPolicyEvaluator.EvaluateGraph(
+                compiled.Graph!,
+                new WorkflowPolicyContext
+                {
+                    Config = new BoardProjectConfig { RepositoryId = "repo-hygiene", RepositoryName = "repo-hygiene" },
+                    Stage = WorkflowPolicyEvaluationStage.CreateOrUpdate,
+                    DefaultModel = "pro"
+                });
+            Assert.True(
+                policyEval.Passed,
+                $"{summary.CanonicalRef} 默认策略评估失败：{string.Join(" | ", policyEval.Violations.Select(v => $"{v.Code}:{v.Message}"))}");
+
             foreach (CompiledWorkflowStep step in compiled.Graph!.Steps)
             {
+                Assert.DoesNotContain("{{task.description}}", step.Prompt ?? string.Empty, StringComparison.Ordinal);
+
                 if (step.Session == WorkflowSessionMode.Fresh || step.EvidenceKind == WorkflowEvidenceKind.Review)
                 {
                     Assert.DoesNotContain(
@@ -62,6 +84,8 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
 
                 foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
                 {
+                    Assert.DoesNotContain("{{task.description}}", branch.Prompt ?? string.Empty, StringComparison.Ordinal);
+
                     if (branch.Session == WorkflowSessionMode.Fresh || branch.EvidenceKind == WorkflowEvidenceKind.Review)
                     {
                         Assert.DoesNotContain(
@@ -109,6 +133,16 @@ public sealed class WorkflowBuiltinsHygieneAndLeanRecipesTests : IDisposable
         Assert.Equal("author", quickBugfix.GetStepRequired("fix").SessionKey);
         Assert.Equal(WorkflowWorkspaceMode.Isolated, quickBugfix.GetStepRequired("self_review").Workspace);
         Assert.Equal("author", quickBugfix.GetStepRequired("fix_merge_conflict").SessionKey);
+
+        // [P0-3] dual-review-loop 严格定位于只读方案/文档双审，revise 必须为 read_only 且不含代码工作区修复矛盾措辞
+        CompiledWorkflowGraph dualPlanReview = library.LoadAndCompile("builtin:dual-review-loop").Graph!;
+        Assert.Contains("dual-code-verify-review-loop", dualPlanReview.Description ?? string.Empty, StringComparison.Ordinal);
+        CompiledWorkflowStep dualRevise = dualPlanReview.GetStepRequired("revise");
+        Assert.Equal(WorkflowWorkspaceMode.ReadOnly, dualRevise.Workspace);
+        Assert.Equal("author", dualRevise.SessionKey);
+        Assert.Contains("agentboard file write", dualRevise.Prompt ?? string.Empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("代码隔离工作区", dualRevise.Prompt ?? string.Empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("代码工作区修复", dualRevise.Prompt ?? string.Empty, StringComparison.Ordinal);
     }
 
     // 行为: 标杆配方一 lean-rootcause-fix 须编译零错误、校验零错误，并仿真走通 diagnose_repro -> implement_fix -> verify_and_review(单审+增量Diff) -> deliver

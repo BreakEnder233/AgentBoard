@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: dual-review-loop
 name: 双独立并发评审循环
-description: 面向方案或代码改动的双独立并发客观评审闭环：每轮并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/槽位/边界，Reviewer B 审并发/状态一致性/副作用重入），始终等待双审全部完成后由 verdict_gate 统一检验双报告裁决、零阻塞发现与双评审独立性，未达成一致时合并修订并沉淀硬边界清单，直至一致通过或达到最大轮次升级人工。
+description: 面向方案或文档产物的严格只读双独立并发客观评审闭环（代码评审请使用 builtin:dual-code-verify-review-loop）：每轮并发派遣视角互补的两名只读独立评审员（Reviewer A 审规范/类型/槽位/边界，Reviewer B 审并发/状态一致性/副作用重入），由 verdict_gate 统一检验双报告裁决、零阻塞发现与双评审独立性，未达成一致时在只读模式下通过工单存储空间合并修订方案并沉淀硬边界清单，直至一致通过或达到最大轮次升级人工。
 kind: subflow
 entry: dual_review
 maxTotalSteps: 80
@@ -26,7 +26,7 @@ inputs:
   artifact:
     type: string
     required: true
-    description: 待评审的核心产物路径或主题（例如 plan.md 或本轮代码改动说明）
+    description: 待评审的核心方案或文档产物相对路径（例如 plan.md）
   criteria:
     type: string
     required: false
@@ -127,30 +127,16 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          你正在执行独立评审循环的第 {{step.globalAttempt}} 轮【评审员 A】客观审查（子流程实例：`{{subflow.instanceId}}`，模式：`{{inputs.reviewMode}}`）。
+          第 {{step.globalAttempt}} 轮【评审员 A】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
+          专项维度：规范一致性、类型/接口契约、参数/配置槽位与默认值兼容、范围边界（AllowedScopes/ExcludedScopes）及测试覆盖与可验证性。
 
-          待评审目标：`{{inputs.artifact}}`
-          评审准则：{{inputs.criteria}}
-          增量 Diff 模式：`{{inputs.includeDiff}}`（当为 `since_last_review`/`round`/`cumulative` 时请结合系统注入的变更差异或 `.patch` 指针核对改动）。
-
-          评审 A 专项维度：
-          1. 规范一致性、类型/接口契约、参数/配置槽位完整性与默认值兼容；
-          2. 修改范围边界（AllowedScopes / ExcludedScopes）、越界修改、遗漏更新或无效配置；
-          3. 产物格式、测试覆盖缺口与可验证性。
-
-          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
-          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
-          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮报告中的历史阻塞项是否已闭环，再重点审查修订引入的新改动与新回归；**严禁**把上轮未认定为阻塞的锦上添花、风格偏好或假想边界不断扩写为新阻塞项；
-          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可证实的编译/测试破坏、接口契约断裂、范围/安全越界或必然失败场景才标 `[P0]` 并计入 `p0Findings`；其余建议与边角**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
-
-          强制执行约束：
-          - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
-          - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
-          - 报告首部必须包含机器可解析单行键值对：
-            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
-            `blockingFindings: 0`（实际阻塞项整数个数）
-            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
-          - 逐条发现必须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），明确给出文件路径、符号锚点与修复建议。
+          契约与收敛纪律：
+          - R1 全量检出本维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁把旧非阻塞项/风格偏好扩写为新阻塞；
+          - 终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界或必然失败）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
+          - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
+          - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点与修复建议。
         outputs:
           - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md
             required: true
@@ -177,30 +163,16 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          你正在执行双独立评审循环的第 {{step.globalAttempt}} 轮【评审员 B】深度审查（子流程实例：`{{subflow.instanceId}}`）。
+          第 {{step.globalAttempt}} 轮【评审员 B】（`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
+          专项维度：并发可见性、锁序与死锁、跨线程/跨轮状态一致性与持久化原子性、异常路径/副作用重入/资源释放、性能退化与内存分配放大。
 
-          待评审目标：`{{inputs.artifact}}`
-          评审准则：{{inputs.criteria}}
-          增量 Diff 模式：`{{inputs.includeDiff}}`（当为 `since_last_review`/`round`/`cumulative` 时请结合系统注入的变更差异或 `.patch` 指针核对改动）。
-
-          评审 B 专项维度：
-          1. 并发可见性、锁序与死锁风险、跨线程/跨轮状态一致性与持久化原子性；
-          2. 异常路径、副作用重入、幂等性、资源释放与故障恢复边界；
-          3. 性能退化隐患、内存/GC 分配放大与隐藏逻辑回归。
-
-          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
-          - **第 1 轮（全量基线审）**：一次性全面检出本维度全部真实阻塞缺陷，不拆批留尾巴；
-          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮报告中的历史阻塞项是否已闭环，再重点审查修订引入的新改动与新回归；**严禁**不断新增此前未认定为阻塞的纯理论边界、过度设计或风格偏好来拖延收敛；
-          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可复现的崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确回归风险才标 `[P0]` 并计入 `p0Findings`；其余加固建议与非关键边角**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
-
-          强制执行约束：
-          - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
-          - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
-          - 报告首部必须包含机器可解析单行键值对：
-            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
-            `blockingFindings: 0`（实际阻塞项整数个数）
-            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
-          - 逐条发现必须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），独立核对关键假设并明确标注可复现的失效场景。
+          契约与收敛纪律：
+          - R1 全量检出本维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁新增旧非阻塞理论边界或风格偏好拖延收敛；
+          - 终轮仅真实 `[P0]`（可复现崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确回归）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
+          - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
+          - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点与可复现失效场景。
         outputs:
           - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md
             required: true
@@ -227,30 +199,16 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          你正在执行独立评审循环的第 {{step.globalAttempt}} 轮【独立综合单审】（子流程实例：`{{subflow.instanceId}}`，模式：`{{inputs.reviewMode}}`）。
+          第 {{step.globalAttempt}} 轮【独立综合单审】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
+          全维度覆盖：规范一致性/接口契约/范围边界（AllowedScopes/ExcludedScopes）/测试覆盖 + 并发可见性/锁序/状态一致性/持久化原子性 + 异常重入/资源释放/性能退化与回归隐患。
 
-          待评审目标：`{{inputs.artifact}}`
-          评审准则：{{inputs.criteria}}
-          增量 Diff 模式：`{{inputs.includeDiff}}`（当为 `since_last_review`/`round`/`cumulative` 时请结合系统注入的变更差异或 `.patch` 指针核对改动）。
-
-          综合全维度审查准则（兼顾规范契约与深度并发/性能防线，严禁遗漏）：
-          1. 规范一致性、类型/接口契约、参数/配置槽位完整性、默认值兼容、修改范围边界（AllowedScopes / ExcludedScopes）与测试覆盖/可验证性；
-          2. 并发可见性、锁序与死锁风险、跨线程/跨轮状态一致性与持久化原子性；
-          3. 异常路径、副作用重入、幂等性、资源释放、故障恢复边界、性能退化/内存分配放大隐患与隐藏逻辑回归。
-
-          反发散与有界收敛纪律（上限 {{inputs.maxReviewRounds}} 轮，严防“越审越多”无限循环）：
-          - **第 1 轮（全量基线审）**：一次性全面检出上述全部维度的真实阻塞缺陷，不拆批留尾巴；
-          - **第 2 轮及后续（增量复核与回归审）**：先核对前轮报告中的历史阻塞项是否已闭环，再重点审查修订引入的新改动与新回归；**严禁**把上轮未认定为阻塞的锦上添花、风格偏好或假想边界不断扩写为新阻塞项；
-          - **终轮收口（仅真实 `[P0]` 阻断）**：只有可证实的编译/测试破坏、接口契约断裂、范围/安全越界、可复现崩溃/OOM、并发竞态、数据损坏、确定性漂移或必然失败场景才标 `[P0]` 并计入 `p0Findings`；其余建议与边角**一律降级为 `[Nit]`**，零真实 `[P0]` 时果断返回 `Verdict: PASS`、`blockingFindings: 0`、`p0Findings: 0`。
-
-          强制执行约束：
-          - 本步骤为严格只读模式，严禁修改任何仓库代码文件；
-          - 必须通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md --content <text|@file>`（或工单存储文件写入工具，避免在只读工作区直接调用本地 Write 工具）将完整结构化评审报告落盘；
-          - 报告首部必须包含机器可解析单行键值对：
-            `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
-            `blockingFindings: 0`（实际阻塞项整数个数）
-            `p0Findings: 0`（实际 `[P0]` 阻断项整数个数）
-          - 逐条发现必须以 Markdown 列表项标注严重级别（`- [P0] ...` / `- [P1] ...` / `- [P2] ...` / `- [Nit] ...`），明确给出文件路径、符号锚点/失效场景与修复建议。
+          契约与收敛纪律：
+          - R1 全量检出全维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁把旧非阻塞项/风格偏好扩写为新阻塞；
+          - 终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界、崩溃/OOM、并发竞态、数据损坏或必然失败）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
+          - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
+          - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点/失效场景与修复建议。
         outputs:
           - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md
             required: true
@@ -335,9 +293,9 @@ steps:
     onFail: revise
 
   - id: revise
-    title: 合并修订评审发现
+    title: 合并修订方案与文档发现
     kind: agent
-    workspace: inherit
+    workspace: read_only
     session: reuse
     sessionKey: author
     model: "{{inputs.reviseModel}}"
@@ -348,17 +306,15 @@ steps:
     governanceBridgeEnabled: "{{inputs.updatePlanOnFix}}"
     preserveProposedScopes: true
     prompt: |
-      独立评审未达成一致通过（模式：`{{inputs.reviewMode}}`，裁决摘要：{{steps.verdict_gate.summary}}）。
-      请阅读本轮独立评审报告并一次性合并修订：
-      - 双审（`reviewMode=dual`）评审员 A 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`
-      - 双审（`reviewMode=dual`）评审员 B 报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
-      - 单审（`reviewMode=single`）综合评审报告：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_single.globalAttempt}}-single.md`
+      方案/文档独立评审未达成一致通过（模式：`{{inputs.reviewMode}}`，裁决摘要：{{steps.verdict_gate.summary}}）。
+      请阅读本轮评审报告并一次性合并修订：
+      - 双审（`reviewMode=dual`）：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_a.globalAttempt}}-a.md`、`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_b.globalAttempt}}-b.md`
+      - 单审（`reviewMode=single`）：`reviews/{{subflow.instanceId}}-r{{steps.dual_review/reviewer_single.globalAttempt}}-single.md`
 
-      修订目标：`{{inputs.artifact}}`
-      修订指引：{{inputs.fixPrompt}}
+      修订目标：`{{inputs.artifact}}` | 指引：{{inputs.fixPrompt}}
 
       要求：
-      1. 合并去重处理评审报告中的全部阻塞项与高危风险，并在修订说明中逐条回溯响应（避免漏改引发下一轮重复质疑）；若某项尝试性优化在反复修订中持续引入高危风险，应主动缩窄或撤回该高危子项以促成收敛；
-      2. 若正在修订方案文档，保持 PlanDocPath/PlanSummary 准确并完整保留既有 ProposedScopes；若处于代码隔离工作区，请在工作区内完成修复并保持改动整洁；
-      3. 在本次总结末尾输出【待沉淀硬边界清单】（逐条说明触发条件、约束与避坑做法），供外层 `record_lesson` 写入 `hard_boundary` 教训库。
+      1. 本步骤为严格只读模式，仅通过 `agentboard file write --path {{inputs.artifact}} --content <text|@file>` 修订工单存储空间内的方案/文档产物，**严禁修改任何仓库代码文件**；
+      2. 合并去重处理全部阻塞项与高危风险并逐条回溯响应（若某尝试性子项反复引入高危风险，主动缩窄或撤回以促收敛），保持 `PlanDocPath`/`PlanSummary` 准确并完整保留既有 `ProposedScopes`；
+      3. 在本次总结末尾输出【待沉淀硬边界清单】（触发条件、约束与避坑做法），供外层 `record_lesson` 写入 `hard_boundary` 教训库。
     next: dual_review

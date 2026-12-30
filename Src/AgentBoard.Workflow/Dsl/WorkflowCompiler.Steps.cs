@@ -266,7 +266,15 @@ public sealed partial class WorkflowCompiler
             return null;
         }
 
-        return ValidateWhenTemplate(step.When.Trim(), def, compiledId, diagnostics);
+        bool isGovernanceOrReviewStep = step.Kind == WorkflowStepKind.Approval
+            || step.EvidenceKind == WorkflowEvidenceKind.Review
+            || step.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
+        return ValidateWhenTemplate(
+            step.When.Trim(),
+            def,
+            compiledId,
+            diagnostics,
+            allowRunRound: !isGovernanceOrReviewStep);
     }
 
     private static StepBranchFieldsCompilation ValidateStepBranchFields(
@@ -817,6 +825,7 @@ public sealed partial class WorkflowCompiler
         HashSet<string> localStepIds,
         string? validatedDefaultAdapter,
         string? validatedDefaultModel,
+        CompiledWorkflowKnowledgeConfig? effectiveDefaultKnowledge,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         Dictionary<string, CompiledWorkflowSkill> compiledSkills,
         SortedDictionary<string, string> hashParts,
@@ -881,6 +890,7 @@ public sealed partial class WorkflowCompiler
                 localStepIds,
                 validatedDefaultAdapter,
                 validatedDefaultModel,
+                effectiveDefaultKnowledge,
                 compiledSkills,
                 hashParts,
                 diagnostics);
@@ -1021,6 +1031,7 @@ public sealed partial class WorkflowCompiler
         HashSet<string> localStepIds,
         string? validatedDefaultAdapter,
         string? validatedDefaultModel,
+        CompiledWorkflowKnowledgeConfig? effectiveDefaultKnowledge,
         Dictionary<string, CompiledWorkflowSkill> compiledSkills,
         SortedDictionary<string, string> hashParts,
         List<WorkflowDiagnostic> diagnostics)
@@ -1082,7 +1093,14 @@ public sealed partial class WorkflowCompiler
             }
             else
             {
-                validatedWhen = ValidateWhenTemplate(branch.When.Trim(), def, compiledBranchId, diagnostics);
+                bool isReviewBranch = branch.EvidenceKind == WorkflowEvidenceKind.Review
+                    || branch.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
+                validatedWhen = ValidateWhenTemplate(
+                    branch.When.Trim(),
+                    def,
+                    compiledBranchId,
+                    diagnostics,
+                    allowRunRound: !isReviewBranch);
             }
         }
 
@@ -1175,6 +1193,7 @@ public sealed partial class WorkflowCompiler
         CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileKnowledgeCore(
             def,
             branch.Knowledge,
+            effectiveDefaultKnowledge,
             instancePrefix,
             localStepIds,
             compiledBranchId,
@@ -1182,6 +1201,7 @@ public sealed partial class WorkflowCompiler
         if (compiledKnowledge is not null)
         {
             CheckNoParallelSiblingTemplateRef(compiledKnowledge.Query, parentCompiledId, compiledBranchId, diagnostics);
+            CheckNoParallelSiblingTemplateRef(compiledKnowledge.Category, parentCompiledId, compiledBranchId, diagnostics);
         }
 
         int diffMaxBytes = branch.DiffMaxBytes ?? parentStep.DiffMaxBytes ?? WorkflowLimits.DefaultDiffMaxBytes;

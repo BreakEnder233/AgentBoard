@@ -351,7 +351,11 @@ public static class WorkflowSimulator
             if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Approval
                 && !string.IsNullOrWhiteSpace(step.When))
             {
-                WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootInputs);
+                WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+                    graph,
+                    step,
+                    rootInputs,
+                    Math.Max(1, run.CurrentRound));
                 bool shouldRun = WorkflowGuardEvaluator.EvaluateWhenCondition(step, inputsCtx);
                 if (!shouldRun)
                 {

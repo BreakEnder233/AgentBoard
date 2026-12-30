@@ -122,6 +122,7 @@ public sealed partial class WorkflowCompiler
             parentDomainId: null,
             subflowStack: [],
             callerExitTargets: null,
+            inheritedDefaultKnowledge: null,
             depth: 0,
             activeSubflowStack,
             compiledSteps,
@@ -199,6 +200,7 @@ public sealed partial class WorkflowCompiler
         string? parentDomainId,
         IReadOnlyList<string> subflowStack,
         IReadOnlyDictionary<string, (string TargetStepId, bool CrossesParentExit, string? ParentExitName)>? callerExitTargets,
+        CompiledWorkflowKnowledgeConfig? inheritedDefaultKnowledge,
         int depth,
         HashSet<string> activeSubflowStack,
         List<CompiledWorkflowStep> compiledSteps,
@@ -393,6 +395,16 @@ public sealed partial class WorkflowCompiler
                 $"工作流 '{scopeLabel}' 的 defaults.maxSlotReuseTurns 必须在 {WorkflowLimits.MinMaxSlotReuseTurns}..{WorkflowLimits.MaxMaxSlotReuseTurns} 之间，当前值：{defaultMaxTurns}。"));
         }
 
+        // 编译当前作用域的有效默认知识配置（优先级：当前层 defaults.knowledge > 父流透传 inheritedDefaultKnowledge），
+        // 且绝不对父流已编译的 inheritedDefaultKnowledge.Category / Query 重跑当前作用域的 ValidateAndRewriteTemplate。
+        CompiledWorkflowKnowledgeConfig? effectiveDefaultKnowledge = CompileEffectiveDefaultKnowledge(
+            def,
+            inheritedDefaultKnowledge,
+            instancePrefix,
+            localStepIds,
+            scopeLabel,
+            diagnostics);
+
         if (def.Kind == WorkflowKind.Subflow)
         {
             if (def.ContextPrefix is not null)
@@ -438,6 +450,8 @@ public sealed partial class WorkflowCompiler
 
                 List<string> nextStack = [.. subflowStack, pending.InstanceId];
                 int beforeCount = compiledSteps.Count;
+                CompiledWorkflowKnowledgeConfig? childInheritedKnowledge =
+                    ResolveInheritedKnowledgeForSubflow(effectiveDefaultKnowledge, pending.Definition);
                 activeSubflowStack.Add(pending.SourceDocument.CanonicalRef);
                 string? flattenedEntry = FlattenDocument(
                     pending.SourceDocument,
@@ -446,6 +460,7 @@ public sealed partial class WorkflowCompiler
                     parentDomainId: instancePrefix,
                     subflowStack: nextStack,
                     callerExitTargets: exitMap,
+                    inheritedDefaultKnowledge: childInheritedKnowledge,
                     depth: depth + 1,
                     activeSubflowStack,
                     compiledSteps,
@@ -487,6 +502,7 @@ public sealed partial class WorkflowCompiler
                     rewrittenDefaultVerifyPreset,
                     validatedDefaultAdapter,
                     validatedDefaultModel,
+                    effectiveDefaultKnowledge,
                     ResolveTarget,
                     compiledSkills,
                     hashParts,
@@ -524,6 +540,7 @@ public sealed partial class WorkflowCompiler
         string? rewrittenDefaultVerifyPreset,
         string? validatedDefaultAdapter,
         string? validatedDefaultModel,
+        CompiledWorkflowKnowledgeConfig? effectiveDefaultKnowledge,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         Dictionary<string, CompiledWorkflowSkill> compiledSkills,
         SortedDictionary<string, string> hashParts,
@@ -588,7 +605,14 @@ public sealed partial class WorkflowCompiler
             : validatedDefaultModel;
 
         CompiledSkillsPartition compiledStepSkills = CompileStepSkills(def, step, compiledId, compiledSkills, hashParts, diagnostics);
-        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileStepKnowledge(def, step, instancePrefix, localStepIds, compiledId, diagnostics);
+        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileStepKnowledge(
+            def,
+            step,
+            effectiveDefaultKnowledge,
+            instancePrefix,
+            localStepIds,
+            compiledId,
+            diagnostics);
 
         WorkflowCheckpointMode compiledCheckpoint = step.Checkpoint ?? WorkflowCheckpointMode.None;
         string? rewrittenCheckpointLabel = !string.IsNullOrWhiteSpace(step.CheckpointLabel)
@@ -792,6 +816,7 @@ public sealed partial class WorkflowCompiler
                     localStepIds,
                     validatedDefaultAdapter,
                     validatedDefaultModel,
+                    effectiveDefaultKnowledge,
                     resolveTarget,
                     compiledSkills,
                     hashParts,
@@ -1355,9 +1380,100 @@ public sealed partial class WorkflowCompiler
         return new CompiledSkillsPartition(stepSkillRefs, defaultSkillRefs, dynamicTemplates, defaultDynamicTemplates);
     }
 
+    private static CompiledWorkflowKnowledgeConfig? CompileEffectiveDefaultKnowledge(
+        WorkflowDefinition def,
+        CompiledWorkflowKnowledgeConfig? inheritedDefaultKnowledge,
+        string? instancePrefix,
+        HashSet<string> localStepIds,
+        string scopeLabel,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (def.Defaults?.Knowledge is null)
+        {
+            return CloneKnowledgeConfig(inheritedDefaultKnowledge);
+        }
+
+        return CompileKnowledgeCore(
+            def,
+            def.Defaults.Knowledge,
+            inheritedDefaultKnowledge,
+            instancePrefix,
+            localStepIds,
+            scopeLabel,
+            diagnostics);
+    }
+
+    /// <summary>
+    /// 计算可安全向子流程透传的默认知识配置：
+    /// 若父流 defaults.knowledge 的 category 或 query 含子流程未声明的 {{inputs.*}}，
+    /// 运行期子流程上下文无法解析该输入变量，故显式拦截不盲目继承（返回 null），避免语义漂移或空过滤。
+    /// </summary>
+    private static CompiledWorkflowKnowledgeConfig? ResolveInheritedKnowledgeForSubflow(
+        CompiledWorkflowKnowledgeConfig? parentDefaultKnowledge,
+        WorkflowDefinition childDef)
+    {
+        if (parentDefaultKnowledge is null)
+        {
+            return null;
+        }
+
+        if (HasUnresolvableInputTokensForSubflow(parentDefaultKnowledge.Category, childDef)
+            || HasUnresolvableInputTokensForSubflow(parentDefaultKnowledge.Query, childDef))
+        {
+            return null;
+        }
+
+        return CloneKnowledgeConfig(parentDefaultKnowledge);
+    }
+
+    private static bool HasUnresolvableInputTokensForSubflow(string? template, WorkflowDefinition childDef)
+    {
+        if (string.IsNullOrWhiteSpace(template) || !WorkflowTemplateRenderer.ContainsTemplateToken(template))
+        {
+            return false;
+        }
+
+        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
+        {
+            if (!token.IsClosed || !token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string inputName = token.Expression["inputs.".Length..];
+            if (string.IsNullOrWhiteSpace(inputName) || !childDef.Inputs.ContainsKey(inputName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static CompiledWorkflowKnowledgeConfig? CloneKnowledgeConfig(CompiledWorkflowKnowledgeConfig? source)
+    {
+        if (source is null)
+        {
+            return null;
+        }
+
+        return new CompiledWorkflowKnowledgeConfig
+        {
+            Enabled = source.Enabled,
+            SourceKind = source.SourceKind,
+            Category = source.Category,
+            Scope = source.Scope,
+            Mode = source.Mode,
+            MaxItems = source.MaxItems,
+            MaxBytes = source.MaxBytes,
+            Query = source.Query
+        };
+    }
+
     private static CompiledWorkflowKnowledgeConfig? CompileStepKnowledge(
         WorkflowDefinition def,
         WorkflowStepDefinition step,
+        CompiledWorkflowKnowledgeConfig? effectiveDefaultKnowledge,
         string? instancePrefix,
         HashSet<string> localStepIds,
         string compiledId,
@@ -1377,25 +1493,32 @@ public sealed partial class WorkflowCompiler
             return null;
         }
 
-        return CompileKnowledgeCore(def, step.Knowledge, instancePrefix, localStepIds, compiledId, diagnostics);
+        return CompileKnowledgeCore(
+            def,
+            step.Knowledge,
+            effectiveDefaultKnowledge,
+            instancePrefix,
+            localStepIds,
+            compiledId,
+            diagnostics);
     }
 
     private static CompiledWorkflowKnowledgeConfig? CompileKnowledgeCore(
         WorkflowDefinition def,
-        WorkflowKnowledgeSpec? stepSpec,
+        WorkflowKnowledgeSpec? overrideSpec,
+        CompiledWorkflowKnowledgeConfig? baseDefault,
         string? instancePrefix,
         HashSet<string> localStepIds,
         string compiledId,
         List<WorkflowDiagnostic> diagnostics)
     {
-        WorkflowKnowledgeSpec? defaultSpec = def.Defaults?.Knowledge;
-        if (defaultSpec is null && stepSpec is null)
+        if (overrideSpec is null)
         {
-            return null;
+            return CloneKnowledgeConfig(baseDefault);
         }
 
-        bool enabled = stepSpec?.Enabled ?? defaultSpec?.Enabled ?? true;
-        string rawSourceKind = (stepSpec?.SourceKind ?? defaultSpec?.SourceKind ?? "lesson").Trim().ToLowerInvariant();
+        bool enabled = overrideSpec.Enabled ?? baseDefault?.Enabled ?? true;
+        string rawSourceKind = (overrideSpec.SourceKind ?? baseDefault?.SourceKind ?? "lesson").Trim().ToLowerInvariant();
         if (rawSourceKind is not ("lesson" or "task" or "audit" or "workflow" or "all"))
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1405,7 +1528,7 @@ public sealed partial class WorkflowCompiler
             rawSourceKind = "lesson";
         }
 
-        string rawScope = (stepSpec?.Scope ?? defaultSpec?.Scope ?? "repo").Trim().ToLowerInvariant();
+        string rawScope = (overrideSpec.Scope ?? baseDefault?.Scope ?? "repo").Trim().ToLowerInvariant();
         if (rawScope is not ("repo" or "task" or "task_first"))
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1415,7 +1538,7 @@ public sealed partial class WorkflowCompiler
             rawScope = "repo";
         }
 
-        string rawMode = (stepSpec?.Mode ?? defaultSpec?.Mode ?? "search").Trim().ToLowerInvariant();
+        string rawMode = (overrideSpec.Mode ?? baseDefault?.Mode ?? "search").Trim().ToLowerInvariant();
         if (rawMode is not ("search" or "pinned"))
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1433,12 +1556,15 @@ public sealed partial class WorkflowCompiler
                 compiledId));
         }
 
-        string? rawCategory = stepSpec?.Category ?? defaultSpec?.Category;
-        string? rewrittenCategory = !string.IsNullOrWhiteSpace(rawCategory)
-            ? ValidateAndRewriteTemplate(rawCategory.Trim(), def, instancePrefix, localStepIds, compiledId, diagnostics)
-            : null;
+        // 仅对当前层显式声明的 category/query 运行 ValidateAndRewriteTemplate；
+        // 未覆写时直接沿用已编译的 baseDefault.Category/Query，避免父流模板在子流作用域误报未声明变量。
+        string? rewrittenCategory = overrideSpec.Category is not null
+            ? (!string.IsNullOrWhiteSpace(overrideSpec.Category)
+                ? ValidateAndRewriteTemplate(overrideSpec.Category.Trim(), def, instancePrefix, localStepIds, compiledId, diagnostics)
+                : null)
+            : baseDefault?.Category;
 
-        int maxItems = stepSpec?.MaxItems ?? defaultSpec?.MaxItems ?? WorkflowLimits.DefaultKnowledgeMaxItems;
+        int maxItems = overrideSpec.MaxItems ?? baseDefault?.MaxItems ?? WorkflowLimits.DefaultKnowledgeMaxItems;
         if (maxItems < 1 || maxItems > WorkflowLimits.MaxKnowledgeMaxItems)
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1447,7 +1573,7 @@ public sealed partial class WorkflowCompiler
                 compiledId));
         }
 
-        int maxBytes = stepSpec?.MaxBytes ?? defaultSpec?.MaxBytes ?? WorkflowLimits.DefaultKnowledgeMaxBytes;
+        int maxBytes = overrideSpec.MaxBytes ?? baseDefault?.MaxBytes ?? WorkflowLimits.DefaultKnowledgeMaxBytes;
         if (maxBytes < WorkflowLimits.MinKnowledgeMaxBytes || maxBytes > WorkflowLimits.MaxKnowledgeMaxBytes)
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -1456,10 +1582,11 @@ public sealed partial class WorkflowCompiler
                 compiledId));
         }
 
-        string? rawQuery = stepSpec?.Query ?? defaultSpec?.Query;
-        string? rewrittenQuery = !string.IsNullOrWhiteSpace(rawQuery)
-            ? ValidateAndRewriteTemplate(rawQuery, def, instancePrefix, localStepIds, compiledId, diagnostics)
-            : null;
+        string? rewrittenQuery = overrideSpec.Query is not null
+            ? (!string.IsNullOrWhiteSpace(overrideSpec.Query)
+                ? ValidateAndRewriteTemplate(overrideSpec.Query, def, instancePrefix, localStepIds, compiledId, diagnostics)
+                : null)
+            : baseDefault?.Query;
 
         return new CompiledWorkflowKnowledgeConfig
         {
@@ -1750,7 +1877,13 @@ public sealed partial class WorkflowCompiler
                 }
                 else
                 {
-                    validatedCheckWhen = ValidateWhenTemplate(raw.When.Trim(), definingDoc, ownerStepId, diagnostics);
+                    bool isReviewIndependenceCheck = parsedKind == WorkflowCheckKind.ReviewerIndependent;
+                    validatedCheckWhen = ValidateWhenTemplate(
+                        raw.When.Trim(),
+                        definingDoc,
+                        ownerStepId,
+                        diagnostics,
+                        allowRunRound: !isReviewIndependenceCheck);
                 }
             }
             string? rewrittenExpression = raw.Expression is not null
@@ -2157,7 +2290,9 @@ public sealed partial class WorkflowCompiler
         string expression,
         WorkflowDefinition definingDoc,
         string ownerStepId,
-        List<WorkflowDiagnostic> diagnostics)
+        List<WorkflowDiagnostic> diagnostics,
+        bool allowRunRound = true,
+        string? runRoundForbiddenReason = null)
     {
         IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(expression);
         foreach (WorkflowTemplateToken token in tokens)
@@ -2184,8 +2319,21 @@ public sealed partial class WorkflowCompiler
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "WHEN_STEP_TEMPLATE_FORBIDDEN",
-                    $"步骤 '{ownerStepId}' 的 when 表达式严禁引用 '{{{{{token.Expression}}}}}'（仅允许基于 inputs.* 的静态安全布尔条件）。",
+                    $"步骤 '{ownerStepId}' 的 when 表达式严禁引用 '{{{{{token.Expression}}}}}'（仅允许基于 inputs.* 或只读整型 run.round 的安全布尔条件）。",
                     ownerStepId));
+                continue;
+            }
+
+            if (string.Equals(token.Expression, "run.round", StringComparison.Ordinal))
+            {
+                if (!allowRunRound)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "WHEN_RUN_ROUND_GOVERNANCE_FORBIDDEN",
+                        runRoundForbiddenReason
+                            ?? $"步骤 '{ownerStepId}' 属于审批或独立评审治理节点，其 when 表达式严禁引用 '{{{{run.round}}}}'，防止在后续轮次绕过强制审批或评审。",
+                        ownerStepId));
+                }
                 continue;
             }
 
@@ -2204,7 +2352,7 @@ public sealed partial class WorkflowCompiler
 
             diagnostics.Add(new WorkflowDiagnostic(
                 "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
-                $"步骤 '{ownerStepId}' 的 when 表达式仅允许使用 '{{{{inputs.*}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
+                $"步骤 '{ownerStepId}' 的 when 表达式仅允许使用 '{{{{inputs.*}}}}' 或只读整型 '{{{{run.round}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
                 ownerStepId));
         }
 

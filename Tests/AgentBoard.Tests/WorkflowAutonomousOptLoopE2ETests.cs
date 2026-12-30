@@ -66,7 +66,11 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Equal("{{inputs.reviewMode}} == single", dualSingleBranch.When);
         Assert.Equal("{{inputs.singleReviewerModel}}", dualSingleBranch.Model);
         Assert.Equal("pro", dualGraph.Inputs["singleReviewerModel"].Default);
-        Assert.Equal("author", dualGraph.GetStepRequired("revise").SessionKey);
+        CompiledWorkflowStep dualRevise = dualGraph.GetStepRequired("revise");
+        Assert.Equal("author", dualRevise.SessionKey);
+        Assert.Equal(WorkflowWorkspaceMode.ReadOnly, dualRevise.Workspace);
+        Assert.DoesNotContain("代码隔离工作区", dualRevise.Prompt ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("agentboard file write", dualRevise.Prompt ?? string.Empty, StringComparison.Ordinal);
 
         CompiledWorkflowStep dualGate = dualGraph.GetStepRequired("verdict_gate");
         Assert.Equal(WorkflowVerifyMode.Check, dualGate.VerifyMode);
@@ -144,6 +148,13 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         CompiledWorkflowStep analyzeStep = optGraph.GetStepRequired("analyze");
         Assert.Equal(WorkflowStepKind.Parallel, analyzeStep.Kind);
         Assert.Equal(2, analyzeStep.ParallelBranches.Count);
+        Assert.Equal("adaptive", optGraph.Inputs["analyzeMode"].Default);
+        CompiledWorkflowParallelBranch hotspotBranch = analyzeStep.ParallelBranches.Single(b => b.BranchId == "hotspot_scan");
+        CompiledWorkflowParallelBranch deepDiagBranch = analyzeStep.ParallelBranches.Single(b => b.BranchId == "deep_diagnosis");
+        Assert.Equal("{{inputs.analyzeMode}} == dual || ({{inputs.analyzeMode}} == adaptive && {{run.round}} == 1)", hotspotBranch.When);
+        Assert.True(string.IsNullOrWhiteSpace(deepDiagBranch.When));
+        Assert.Contains(hotspotBranch.ExitConditions!.Checks, c => c.Kind == WorkflowCheckKind.ArtifactExists && c.MaxBytes == 12288);
+        Assert.Contains(deepDiagBranch.ExitConditions!.Checks, c => c.Kind == WorkflowCheckKind.ArtifactExists && c.MaxBytes == 16384);
         Assert.All(analyzeStep.ParallelBranches, b =>
         {
             Assert.NotNull(b.Knowledge);
@@ -154,6 +165,8 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Assert.Equal("pinned", b.Knowledge.Mode);
             Assert.Equal(10, b.Knowledge.MaxItems);
             Assert.Equal(2048, b.Knowledge.MaxBytes);
+            Assert.DoesNotContain("{{task.description}}", b.Prompt ?? string.Empty, StringComparison.Ordinal);
+            Assert.Contains("read_file", b.Prompt ?? string.Empty, StringComparison.Ordinal);
         });
 
         CompiledWorkflowStep implementStep = optGraph.GetStepRequired("implement");
@@ -162,6 +175,8 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Equal("author", implementStep.SessionKey);
         Assert.Equal(WorkflowCheckpointMode.Before, implementStep.Checkpoint);
         Assert.Equal("round-{{run.round}}-start", implementStep.CheckpointLabel);
+        Assert.Contains("轻量增量编译", implementStep.Prompt ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("全量回归测试套件", implementStep.Prompt ?? string.Empty, StringComparison.Ordinal);
 
         // 拓扑升级校验：precheck_gate -> code_review(dual-code-verify-review-loop) -> benchmark_atomic，
         // 移除倒挂的 verify_tests / fix_verify，archive_check.onFail 回流 code_review/run_tests
@@ -170,10 +185,40 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Null(optGraph.FindStep("fix_verify"));
         Assert.Equal("benchmark_atomic", optGraph.GetStepRequired("code_review/verdict_gate").OnPass);
         Assert.Equal("code_review/run_tests", optGraph.GetStepRequired("archive_check").OnFail);
+        Assert.False(optGraph.GetStepRequired("code_review/dual_review").SkipPassedBranches);
+
+        // 子流程知识继承校验：plan_review/revise、code_review/fix_tests、code_review/revise 及评审分支均继承根流 hard_boundary pinned 知识
+        foreach (string inheritedStepId in new[] { "plan_review/revise", "code_review/fix_tests", "code_review/revise" })
+        {
+            CompiledWorkflowKnowledgeConfig? inheritedKnow = optGraph.GetStepRequired(inheritedStepId).Knowledge;
+            Assert.NotNull(inheritedKnow);
+            Assert.True(inheritedKnow!.Enabled);
+            Assert.Equal("lesson", inheritedKnow.SourceKind);
+            Assert.Equal("hard_boundary", inheritedKnow.Category);
+            Assert.Equal("task_first", inheritedKnow.Scope);
+            Assert.Equal("pinned", inheritedKnow.Mode);
+            Assert.Equal(10, inheritedKnow.MaxItems);
+            Assert.Equal(2048, inheritedKnow.MaxBytes);
+        }
+
         CompiledWorkflowStep archiveRoundStep = optGraph.GetStepRequired("archive_round");
         Assert.Equal(WorkflowSessionMode.Reuse, archiveRoundStep.Session);
+        Assert.Equal("archiver", archiveRoundStep.SessionKey);
         Assert.DoesNotContain("steps.verify_tests", archiveRoundStep.Prompt ?? string.Empty, StringComparison.Ordinal);
         Assert.DoesNotContain("steps.benchmark_atomic", archiveRoundStep.Prompt ?? string.Empty, StringComparison.Ordinal);
+        foreach (string lessonStepId in new[] { "archive_round", "revert_round_continue", "revert_round_finish" })
+        {
+            string lessonPrompt = optGraph.GetStepRequired(lessonStepId).Prompt ?? string.Empty;
+            Assert.Contains("--fields '{\"lessons\":[", lessonPrompt, StringComparison.Ordinal);
+            Assert.Contains("--fields-stdin", lessonPrompt, StringComparison.Ordinal);
+            Assert.Contains("@{{run.storageDir}}/lessons.json", lessonPrompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("@lessons.json", lessonPrompt, StringComparison.Ordinal);
+        }
+
+        CompiledWorkflowStep finalHygieneStep = optGraph.GetStepRequired("final_hygiene");
+        Assert.Equal(WorkflowSessionMode.Reuse, finalHygieneStep.Session);
+        Assert.Equal("archiver", finalHygieneStep.SessionKey);
+        Assert.Contains("read_file", finalHygieneStep.Prompt ?? string.Empty, StringComparison.Ordinal);
 
         // 默认评审模式与轮次参数：planReviewMode=single / maxPlanReviewRounds=2 / codeReviewMode=dual / maxCodeReviewRounds=3
         Assert.Equal("single", optGraph.Inputs["planReviewMode"].Default);
@@ -201,6 +246,9 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
 
         CompiledWorkflowStep pareto = optGraph.GetStepRequired("pareto_decide");
         Assert.Equal(WorkflowStepKind.Decision, pareto.Kind);
+        Assert.Equal(WorkflowSessionMode.Reuse, pareto.Session);
+        Assert.Equal("decider", pareto.SessionKey);
+        Assert.Contains("read_file", pareto.Prompt ?? string.Empty, StringComparison.Ordinal);
         Assert.Equal(15, pareto.MaxIterations);
         Assert.Equal("verify_final", pareto.OnMaxIterations);
         Assert.True(pareto.Branches.Single(b => b.Name == "keep_continue").StartsNewRound);
@@ -302,6 +350,63 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.Contains(sim.Steps, s => s.StepId == "final_approval" && s.Status == WorkflowStepExecutionStatus.Skipped);
         Assert.Contains(sim.Steps, s => s.StepId == "final_hygiene" && s.Status == WorkflowStepExecutionStatus.Completed);
         Assert.Contains(sim.Steps, s => s.StepId == "deliver" && s.Status == WorkflowStepExecutionStatus.Completed);
+
+        // 默认 analyzeMode=adaptive：R1 双路执行 hotspot_scan + deep_diagnosis，R2/R3 自动跳过 hotspot_scan 仅跑 deep_diagnosis
+        Assert.Equal(1, sim.Steps.Count(s => s.StepId == "analyze/hotspot_scan" && s.Status == WorkflowStepExecutionStatus.Completed));
+        Assert.Equal(3, sim.Steps.Count(s => s.StepId == "analyze/deep_diagnosis" && s.Status == WorkflowStepExecutionStatus.Completed));
+    }
+
+    // 行为: autonomous-opt-loop 的 analyzeMode 支持 adaptive（默认 R1 双扫、R2+ 单扫）、dual（每轮双扫）与 single（全轮仅深度诊断）
+    [Fact]
+    public void AutonomousOptLoop_Simulate_AnalyzeMode_AdaptiveVsDualVsSingle()
+    {
+        WorkflowLibraryStore library = new(Path.Combine(_tempRoot, "lib-analyze-mode"));
+        CompiledWorkflowGraph graph = library.LoadAndCompile("builtin:autonomous-opt-loop").Graph!;
+
+        Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>> twoRoundOutcomes = new(StringComparer.Ordinal)
+        {
+            ["pareto_decide"] =
+            [
+                new WorkflowScriptedOutcome { BranchName = "keep_continue", Summary = "R1 收益达标，继续 R2" },
+                new WorkflowScriptedOutcome { BranchName = "keep_finish", Summary = "R2 收官" }
+            ]
+        };
+
+        WorkflowSimulationResult adaptiveSim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            Inputs = new Dictionary<string, string>(StringComparer.Ordinal) { ["analyzeMode"] = "adaptive" },
+            ScriptedOutcomes = twoRoundOutcomes
+        });
+        Assert.True(adaptiveSim.Succeeded, FormatDiagnostics(adaptiveSim.Diagnostics));
+        Assert.Equal(2, adaptiveSim.FinalRound);
+        Assert.Equal(1, adaptiveSim.Steps.Count(s => s.StepId == "analyze/hotspot_scan" && s.Status == WorkflowStepExecutionStatus.Completed));
+        Assert.Equal(2, adaptiveSim.Steps.Count(s => s.StepId == "analyze/deep_diagnosis" && s.Status == WorkflowStepExecutionStatus.Completed));
+
+        WorkflowSimulationResult dualSim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            Inputs = new Dictionary<string, string>(StringComparer.Ordinal) { ["analyzeMode"] = "dual" },
+            ScriptedOutcomes = twoRoundOutcomes
+        });
+        Assert.True(dualSim.Succeeded, FormatDiagnostics(dualSim.Diagnostics));
+        Assert.Equal(2, dualSim.FinalRound);
+        Assert.Equal(2, dualSim.Steps.Count(s => s.StepId == "analyze/hotspot_scan" && s.Status == WorkflowStepExecutionStatus.Completed));
+        Assert.Equal(2, dualSim.Steps.Count(s => s.StepId == "analyze/deep_diagnosis" && s.Status == WorkflowStepExecutionStatus.Completed));
+
+        WorkflowSimulationResult singleSim = WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            Inputs = new Dictionary<string, string>(StringComparer.Ordinal) { ["analyzeMode"] = "single" },
+            ScriptedOutcomes = twoRoundOutcomes
+        });
+        Assert.True(singleSim.Succeeded, FormatDiagnostics(singleSim.Diagnostics));
+        Assert.Equal(2, singleSim.FinalRound);
+        Assert.DoesNotContain(singleSim.Steps, s => s.StepId == "analyze/hotspot_scan" && s.Status == WorkflowStepExecutionStatus.Completed);
+        Assert.Equal(2, singleSim.Steps.Count(s => s.StepId == "analyze/deep_diagnosis" && s.Status == WorkflowStepExecutionStatus.Completed));
     }
 
     // 行为: pareto_decide 选择 revert_continue 时，revert_round_continue 必须保留当前轮次与 RoundStartCheckpointId 供回滚命令渲染，且所有内置模板的 agentboard file write 命令均须携带 --path

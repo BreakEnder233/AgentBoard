@@ -210,6 +210,8 @@ public static partial class WorkflowLimits
     public const int DefaultKnowledgeMaxBytes = 2048;
     public const int MinKnowledgeMaxBytes = 256;
     public const int MaxKnowledgeMaxBytes = 16 * 1024;
+    public const int DefaultPinnedKnowledgeItemMaxBytes = 240;
+    public const int DefaultSearchKnowledgeItemMaxBytes = 320;
 
     [GeneratedRegex("^[a-z0-9][a-z0-9/_-]{0,95}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     public static partial Regex BareWorkflowIdRegex();

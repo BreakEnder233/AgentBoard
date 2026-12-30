@@ -874,14 +874,14 @@ public static partial class WorkflowValidator
                 }
                 else
                 {
-                    ValidateStepInputsOnlyField(
+                    bool isReviewIndependenceCheck = item.Kind == WorkflowCheckKind.ReviewerIndependent;
+                    ValidateWhenExpressionTokens(
                         graph,
                         ownerStep,
                         ownerStepId,
                         item.When,
                         $"{fieldLabel}[{i}].when",
-                        "WHEN_STEP_TEMPLATE_FORBIDDEN",
-                        "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
+                        allowRunRound: !isReviewIndependenceCheck,
                         diagnostics);
                 }
             }
@@ -1892,15 +1892,47 @@ public static partial class WorkflowValidator
             return;
         }
 
-        string trimmed = step.When.Trim();
-        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+        bool isGovernanceOrReviewStep = step.Kind == WorkflowStepKind.Approval
+            || step.EvidenceKind == WorkflowEvidenceKind.Review
+            || step.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
+        ValidateWhenExpressionTokens(
+            graph,
+            step,
+            step.Id,
+            step.When,
+            "when",
+            allowRunRound: !isGovernanceOrReviewStep,
+            diagnostics);
+    }
+
+    private static void ValidateWhenExpressionTokens(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string ownerId,
+        string rawWhen,
+        string fieldName,
+        bool allowRunRound,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string trimmed = rawWhen.Trim();
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed)
+            && (tokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmed)))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "TEMPLATE_UNMATCHED_CLOSE",
+                $"步骤 '{ownerId}' 的 {fieldName} 表达式存在未配对的闭合模板分隔符 '}}}}'。",
+                ownerId));
+        }
+
+        foreach (WorkflowTemplateToken token in tokens)
         {
             if (!token.IsClosed)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "TEMPLATE_UNCLOSED",
-                    $"步骤 '{step.Id}' 的 when 表达式存在未闭合的模板占位符。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 的 {fieldName} 表达式存在未闭合的模板占位符。",
+                    ownerId));
                 continue;
             }
 
@@ -1908,8 +1940,8 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "TEMPLATE_EMPTY",
-                    $"步骤 '{step.Id}' 的 when 表达式存在空的模板占位符。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 的 {fieldName} 表达式存在空的模板占位符。",
+                    ownerId));
                 continue;
             }
 
@@ -1917,8 +1949,20 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "WHEN_STEP_TEMPLATE_FORBIDDEN",
-                    $"步骤 '{step.Id}' 的 when 表达式严禁引用 '{{{{{token.Expression}}}}}'。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 的 {fieldName} 表达式严禁引用 '{{{{{token.Expression}}}}}'。",
+                    ownerId));
+                continue;
+            }
+
+            if (string.Equals(token.Expression, "run.round", StringComparison.Ordinal))
+            {
+                if (!allowRunRound)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "WHEN_RUN_ROUND_GOVERNANCE_FORBIDDEN",
+                        $"步骤 '{ownerId}' 属于审批或独立评审治理节点，其 {fieldName} 表达式严禁引用 '{{{{run.round}}}}'，防止在后续轮次绕过强制审批或评审。",
+                        ownerId));
+                }
                 continue;
             }
 
@@ -1926,8 +1970,8 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
-                    $"步骤 '{step.Id}' 的 when 表达式仅允许 '{{{{inputs.*}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 的 {fieldName} 表达式仅允许 '{{{{inputs.*}}}}' 或只读整型 '{{{{run.round}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
+                    ownerId));
                 continue;
             }
 
@@ -1936,8 +1980,8 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "WHEN_STEP_TEMPLATE_FORBIDDEN",
-                    $"步骤 '{step.Id}' 的 when 表达式引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出绕过条件门禁。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 的 {fieldName} 表达式引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出绕过条件门禁。",
+                    ownerId));
             }
         }
     }

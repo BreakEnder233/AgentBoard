@@ -961,8 +961,10 @@ public static class WorkflowPolicyEvaluator
                 if (step.Workspace != WorkflowWorkspaceMode.ReadOnly
                     || step.EvidenceKind == WorkflowEvidenceKind.Code)
                 {
-                    // 若带静态 when 且在当前冻结 inputs 下明确为 false，则步骤跳过不会执行
+                    // 若带静态 when 且不依赖 {{run.round}}，且在当前冻结 inputs 下明确为 false，则步骤跳过不会执行；
+                    // 若 when 依赖 {{run.round}}（如 "{{run.round}} > 1"），保守纳入写节点集合 W（Fail-Closed，防止后轮写步绕过 Post-Last-Write 验审）
                     if (!string.IsNullOrWhiteSpace(step.When)
+                        && !WorkflowGuardEvaluator.WhenDependsOnRunRound(step.When)
                         && !WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, step, effectiveRootInputs))
                     {
                         continue;
@@ -1283,8 +1285,9 @@ public static class WorkflowPolicyEvaluator
             return false;
         }
 
-        // 1) 必须包含 verdict 检查项
-        bool hasVerdictCheck = checkStep.Checks.Any(c => c.Kind == WorkflowCheckKind.Verdict)
+        // 1) 必须包含恒激活（不依赖 {{run.round}}）的 verdict 检查项
+        bool hasVerdictCheck = checkStep.Checks.Any(c =>
+                c.Kind == WorkflowCheckKind.Verdict && !WorkflowGuardEvaluator.WhenDependsOnRunRound(c.When))
             || (checkStep.Check is not null
                 && (!string.IsNullOrWhiteSpace(checkStep.Check.VerdictField)
                     || !string.IsNullOrWhiteSpace(checkStep.Check.ArtifactPath)));
@@ -1293,9 +1296,9 @@ public static class WorkflowPolicyEvaluator
             return false;
         }
 
-        // 2) 必须包含 reviewer_independent 检查项且 requireCandidateMatch != false
+        // 2) 必须包含恒激活（不依赖 {{run.round}}）的 reviewer_independent 检查项且 requireCandidateMatch != false
         List<CompiledWorkflowCheckItem> reviewerItems = checkStep.Checks
-            .Where(c => c.Kind == WorkflowCheckKind.ReviewerIndependent)
+            .Where(c => c.Kind == WorkflowCheckKind.ReviewerIndependent && !WorkflowGuardEvaluator.WhenDependsOnRunRound(c.When))
             .ToList();
         if (reviewerItems.Count == 0)
         {
@@ -1523,8 +1526,11 @@ public static class WorkflowPolicyEvaluator
         foreach (CompiledWorkflowParallelBranch branch in parallelStep.ParallelBranches)
         {
             CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(parallelStep.Next);
+            // Fail-Closed：若分支 when 依赖 {{run.round}}（如 "{{run.round}} == 1"），
+            // 保守跳过不计入每轮必跑的合格评审分支（防绕过 independent_review / minReviewModelTier）
             if (!string.IsNullOrWhiteSpace(branch.When)
-                && !WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, synthetic, rootInputs))
+                && (WorkflowGuardEvaluator.WhenDependsOnRunRound(branch.When)
+                    || !WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, synthetic, rootInputs)))
             {
                 continue;
             }

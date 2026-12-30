@@ -61,6 +61,11 @@ inputs:
     required: false
     default: ""
     description: 可选基准采集步骤独占宿主资源锁名（如 unity-editor）
+  analyzeMode:
+    type: string
+    required: false
+    default: adaptive
+    description: 分析阶段模式（adaptive 默认 R1 双扫、R2+ 仅深度诊断 / dual 每轮双扫 / single 全轮仅深度诊断）
   planReviewMode:
     type: string
     required: false
@@ -131,6 +136,7 @@ steps:
     parallelBranches:
       - id: hotspot_scan
         title: 热点扫描与低风险机会排查
+        when: "{{inputs.analyzeMode}} == dual || ({{inputs.analyzeMode}} == adaptive && {{run.round}} == 1)"
         workspace: read_only
         session: fresh
         sessionLocalFallback: subagent
@@ -139,24 +145,27 @@ steps:
           - "{{inputs.domainSkills}}"
         evidenceKind: artifact
         prompt: |
-          你正在执行自主优化循环第 R{{run.round}} 轮的【热点扫描】只读调研（工单 #{{task.id}}：{{task.title}}）。
-          需求与优化目标：
-          {{task.description}}
+          第 R{{run.round}} 轮【热点扫描】只读调研（工单 #{{task.id}}：{{task.title}}，任务需求与 `HANDOFF_STATE.md` / `hard_boundary` 已注入顶部上下文，**严禁对 `HANDOFF_STATE.md` 重复调用 `read_file`**）。
 
           要求：
-          1. 结合顶部注入的 `HANDOFF_STATE.md` 与 `hard_boundary` 负面记忆，严禁重复已失败或已明确禁止的优化路线；
-          2. 快速扫描关键热路径、高频分配、冗余计算或可量化瓶颈，列出候选优化点、涉及文件与粗估收益；
-          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write --path rounds/r{{run.round}}/hotspot-scan.md --content <text|@file>` 写入扫描报告。
+          1. 遵循顶部 `HANDOFF_STATE.md` 与 `hard_boundary` 负面记忆，严禁重复已失败或已禁止的优化路线；
+          2. 快速扫描关键热路径、高频分配、冗余计算或可量化瓶颈，仅输出热点排序表、文件路径、符号锚点与粗估收益（严禁粘贴大段源码）；
+          3. 严格只读，通过 `agentboard file write --path rounds/r{{run.round}}/hotspot-scan.md --content <text|@file>` 写入精简报告（建议 `<= 6 KB`，硬上限 `12288` 字节）。
         outputs:
           - path: rounds/r{{run.round}}/hotspot-scan.md
             required: true
             role: research
-            description: 本轮热点扫描报告
+            description: 本轮热点扫描报告（<= 12288 字节）
         exitConditions:
           maxRejections: 3
           checks:
             - kind: required_outputs
               description: 热点扫描报告必须已落盘且非空
+            - kind: artifact_exists
+              artifactPath: rounds/r{{run.round}}/hotspot-scan.md
+              nonEmpty: true
+              maxBytes: 12288
+              description: 热点扫描报告必须存在、非空且严格 <= 12288 字节
 
       - id: deep_diagnosis
         title: 根因深度诊断与约束核验
@@ -168,24 +177,27 @@ steps:
           - "{{inputs.domainSkills}}"
         evidenceKind: artifact
         prompt: |
-          你正在执行自主优化循环第 R{{run.round}} 轮的【深度诊断】只读分析（工单 #{{task.id}}：{{task.title}}）。
-          需求与优化目标：
-          {{task.description}}
+          第 R{{run.round}} 轮【深度诊断】只读分析（工单 #{{task.id}}：{{task.title}}，任务需求与 `HANDOFF_STATE.md` / `hard_boundary` 已注入顶部上下文，**严禁对 `HANDOFF_STATE.md` 重复调用 `read_file`**）。
 
           要求：
-          1. 深入核查关键不变量、并发锁序、内存/生命周期边界、VCS/平台约束与既有测试覆盖；
-          2. 区分高确定性高收益方案与高风险方案，明确给出本轮必须遵守的硬边界与回滚判据；
-          3. 严格只读，严禁修改仓库代码；通过 `agentboard file write --path rounds/r{{run.round}}/deep-diagnosis.md --content <text|@file>` 写入诊断报告。
+          1. R2+ 优先基于顶部 `HANDOFF_STATE.md` 与上轮最新基准报告增量切入，避免重扫已闭环文件；深入核查关键不变量、并发锁序、内存/生命周期边界、VCS/平台约束与既有测试覆盖；
+          2. 区分高确定性高收益方案与高风险方案，明确给出本轮必须遵守的硬边界、符号锚点与回滚判据（严禁粘贴大段源码）；
+          3. 严格只读，通过 `agentboard file write --path rounds/r{{run.round}}/deep-diagnosis.md --content <text|@file>` 写入精简诊断报告（建议 `<= 8 KB`，硬上限 `16384` 字节）。
         outputs:
           - path: rounds/r{{run.round}}/deep-diagnosis.md
             required: true
             role: research
-            description: 本轮根因深度诊断报告
+            description: 本轮根因深度诊断报告（<= 16384 字节）
         exitConditions:
           maxRejections: 3
           checks:
             - kind: required_outputs
               description: 深度诊断报告必须已落盘且非空
+            - kind: artifact_exists
+              artifactPath: rounds/r{{run.round}}/deep-diagnosis.md
+              nonEmpty: true
+              maxBytes: 16384
+              description: 深度诊断报告必须存在、非空且严格 <= 16384 字节
     next: draft_plan
 
   - id: draft_plan
@@ -200,8 +212,8 @@ steps:
     evidenceKind: plan
     governanceBridge: submit_plan
     prompt: |
-      请综合第 R{{run.round}} 轮两份并行调研产物，在只读模式下起草可落地、可验证的本轮优化方案 `{{inputs.planPath}}`（严禁修改仓库代码）：
-      - 热点扫描：`rounds/r{{run.round}}/hotspot-scan.md`（摘要：{{steps.analyze/hotspot_scan.summary}}）
+      请综合第 R{{run.round}} 轮调研产物，在只读模式下起草可落地、可验证的本轮优化方案 `{{inputs.planPath}}`（严禁修改仓库代码）：
+      - 热点扫描（若本轮产出）：`rounds/r{{run.round}}/hotspot-scan.md`（摘要：{{steps.analyze/hotspot_scan.summary}}）
       - 深度诊断：`rounds/r{{run.round}}/deep-diagnosis.md`（摘要：{{steps.analyze/deep_diagnosis.summary}}）
 
       精简方案纪律：
@@ -300,7 +312,7 @@ steps:
 
       编码要求：
       1. 严格按照方案与批准范围（AllowedScopes）完成最小精确改动并补充必要单测；
-      2. **严禁在本步骤内手动执行全量构建、压测或基准采集**（托管测试与独占基准由后续独立步骤执行）；
+      2. **提交前建议执行 1 次受影响项目的轻量增量编译/类型检查**（如 `dotnet build --no-restore` / `tsc --noEmit` 等，避免低级语法或引用错留脏提交），但**严禁手动执行全量回归测试套件、长耗时压测或基准采集**（托管测试与独占基准由后续独立步骤排队执行）；
       3. 确保改动整洁、无调试残留，完成后立即推进进入范围与改动预检。
     next: precheck_gate
 
@@ -361,7 +373,7 @@ steps:
       要求：
       1. 严禁修改任何仓库源码文件，保持工作区绝对干净；
       2. 按挂载的验证技能采集核心性能/正确性指标，并与基线及上一轮数据做同口径对比；
-      3. 通过 `agentboard file write --path rounds/r{{run.round}}/benchmark.md --content <text|@file>` 写入结构化指标报告（含基线值、本轮值、变化百分比及是否达到预期）。
+      3. 通过 `agentboard file write --path rounds/r{{run.round}}/benchmark.md --content <text|@file>` 写入精简结构化指标报告（建议 `<= 6 KB`，含基线值、本轮值、变化百分比及是否达到预期）。
     outputs:
       - path: rounds/r{{run.round}}/benchmark.md
         required: true
@@ -386,16 +398,21 @@ steps:
     evidenceKind: artifact
     governanceBridge: record_lesson
     prompt: |
-      请以严格只读模式完成第 R{{run.round}} 轮优化归档（严禁修改仓库代码文件）：
+      请以严格只读模式完成第 R{{run.round}} 轮优化归档（严禁修改仓库代码文件；若存在 `HANDOFF_STATE.md`，其最新内容已注入顶部上下文，**禁止重复调用 `read_file`**）：
       - 轮首检查点：`{{run.roundStartCheckpointId}}` | 最新检查点：`{{run.lastCheckpointId}}`
       - 累计消耗：`{{run.totalTokens}}` tokens（估算 `${{run.estimatedCostUsd}}`，缓存命中率 `{{run.cacheHitRate}}`）
-      - 验证与基准数据：请直接读取存储目录下的 `rounds/r{{run.round}}/benchmark.md` 或 `perf-report.md`（若执行了基准门禁）以及本轮 `reviews/` 代码评审报告，勿依赖硬编码步骤摘要。
+      - 验证与基准数据：直接读取存储目录下的 `rounds/r{{run.round}}/benchmark.md` 或 `perf-report.md`（若执行了基准门禁）以及本轮 `reviews/` 代码评审报告，勿依赖硬编码步骤摘要。
 
       必须通过 `agentboard file write --path <relPath> --content <text|@file>` 更新两份文档：
-      1. `HANDOFF_STATE.md`（**严格 <= 6144 字节**，覆写为最新精炼交接状态：当前基线与最新指标、已验证有效优化、已否决/禁碰路线、下轮首要候选，供下一轮顶部 `contextPrefix` 直接命中 Prompt Prefix Cache）；
+      1. `HANDOFF_STATE.md`（**严格 <= 6144 字节**，覆写为最新精炼交接状态：当前基线与最新指标、已验证有效优化、已否决/禁碰路线、下轮首要候选，供下一轮顶部 `contextPrefix` 命中 Prompt Prefix Cache）；
       2. `OPTIMIZATION_LOG.md`（追加第 R{{run.round}} 轮完整演进记录：方案摘要、评审结论、检查点 ID、核心指标前后对比与 Token/成本开销）。
 
-      同时在 `advance` 的 `fields.lessons` 中以 JSON 数组提交本轮确认的高价值硬边界教训（`category: "hard_boundary"`），由 `record_lesson` 自动批量去重写入仓库经验库。
+      推进并自动沉淀硬边界教训（`record_lesson` 批量去重写入经验库），精确 CLI 示例：
+      ```bash
+      agentboard wf advance {{run.id}} --token "<stepToken>" -m "第 R{{run.round}} 轮归档完成" \
+        --fields '{"lessons":[{"title":"简短标题","category":"hard_boundary","tags":["perf"],"content":"触发条件、根因与硬约束"}]}'
+      ```
+      （多条教训或含特殊字符时请用 `--fields-stdin`，或先通过 `agentboard file write --path lessons.json` 落盘至 `{{run.storageDir}}/lessons.json` 后传 `--fields @{{run.storageDir}}/lessons.json`，**严禁在只读代码工作区新建临时文件**。）
     outputs:
       - path: HANDOFF_STATE.md
         required: true
@@ -445,9 +462,11 @@ steps:
     title: Pareto 多轮收益与收敛决策
     kind: decision
     workspace: read_only
+    session: reuse
+    sessionKey: decider
     model: "{{inputs.proModel}}"
     prompt: |
-      请基于第 R{{run.round}} 轮归档产物 `HANDOFF_STATE.md`、`OPTIMIZATION_LOG.md` 与基准报告 `rounds/r{{run.round}}/benchmark.md`（或 `perf-report.md`）做出结构化 Pareto 决策：
+      请基于顶部已注入的 `HANDOFF_STATE.md`（**严禁对其重复调用 `read_file`**）与本轮最新基准报告 `rounds/r{{run.round}}/benchmark.md`（或 `perf-report.md`）做出结构化 Pareto 决策，无需通读完整历史 `OPTIMIZATION_LOG.md`：
       - 累计 Token：`{{run.totalTokens}}` | 预估成本：`${{run.estimatedCostUsd}}` | 缓存命中率：`{{run.cacheHitRate}}`
 
       分支选择准则：
@@ -499,7 +518,12 @@ steps:
       请执行以下原子恢复步骤：
       1. 执行 `agentboard checkpoint rollback --id {{run.roundStartCheckpointId}}` 将隔离工作区无损回滚至轮首检查点；
       2. 通过 `agentboard file write --path HANDOFF_STATE.md --content <text|@file>` 与 `agentboard file write --path OPTIMIZATION_LOG.md --content <text|@file>` 更新两份归档文档（`HANDOFF_STATE.md` 须 <= 6144 字节），明确标记该轮已 REVERTED 及退化原因；
-      3. 在 `advance` 的 `fields.lessons` 中以 JSON 数组沉淀本轮失败根因与负面禁区（`category: "hard_boundary"`），避免后续轮次重复踩坑。
+      3. 推进并沉淀本轮失败根因与负面禁区（`category: "hard_boundary"`），精确 CLI 示例：
+         ```bash
+         agentboard wf advance {{run.id}} --token "<stepToken>" -m "第 R{{run.round}} 轮已回滚并沉淀教训" \
+           --fields '{"lessons":[{"title":"简短标题","category":"hard_boundary","tags":["perf"],"content":"退化根因与禁止触碰的硬约束"}]}'
+         ```
+         （多条或含特殊字符时请用 `--fields-stdin`，或先落盘至 `{{run.storageDir}}/lessons.json` 后传 `--fields @{{run.storageDir}}/lessons.json`，严禁在代码工作区遗留临时文件。）
     next: analyze
     startsNewRound: true
 
@@ -518,7 +542,12 @@ steps:
       请执行以下原子恢复步骤：
       1. 执行 `agentboard checkpoint rollback --id {{run.roundStartCheckpointId}}` 将隔离工作区无损回滚至轮首检查点；
       2. 通过 `agentboard file write --path HANDOFF_STATE.md --content <text|@file>` 与 `agentboard file write --path OPTIMIZATION_LOG.md --content <text|@file>` 更新两份归档文档（`HANDOFF_STATE.md` 须 <= 6144 字节），明确记录回滚结果与最终保留的净收益；
-      3. 在 `advance` 的 `fields.lessons` 中沉淀本轮失败根因（`category: "hard_boundary"`）；完成后将强制执行 `verify_final` 全量复验。
+      3. 推进并沉淀本轮失败根因（`category: "hard_boundary"`），精确 CLI 示例：
+         ```bash
+         agentboard wf advance {{run.id}} --token "<stepToken>" -m "终轮已回滚并准备复验交付" \
+           --fields '{"lessons":[{"title":"简短标题","category":"hard_boundary","tags":["perf"],"content":"退化根因与禁止触碰的硬约束"}]}'
+         ```
+         （多条或含特殊字符时请用 `--fields-stdin`，或先落盘至 `{{run.storageDir}}/lessons.json` 后传 `--fields @{{run.storageDir}}/lessons.json`，严禁在代码工作区遗留临时文件；完成后将强制执行 `verify_final` 全量复验。）
     next: verify_final
 
   - id: verify_final
@@ -546,12 +575,13 @@ steps:
     title: 终态演进汇总与交付整理
     kind: agent
     workspace: read_only
-    session: fresh
+    session: reuse
+    sessionKey: archiver
     model: "{{inputs.fastModel}}"
     evidenceKind: walkthrough
     prompt: |
-      自主优化循环已收敛（共完成 {{run.round}} 轮），请以只读模式完成终态整理（严禁修改仓库代码文件）：
-      1. 核对 `OPTIMIZATION_LOG.md` 与 `HANDOFF_STATE.md` 完整记录了全部轮次指标演进、保留/回滚结论及 Token/成本统计；
+      自主优化循环已收敛（共完成 {{run.round}} 轮），请以只读模式完成终态整理（严禁修改仓库代码文件；`HANDOFF_STATE.md` 已在顶部上下文注入，**禁止重复调用 `read_file`**）：
+      1. 核对 `OPTIMIZATION_LOG.md` 与顶部 `HANDOFF_STATE.md` 完整记录了全部轮次指标演进、保留/回滚结论及 Token/成本统计；
       2. 通过 `agentboard file write --path walkthrough.md --content <text|@file>` 输出面向人工审阅的最终交付摘要（保留轮次清单、关键改动模块、核心指标净收益与回归测试结果）。
     outputs:
       - path: walkthrough.md

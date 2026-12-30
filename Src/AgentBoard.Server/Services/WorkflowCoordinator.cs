@@ -1203,6 +1203,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     cancellationToken).ConfigureAwait(false);
             }
 
+            // 非评审槽自写 contextPrefix 或 record_lesson（含 pinned 知识）时，在事务外重算最新 StablePrefixSha256，
+            // 仅刷新该槽位自身哈希，避免自造冷启，同时严格保护评审槽及其他槽位的跨轮安全轮转。
+            (string? selfRefreshSlotKey, string? refreshedStablePrefixSha256) = TryComputeSelfWrittenStablePrefixRefresh(
+                initialRun,
+                graph,
+                currentStep,
+                detail.Task,
+                effectiveSessionId,
+                request.Succeeded);
+
             string previousExecutionId = initialRun.CurrentExecutionId;
             DateTimeOffset advanceNow = request.NowUtc ?? DateTimeOffset.UtcNow;
             (WorkflowAdvanceResult adv,
@@ -1283,6 +1293,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     {
                         _workflowRepository.InsertStepExecution(nextBranch);
                     }
+                }
+
+                if (!string.IsNullOrWhiteSpace(selfRefreshSlotKey)
+                    && !string.IsNullOrWhiteSpace(refreshedStablePrefixSha256)
+                    && !run.IsTerminal
+                    && run.SessionSlots.TryGetValue(selfRefreshSlotKey, out WorkflowSessionSlot? txSlot)
+                    && !txSlot.IsReviewRole
+                    && string.Equals(txSlot.SessionId, effectiveSessionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    txSlot.StablePrefixSha256 = refreshedStablePrefixSha256;
                 }
 
                 _workflowRepository.UpdateRunWithCasOrThrow(run, expectedGraphVersion, expectedExecId);
@@ -3733,6 +3753,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     _boardService.Config.RepositoryRoot,
                     detail.StorageDirPath);
 
+            string? externalTaskSpecPath = TaskSpecFileStore.EnsureWrittenIfLong(
+                detail.StorageDirPath,
+                detail.Task.Description);
+
             string fullInitialPrompt = TaskPromptBuilder.BuildWorkflowStepInitialPrompt(
                 detail,
                 _boardService.Config,
@@ -3746,7 +3770,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 hydratedContext: hydratedContext,
                 vcsCapabilities: _vcsProvider.Capabilities,
                 stableWorkflowPrefix: composed.StablePrefix,
-                readOnlyWorkingDir: step.Workspace == WorkflowWorkspaceMode.ReadOnly && hasActiveIsolatedWorkspace ? effectiveWorkingDir : null);
+                readOnlyWorkingDir: step.Workspace == WorkflowWorkspaceMode.ReadOnly && hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
+                externalTaskSpecPath: externalTaskSpecPath);
 
             string? promptTempDir = string.IsNullOrWhiteSpace(detail.StorageDirPath)
                 ? null
@@ -3986,6 +4011,156 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private static string ComputeStablePrefixSha256(string? stablePrefix)
     {
         return TaskGovernanceService.ComputeBytesSha256(Encoding.UTF8.GetBytes(stablePrefix ?? string.Empty));
+    }
+
+    private (string? SlotKey, string? RefreshedStablePrefixSha256) TryComputeSelfWrittenStablePrefixRefresh(
+        WorkflowRunRecord initialRun,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep currentStep,
+        TaskItem task,
+        string? effectiveSessionId,
+        bool stepSucceeded)
+    {
+        if (!stepSucceeded
+            || string.IsNullOrWhiteSpace(effectiveSessionId)
+            || IsIndependentReviewRoleStep(graph, currentStep))
+        {
+            return (null, null);
+        }
+
+        if (currentStep.Session == WorkflowSessionMode.Fresh && string.IsNullOrWhiteSpace(currentStep.SessionKey))
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            WorkflowTemplateContext stepTplCtx = WorkflowPromptComposer.BuildTemplateContext(
+                initialRun,
+                graph,
+                currentStep,
+                _promptBuilder.BuildComposeOptions(task));
+
+            string? slotKey = ResolveEffectiveSlotKey(
+                currentStep,
+                stepTplCtx,
+                isParallelBranch: false,
+                isReviewRole: false);
+            if (string.IsNullOrWhiteSpace(slotKey)
+                || !initialRun.SessionSlots.TryGetValue(slotKey, out WorkflowSessionSlot? slot)
+                || slot.IsReviewRole
+                || !string.Equals(slot.SessionId, effectiveSessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return (null, null);
+            }
+
+            bool selfWroteContextPrefix = StepOutputsIntersectContextPrefix(initialRun, graph, currentStep, stepTplCtx);
+            bool selfWrotePinnedLesson = currentStep.GovernanceBridge == WorkflowGovernanceBridge.RecordLesson
+                && currentStep.Knowledge is { Enabled: true }
+                && string.Equals(currentStep.Knowledge.Mode, "pinned", StringComparison.OrdinalIgnoreCase);
+
+            if (!selfWroteContextPrefix && !selfWrotePinnedLesson)
+            {
+                return (null, null);
+            }
+
+            ComposedWorkflowStepPrompt postBridgeComposed = _promptBuilder.ComposeStepPrompt(
+                initialRun,
+                graph,
+                currentStep,
+                task,
+                worktreePathOverride: slot.WorkingDir);
+            string refreshedSha256 = ComputeStablePrefixSha256(postBridgeComposed.StablePrefix);
+            return (slotKey, refreshedSha256);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "计算自写 contextPrefix/record_lesson 槽位 StablePrefixSha256 刷新失败（step={StepId}），已安全降级跳过",
+                currentStep.Id);
+            return (null, null);
+        }
+    }
+
+    private static bool StepOutputsIntersectContextPrefix(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowTemplateContext stepTplCtx)
+    {
+        if (graph.ContextPrefix is not { Files.Count: > 0 } || step.Outputs.Count == 0)
+        {
+            return false;
+        }
+
+        WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+            graph,
+            step,
+            WorkflowPromptComposer.ResolveRootInputs(run, graph));
+
+        HashSet<string> contextFiles = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawPattern in graph.ContextPrefix.Files)
+        {
+            string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(rawPattern)
+                ? WorkflowTemplateRenderer.Render(rawPattern, inputsCtx).Trim()
+                : rawPattern.Trim();
+            string? normalized = NormalizeContextPrefixMatchPath(rendered);
+            if (!string.IsNullOrEmpty(normalized))
+            {
+                contextFiles.Add(normalized);
+            }
+        }
+
+        if (contextFiles.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (WorkflowArtifactSpec output in step.Outputs)
+        {
+            if (string.IsNullOrWhiteSpace(output.Path))
+            {
+                continue;
+            }
+
+            string renderedOut = WorkflowTemplateRenderer.ContainsTemplateToken(output.Path)
+                ? WorkflowTemplateRenderer.Render(output.Path, stepTplCtx).Trim()
+                : output.Path.Trim();
+            string? normalizedOut = NormalizeContextPrefixMatchPath(renderedOut);
+            if (!string.IsNullOrEmpty(normalizedOut) && contextFiles.Contains(normalizedOut))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string? NormalizeContextPrefixMatchPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return null;
+        }
+
+        string normalized = rawPath.Trim();
+        if (normalized.StartsWith("storage:", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized["storage:".Length..].Trim();
+        }
+        else if (normalized.StartsWith("workspace:", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized["workspace:".Length..].Trim();
+        }
+
+        normalized = normalized.Replace('\\', '/').TrimStart('/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized[2..];
+        }
+
+        return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
     }
 
     private static SlotResolutionResult TryResolveReusableSlot(
@@ -4354,6 +4529,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ? null
                 : Path.Combine(detail.StorageDirPath, BoardCoreConsts.INTERNAL_STORAGE_DIR_NAME);
 
+            string? externalTaskSpecPath = TaskSpecFileStore.EnsureWrittenIfLong(
+                detail.StorageDirPath,
+                detail.Task.Description);
+
             HashSet<string> siblingClaimedSessionIds = new(StringComparer.OrdinalIgnoreCase);
             List<ParallelBranchLaunchPlan> plans = new(resolvedBranches.Count);
             foreach (var rb in resolvedBranches)
@@ -4400,7 +4579,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     hydratedContext: skipBranchHydration ? null : sharedHydratedContext,
                     vcsCapabilities: _vcsProvider.Capabilities,
                     stableWorkflowPrefix: composed.StablePrefix,
-                    readOnlyWorkingDir: hasActiveIsolatedWorkspace ? effectiveWorkingDir : null);
+                    readOnlyWorkingDir: hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
+                    externalTaskSpecPath: externalTaskSpecPath);
 
                 string sessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(task, rb.BranchDef.BranchId);
                 AdapterLaunchRequest launchRequest = new()

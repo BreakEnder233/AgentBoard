@@ -398,16 +398,20 @@ public sealed class TaskDeliveryGateService
             effectiveInputs["verifyPreset"] = task.VerifyPreset.Trim();
         }
 
+        // Fail-Closed：凡依赖 {{run.round}} 的条件节点（如 "{{run.round}} == 1"）在静态治理预检期保守视为非恒激活，
+        // 严禁利用仅首轮激活的 approval / record_review / record_parent_audit / submit_plan 绕过强制治理约束。
         bool IsStepActiveForInputs(CompiledWorkflowStep s) =>
-            WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, s, effectiveInputs);
+            !WorkflowGuardEvaluator.WhenDependsOnRunRound(s.When)
+            && WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, s, effectiveInputs);
 
         bool IsParallelBranchActiveForInputs(CompiledWorkflowStep parallelStep, CompiledWorkflowParallelBranch branch) =>
             IsStepActiveForInputs(parallelStep)
             && (string.IsNullOrWhiteSpace(branch.When)
-                || WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(
-                    graph,
-                    branch.ToSyntheticAgentStep(parallelStep.Next),
-                    effectiveInputs));
+                || (!WorkflowGuardEvaluator.WhenDependsOnRunRound(branch.When)
+                    && WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(
+                        graph,
+                        branch.ToSyntheticAgentStep(parallelStep.Next),
+                        effectiveInputs)));
 
         // 1) VCS 分支与多分支能力预检
         if (!string.IsNullOrWhiteSpace(task.BaseBranchOverride) && !capabilities.SupportsBranch)

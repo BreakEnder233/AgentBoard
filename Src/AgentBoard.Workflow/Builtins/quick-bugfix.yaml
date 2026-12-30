@@ -41,9 +41,7 @@ steps:
     model: "{{inputs.fixModel}}"
     evidenceKind: artifact
     prompt: |
-      你正在执行轻量缺陷修复流程（工单：#{{task.id}} {{task.title}}）。
-      需求/缺陷描述：
-      {{task.description}}
+      你正在执行轻量缺陷修复流程（工单：#{{task.id}} {{task.title}}，需求与缺陷描述见顶部任务上下文）。
 
       请在隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）内快速复现该缺陷、定位最小根因边界与受影响测试，并将简明复现与定位结论写入运行存储目录的 `repro-notes.md`（若无需额外文档也可在 summary 中说明）。
     outputs:

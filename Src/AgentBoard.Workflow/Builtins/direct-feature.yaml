@@ -47,9 +47,7 @@ steps:
     evidenceKind: artifact
     prompt: |
       请以只读模式快速定位本功能的涉及文件、接口边界与受影响测试（严禁修改仓库代码文件）。
-      工单：#{{task.id}} {{task.title}}
-      需求说明：
-      {{task.description}}
+      工单：#{{task.id}} {{task.title}}（需求说明见顶部任务上下文）。
 
       请将精简调研笔记与关键代码锚点写入 `research.md`，供下一步隔离实现直接使用。
     outputs:
@@ -76,9 +74,7 @@ steps:
     prompt: |
       已进入隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）。
       调研摘要：{{steps.explore.summary}}
-      工单：#{{task.id}} {{task.title}}
-      需求说明：
-      {{task.description}}
+      工单：#{{task.id}} {{task.title}}（需求说明见顶部任务上下文）。
 
       请严格遵守批准修改范围完成功能实现与单元测试补充，完成后执行 git add / git commit 保持工作区干净。
     next: verify_and_review

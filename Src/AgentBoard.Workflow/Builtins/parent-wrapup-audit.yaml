@@ -35,9 +35,7 @@ steps:
     model: "{{inputs.summaryModel}}"
     evidenceKind: artifact
     prompt: |
-      你正在执行父工单收尾工作流（父工单：#{{task.id}} {{task.title}}）。
-      目标说明：
-      {{task.description}}
+      你正在执行父工单收尾工作流（父工单：#{{task.id}} {{task.title}}，目标说明见顶部任务上下文）。
 
       请执行 `agentboard task get {{task.id}}` / `agentboard task list --parent {{task.id}}` / `agentboard task commits <子单ID>` 核对全部子单提交、交付摘要与跨模块边界，整理一份结构化的汇总与自检报告写入运行存储目录的 `wrapup-summary.md`（供下一步独立审计审阅）。
     outputs:
