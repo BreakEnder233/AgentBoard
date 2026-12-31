@@ -33,8 +33,175 @@ public sealed record ManualAssistSessionLaunchResult(
     string Model,
     string? SessionOpenHint);
 
+public sealed class InFlightDispatchLease : IDisposable
+{
+    private Action? _onDispose;
+
+    public InFlightDispatchLease(
+        CancellationToken token,
+        Action? onDispose = null,
+        long generation = 0,
+        object? entry = null)
+    {
+        Token = token;
+        _onDispose = onDispose;
+        Generation = generation;
+        Entry = entry;
+    }
+
+    public CancellationToken Token { get; }
+    public long Generation { get; }
+    internal object? Entry { get; }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _onDispose, null)?.Invoke();
+    }
+}
+
 public sealed class TaskExecutionCoordinator : IDisposable
 {
+    /// <summary>
+    /// 按代次引用计数的在途派发取消源：保证锁外取消且仅在全部持有者释放后才销毁底层 CTS，
+    /// 彻底避免旧派发取消后毒化新派发或与 ExitInFlightDispatch 产生 Dispose 竞态。
+    /// </summary>
+    private sealed class RefCountedDispatchCts
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Lock _sync = new();
+        private int _refCount;
+        private bool _retired;
+        private bool _disposed;
+
+        public long Generation { get; }
+        public DateTimeOffset StartedAtUtc { get; }
+
+        public RefCountedDispatchCts(long generation, DateTimeOffset startedAtUtc)
+        {
+            Generation = generation;
+            StartedAtUtc = startedAtUtc;
+        }
+
+        public bool IsCancelledOrRetired
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _retired || _disposed || _cts.IsCancellationRequested;
+                }
+            }
+        }
+
+        public bool TryAddRef(out CancellationToken token)
+        {
+            lock (_sync)
+            {
+                if (_retired || _disposed)
+                {
+                    token = default;
+                    return false;
+                }
+
+                _refCount++;
+                token = _cts.Token;
+                return true;
+            }
+        }
+
+        public void CancelAndRetire()
+        {
+            bool shouldCancel = false;
+            lock (_sync)
+            {
+                _retired = true;
+                if (!_disposed)
+                {
+                    _refCount++;
+                    shouldCancel = true;
+                }
+            }
+
+            if (shouldCancel)
+            {
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 已释放忽略。
+                }
+                finally
+                {
+                    ReleaseRef();
+                }
+            }
+        }
+
+        public void Retire()
+        {
+            bool shouldDispose = false;
+            lock (_sync)
+            {
+                _retired = true;
+                if (_refCount == 0 && !_disposed)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                _cts.Dispose();
+            }
+        }
+
+        public bool ReleaseRef(out bool shouldDispose)
+        {
+            shouldDispose = false;
+            bool isZero;
+            lock (_sync)
+            {
+                if (_refCount > 0)
+                {
+                    _refCount--;
+                }
+
+                isZero = _refCount == 0;
+                if (_retired && isZero && !_disposed)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            return isZero;
+        }
+
+        public void DisposeCts()
+        {
+            try
+            {
+                _cts.Dispose();
+            }
+            catch
+            {
+                // 忽略释放异常。
+            }
+        }
+
+        private void ReleaseRef()
+        {
+            ReleaseRef(out bool shouldDispose);
+            if (shouldDispose)
+            {
+                DisposeCts();
+            }
+        }
+    }
+
     private readonly TaskBoardService _boardService;
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly IProcessRunner _processRunner;
@@ -57,9 +224,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly ILogger<TaskExecutionCoordinator> _logger;
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
     private readonly Dictionary<long, int> _inFlightRefCounts = [];
-    private readonly Dictionary<long, CancellationTokenSource> _inFlightDispatchCts = [];
+    private readonly Dictionary<long, RefCountedDispatchCts> _inFlightDispatchCts = [];
     private readonly Lock _inFlightDrainLock = new();
     private readonly RefCountedAsyncLock _inPlaceAcquireGate = new();
+    private long _nextDispatchGeneration;
     private int _disposed;
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
     private WorkflowCoordinator? _workflowCoordinator;
@@ -119,8 +287,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
             mergeWaitHub,
             messageService,
             logger,
-            onEnterInFlight: id => _ = EnterInFlightDispatch(id),
-            onExitInFlight: ExitInFlightDispatch);
+            onEnterInFlight: MarkDispatchInFlight,
+            onExitInFlight: UnmarkDispatchInFlight);
         _liveStatusProbeCache = new LiveSessionStatusProbeCache(adapterRegistry);
         _mergeOrchestrator = new TaskMergeOrchestrator(
             boardService,
@@ -149,8 +317,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             IsAdapterAvailable,
             SyncIsolationStateToRuntime,
             IsDispatchInFlight,
-            EnterInFlightDispatch,
-            ExitInFlightDispatch,
+            AcquireInFlightDispatchLease,
             ResolvePlanOnlyLaunchPolicy,
             ResolveEffectiveLaunchModel,
             () => _dispatchRetryDelayAsync,
@@ -449,7 +616,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
             lease.BaselineId,
             out _))
         {
-            await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(true, lease, task.Id).ConfigureAwait(false);
+            await ReleaseNewlyAcquiredWorkspaceOnAbortCoreAsync(
+                newlyAcquired: true,
+                lease,
+                task.Id,
+                ownerEntry: null,
+                wasBoundToTask: false).ConfigureAwait(false);
             return new StepWorkspaceEnsureResult(
                 Lease: null,
                 NewlyAcquired: false,
@@ -554,7 +726,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         bool acquiredInPlaceLease = false;
         bool newlyAcquiredWorkspace = false;
         VcsWorkspaceLease? acquiredLease = null;
-        CancellationToken dispatchToken = EnterInFlightDispatch(task.Id);
+        using InFlightDispatchLease dispatchLease = AcquireInFlightDispatchLease(task.Id);
+        CancellationToken dispatchToken = dispatchLease.Token;
         using CancellationTokenSource linkedDispatchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken);
         CancellationToken effectiveCt = linkedDispatchCts.Token;
 
@@ -678,6 +851,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
             {
+                effectiveCt.ThrowIfCancellationRequested();
                 SessionWakeSignal signal = new()
                 {
                     Outcome = "DISPATCHED",
@@ -701,10 +875,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
                 string boundSessionId = string.IsNullOrWhiteSpace(task.SessionId) ? $"bound-{task.Id}" : task.SessionId;
                 string boundTitle = string.IsNullOrWhiteSpace(task.SessionTitle) ? sessionTitle : task.SessionTitle;
-                if (!_boardService.TryBindExecutionContextIfActive(task.Id, boundSessionId, boundTitle, branchName, worktreePath, out _))
+                if (effectiveCt.IsCancellationRequested
+                    || !_boardService.TryBindExecutionContextIfActive(task.Id, boundSessionId, boundTitle, branchName, worktreePath, out _))
                 {
-                    await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
-                    _logger.LogWarning("工单 #{TaskId} 在唤醒绑定会话期间已退出活跃态，已放弃写回并回收新建隔离区。", task.Id);
+                    await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id, dispatchLease).ConfigureAwait(false);
+                    _logger.LogWarning("工单 #{TaskId} 在唤醒绑定会话期间已退出活跃态或派发已取消，已放弃写回并按安全条件回收隔离区。", task.Id);
                     return;
                 }
                 _logger.LogInformation("工单 #{TaskId} 已唤醒绑定的原会话 {SessionId}", task.Id, boundSessionId);
@@ -775,6 +950,23 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 delayAsync: DispatchRetryDelayAsync,
                 cancellationToken: effectiveCt).ConfigureAwait(false);
 
+            if (effectiveCt.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 拉起会话 {SessionId}（{Adapter}）返回前当前派发已取消（慢适配器忽略取消），立即取消孤儿会话而不覆盖写回。",
+                    task.Id,
+                    launchResult.SessionId,
+                    adapter.Name);
+                await CancelOrphanSessionSafeAsync(adapter, launchResult.SessionId, task.Id).ConfigureAwait(false);
+                if (!dispatchToken.IsCancellationRequested)
+                {
+                    _boardService.TryReturnOrphanedClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
+                }
+
+                await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id, dispatchLease).ConfigureAwait(false);
+                return;
+            }
+
             if (!_boardService.TryBindExecutionContextIfActive(
                 task.Id,
                 launchResult.SessionId,
@@ -790,7 +982,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     launchResult.SessionId,
                     adapter.Name);
                 await CancelOrphanSessionSafeAsync(adapter, launchResult.SessionId, task.Id).ConfigureAwait(false);
-                await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
+                await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id, dispatchLease).ConfigureAwait(false);
                 return;
             }
 
@@ -809,7 +1001,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
         catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested)
         {
-            await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
             if (dispatchToken.IsCancellationRequested)
             {
                 _logger.LogWarning("工单 #{TaskId} 在途派发已被巡检或取消操作中断。", task.Id);
@@ -819,16 +1010,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
                 _boardService.TryReturnOrphanedClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
             }
+
+            await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id, dispatchLease).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
             _logger.LogError(ex, "派发工单 #{TaskId} 失败", task.Id);
             _boardService.MarkBlockedOrFailed(task.Id, $"派发任务失败：{ex.Message}", isBlockedReport: false);
-        }
-        finally
-        {
-            ExitInFlightDispatch(task.Id);
         }
     }
 
@@ -886,11 +1075,91 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private async Task ReleaseNewlyAcquiredWorkspaceOnAbortAsync(
         bool newlyAcquired,
         VcsWorkspaceLease? lease,
-        long taskId)
+        long taskId,
+        InFlightDispatchLease? ownerLease = null)
     {
         if (!newlyAcquired || lease is null)
         {
             return;
+        }
+
+        RefCountedDispatchCts? ownerEntry = ownerLease?.Entry as RefCountedDispatchCts;
+        if (ShouldUseInPlaceAcquireGate())
+        {
+            await ExecuteUnderInPlaceGateAsync(
+                async _ =>
+                {
+                    await ReleaseNewlyAcquiredWorkspaceOnAbortCoreAsync(
+                        newlyAcquired,
+                        lease,
+                        taskId,
+                        ownerEntry,
+                        wasBoundToTask: true).ConfigureAwait(false);
+                    return 0;
+                },
+                CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        await ReleaseNewlyAcquiredWorkspaceOnAbortCoreAsync(
+            newlyAcquired,
+            lease,
+            taskId,
+            ownerEntry,
+            wasBoundToTask: true).ConfigureAwait(false);
+    }
+
+    private async Task ReleaseNewlyAcquiredWorkspaceOnAbortCoreAsync(
+        bool newlyAcquired,
+        VcsWorkspaceLease? lease,
+        long taskId,
+        RefCountedDispatchCts? ownerEntry,
+        bool wasBoundToTask)
+    {
+        if (!newlyAcquired || lease is null)
+        {
+            return;
+        }
+
+        if (HasDifferentActiveDispatch(taskId, ownerEntry))
+        {
+            _logger.LogWarning(
+                "工单 #{TaskId} 已存在更新代次的活跃派发，跳过旧派发对隔离工作区 {WorkspacePath} 的中止清理以避免破坏新派发工作区。",
+                taskId,
+                lease.WorkspacePath);
+            return;
+        }
+
+        if (wasBoundToTask)
+        {
+            TaskItem? currentTask = _boardService.GetTaskDetail(taskId)?.Task;
+            bool sameWorkspace = currentTask is not null
+                && string.Equals(currentTask.WorktreePath, lease.WorkspacePath, StringComparison.OrdinalIgnoreCase);
+            if (!sameWorkspace)
+            {
+                _logger.LogInformation(
+                    "工单 #{TaskId} 当前已不再指向旧隔离工作区 {WorkspacePath}（现为 {CurrentWorktree}），跳过旧派发中止清理。",
+                    taskId,
+                    lease.WorkspacePath,
+                    currentTask?.WorktreePath ?? "<empty>");
+                return;
+            }
+
+            bool isActiveNonPaused = currentTask!.Status is Enum_TaskStatus.Running
+                or Enum_TaskStatus.Planning
+                or Enum_TaskStatus.MergeQueued
+                || (currentTask.Status == Enum_TaskStatus.Waiting && currentTask.WaitKind != Enum_WaitKind.UserPaused);
+            bool hasBoundSession = !string.IsNullOrWhiteSpace(currentTask.SessionId);
+            if (isActiveNonPaused && (hasBoundSession || ownerEntry?.IsCancelledOrRetired == true))
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 当前已处于活跃态（Status={Status}, SessionId={SessionId}），跳过旧派发对隔离工作区 {WorkspacePath} 的中止清理以避免破坏新派发工作区。",
+                    taskId,
+                    currentTask.Status,
+                    currentTask.SessionId ?? "<none>",
+                    lease.WorkspacePath);
+                return;
+            }
         }
 
         try
@@ -906,11 +1175,29 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 },
                 deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
                 CancellationToken.None).ConfigureAwait(false);
-            _boardService.ClearWorktreeLocation(taskId);
+            if (wasBoundToTask)
+            {
+                _boardService.ClearWorktreeLocation(taskId);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "工单 #{TaskId} 派发中止后释放新建隔离工作区失败", taskId);
+        }
+    }
+
+    private bool HasDifferentActiveDispatch(long taskId, RefCountedDispatchCts? ownerEntry)
+    {
+        lock (_inFlightDrainLock)
+        {
+            if (!_inFlightDispatchCts.TryGetValue(taskId, out RefCountedDispatchCts? current))
+            {
+                return false;
+            }
+
+            return ownerEntry is null
+                ? !current.IsCancelledOrRetired
+                : !ReferenceEquals(current, ownerEntry);
         }
     }
 
@@ -929,97 +1216,156 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
     }
 
-    internal void MarkDispatchInFlight(long taskId) => _ = EnterInFlightDispatch(taskId);
-    internal void UnmarkDispatchInFlight(long taskId) => ExitInFlightDispatch(taskId);
-
-    /// <summary>
-    /// 取消指定工单当前在途派发（在锁外触发 CTS.Cancel，供孤儿超时巡检回队前与工单取消路径调用）。
-    /// </summary>
-    public bool CancelInFlightDispatch(long taskId)
-    {
-        CancellationTokenSource? cts;
-        lock (_inFlightDrainLock)
-        {
-            _inFlightDispatchCts.TryGetValue(taskId, out cts);
-        }
-
-        if (cts is null)
-        {
-            return false;
-        }
-
-        try
-        {
-            cts.Cancel();
-            return true;
-        }
-        catch (ObjectDisposedException)
-        {
-            return false;
-        }
-    }
-
-    private CancellationToken EnterInFlightDispatch(long taskId)
+    internal void MarkDispatchInFlight(long taskId)
     {
         lock (_inFlightDrainLock)
         {
             int next = _inFlightRefCounts.TryGetValue(taskId, out int cur) ? cur + 1 : 1;
             _inFlightRefCounts[taskId] = next;
-            if (next == 1)
+            if (!_inFlightDispatchCts.ContainsKey(taskId))
             {
                 _inFlightDispatches[taskId] = DateTimeOffset.UtcNow;
-                CancellationTokenSource cts = new();
-                _inFlightDispatchCts[taskId] = cts;
-                return cts.Token;
             }
-
-            if (_inFlightDispatchCts.TryGetValue(taskId, out CancellationTokenSource? existing))
+            else
             {
-                return existing.Token;
+                _inFlightDispatches.TryAdd(taskId, DateTimeOffset.UtcNow);
             }
-
-            CancellationTokenSource fallback = new();
-            _inFlightDispatchCts[taskId] = fallback;
-            return fallback.Token;
         }
     }
 
-    private void ExitInFlightDispatch(long taskId)
+    internal void UnmarkDispatchInFlight(long taskId)
     {
-        CancellationTokenSource? ctsToDispose = null;
+        RefCountedDispatchCts? entryToRetire = null;
         lock (_inFlightDrainLock)
         {
-            if (_inFlightRefCounts.TryGetValue(taskId, out int cur) && cur > 1)
+            if (_inFlightRefCounts.TryGetValue(taskId, out int cur))
             {
-                _inFlightRefCounts[taskId] = cur - 1;
-                return;
-            }
+                if (cur > 1)
+                {
+                    _inFlightRefCounts[taskId] = cur - 1;
+                }
+                else
+                {
+                    _inFlightRefCounts.Remove(taskId);
+                    _inFlightDispatches.TryRemove(taskId, out _);
+                    if (_inFlightDispatchCts.Remove(taskId, out RefCountedDispatchCts? removed))
+                    {
+                        entryToRetire = removed;
+                    }
 
-            _inFlightRefCounts.Remove(taskId);
-            _inFlightDispatches.TryRemove(taskId, out _);
-            if (_inFlightDispatchCts.Remove(taskId, out CancellationTokenSource? removedCts))
-            {
-                ctsToDispose = removedCts;
-            }
-
-            if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
-            {
-                _inFlightDrainTcs.TrySetResult(true);
-                _inFlightDrainTcs = null;
+                    if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
+                    {
+                        _inFlightDrainTcs.TrySetResult(true);
+                        _inFlightDrainTcs = null;
+                    }
+                }
             }
         }
 
-        if (ctsToDispose is not null)
+        entryToRetire?.Retire();
+    }
+
+    /// <summary>
+    /// 取消并摘除指定工单当前代次在途派发（锁内摘除，锁外 CancelAndRetire），
+    /// 保证取消与释放线程安全且后续新派发必定获得全新未取消令牌。
+    /// </summary>
+    public bool CancelInFlightDispatch(long taskId)
+    {
+        RefCountedDispatchCts? entryToCancel = null;
+        lock (_inFlightDrainLock)
         {
-            try
+            if (_inFlightDispatchCts.Remove(taskId, out RefCountedDispatchCts? existing))
             {
-                ctsToDispose.Dispose();
-            }
-            catch
-            {
-                // 忽略释放异常。
+                entryToCancel = existing;
             }
         }
+
+        if (entryToCancel is null)
+        {
+            return false;
+        }
+
+        entryToCancel.CancelAndRetire();
+        return true;
+    }
+
+    private InFlightDispatchLease AcquireInFlightDispatchLease(long taskId)
+    {
+        RefCountedDispatchCts entry;
+        CancellationToken token;
+        lock (_inFlightDrainLock)
+        {
+            int next = _inFlightRefCounts.TryGetValue(taskId, out int cur) ? cur + 1 : 1;
+            _inFlightRefCounts[taskId] = next;
+
+            if (_inFlightDispatchCts.TryGetValue(taskId, out RefCountedDispatchCts? existing)
+                && existing.TryAddRef(out token))
+            {
+                entry = existing;
+                _inFlightDispatches.TryAdd(taskId, existing.StartedAtUtc);
+            }
+            else
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                entry = new RefCountedDispatchCts(Interlocked.Increment(ref _nextDispatchGeneration), now);
+                entry.TryAddRef(out token);
+                _inFlightDispatchCts[taskId] = entry;
+                _inFlightDispatches[taskId] = now;
+            }
+        }
+
+        return new InFlightDispatchLease(
+            token,
+            onDispose: () => ReleaseInFlightDispatchLease(taskId, entry),
+            generation: entry.Generation,
+            entry: entry);
+    }
+
+    private void ReleaseInFlightDispatchLease(long taskId, RefCountedDispatchCts entry)
+    {
+        bool shouldDisposeEntry;
+        RefCountedDispatchCts? entryToRetire = null;
+        lock (_inFlightDrainLock)
+        {
+            bool entryZero = entry.ReleaseRef(out shouldDisposeEntry);
+            if (entryZero
+                && _inFlightDispatchCts.TryGetValue(taskId, out RefCountedDispatchCts? current)
+                && ReferenceEquals(current, entry))
+            {
+                _inFlightDispatchCts.Remove(taskId);
+                entryToRetire = entry;
+            }
+
+            if (_inFlightRefCounts.TryGetValue(taskId, out int cur))
+            {
+                if (cur > 1)
+                {
+                    _inFlightRefCounts[taskId] = cur - 1;
+                }
+                else
+                {
+                    _inFlightRefCounts.Remove(taskId);
+                    _inFlightDispatches.TryRemove(taskId, out _);
+                    if (_inFlightDispatchCts.Remove(taskId, out RefCountedDispatchCts? removed))
+                    {
+                        entryToRetire ??= removed;
+                    }
+
+                    if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
+                    {
+                        _inFlightDrainTcs.TrySetResult(true);
+                        _inFlightDrainTcs = null;
+                    }
+                }
+            }
+        }
+
+        if (shouldDisposeEntry)
+        {
+            entry.DisposeCts();
+        }
+
+        entryToRetire?.Retire();
     }
 
     public async Task<TaskItem> AttachExistingSessionAsync(
@@ -1310,32 +1656,16 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         _inPlaceAcquireGate.RetireAndDisposeIfUnreferenced();
 
-        List<CancellationTokenSource> toCancel = [];
+        List<RefCountedDispatchCts> toCancel = [];
         lock (_inFlightDrainLock)
         {
             toCancel.AddRange(_inFlightDispatchCts.Values);
             _inFlightDispatchCts.Clear();
         }
 
-        foreach (CancellationTokenSource cts in toCancel)
+        foreach (RefCountedDispatchCts entry in toCancel)
         {
-            try
-            {
-                cts.Cancel();
-            }
-            catch
-            {
-                // 忽略取消异常。
-            }
-
-            try
-            {
-                cts.Dispose();
-            }
-            catch
-            {
-                // 忽略释放异常。
-            }
+            entry.CancelAndRetire();
         }
     }
 
@@ -1383,9 +1713,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
         // 防只读沙箱死锁：若原 PlanOnly 会话以原生只读模式启动且无法原地切写，自动升级为新开可写 [Dev] 会话。
         bool effectiveLaunchNewSession = launchNewSession || detail.Task.SessionLaunchedReadOnly;
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
-        CancellationToken dispatchToken = effectiveLaunchNewSession
-            ? EnterInFlightDispatch(taskId)
-            : CancellationToken.None;
+        using InFlightDispatchLease? dispatchLease = effectiveLaunchNewSession
+            ? AcquireInFlightDispatchLease(taskId)
+            : null;
+        CancellationToken dispatchToken = dispatchLease?.Token ?? CancellationToken.None;
         using CancellationTokenSource? linkedStartCts = effectiveLaunchNewSession
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken)
             : null;
@@ -1539,6 +1870,17 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     delayAsync: DispatchRetryDelayAsync,
                     cancellationToken: effectiveCt).ConfigureAwait(false);
 
+                if (effectiveCt.IsCancellationRequested)
+                {
+                    _logger.LogWarning(
+                        "工单 #{TaskId} 方案开工拉起会话 {SessionId}（{Adapter}）返回前当前派发已取消（慢适配器忽略取消），立即取消孤儿会话而不覆盖写回。",
+                        updated.Id,
+                        launch.SessionId,
+                        adapter.Name);
+                    await CancelOrphanSessionSafeAsync(adapter, launch.SessionId, updated.Id).ConfigureAwait(false);
+                    return updated;
+                }
+
                 if (_boardService.TryBindExecutionContextIfActive(
                     updated.Id,
                     launch.SessionId,
@@ -1566,10 +1908,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
         finally
         {
-            if (effectiveLaunchNewSession)
-            {
-                ExitInFlightDispatch(taskId);
-            }
+            // dispatchLease 通过 using 释放当前代次引用，无需再调用无代次退计数。
         }
     }
 
@@ -1718,8 +2057,23 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             try
             {
-                _governanceService?.ClearTaskReadOnlyBaselines(item.Id);
-                _workflowCoordinator?.CancelActiveRunForTask(item.Id, effectiveReason);
+                try
+                {
+                    _governanceService?.ClearTaskReadOnlyBaselines(item.Id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "清理已取消工单 #{TaskId} 只读基线时发生异常", item.Id);
+                }
+
+                try
+                {
+                    _workflowCoordinator?.CancelActiveRunForTask(item.Id, effectiveReason);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "取消已取消工单 #{TaskId} 活跃工作流运行时发生异常", item.Id);
+                }
 
                 if (_testQueueService is not null)
                 {
@@ -2111,7 +2465,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskItem claimed = _boardService.ClaimSpecificQueuedTask(
             taskId,
             CanDispatchTask,
-            onClaimed: t => EnterInFlightDispatch(t.Id));
+            onClaimed: t => MarkDispatchInFlight(t.Id));
         _ = Task.Run(async () =>
         {
             try
@@ -2124,7 +2478,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
             finally
             {
-                ExitInFlightDispatch(claimed.Id);
+                UnmarkDispatchInFlight(claimed.Id);
             }
         });
         return claimed;

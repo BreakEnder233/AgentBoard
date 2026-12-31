@@ -30,13 +30,12 @@ public sealed class TaskResumeAndSteeringService
     private readonly Func<string, bool> _isAdapterAvailable;
     private readonly Action _syncIsolationStateToRuntime;
     private readonly Func<long, bool> _isDispatchInFlight;
-    private readonly Func<long, CancellationToken> _enterInFlightDispatch;
-    private readonly Action<long> _exitInFlightDispatch;
+    private readonly Func<long, InFlightDispatchLease> _acquireInFlightDispatch;
     private readonly Func<TaskItem, int, IHarnessAdapter, (bool IsPlanOnlyLeaf, bool LaunchReadOnly, Enum_ReadOnlyModeKind ReadOnlyModeKind)> _resolvePlanOnlyLaunchPolicy;
     private readonly Func<TaskItem, IHarnessAdapter, string?> _resolveEffectiveLaunchModel;
     private readonly Func<Func<TimeSpan, CancellationToken, Task>> _getDispatchRetryDelayAsync;
     private readonly Func<TaskItem, CancellationToken, Task<StepWorkspaceEnsureResult>> _ensureIsolatedWorkspaceUnderGateAsync;
-    private readonly Func<bool, VcsWorkspaceLease?, long, Task> _releaseWorkspaceOnAbortAsync;
+    private readonly Func<bool, VcsWorkspaceLease?, long, InFlightDispatchLease?, Task> _releaseWorkspaceOnAbortAsync;
     private readonly ConcurrentDictionary<long, byte> _resumingUserPausedTaskIds = new();
 
     public TaskResumeAndSteeringService(
@@ -49,13 +48,12 @@ public sealed class TaskResumeAndSteeringService
         Func<string, bool> isAdapterAvailable,
         Action syncIsolationStateToRuntime,
         Func<long, bool> isDispatchInFlight,
-        Func<long, CancellationToken> enterInFlightDispatch,
-        Action<long> exitInFlightDispatch,
+        Func<long, InFlightDispatchLease> acquireInFlightDispatch,
         Func<TaskItem, int, IHarnessAdapter, (bool IsPlanOnlyLeaf, bool LaunchReadOnly, Enum_ReadOnlyModeKind ReadOnlyModeKind)> resolvePlanOnlyLaunchPolicy,
         Func<TaskItem, IHarnessAdapter, string?> resolveEffectiveLaunchModel,
         Func<Func<TimeSpan, CancellationToken, Task>> getDispatchRetryDelayAsync,
         Func<TaskItem, CancellationToken, Task<StepWorkspaceEnsureResult>> ensureIsolatedWorkspaceUnderGateAsync,
-        Func<bool, VcsWorkspaceLease?, long, Task> releaseWorkspaceOnAbortAsync,
+        Func<bool, VcsWorkspaceLease?, long, InFlightDispatchLease?, Task> releaseWorkspaceOnAbortAsync,
         TaskGovernanceService? governanceService = null,
         TaskSteeringService? steeringService = null,
         TagService? tagService = null)
@@ -69,8 +67,7 @@ public sealed class TaskResumeAndSteeringService
         _isAdapterAvailable = isAdapterAvailable ?? throw new ArgumentNullException(nameof(isAdapterAvailable));
         _syncIsolationStateToRuntime = syncIsolationStateToRuntime ?? throw new ArgumentNullException(nameof(syncIsolationStateToRuntime));
         _isDispatchInFlight = isDispatchInFlight ?? throw new ArgumentNullException(nameof(isDispatchInFlight));
-        _enterInFlightDispatch = enterInFlightDispatch ?? throw new ArgumentNullException(nameof(enterInFlightDispatch));
-        _exitInFlightDispatch = exitInFlightDispatch ?? throw new ArgumentNullException(nameof(exitInFlightDispatch));
+        _acquireInFlightDispatch = acquireInFlightDispatch ?? throw new ArgumentNullException(nameof(acquireInFlightDispatch));
         _resolvePlanOnlyLaunchPolicy = resolvePlanOnlyLaunchPolicy ?? throw new ArgumentNullException(nameof(resolvePlanOnlyLaunchPolicy));
         _resolveEffectiveLaunchModel = resolveEffectiveLaunchModel ?? throw new ArgumentNullException(nameof(resolveEffectiveLaunchModel));
         _getDispatchRetryDelayAsync = getDispatchRetryDelayAsync ?? throw new ArgumentNullException(nameof(getDispatchRetryDelayAsync));
@@ -112,9 +109,8 @@ public sealed class TaskResumeAndSteeringService
             taskId =>
             {
                 enterInFlightDispatch(taskId);
-                return CancellationToken.None;
+                return new InFlightDispatchLease(CancellationToken.None, () => exitInFlightDispatch(taskId));
             },
-            exitInFlightDispatch,
             resolvePlanOnlyLaunchPolicy,
             resolveEffectiveLaunchModel,
             getDispatchRetryDelayAsync,
@@ -140,7 +136,17 @@ public sealed class TaskResumeAndSteeringService
                 {
                     try
                     {
-                        await vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None).ConfigureAwait(false);
+                        await vcsProvider.ReleaseIsolationAsync(
+                            new TaskItem
+                            {
+                                Id = task.Id,
+                                BranchName = lease.BranchName,
+                                WorktreePath = lease.WorkspacePath,
+                                BaselineCommitHash = lease.BaselineId,
+                                Status = Enum_TaskStatus.Cancelled
+                            },
+                            deleteBranch: false,
+                            CancellationToken.None).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -152,9 +158,24 @@ public sealed class TaskResumeAndSteeringService
 
                 return new StepWorkspaceEnsureResult(lease, NewlyAcquired: true);
             },
-            async (newlyAcquired, lease, taskId) =>
+            async (newlyAcquired, lease, taskId, _) =>
             {
                 if (!newlyAcquired || lease is null)
+                {
+                    return;
+                }
+
+                TaskItem? currentTask = boardService.GetTaskDetail(taskId)?.Task;
+                if (currentTask is not null
+                    && !string.Equals(currentTask.WorktreePath, lease.WorkspacePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (currentTask is not null
+                    && !string.IsNullOrWhiteSpace(currentTask.SessionId)
+                    && (currentTask.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.MergeQueued
+                        || (currentTask.Status == Enum_TaskStatus.Waiting && currentTask.WaitKind != Enum_WaitKind.UserPaused)))
                 {
                     return;
                 }
@@ -338,7 +359,8 @@ public sealed class TaskResumeAndSteeringService
                 TaskId: taskId);
         }
 
-        CancellationToken dispatchToken = _enterInFlightDispatch(taskId);
+        using InFlightDispatchLease dispatchLease = _acquireInFlightDispatch(taskId);
+        CancellationToken dispatchToken = dispatchLease.Token;
         using CancellationTokenSource linkedResumeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken);
         CancellationToken effectiveCt = linkedResumeCts.Token;
         bool restoredState = false;
@@ -591,6 +613,37 @@ public sealed class TaskResumeAndSteeringService
                 delayAsync: _getDispatchRetryDelayAsync(),
                 cancellationToken: effectiveCt).ConfigureAwait(false);
 
+            if (effectiveCt.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 休眠恢复拉起会话 {SessionId}（{Adapter}）返回前当前派发已取消（慢适配器忽略取消），立即取消孤儿会话而不覆盖写回。",
+                    restored.Id,
+                    launchResult.SessionId,
+                    adapter.Name);
+                try
+                {
+                    if (adapter.IsAvailable)
+                    {
+                        await adapter.CancelSessionAsync(launchResult.SessionId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception cancelEx)
+                {
+                    _logger.LogWarning(cancelEx, "取消休眠恢复孤儿会话 {SessionId} 失败", launchResult.SessionId);
+                }
+
+                await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, restored.Id, dispatchLease).ConfigureAwait(false);
+                return new TaskResumeAttemptResult(
+                    Resumed: false,
+                    InPlace: false,
+                    SessionId: restored.SessionId,
+                    AdapterName: adapter.Name,
+                    Mode: "aborted",
+                    Note: "工单在恢复拉起会话期间当前派发已取消，已取消孤儿会话",
+                    Error: null,
+                    TaskId: taskId);
+            }
+
             if (!_boardService.TryBindExecutionContextIfActive(
                 restored.Id,
                 launchResult.SessionId,
@@ -617,7 +670,7 @@ public sealed class TaskResumeAndSteeringService
                     _logger.LogWarning(cancelEx, "取消休眠恢复孤儿会话 {SessionId} 失败", launchResult.SessionId);
                 }
 
-                await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, restored.Id).ConfigureAwait(false);
+                await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, restored.Id, dispatchLease).ConfigureAwait(false);
                 return new TaskResumeAttemptResult(
                     Resumed: false,
                     InPlace: false,
@@ -651,14 +704,20 @@ public sealed class TaskResumeAndSteeringService
         }
         catch (OperationCanceledException)
         {
-            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId).ConfigureAwait(false);
+            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId, dispatchLease).ConfigureAwait(false);
             if (restoredState)
             {
                 try
                 {
                     TaskItem? current = _boardService.GetTaskDetail(taskId)?.Task;
+                    bool shouldSkipRollbackForNewDispatch = dispatchToken.IsCancellationRequested
+                        && current is not null
+                        && (current.Status == Enum_TaskStatus.Queued
+                            || !string.IsNullOrWhiteSpace(current.SessionId));
                     if (current is not null
+                        && !shouldSkipRollbackForNewDispatch
                         && !TaskStateMachine.IsTerminal(current.Status)
+                        && current.Status != Enum_TaskStatus.Queued
                         && !(current.Status == Enum_TaskStatus.Waiting && current.WaitKind == Enum_WaitKind.UserPaused))
                     {
                         _boardService.MarkTaskUserPaused(
@@ -677,7 +736,7 @@ public sealed class TaskResumeAndSteeringService
         }
         catch (Exception ex)
         {
-            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId).ConfigureAwait(false);
+            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId, dispatchLease).ConfigureAwait(false);
             if (restoredState)
             {
                 try
@@ -685,6 +744,7 @@ public sealed class TaskResumeAndSteeringService
                     TaskItem? current = _boardService.GetTaskDetail(taskId)?.Task;
                     if (current is not null
                         && !TaskStateMachine.IsTerminal(current.Status)
+                        && current.Status != Enum_TaskStatus.Queued
                         && !(current.Status == Enum_TaskStatus.Waiting && current.WaitKind == Enum_WaitKind.UserPaused))
                     {
                         _boardService.MarkTaskUserPaused(
@@ -712,7 +772,6 @@ public sealed class TaskResumeAndSteeringService
         }
         finally
         {
-            _exitInFlightDispatch(taskId);
             _resumingUserPausedTaskIds.TryRemove(taskId, out _);
         }
     }

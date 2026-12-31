@@ -798,11 +798,24 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 StateProbe.UpdateFromRun(detail.Task.Id, activeRun);
             }
 
-            return await ExecuteUnderAdvanceGateAsync(
-                activeRun.RunId,
-                (gate, effectiveCt) => DriveCurrentStepUnderGateAsync(detail.Task.Id, activeRun.RunId, gate, effectiveCt),
-                cancellationToken,
-                linkRunCancellation: true).ConfigureAwait(false);
+            CancellationToken observedEffectiveCt = cancellationToken;
+            try
+            {
+                return await ExecuteUnderAdvanceGateAsync(
+                    activeRun.RunId,
+                    (gate, effectiveCt) => DriveCurrentStepUnderGateAsync(detail.Task.Id, activeRun.RunId, gate, effectiveCt),
+                    cancellationToken,
+                    linkRunCancellation: true,
+                    onEffectiveTokenBound: token => observedEffectiveCt = token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && observedEffectiveCt.IsCancellationRequested)
+            {
+                _logger.LogInformation(
+                    "工作流工单 #{TaskId} 派发因运行取消令牌或停机信号干净退出（Run={RunId}）。",
+                    detail.Task.Id,
+                    activeRun.RunId);
+                return FailureResult([new WorkflowDiagnostic("WORKFLOW_RUN_CANCELLED", "工作流运行已被取消或重置回排队。")]);
+            }
         }
         finally
         {
@@ -974,7 +987,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string runId,
         Func<RunGateToken, CancellationToken, Task<T>> action,
         CancellationToken cancellationToken,
-        bool linkRunCancellation)
+        bool linkRunCancellation,
+        Action<CancellationToken>? onEffectiveTokenBound = null)
     {
         RefCountedAsyncLock advanceGate = AcquireAdvanceGate(runId);
         RefCountedRunCts? runCtsEntry = null;
@@ -989,6 +1003,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token, runToken);
                 effectiveCt = linkedCts.Token;
             }
+
+            onEffectiveTokenBound?.Invoke(effectiveCt);
 
             await advanceGate.WaitAsync(effectiveCt).ConfigureAwait(false);
             enteredSemaphore = true;
@@ -1157,6 +1173,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _ = Task.Run(async () =>
         {
             CancellationToken ct = _disposeCts.Token;
+            CancellationToken observedEffectiveCt = ct;
             try
             {
                 if (ct.IsCancellationRequested || _boardService.Runtime.HibernateActive)
@@ -1164,10 +1181,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     return;
                 }
 
-                TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
-                if (preTask is null
-                    || TaskStateMachine.IsTerminal(preTask.Status)
-                    || (preTask.Status == Enum_TaskStatus.Waiting && preTask.WaitKind == Enum_WaitKind.UserPaused))
+                if (IsTaskNoLongerEligibleForMergeFailDrive(taskId))
                 {
                     return;
                 }
@@ -1181,10 +1195,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             return 0;
                         }
 
-                        TaskItem? taskInGate = _boardService.GetTaskDetail(taskId)?.Task;
-                        if (taskInGate is null
-                            || TaskStateMachine.IsTerminal(taskInGate.Status)
-                            || (taskInGate.Status == Enum_TaskStatus.Waiting && taskInGate.WaitKind == Enum_WaitKind.UserPaused))
+                        if (IsTaskNoLongerEligibleForMergeFailDrive(taskId))
                         {
                             return 0;
                         }
@@ -1193,21 +1204,24 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         return 0;
                     },
                     ct,
-                    linkRunCancellation: true).ConfigureAwait(false);
+                    linkRunCancellation: true,
+                    onEffectiveTokenBound: token => observedEffectiveCt = token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || (_workflowRepository.GetRun(runId)?.IsTerminal == true))
+            catch (OperationCanceledException) when (
+                ct.IsCancellationRequested
+                || observedEffectiveCt.IsCancellationRequested
+                || _boardService.Runtime.HibernateActive
+                || (_workflowRepository.GetRun(runId)?.IsTerminal == true)
+                || IsTaskNoLongerEligibleForMergeFailDrive(taskId))
             {
-                // 服务停机释放或运行已终结期间忽略取消
+                // 服务停机、运行取消令牌触发（如并发回队/重启/取消）、休眠或运行已终结期间干净退出，绝不误标 Failed。
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "工作流工单 #{TaskId} 合并失败后异步驱动 onMergeFail 步骤异常（Run={RunId}）", taskId, runId);
                 try
                 {
-                    TaskItem? latest = _boardService.GetTaskDetail(taskId)?.Task;
-                    if (latest is not null
-                        && !TaskStateMachine.IsTerminal(latest.Status)
-                        && !(latest.Status == Enum_TaskStatus.Waiting && latest.WaitKind == Enum_WaitKind.UserPaused)
+                    if (!IsTaskNoLongerEligibleForMergeFailDrive(taskId)
                         && !_boardService.Runtime.HibernateActive)
                     {
                         _boardService.MarkBlockedOrFailed(taskId, $"驱动 onMergeFail 步骤失败：{ex.Message}", isBlockedReport: false);
@@ -1224,6 +1238,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 taskCoordinator?.UnmarkDispatchInFlight(taskId);
             }
         });
+    }
+
+    private bool IsTaskNoLongerEligibleForMergeFailDrive(long taskId)
+    {
+        TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
+        return task is null
+            || TaskStateMachine.IsTerminal(task.Status)
+            || task.Status == Enum_TaskStatus.Queued
+            || (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused);
     }
 
     private async Task<WorkflowTaskOperationResult> AdvanceFromAgentUnderGateAsync(
@@ -3587,13 +3610,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        ValidateRequeueWorkflowEligibility(taskId, detail.Task);
+
         string? runId = !string.IsNullOrWhiteSpace(detail.Task.WorkflowRunId)
             ? detail.Task.WorkflowRunId.Trim()
             : _workflowRepository.GetActiveRunByTaskId(taskId)?.RunId;
 
         if (!string.IsNullOrWhiteSpace(runId))
         {
-            // 先取消旧代次运行 CTS 以中断在途慢派发，再进入 _runAdvanceGates[runId] 串行门禁。
+            // 先完成前置只读快检再取消旧代次运行 CTS，防止非法回队请求误杀活跃步骤，随后进入 _runAdvanceGates[runId] 二次复核。
             CancelRunExecutionToken(runId);
             return ExecuteUnderAdvanceGateAsync(
                 runId,
@@ -3603,6 +3628,24 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         return RequeueWorkflowTaskCoreAsync(taskId, reason, cancellationToken);
+    }
+
+    private static void ValidateRequeueWorkflowEligibility(long taskId, TaskItem snapshot)
+    {
+        if (snapshot.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不支持重置回排队。");
+        }
+
+        if (snapshot.Status == Enum_TaskStatus.Waiting && snapshot.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 正在等待工作流审批（WorkflowApproval），禁止直接重置回排队绕过审批门禁。");
+        }
+
+        if (snapshot.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting or Enum_TaskStatus.Failed))
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {snapshot.Status}，不支持重置回排队。");
+        }
     }
 
     private Task<TaskItem> RequeueWorkflowTaskUnderGateAsync(
@@ -3620,21 +3663,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         TaskItem snapshot = detail.Task;
-
-        if (snapshot.ExecutionMode == Enum_ExecutionMode.ExternalSession)
-        {
-            throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不支持重置回排队。");
-        }
-
-        if (snapshot.Status == Enum_TaskStatus.Waiting && snapshot.WaitKind == Enum_WaitKind.WorkflowApproval)
-        {
-            throw new InvalidOperationException($"工单 #{taskId} 正在等待工作流审批（WorkflowApproval），禁止直接重置回排队绕过审批门禁。");
-        }
-
-        if (snapshot.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting or Enum_TaskStatus.Failed))
-        {
-            throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {snapshot.Status}，不支持重置回排队。");
-        }
+        ValidateRequeueWorkflowEligibility(taskId, snapshot);
 
         // 先尝试中止旧会话（含主会话及全部并行活跃分支会话，使用各自真实 Adapter）。
         HashSet<string> cancelledSessionIds = new(StringComparer.OrdinalIgnoreCase);
@@ -4560,6 +4589,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         await ResumeInterruptedServerStepUnderGateAsync(restoredTask.Id, run.RunId, gate, cancellationToken).ConfigureAwait(false);
         return (true, false, restoredTask.SessionId, $"工作流服务端步骤 '{step.Id}' 已重新驱动");
     }
+
+    public int ActiveTestWatcherCount => _verifyExecutor.ActiveTestWatcherCount;
 
     public Task AttachToExistingTestRunAsync(
         long taskId,
@@ -7070,7 +7101,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             revisionOperationName);
     }
 
-    private Task<TaskItem> ResumeFailedWorkflowStepUnderGateAsync(
+    private async Task<TaskItem> ResumeFailedWorkflowStepUnderGateAsync(
         long taskId,
         string runId,
         RunGateToken gate,
@@ -7080,15 +7111,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         long? expectedRevision,
         string? revisionOperationName)
     {
-        // 终态复活前清理旧代次取消源，避免上一轮取消令牌污染恢复后的新步骤执行。
-        RetireRunCancellationToken(runId);
-        return ResumeFailedWorkflowStepCoreAsync(
+        TaskItem updated = await ResumeFailedWorkflowStepCoreAsync(
             taskId,
             cancellationToken,
             eventMessageOverride,
             eventDetail,
             expectedRevision,
-            revisionOperationName);
+            revisionOperationName).ConfigureAwait(false);
+        // 终态复活提交成功后清理旧代次取消源，避免上一轮取消令牌污染恢复后的新步骤执行，同时确保被拒绝的请求零副作用。
+        RetireRunCancellationToken(runId);
+        return updated;
     }
 
     private Task<TaskItem> ResumeFailedWorkflowStepCoreAsync(
@@ -7259,12 +7291,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        ValidateRestartWorkflowEligibility(taskId, detail.Task, expectedRevision, revisionOperationName);
+
         string? existingRunId = !string.IsNullOrWhiteSpace(detail.Task.WorkflowRunId)
             ? detail.Task.WorkflowRunId.Trim()
             : _workflowRepository.GetActiveRunByTaskId(taskId)?.RunId;
 
         if (!string.IsNullOrWhiteSpace(existingRunId))
         {
+            // 先完成 CanRetry 与 expectedRevision 只读快检，确认请求合法后再取消旧代次运行 CTS，
+            // 防止非法或过期请求误杀当前活跃步骤；进入门禁与事务后再执行二次原子复核。
             CancelRunExecutionToken(existingRunId);
             return ExecuteUnderAdvanceGateAsync(
                 existingRunId,
@@ -7276,16 +7312,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return RestartWorkflowTaskCoreAsync(taskId, cancellationToken, expectedRevision, revisionOperationName);
     }
 
-    private async Task<TaskItem> RestartWorkflowTaskCoreAsync(
+    private void ValidateRestartWorkflowEligibility(
         long taskId,
-        CancellationToken cancellationToken,
-        long? expectedRevision = null,
-        string? revisionOperationName = null)
+        TaskItem snapshot,
+        long? expectedRevision,
+        string? revisionOperationName)
     {
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-        TaskItem snapshot = detail.Task;
-
         if (!TaskStateMachine.CanRetry(snapshot.Status))
         {
             throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {snapshot.Status}，不能重启工作流。");
@@ -7295,6 +7327,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         {
             _boardService.EnsureExpectedRevision(taskId, expectedRevision.Value, revisionOperationName ?? "retry_task");
         }
+    }
+
+    private async Task<TaskItem> RestartWorkflowTaskCoreAsync(
+        long taskId,
+        CancellationToken cancellationToken,
+        long? expectedRevision = null,
+        string? revisionOperationName = null)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem snapshot = detail.Task;
+        ValidateRestartWorkflowEligibility(taskId, snapshot, expectedRevision, revisionOperationName);
 
         // 先中止旧会话（含全部并行分支会话）并清理残留托管测试，再释放旧隔离工作区（含 InPlaceBackup 锁），避免重启后工作区污染或锁泄漏。
         HashSet<string> cancelledSessionIds = new(StringComparer.OrdinalIgnoreCase);

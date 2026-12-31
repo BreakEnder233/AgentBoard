@@ -698,7 +698,8 @@ public sealed class ExecutionWorkflowHibernateRaceTests : IDisposable
                 summaryTemplate: "完成"
             """;
         h.WriteRepoWorkflow("repo-verify-dispose-flow", workflowYaml);
-        h.Config.VerifyCommands = [];
+        h.Config.VerifyCommands = ["echo verify-ok"];
+        h.Runtime.UpdateRuntimeSettings(dispatchPaused: null, maxConcurrency: null, queuesPaused: true, persist: false);
 
         TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
         {
@@ -710,14 +711,304 @@ public sealed class ExecutionWorkflowHibernateRaceTests : IDisposable
         });
 
         TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id)!;
-        // 直接把工作流与工单构造为 WaitingVerify 并挂接一个挂起中的测试运行 ID，再销毁 WorkflowCoordinator
+        VcsWorkspaceLease lease = await h.VcsProvider.IsolateAsync(claimed, CancellationToken.None);
+        Assert.True(h.BoardService.TryBindWorktreeLocationIfActive(
+            claimed.Id,
+            lease.BranchName,
+            lease.WorkspacePath,
+            lease.BaselineId,
+            out TaskItem? boundClaimed));
+        await h.Coordinator.DispatchClaimedTaskAsync(boundClaimed!, CancellationToken.None);
+
+        WorkflowRunRecord? activeRun = h.WorkflowRepo.GetActiveRunByTaskId(claimed.Id);
+        Assert.NotNull(activeRun);
+        Assert.Equal(WorkflowRunStatus.WaitingVerify, activeRun!.Status);
+        WorkflowStepExecutionRecord? currentExec = h.WorkflowRepo.GetStepExecution(activeRun.CurrentExecutionId!);
+        Assert.NotNull(currentExec);
+        Assert.False(string.IsNullOrWhiteSpace(currentExec!.TestRunId));
+        string testRunId = currentExec.TestRunId!;
+
+        // 确认 StartManagedTestObserver 已真实挂载并正在后台等待 WaitForCompletionAsync
+        Assert.Equal(1, h.WorkflowCoordinator.ActiveTestWatcherCount);
+
+        // 触发服务停机释放：观察器须因 _shutdownToken 干净退出且 _attachedTestWatchers 归零，绝不将工单或运行标 Failed
         h.WorkflowCoordinator.Dispose();
 
-        // Dispose 后直接调用 HandleManagedTestCancelled 也必须被 _shutdownToken 拦截，绝不标 Failed
-        TaskItem beforeCancel = h.BoardService.GetTaskDetail(claimed.Id)!.Task;
-        Assert.Equal(Enum_TaskStatus.Running, beforeCancel.Status);
-        h.WorkflowCoordinator.HandleManagedTestCancelled(claimed.Id, "test-run-shutdown", "停机取消");
-        Assert.Equal(Enum_TaskStatus.Running, h.BoardService.GetTaskDetail(claimed.Id)!.Task.Status);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (h.WorkflowCoordinator.ActiveTestWatcherCount > 0 && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(15);
+        }
+        Assert.Equal(0, h.WorkflowCoordinator.ActiveTestWatcherCount);
+
+        // 即使停机期间测试队列取消了排队项或再次回调 HandleManagedTestCancelled，也必须被 _shutdownToken 拦截，绝不标 Failed
+        h.TestQueueService.CancelQueuedRun(testRunId, "停机取消测试队列");
+        h.WorkflowCoordinator.HandleManagedTestCancelled(claimed.Id, testRunId, "停机取消");
+
+        TaskItem afterDisposeTask = h.BoardService.GetTaskDetail(claimed.Id)!.Task;
+        WorkflowRunRecord afterDisposeRun = h.WorkflowRepo.GetRun(activeRun.RunId)!;
+        Assert.NotEqual(Enum_TaskStatus.Failed, afterDisposeTask.Status);
+        Assert.Equal(WorkflowRunStatus.WaitingVerify, afterDisposeRun.Status);
+    }
+
+    // 行为: 在途派发取消后立即二次派发获得全新未取消令牌（不被旧 CTS 毒化），且慢适配器忽略取消返回时不覆盖写回新会话也不销毁新派发工作区
+    [Fact]
+    public async Task TaskExecutionCoordinator_CancelInFlightDispatch_FreshTokenAndSlowAdapterDoesNotOverwriteOrDestroyWorkspace()
+    {
+        using RaceTestHarness h = new(_tempDir.CreateSubDirectory("inflight-gen-isolation"), usesInPlace: false);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "在途派发代次隔离与慢适配器防覆盖",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "race-stub",
+            PublishImmediately = true
+        });
+
+        TaskCompletionSource<bool> firstLaunchEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> releaseFirstLaunch = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> secondLaunchSawUncancelledToken = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int callNum = 0;
+
+        h.Adapter.OnLaunchAsync = async (req, ct) =>
+        {
+            int seq = Interlocked.Increment(ref callNum);
+            if (seq == 1)
+            {
+                firstLaunchEntered.TrySetResult(true);
+                // 模拟慢适配器完全忽略 cancellationToken，等外部放行后返回旧会话
+                await releaseFirstLaunch.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                return new AdapterLaunchResult
+                {
+                    SessionId = "stale-orphan-sess-1",
+                    SessionTitle = req.SessionTitle
+                };
+            }
+
+            secondLaunchSawUncancelledToken.TrySetResult(!ct.IsCancellationRequested);
+            ct.ThrowIfCancellationRequested();
+            return new AdapterLaunchResult
+            {
+                SessionId = "fresh-sess-2",
+                SessionTitle = req.SessionTitle
+            };
+        };
+
+        TaskItem firstClaimed = h.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id)!;
+        Task firstDispatchTask = h.Coordinator.DispatchClaimedTaskAsync(firstClaimed, CancellationToken.None);
+        await firstLaunchEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        string? initialWorktreePath = h.BoardService.GetTaskDetail(task.Id)!.Task.WorktreePath;
+        Assert.False(string.IsNullOrWhiteSpace(initialWorktreePath));
+
+        // 模拟孤儿巡检取消第 1 代在途派发并回队（此时第 1 代仍在慢适配器内未退出）
+        Assert.True(h.Coordinator.CancelInFlightDispatch(task.Id));
+        Assert.True(h.BoardService.TryReturnOrphanedClaimedTaskToQueued(task.Id, "孤儿巡检取消并回队"));
+
+        // 在第 1 代尚未退出前立即启动第 2 代派发：必须拿到全新未取消令牌并成功绑定 fresh-sess-2
+        TaskItem secondClaimed = h.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(secondClaimed, CancellationToken.None);
+
+        Assert.True(await secondLaunchSawUncancelledToken.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        TaskItem afterSecond = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, afterSecond.Status);
+        Assert.Equal("fresh-sess-2", afterSecond.SessionId);
+        Assert.Equal(initialWorktreePath, afterSecond.WorktreePath);
+
+        // 放行第 1 代慢适配器：必须立即取消 stale-orphan-sess-1，严禁覆盖 fresh-sess-2，也严禁释放或清空工作区
+        releaseFirstLaunch.TrySetResult(true);
+        await firstDispatchTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Contains("stale-orphan-sess-1", h.Adapter.CancelledSessions);
+        TaskItem finalTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, finalTask.Status);
+        Assert.Equal("fresh-sess-2", finalTask.SessionId);
+        Assert.Equal(initialWorktreePath, finalTask.WorktreePath);
+        Assert.Equal(0, h.VcsProvider.ReleaseCallCount);
+    }
+
+    // 行为: ScheduleAsyncDriveAfterMergeFail 运行期间遇并发 RequeueWorkflowTaskAsync 触发 runToken 取消时，干净退出绝不误标 Failed
+    [Fact]
+    public async Task WorkflowCoordinator_ScheduleAsyncDriveAfterMergeFail_ConcurrentRequeueDoesNotMarkFailed()
+    {
+        using RaceTestHarness h = new(_tempDir.CreateSubDirectory("wf-mergefail-requeue"), usesInPlace: false);
+
+        const string workflowYaml = """
+            schemaVersion: 1
+            id: repo-mergefail-requeue-flow
+            name: 合并失败并发回队不误标失败测试
+            kind: workflow
+            entry: deliver_step
+            steps:
+              - id: deliver_step
+                kind: deliver
+                mode: merge_queue
+                onMergeFail: fix_conflict
+              - id: fix_conflict
+                kind: agent
+                workspace: read_only
+                prompt: "修复冲突"
+                next: done_step
+              - id: done_step
+                kind: deliver
+                mode: complete
+                summaryTemplate: "完成"
+            """;
+        h.WriteRepoWorkflow("repo-mergefail-requeue-flow", workflowYaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "合并失败异步驱动并发回队",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = "repo:repo-mergefail-requeue-flow",
+            AdapterName = "race-stub",
+            PublishImmediately = true
+        });
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        TaskCompletionSource<bool> fixStepLaunchEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Adapter.OnLaunchAsync = async (req, ct) =>
+        {
+            fixStepLaunchEntered.TrySetResult(true);
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new AdapterLaunchResult { SessionId = "never", SessionTitle = req.SessionTitle };
+        };
+
+        bool handled = await h.WorkflowCoordinator.OnMergeFailedAsync(
+            h.BoardService.GetTaskDetail(task.Id)!.Task,
+            new VcsApplyResult
+            {
+                Succeeded = false,
+                FailureKind = Enum_MergeFailureKind.RebaseConflict,
+                FailureReason = "变基冲突"
+            },
+            "变基冲突",
+            CancellationToken.None);
+        Assert.True(handled);
+
+        // 等待 ScheduleAsyncDriveAfterMergeFail 进入 fix_conflict 适配器拉起（持 _runAdvanceGates[runId]）
+        await fixStepLaunchEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 并发回队触发 CancelRunExecutionToken(runId)：异步驱动因 runToken 取消退出，绝不能穿透到 catch(Exception) 误标 Failed
+        TaskItem requeued = await h.WorkflowCoordinator.RequeueWorkflowTaskAsync(task.Id, "并发重置回队", CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Queued, requeued.Status);
+
+        await h.Coordinator.WaitForInFlightDispatchesAsync(TimeSpan.FromSeconds(5));
+
+        TaskItem finalTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Queued, finalTask.Status);
+        Assert.True(string.IsNullOrWhiteSpace(finalTask.LastError));
+    }
+
+    // 行为: RestartWorkflowTaskAsync 与 RequeueWorkflowTaskAsync 在前置只读快检失败（非法状态/过期 Revision/审批中）时绝不误杀活跃步骤
+    [Fact]
+    public async Task WorkflowCoordinator_RestartAndRequeue_InvalidOrStaleRequestDoesNotCancelActiveStep()
+    {
+        using RaceTestHarness h = new(_tempDir.CreateSubDirectory("wf-invalid-restart-no-cancel"), usesInPlace: false);
+
+        const string workflowYaml = """
+            schemaVersion: 1
+            id: repo-active-step-guard-flow
+            name: 非法重启与回队不误杀活跃步骤测试
+            kind: workflow
+            entry: impl_step
+            steps:
+              - id: impl_step
+                kind: agent
+                workspace: read_only
+                prompt: "实现步骤"
+                next: approve_step
+              - id: approve_step
+                kind: approval
+                prompt: "请审批方案"
+                onApprove: done_step
+                onReject: impl_step
+                maxIterations: 2
+                onMaxIterations: $escalate
+              - id: done_step
+                kind: deliver
+                mode: complete
+                summaryTemplate: "完成"
+            """;
+        h.WriteRepoWorkflow("repo-active-step-guard-flow", workflowYaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "非法重启不误杀活跃步骤",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = "repo:repo-active-step-guard-flow",
+            AdapterName = "race-stub",
+            PublishImmediately = true
+        });
+
+        TaskCompletionSource<bool> launchEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> releaseLaunch = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool launchTokenCancelled = false;
+
+        h.Adapter.OnLaunchAsync = async (req, ct) =>
+        {
+            launchEntered.TrySetResult(true);
+            await releaseLaunch.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            launchTokenCancelled = ct.IsCancellationRequested;
+            return new AdapterLaunchResult
+            {
+                SessionId = "active-step-sess-1",
+                SessionTitle = req.SessionTitle
+            };
+        };
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(t => t.Id == task.Id)!;
+        Task dispatchTask = h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+        await launchEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 1) 工单处于 Running 时发起 RestartWorkflow：前置快检必须拒绝且绝不取消当前步骤 CTS
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.RetryWorkflowTaskAsync(
+                task.Id,
+                Enum_WorkflowRetryMode.RestartWorkflow,
+                CancellationToken.None));
+
+        // 2) 传入过期 expectedRevision 发起 RestartWorkflow：同样被拒且不取消当前步骤
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.RetryWorkflowTaskAsync(
+                task.Id,
+                Enum_WorkflowRetryMode.RestartWorkflow,
+                CancellationToken.None,
+                expectedRevision: 99999));
+
+        // 放行活跃步骤：必须未被取消并成功绑定 active-step-sess-1
+        releaseLaunch.TrySetResult(true);
+        await dispatchTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(launchTokenCancelled);
+        Assert.Equal("active-step-sess-1", h.BoardService.GetTaskDetail(task.Id)!.Task.SessionId);
+
+        // 3) 推进到 WorkflowApproval 后，调用 RequeueWorkflowTaskAsync 必须在调用 CancelRunExecutionToken 前被拒绝
+        WorkflowRunRecord run = h.WorkflowRepo.GetActiveRunByTaskId(task.Id)!;
+        WorkflowTaskOperationResult advRes = await h.WorkflowCoordinator.AdvanceFromAgentAsync(
+            run.RunId,
+            new WorkflowAdvanceRequest
+            {
+                StepToken = run.CurrentStepToken!,
+                Succeeded = true,
+                Summary = "进入审批"
+            },
+            CancellationToken.None);
+        Assert.True(advRes.Succeeded);
+        Assert.Equal(Enum_WaitKind.WorkflowApproval, h.BoardService.GetTaskDetail(task.Id)!.Task.WaitKind);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.RequeueWorkflowTaskAsync(task.Id, "试图绕过审批", CancellationToken.None));
+
+        // 4) 对可重试终态（Cancelled）工单使用过期 expectedRevision 调用 RestartWorkflow 必须抛出 StaleRevisionException
+        await h.Coordinator.CancelTaskAsync(task.Id, Enum_CancelCascadePolicy.DetachDependents, cleanupWorktree: false, "取消后测试版本校验", CancellationToken.None);
+        long currentRev = h.BoardService.GetTaskDetail(task.Id)!.Task.Revision;
+        await Assert.ThrowsAsync<StaleRevisionException>(() =>
+            h.WorkflowCoordinator.RetryWorkflowTaskAsync(
+                task.Id,
+                Enum_WorkflowRetryMode.RestartWorkflow,
+                CancellationToken.None,
+                expectedRevision: currentRev - 1));
     }
 
     // 行为: ScheduleAsyncDriveAfterMergeFail 在 HibernateActive 或 UserPaused 时安全跳过异步驱动，不拉起新会话
