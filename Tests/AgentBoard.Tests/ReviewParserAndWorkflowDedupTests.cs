@@ -95,7 +95,7 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
                 Enabled = true,
                 AdapterName = "codex-jsonl",
                 PollIntervalMs = 20,
-                TimeoutSeconds = 5,
+                TimeoutSeconds = 15,
                 MaxDiffBytes = 16 * 1024,
                 RequirePassedVerdict = true
             }
@@ -315,7 +315,7 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             {
                 AdapterName = "audit-pass",
                 PollIntervalMs = 20,
-                TimeoutSeconds = 5,
+                TimeoutSeconds = 15,
                 MaxDiffBytes = 4096
             }
         };
@@ -828,7 +828,7 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             DefaultAdapter = AdapterConsts.ADAPTER_CODEX,
             DefaultModel = "pro",
             ReviewPolicy = Enum_ReviewPolicy.Agent,
-            DispatchLaunchTimeoutSeconds = 15,
+            DispatchLaunchTimeoutSeconds = 30,
             DispatchLaunchMaxRetries = 2,
             DispatchLaunchRetryBaseDelayMs = 1,
             IndependentDiffReview = new IndependentDiffReviewConfig
@@ -837,7 +837,7 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
                 AdapterName = AdapterConsts.ADAPTER_CODEX,
                 // 默认 Model="flash" 且未配置 UserModelTiers.Flash
                 PollIntervalMs = 20,
-                TimeoutSeconds = 15,
+                TimeoutSeconds = 30,
                 MaxDiffBytes = 16 * 1024,
                 RequirePassedVerdict = true
             }
@@ -917,10 +917,12 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             StringBuilder sb = new();
             sb.Append("@echo off\r\n");
             sb.Append($"> \"{tmpFile}\" echo %*\r\n");
+            // 先输出 verdict JSON 再排空 stdin 与留出短暂退出缓冲，防止高负载下子进程 HasExited 先于父进程异步 stdout 排空到达
+            sb.Append("echo {\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}\r\n");
             // 排空 stdin 直到父进程 WriteUtf8PromptToStdinAsync 关闭管道，防止 2 核 Windows CI 下早退触发 IOException（The pipe is being closed）
             sb.Append("findstr \"^\" >nul 2>nul\r\n");
             sb.Append($"move /Y \"{tmpFile}\" \"{captureFile}\" >nul\r\n");
-            sb.Append("echo {\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}\r\n");
+            sb.Append("ping -n 2 127.0.0.1 >nul\r\n");
             sb.Append("exit /b 0\r\n");
             File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
             return path;
@@ -931,9 +933,10 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
             StringBuilder sb = new();
             sb.Append("#!/bin/sh\n");
             sb.Append($"printf '%s\\n' \"$*\" > \"{tmpFile}\"\n");
+            sb.Append("printf '%s\\n' '{\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}'\n");
             sb.Append("[ ! -t 0 ] && cat > /dev/null\n");
             sb.Append($"mv -f \"{tmpFile}\" \"{captureFile}\"\n");
-            sb.Append("printf '%s\\n' '{\"verdict\":\"Passed\",\"summary\":\"codex stub review ok\",\"findings\":[]}'\n");
+            sb.Append("sleep 0.3\n");
             sb.Append("exit 0\n");
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
