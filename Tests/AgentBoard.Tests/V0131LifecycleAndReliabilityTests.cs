@@ -603,6 +603,86 @@ public sealed class V0131LifecycleAndReliabilityTests : IDisposable
         }
     }
 
+    // 行为: 委派树预算扣除前缀缓存命中仅统计未缓存输入+输出，且触发超预算级联取消时直投 DELEGATION_COMPLETED 唤醒发起者
+    [Fact]
+    public async Task DelegatedWorkflowService_BudgetExcludesCachedPrefix_AndNotifiesCreatorWhenBudgetExceeded()
+    {
+        string userHome = CreateSubDir("budget-cached-home");
+        string repoRoot = CreateSubDir("budget-cached-repo");
+        string workflowsDir = Path.Combine(userHome, "workflows");
+        Directory.CreateDirectory(workflowsDir);
+        File.WriteAllText(Path.Combine(workflowsDir, "budget-test.yaml"), """
+            schemaVersion: 1
+            id: budget-test
+            name: 预算口径测试
+            entry: explore
+            steps:
+              - id: explore
+                kind: agent
+                workspace: read_only
+                prompt: 探索
+                next: complete
+              - id: complete
+                kind: deliver
+                mode: complete
+            """, new UTF8Encoding(false));
+
+        StubAdapter paseo = new("paseo", supportsResume: true, supportsLiveSteering: true)
+        {
+            RunState = Enum_SessionRunState.Idle
+        };
+        HarnessAdapterRegistry registry = new([paseo]);
+        DelegatedWorkflowService svc = new(
+            userHome,
+            new DelegatedWorkflowWaitHub(),
+            new ProcessRunner(),
+            repoContextResolver: null,
+            adapterRegistry: registry);
+
+        DelegatedWorkflowOperationResult started = await svc.StartDelegationAsync(new DelegatedWorkflowStartRequest
+        {
+            WorkflowRef = "global:budget-test",
+            RepoRoot = repoRoot,
+            AdapterName = "paseo",
+            CreatorSessionId = "lead-budget-sess",
+            CreatorAdapterName = "paseo",
+            MaxTokens = 250_000
+        });
+        Assert.True(started.Succeeded);
+        string runId = started.Run!.RunId;
+
+        // 1) 95% 为缓存命中：Input=9,000,000 / Cached=8,800,000 / Output=30,000 => 有效 Token = 230,000 < 250,000，不误杀！
+        DelegatedUsageBackfillResult cachedHeavy = await svc.RecordUsageBackfillAsync(
+            runId,
+            inputTokensDelta: 9_000_000,
+            outputTokensDelta: 30_000,
+            cachedTokensDelta: 8_800_000,
+            estimatedCostUsdDelta: 0m,
+            executionId: started.Run.CurrentExecutionId,
+            usageSource: "paseo:inspect");
+        Assert.True(cachedHeavy.Recorded);
+        Assert.False(cachedHeavy.BudgetExceeded);
+        Assert.Equal(230_000, cachedHeavy.TreeTotalTokens);
+        Assert.Equal(WorkflowRunStatus.Running, svc.GetRun(runId)!.Status);
+
+        // 2) 再新增 30,000 未缓存输入 -> 有效 Token = 260,000 >= 250,000 -> 触发超预算取消并立即直投 DELEGATION_COMPLETED 唤醒发起者
+        DelegatedUsageBackfillResult overBudget = await svc.RecordUsageBackfillAsync(
+            runId,
+            inputTokensDelta: 30_000,
+            outputTokensDelta: 0,
+            cachedTokensDelta: 0,
+            estimatedCostUsdDelta: 0m,
+            executionId: started.Run.CurrentExecutionId,
+            usageSource: "paseo:inspect");
+        Assert.True(overBudget.BudgetExceeded);
+        Assert.Equal(WorkflowRunStatus.Cancelled, svc.GetRun(runId)!.Status);
+        Assert.Contains(
+            paseo.SentPrompts,
+            p => p.SessionId == "lead-budget-sess"
+                 && p.Prompt.Contains("DELEGATION_COMPLETED", StringComparison.Ordinal)
+                 && p.Prompt.Contains("Cancelled", StringComparison.Ordinal));
+    }
+
     private static async Task<JsonElement> InvokeToolAsync(BoardMcpToolDispatcher dispatcher, string toolName, object args)
     {
         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(args));

@@ -16,7 +16,7 @@ description: 修复组组长技能：快速对齐缺陷复现路径与影响面�
 2. 若根因尚不清晰或涉及跨模块并发/状态机耦合，先发一次短预算只读委派定位根因（零污染主仓）：
    ```powershell
    agentboard wf delegate --workflow builtin:bricks/explore-and-adversarial-design `
-     --with goal="定位缺陷根因并给出最小修复边界" --budget-tokens 60000 --wait
+     --with goal="定位缺陷根因并给出最小修复边界" --budget-tokens 800000 --wait
    ```
 
 ## 二、查积木并拼装修复动态配方（Dynamic Recipe）

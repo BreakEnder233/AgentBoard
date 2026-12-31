@@ -19,7 +19,7 @@ description: 需求组组长技能：在日常 Harness 会话中通过三阶段�
 1. **默认非阻塞发起**只读托管委派（内置 `builtin:bricks/explore-and-adversarial-design` 会在内部拉起 Depth 2 `builtin:bricks/adversarial-design-critic`），**不要默认附加长阻塞 `--wait`**，避免主会话在探索期失聪无法响应用户补充：
    ```powershell
    agentboard wf delegate --workflow builtin:bricks/explore-and-adversarial-design `
-     --with conceptPath=concept.md --budget-tokens 120000
+     --with conceptPath=concept.md --budget-tokens 1500000
    ```
    - 拿到 `wfdId` 后可立即向用户汇报并结束本轮等待；探索途中用户若提出新约束，随时热追发（写仓外 `amendments.md` 并注入后续步骤）：
      ```powershell
@@ -36,7 +36,7 @@ description: 需求组组长技能：在日常 Harness 会话中通过三阶段�
    ```powershell
    agentboard task list --active --brief
    agentboard task create-batch --input <proposedBatchFile> --key <idempotencyKey>
-   agentboard session bind-wait <parentId> --adapter <adapter>
+   agentboard session bind-wait <parentId> --adapter <adapter> --wake-existing
    agentboard task publish <parentId>
    ```
 4. **发布即休眠（0 定时巡检、0 空转 Token）**：完成拆单、`session bind-wait` 与 `publish` 后**立即向用户汇报并结束本轮 Turn 休眠**，严禁自建定时循环轮询进度；由 AgentBoard 事件总线在以下事件发生时秒级自动唤醒：

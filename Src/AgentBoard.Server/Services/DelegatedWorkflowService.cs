@@ -2203,13 +2203,13 @@ public sealed class DelegatedWorkflowService
                 : (_repository.GetRun(rootRunId) ?? run);
 
             IReadOnlyList<WorkflowRunRecord> treeRuns = _repository.ListRunsByRootRunId(rootRunId, activeOnly: false);
-            treeTokens = treeRuns.Sum(r => Math.Max(0L, r.TotalInputTokens) + Math.Max(0L, r.TotalOutputTokens));
+            treeTokens = treeRuns.Sum(ComputeEffectiveBudgetTokens);
             treeCost = treeRuns.Sum(r => Math.Max(0m, r.TotalEstimatedCostUsd));
 
             if (root.AllocatedMaxTokens.HasValue && treeTokens >= root.AllocatedMaxTokens.Value)
             {
                 rootExceeded = true;
-                reason = $"根委派树 '{rootRunId}' 累计 Token（{treeTokens}）达到或超过总预算上限（{root.AllocatedMaxTokens.Value}），触发全树级联取消。";
+                reason = $"根委派树 '{rootRunId}' 累计有效 Token（未缓存输入+输出={treeTokens}）达到或超过总预算上限（{root.AllocatedMaxTokens.Value}），触发全树级联取消。";
             }
             else if (root.AllocatedMaxCostUsd.HasValue && treeCost >= root.AllocatedMaxCostUsd.Value)
             {
@@ -2218,12 +2218,12 @@ public sealed class DelegatedWorkflowService
             }
             else
             {
-                long selfTokens = Math.Max(0L, run.TotalInputTokens) + Math.Max(0L, run.TotalOutputTokens);
+                long selfTokens = ComputeEffectiveBudgetTokens(run);
                 decimal selfCost = Math.Max(0m, run.TotalEstimatedCostUsd);
                 if (run.AllocatedMaxTokens.HasValue && selfTokens >= run.AllocatedMaxTokens.Value)
                 {
                     selfExceeded = true;
-                    reason = $"委派运行 '{runId}' 累计 Token（{selfTokens}）达到或超过切片预算上限（{run.AllocatedMaxTokens.Value}）。";
+                    reason = $"委派运行 '{runId}' 累计有效 Token（未缓存输入+输出={selfTokens}）达到或超过切片预算上限（{run.AllocatedMaxTokens.Value}）。";
                 }
                 else if (run.AllocatedMaxCostUsd.HasValue && selfCost >= run.AllocatedMaxCostUsd.Value)
                 {
@@ -2249,16 +2249,39 @@ public sealed class DelegatedWorkflowService
         if (rootExceeded && rootRunId is not null)
         {
             IReadOnlyList<string> cancelled = await CancelRunAsync(rootRunId, reason, cancellationToken).ConfigureAwait(false);
+            WorkflowRunRecord? cancelledRoot = GetRun(rootRunId);
+            if (cancelledRoot is not null)
+            {
+                await TryNotifyCreatorOnTerminalAsync(cancelledRoot, CancellationToken.None).ConfigureAwait(false);
+            }
             return new DelegatedUsageBackfillResult(true, true, true, treeTokens, treeCost, cancelled);
         }
 
         if (selfExceeded)
         {
             IReadOnlyList<string> cancelled = await CancelRunAsync(runId, reason, cancellationToken).ConfigureAwait(false);
+            WorkflowRunRecord? cancelledRun = GetRun(runId);
+            if (cancelledRun is not null)
+            {
+                await TryNotifyCreatorOnTerminalAsync(cancelledRun, CancellationToken.None).ConfigureAwait(false);
+            }
             return new DelegatedUsageBackfillResult(true, true, false, treeTokens, treeCost, cancelled);
         }
 
         return new DelegatedUsageBackfillResult(true, false, false, treeTokens, treeCost, []);
+    }
+
+    /// <summary>
+    /// 有效预算 Token 统计：扣除前缀缓存命中（<see cref="WorkflowRunRecord.TotalCachedTokens"/>），
+    /// 仅统计未缓存新增输入 + 输出，避免多轮工具调用的高缓存命中率被按 100% 重复计费误杀。
+    /// 当 <c>TotalCachedTokens == 0</c> 时与 <c>TotalInputTokens + TotalOutputTokens</c> 完全一致。
+    /// </summary>
+    internal static long ComputeEffectiveBudgetTokens(WorkflowRunRecord run)
+    {
+        long totalInput = Math.Max(0L, run.TotalInputTokens);
+        long cached = Math.Clamp(run.TotalCachedTokens, 0L, totalInput);
+        long uncachedInput = totalInput - cached;
+        return uncachedInput + Math.Max(0L, run.TotalOutputTokens);
     }
 
     private (bool UseCallerDriven, IHarnessAdapter? ResolvedAdapter, string? Notice) ResolveDispatchStrategy(
@@ -3395,7 +3418,10 @@ public sealed class DelegatedWorkflowService
 
     private async Task TryNotifyCreatorOnTerminalAsync(WorkflowRunRecord run, CancellationToken cancellationToken)
     {
-        if (run.Status is not (WorkflowRunStatus.Completed or WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated))
+        bool isNotifiableTerminal =
+            run.Status is WorkflowRunStatus.Completed or WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated
+            || (run.Status == WorkflowRunStatus.Cancelled && run.BudgetExceededTriggered);
+        if (!isNotifiableTerminal)
         {
             return;
         }
