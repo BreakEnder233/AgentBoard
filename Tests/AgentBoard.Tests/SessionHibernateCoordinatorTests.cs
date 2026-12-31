@@ -18,6 +18,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
@@ -214,14 +215,18 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
         Assert.Equal(Enum_TaskStatus.MergeQueued, ctx.BoardService.GetTaskDetail(mergingTask.Id)!.Task.Status);
 
         // Case 2: 合并在等待窗口内自然结束 -> DrainedMergeCount=1, PendingMerges为空, SafeToShutdown=true
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(200);
-            ctx.RuntimeController.SetActiveMergeTaskId(null);
-        });
+        // 先重置休眠状态并同步启动 SuspendAsync，待其进入冻结与合并排空窗口后再释放 ActiveMergeTaskId，消除 2 核调度与 Task.Delay(200) 竞态
+        ctx.RuntimeController.SetHibernateState(hibernateActive: false, dispatchPaused: false, queuesPaused: false, persist: false);
+        Task<HibernateOperationReport> drainTask = coordinator.SuspendAsync(
+            scope: "all", reason: "正常排空测试", triggeredBy: "unit_test", drainMergeTimeoutSeconds: 15);
 
-        HibernateOperationReport drainedReport = await coordinator.SuspendAsync(
-            scope: "all", reason: "正常排空测试", triggeredBy: "unit_test", drainMergeTimeoutSeconds: 5);
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => ctx.RuntimeController.HibernateActive && ctx.RuntimeController.QueuesPaused,
+            failureMessage: "等待休眠冻结进入合并排空阶段超时");
+        Assert.False(drainTask.IsCompleted);
+        ctx.RuntimeController.SetActiveMergeTaskId(null);
+
+        HibernateOperationReport drainedReport = await drainTask.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         Assert.True(drainedReport.SafeToShutdown);
         Assert.Equal(1, drainedReport.DrainedMergeCount);

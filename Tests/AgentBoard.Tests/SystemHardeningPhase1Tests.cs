@@ -12,6 +12,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Git.Services.Presets;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -695,7 +696,7 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         Assert.Equal(Enum_TestRunStatus.Cancelled, queue.GetRun(runB.RunId)!.Status);
         Assert.DoesNotContain(stateRepo.LoadQueuedRuns(), r => r.RunId == runB.RunId);
 
-        int cancelledRunning = await queue.CancelRunsForTaskAsync(runningTask.Id, "释放工作区前中止运行中测试", TimeSpan.FromSeconds(5));
+        int cancelledRunning = await queue.CancelRunsForTaskAsync(runningTask.Id, "释放工作区前中止运行中测试", TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(1, cancelledRunning);
         TestRunRecord? runADone = await queue.WaitForCompletionAsync(runA.RunId, CancellationToken.None);
         Assert.Equal(Enum_TestRunStatus.Cancelled, runADone!.Status);
@@ -790,17 +791,17 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         postRunner.TargetWorkDir = t1.WorktreePath;
 
         TestRunRecord r1 = postQueue.EnqueueTaskTestRun(t1.Id);
-        await postRunner.PostCaptureEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await postRunner.PostCaptureEntered.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         TestRunRecord r2 = postQueue.EnqueueTaskTestRun(t2.Id);
 
-        int cancelled = await postQueue.CancelRunsForTaskAsync(t1.Id, "后置树采样阶段取消", TimeSpan.FromSeconds(5));
+        int cancelled = await postQueue.CancelRunsForTaskAsync(t1.Id, "后置树采样阶段取消", TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(1, cancelled);
 
-        TestRunRecord? r1Done = await postQueue.WaitForCompletionAsync(r1.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        TestRunRecord? r1Done = await postQueue.WaitForCompletionAsync(r1.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(Enum_TestRunStatus.Cancelled, r1Done!.Status);
 
         // 若未泄漏并发槽，排队的 r2 应立即获得槽位并完成
-        TestRunRecord? r2Done = await postQueue.WaitForCompletionAsync(r2.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        TestRunRecord? r2Done = await postQueue.WaitForCompletionAsync(r2.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(Enum_TestRunStatus.Succeeded, r2Done!.Status);
 
         // B. Directory InPlaceBackup 真实 Provider：工单 A 释放原地锁后由工单 B 接管，A 的排队测试自动取消不执行
@@ -855,7 +856,7 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
                 return true;
             },
             CancellationToken.None);
-        await slotHeld.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await slotHeld.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         TestRunRecord runA = dirQueue.EnqueueTaskTestRun(taskA.Id);
         Assert.Equal(Enum_TestRunStatus.Queued, dirQueue.GetRun(runA.RunId)!.Status);
@@ -869,7 +870,7 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
 
         // 释放合并槽：taskA 虽仍为 Running 且 WorktreePath == RepositoryRoot，但 HasActiveWorkspaceAsync(taskA) 为 false，必须自动取消且不运行
         releaseSlot.TrySetResult(true);
-        await mergeHolder.WaitAsync(TimeSpan.FromSeconds(5));
+        await mergeHolder.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         TestRunRecord? runADone = await dirQueue.WaitForCompletionAsync(runA.RunId, CancellationToken.None);
         Assert.Equal(Enum_TestRunStatus.Cancelled, runADone!.Status);
@@ -902,12 +903,14 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
             psi.ArgumentList.Add(arg);
         }
 
-        using Process p = Process.Start(psi)!;
-        string err = p.StandardError.ReadToEnd();
-        p.WaitForExit(15000);
-        if (p.ExitCode != 0)
+        TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(psi, TimeSpan.FromSeconds(30));
+        if (result.TimedOut)
         {
-            throw new InvalidOperationException($"git {string.Join(' ', args)} failed: {err}");
+            throw new TimeoutException($"git {string.Join(' ', args)} timed out (30s): {result.StandardError}");
+        }
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({result.ExitCode}): {result.StandardError}");
         }
     }
 
@@ -1541,7 +1544,7 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         public Task WaitUntilStartedAsync(string workDir)
         {
             return _started.GetOrAdd(workDir, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
-                .Task.WaitAsync(TimeSpan.FromSeconds(5));
+                .Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         }
 
         public bool WasStarted(string workDir)

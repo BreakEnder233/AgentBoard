@@ -16,6 +16,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Data.Sqlite;
 
 namespace AgentBoard.Tests;
@@ -762,7 +763,7 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
             string scriptPath = Path.Combine(_tempRoot, "capture-model.cmd");
             await File.WriteAllTextAsync(
                 scriptPath,
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1\" echo %~2\r\nexit /b 0\r\n",
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1.tmp\" echo %~2\r\nmove /Y \"%~1.tmp\" \"%~1\" >nul\r\nexit /b 0\r\n",
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             exe = scriptPath;
             launchTemplates = [cliOut, "{model}"];
@@ -770,7 +771,7 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
         else
         {
             exe = "sh";
-            launchTemplates = ["-c", $"printf '%s' '{{model}}' > \"{cliOut}\""];
+            launchTemplates = ["-c", $"printf '%s' '{{model}}' > \"{cliOut}.tmp\" && mv -f \"{cliOut}.tmp\" \"{cliOut}\""];
         }
 
         CliHarnessProfile codexLikeProfile = new()
@@ -794,18 +795,12 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        for (int i = 0; i < 400; i++)
-        {
-            AdapterSessionStatus status = await codexAdapter.GetSessionStatusAsync(cliLaunched.SessionId, CancellationToken.None);
-            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(cliOut))
-            {
-                break;
-            }
-
-            await Task.Delay(50);
-        }
-        Assert.True(File.Exists(cliOut), $"等待子进程写入模型覆盖输出文件超时：{cliOut}");
-        Assert.Equal("o3-mini", (await File.ReadAllTextAsync(cliOut)).Trim());
+        string capturedModel = (await TestCliStubHelper.WaitForCaptureFileAsync(
+            cliOut,
+            adapter: codexAdapter,
+            sessionId: cliLaunched.SessionId,
+            requiredMarker: null)).Trim();
+        Assert.Equal("o3-mini", capturedModel);
 
         // Codex 非 GUID 会话必须诚实返回 false
         bool resumed = await codexAdapter.SendPromptToSessionAsync(cliLaunched.SessionId, "继续执行", CancellationToken.None);

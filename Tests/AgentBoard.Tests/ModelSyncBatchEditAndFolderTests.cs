@@ -12,10 +12,15 @@ using AgentBoard.Git.Services;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
 
+[CollectionDefinition(nameof(LocalFolderOpenerStaticHookCollection), DisableParallelization = true)]
+public sealed class LocalFolderOpenerStaticHookCollection;
+
+[Collection(nameof(LocalFolderOpenerStaticHookCollection))]
 public sealed class ModelSyncBatchEditAndFolderTests : IDisposable
 {
     private readonly string _tempRoot;
@@ -28,7 +33,7 @@ public sealed class ModelSyncBatchEditAndFolderTests : IDisposable
 
     public void Dispose()
     {
-        LocalFolderOpener.CustomOpenHandler = null;
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -370,57 +375,65 @@ public sealed class ModelSyncBatchEditAndFolderTests : IDisposable
         });
 
         string? openedDir = null;
+        Func<string, bool>? previousHandler = LocalFolderOpener.CustomOpenHandler;
         LocalFolderOpener.CustomOpenHandler = path =>
         {
             openedDir = path;
             return true;
         };
 
-        string rpcReq = JsonSerializer.Serialize(new
+        try
         {
-            jsonrpc = "2.0",
-            id = 2,
-            method = "tools/call",
-            @params = new
+            string rpcReq = JsonSerializer.Serialize(new
             {
-                name = "board_manage_attachments",
-                arguments = new
+                jsonrpc = "2.0",
+                id = 2,
+                method = "tools/call",
+                @params = new
                 {
-                    action = "open_folder",
-                    taskId = task.Id
+                    name = "board_manage_attachments",
+                    arguments = new
+                    {
+                        action = "open_folder",
+                        taskId = task.Id
+                    }
                 }
-            }
-        });
-        string? rpcResp = await ctx.McpDispatcher.HandleJsonRpcAsync(rpcReq, CancellationToken.None);
-        Assert.NotNull(rpcResp);
-        using JsonDocument doc = JsonDocument.Parse(rpcResp!);
-        JsonElement res = doc.RootElement.GetProperty("result");
-        Assert.False(res.GetProperty("isError").GetBoolean());
-        JsonElement sc = res.GetProperty("structuredContent");
-        Assert.True(sc.GetProperty("opened").GetBoolean());
-        Assert.NotNull(openedDir);
-        Assert.True(Directory.Exists(openedDir));
-        Assert.EndsWith($"task-{task.Id}", openedDir!, StringComparison.OrdinalIgnoreCase);
+            });
+            string? rpcResp = await ctx.McpDispatcher.HandleJsonRpcAsync(rpcReq, CancellationToken.None);
+            Assert.NotNull(rpcResp);
+            using JsonDocument doc = JsonDocument.Parse(rpcResp!);
+            JsonElement res = doc.RootElement.GetProperty("result");
+            Assert.False(res.GetProperty("isError").GetBoolean());
+            JsonElement sc = res.GetProperty("structuredContent");
+            Assert.True(sc.GetProperty("opened").GetBoolean());
+            Assert.NotNull(openedDir);
+            Assert.True(Directory.Exists(openedDir));
+            Assert.EndsWith($"task-{task.Id}", openedDir!, StringComparison.OrdinalIgnoreCase);
 
-        // 不存在的工单返回错误
-        string badReq = JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id = 3,
-            method = "tools/call",
-            @params = new
+            // 不存在的工单返回错误
+            string badReq = JsonSerializer.Serialize(new
             {
-                name = "board_manage_attachments",
-                arguments = new
+                jsonrpc = "2.0",
+                id = 3,
+                method = "tools/call",
+                @params = new
                 {
-                    action = "open_folder",
-                    taskId = 999999
+                    name = "board_manage_attachments",
+                    arguments = new
+                    {
+                        action = "open_folder",
+                        taskId = 999999
+                    }
                 }
-            }
-        });
-        string? badResp = await ctx.McpDispatcher.HandleJsonRpcAsync(badReq, CancellationToken.None);
-        using JsonDocument badDoc = JsonDocument.Parse(badResp!);
-        Assert.True(badDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+            });
+            string? badResp = await ctx.McpDispatcher.HandleJsonRpcAsync(badReq, CancellationToken.None);
+            using JsonDocument badDoc = JsonDocument.Parse(badResp!);
+            Assert.True(badDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+        finally
+        {
+            LocalFolderOpener.CustomOpenHandler = previousHandler;
+        }
     }
 
     private async Task<(BoardRepositoryManager Manager, BoardRepositoryContext Context)> CreateManagerWithRepoAsync(string repoName)

@@ -10,6 +10,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -48,7 +49,7 @@ public sealed class SystemControlTests : IDisposable
 
     // 行为: 系统生命周期状态文件支持写入、校验、token 匹配清除与过期自动失效
     [Fact]
-    public void ServerLifecycleStateHelper_WriteReadClearAndExpire()
+    public async Task ServerLifecycleStateHelper_WriteReadClearAndExpire()
     {
         string userHome = Path.Combine(_tempRoot, "state-helper");
         Assert.False(ServerLifecycleStateHelper.TryReadActiveState(userHome, out _));
@@ -78,7 +79,9 @@ public sealed class SystemControlTests : IDisposable
             ServerLifecycleStateHelper.ACTION_SHUTTING_DOWN,
             "tok-short",
             TimeSpan.FromMilliseconds(30));
-        Thread.Sleep(60);
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => !ServerLifecycleStateHelper.TryReadActiveState(userHome, out _),
+            failureMessage: "等待生命周期状态文件过期失效超时");
         Assert.False(ServerLifecycleStateHelper.TryReadActiveState(userHome, out _));
     }
 
@@ -270,19 +273,12 @@ public sealed class SystemControlTests : IDisposable
         Assert.Equal(1, Volatile.Read(ref stopCalled));
     }
 
-    private static async Task WaitUntilCountAsync(Func<int> getter, int expected, int timeoutMs = 5000)
-    {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (getter() >= expected)
-            {
-                return;
-            }
-
-            await Task.Delay(25).ConfigureAwait(false);
-        }
-    }
+    private static Task WaitUntilCountAsync(Func<int> getter, int expected, int timeoutMs = 15_000)
+        => TestAsyncWaitHelper.WaitUntilAsync(
+            () => getter() >= expected,
+            timeout: TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 15_000)),
+            failureMessage: $"等待计数达到 {expected} 超时",
+            diagnosticsProvider: () => $"current={getter()}");
 
     private (UserBoardConfigStore Store, BoardRepositoryManager Manager, UpdateService UpdateService) CreateCoreServices(string userHome)
     {

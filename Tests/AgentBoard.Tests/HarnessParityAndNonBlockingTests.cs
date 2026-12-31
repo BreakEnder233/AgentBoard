@@ -386,12 +386,12 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
         Stopwatch swCli = Stopwatch.StartNew();
         IReadOnlyList<AdapterModelOption>[] cliBatch = await Task.WhenAll(
             Enumerable.Range(0, 8).Select(_ => Task.Run(() => cliAdapter.GetBuiltInModels())))
-            .WaitAsync(TimeSpan.FromSeconds(2));
+            .WaitAsync(TimeSpan.FromSeconds(5));
         swCli.Stop();
 
-        // cliDiscoveryGate 尚未释放，若阻塞必然超时；2000ms 预算消除 2 核 CI 冷线程池抖动
+        // cliDiscoveryGate 尚未释放，若阻塞必然卡满 5s 超时；5000ms 预算消除 2 核 CI 冷线程池抖动且保持 100% 阻塞检测力
         Assert.False(cliDiscoveryGate.Task.IsCompleted);
-        Assert.True(swCli.ElapsedMilliseconds < 2000, $"CliHarnessAdapter.GetBuiltInModels() 应非阻塞返回，实际耗时 {swCli.ElapsedMilliseconds}ms");
+        Assert.True(swCli.ElapsedMilliseconds < 5000, $"CliHarnessAdapter.GetBuiltInModels() 应非阻塞返回，实际耗时 {swCli.ElapsedMilliseconds}ms");
         Assert.All(cliBatch, list => Assert.Contains(list, m => m.ModelId == "opus"));
         await WaitUntilAsync(() => Volatile.Read(ref cliDiscoverCalls) == 1, "等待 CLI 单飞后台模型发现启动");
         Assert.Equal(1, Volatile.Read(ref cliDiscoverCalls));
@@ -431,11 +431,11 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
         Stopwatch swPaseo = Stopwatch.StartNew();
         (bool Available, string Summary)[] paseoBatch = await Task.WhenAll(
             Enumerable.Range(0, 8).Select(_ => Task.Run(() => (paseoAdapter.IsAvailable, paseoAdapter.StatusSummary))))
-            .WaitAsync(TimeSpan.FromSeconds(2));
+            .WaitAsync(TimeSpan.FromSeconds(5));
         swPaseo.Stop();
 
         Assert.False(daemonGate.Task.IsCompleted);
-        Assert.True(swPaseo.ElapsedMilliseconds < 2000, $"PaseoHarnessAdapter.IsAvailable/StatusSummary 应非阻塞返回，实际耗时 {swPaseo.ElapsedMilliseconds}ms");
+        Assert.True(swPaseo.ElapsedMilliseconds < 5000, $"PaseoHarnessAdapter.IsAvailable/StatusSummary 应非阻塞返回，实际耗时 {swPaseo.ElapsedMilliseconds}ms");
         Assert.All(paseoBatch, item =>
         {
             Assert.False(item.Available);
@@ -475,11 +475,11 @@ public sealed class HarnessParityAndNonBlockingTests : IDisposable
         Stopwatch swResolver = Stopwatch.StartNew();
         IReadOnlyList<AdapterModelOption>[] resolverBatch = await Task.WhenAll(
             Enumerable.Range(0, 8).Select(_ => Task.Run(() => resolver.GetSyncedProviderModels())))
-            .WaitAsync(TimeSpan.FromSeconds(2));
+            .WaitAsync(TimeSpan.FromSeconds(5));
         swResolver.Stop();
 
         Assert.False(providerLsGate.Task.IsCompleted);
-        Assert.True(swResolver.ElapsedMilliseconds < 2000, $"PaseoModelResolver.GetSyncedProviderModels() 应非阻塞返回，实际耗时 {swResolver.ElapsedMilliseconds}ms");
+        Assert.True(swResolver.ElapsedMilliseconds < 5000, $"PaseoModelResolver.GetSyncedProviderModels() 应非阻塞返回，实际耗时 {swResolver.ElapsedMilliseconds}ms");
         Assert.All(resolverBatch, Assert.Empty);
         await WaitUntilAsync(() => Volatile.Read(ref providerLsCalls) == 1, "等待 Paseo Provider 单飞后台同步启动");
         Assert.Equal(1, Volatile.Read(ref providerLsCalls));

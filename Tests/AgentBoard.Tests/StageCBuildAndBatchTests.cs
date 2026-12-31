@@ -10,6 +10,7 @@ using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -156,7 +157,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             OnStepCommitted = (res, _) => committed.Add(res)
         });
 
-        await runner.WaitShellStartedCountAsync(2, TimeSpan.FromSeconds(5));
+        await runner.WaitShellStartedCountAsync(2, TestAsyncWaitHelper.DefaultTimeout);
         runner.Complete("step-second-fast", exitCode: 0, output: "fast-out");
         await Task.Delay(30);
         runner.Complete("step-first-slow", exitCode: 0, output: "slow-out");
@@ -190,7 +191,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         runner.ChangedFilesDiffOutput = "Engine/src/GalaxyBox.Core/Rpg/Quest.cs\n";
         TaskItem devTask = CreateRunningTaskWithCoreStub(board, "并行队列单");
         TestRunRecord devRun = queue.EnqueueTaskTestRun(devTask.Id);
-        await runner.WaitShellStartedCountAsync(2, TimeSpan.FromSeconds(5));
+        await runner.WaitShellStartedCountAsync(2, TestAsyncWaitHelper.DefaultTimeout);
 
         TestRunRecord live = queue.GetRun(devRun.RunId)!;
         Assert.Equal("并行批次 (2 项进行中)", live.CurrentStepCommand);
@@ -236,7 +237,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         TaskItem queuedTask = CreateRunningTaskWithCoreStub(board, "排队ETA单");
 
         TestRunRecord r1 = queue.EnqueueTaskTestRun(runningTask.Id);
-        await runner.WaitShellStartedCountAsync(2, TimeSpan.FromSeconds(5));
+        await runner.WaitShellStartedCountAsync(2, TestAsyncWaitHelper.DefaultTimeout);
         TestRunRecord r2 = queue.EnqueueTaskTestRun(queuedTask.Id);
 
         TestQueueSnapshot snap = queue.GetSnapshot();
@@ -277,7 +278,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         TaskItem runningTask = CreateRunningTaskWithCoreStub(board, "非FailFast占位单");
 
         TestRunRecord r1 = queue.EnqueueTaskTestRun(runningTask.Id);
-        await runner.WaitShellStartedCountAsync(2, TimeSpan.FromSeconds(5));
+        await runner.WaitShellStartedCountAsync(2, TestAsyncWaitHelper.DefaultTimeout);
 
         runner.Complete(godotPreset[1], 1, "godot-compile-error");
         runner.Complete(godotPreset[3], 0, "guard-ok");
@@ -291,12 +292,10 @@ public sealed class StageCBuildAndBatchTests : IDisposable
 
     private static async Task WaitUntilStatusAsync(TestExecutionQueueService queue, string runId, Enum_TestRunStatus target)
     {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (DateTimeOffset.UtcNow < deadline && queue.GetRun(runId)?.Status != target)
-        {
-            await Task.Delay(25);
-        }
-
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => queue.GetRun(runId)?.Status == target,
+            failureMessage: $"等待测试任务 {runId} 进入状态 {target} 超时",
+            diagnosticsProvider: () => $"status={queue.GetRun(runId)?.Status}");
         Assert.Equal(target, queue.GetRun(runId)?.Status);
     }
 
@@ -356,23 +355,25 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             _gates.GetOrAdd(command, _ => new(TaskCreationOptions.RunContinuationsAsynchronously))
                 .TrySetResult((exitCode, output));
 
-        public async Task WaitShellStartedCountAsync(int expectedCount, TimeSpan timeout)
-        {
-            DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
-            while (DateTimeOffset.UtcNow < deadline)
-            {
-                lock (_lock)
+        public Task WaitShellStartedCountAsync(int expectedCount, TimeSpan timeout)
+            => TestAsyncWaitHelper.WaitUntilAsync(
+                () =>
                 {
-                    if (_started.Count >= expectedCount)
+                    lock (_lock)
                     {
-                        return;
+                        return _started.Count >= expectedCount;
                     }
-                }
-                await Task.Delay(15);
-            }
-
-            throw new TimeoutException($"等待 {expectedCount} 个并发命令启动超时。");
-        }
+                },
+                timeout: timeout < TestAsyncWaitHelper.DefaultTimeout ? TestAsyncWaitHelper.DefaultTimeout : timeout,
+                pollIntervalMs: 15,
+                failureMessage: $"等待 {expectedCount} 个并发命令启动超时",
+                diagnosticsProvider: () =>
+                {
+                    lock (_lock)
+                    {
+                        return $"started={_started.Count}";
+                    }
+                });
 
         public Task<CommandExecutionResult> RunAsync(
             string fileName,

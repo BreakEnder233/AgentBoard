@@ -16,6 +16,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -291,7 +292,7 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
             string scriptPath = Path.Combine(_tempRoot, "capture-args.cmd");
             await File.WriteAllTextAsync(
                 scriptPath,
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1\" echo %~2^|%~3^|%~4\r\nexit /b 0\r\n",
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1.tmp\" echo %~2^|%~3^|%~4\r\nmove /Y \"%~1.tmp\" \"%~1\" >nul\r\nexit /b 0\r\n",
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             exe = scriptPath;
             argTemplates = [outFile, "{prompt}"];
@@ -300,7 +301,7 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
         else
         {
             exe = "sh";
-            argTemplates = ["-c", $"printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > \"{outFile}\"", "--", "{prompt}"];
+            argTemplates = ["-c", $"printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > \"{outFile}.tmp\" && mv -f \"{outFile}.tmp\" \"{outFile}\"", "--", "{prompt}"];
             modelFlagInsertIndex = 3;
         }
 
@@ -346,18 +347,11 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        for (int i = 0; i < 300; i++)
-        {
-            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(launched.SessionId, CancellationToken.None);
-            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(outFile))
-            {
-                break;
-            }
-            await Task.Delay(50);
-        }
-
-        Assert.True(File.Exists(outFile), "CLI 模拟脚本未生成输出文件");
-        string content = (await File.ReadAllTextAsync(outFile, Encoding.UTF8)).Trim();
+        string content = (await TestCliStubHelper.WaitForCaptureFileAsync(
+            outFile,
+            adapter: adapter,
+            sessionId: launched.SessionId,
+            requiredMarker: null)).Trim();
         Assert.Equal("--model|opus|hello-cli", content);
         _ = launched;
     }

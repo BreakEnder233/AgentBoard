@@ -386,7 +386,8 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
     [Fact]
     public async Task TryGetLiveSessionStatusFastAsync_RespectsFastTimeoutWhenAdapterSlow()
     {
-        _fakeAdapter.GetStatusDelay = TimeSpan.FromSeconds(2);
+        // 拉大慢桩延迟至 10s，并给 2 核 CI 留足 2500ms 快速返回预算（若未触发快速超时将卡满 10s，保持 100% 阻塞检测力）
+        _fakeAdapter.GetStatusDelay = TimeSpan.FromSeconds(10);
         TaskItem slowRunningTask = new()
         {
             Id = 201,
@@ -405,7 +406,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         sw.Stop();
 
         Assert.Null(result);
-        Assert.True(sw.ElapsedMilliseconds < 700, $"Expected fast timeout return, elapsed={sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 2500, $"Expected fast timeout return well before slow adapter delay (10s), elapsed={sw.ElapsedMilliseconds}ms");
     }
 
     internal sealed class FakeVcsWorkspaceProvider : IVcsWorkspaceProvider

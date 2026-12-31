@@ -910,8 +910,7 @@ public sealed class DeclarativeExtensionProtocolTests : IDisposable
     {
         string cliDll = Path.Combine(AppContext.BaseDirectory, "agentboard.dll");
         Assert.True(File.Exists(cliDll), $"找不到 CLI 程序集：{cliDll}");
-        using System.Diagnostics.Process proc = new();
-        proc.StartInfo = new System.Diagnostics.ProcessStartInfo("dotnet")
+        System.Diagnostics.ProcessStartInfo startInfo = new("dotnet")
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,
@@ -920,26 +919,26 @@ public sealed class DeclarativeExtensionProtocolTests : IDisposable
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
-        proc.StartInfo.ArgumentList.Add(cliDll);
+        startInfo.ArgumentList.Add(cliDll);
         foreach (string a in cliArgs)
         {
-            proc.StartInfo.ArgumentList.Add(a);
+            startInfo.ArgumentList.Add(a);
         }
-        proc.StartInfo.ArgumentList.Add("--no-auto-start");
-        proc.StartInfo.ArgumentList.Add("--no-sync-env");
+        startInfo.ArgumentList.Add("--no-auto-start");
+        startInfo.ArgumentList.Add("--no-sync-env");
 
-        proc.StartInfo.Environment[ProtocolConsts.ENV_SERVER_URL] = serverUrl;
-        proc.StartInfo.Environment[ProtocolConsts.ENV_USER_HOME] = userHome;
-        proc.StartInfo.Environment.Remove(ProtocolConsts.ENV_ROLE);
-        proc.StartInfo.Environment.Remove(ProtocolConsts.ENV_TOOL_PROFILE);
-        proc.StartInfo.Environment.Remove(ProtocolConsts.ENV_REPO_ID);
-        proc.StartInfo.Environment.Remove(ProtocolConsts.ENV_TASK_ID);
-        proc.StartInfo.Environment.Remove(ProtocolConsts.ENV_SESSION_ID);
+        startInfo.Environment[ProtocolConsts.ENV_SERVER_URL] = serverUrl;
+        startInfo.Environment[ProtocolConsts.ENV_USER_HOME] = userHome;
+        startInfo.Environment.Remove(ProtocolConsts.ENV_ROLE);
+        startInfo.Environment.Remove(ProtocolConsts.ENV_TOOL_PROFILE);
+        startInfo.Environment.Remove(ProtocolConsts.ENV_REPO_ID);
+        startInfo.Environment.Remove(ProtocolConsts.ENV_TASK_ID);
+        startInfo.Environment.Remove(ProtocolConsts.ENV_SESSION_ID);
 
-        proc.Start();
-        Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
-        Task<string> errTask = proc.StandardError.ReadToEndAsync();
-        await proc.WaitForExitAsync();
-        return new CliRunResult(proc.ExitCode, await outTask, await errTask);
+        TestAsyncWaitHelper.ProcessRunResult runResult = await TestAsyncWaitHelper.RunProcessWithTimeoutAsync(
+            startInfo,
+            timeout: TimeSpan.FromSeconds(30));
+        Assert.False(runResult.TimedOut, $"CLI 进程执行超时（30s）：{string.Join(' ', cliArgs)}");
+        return new CliRunResult(runResult.ExitCode, runResult.StandardOutput, runResult.StandardError);
     }
 }

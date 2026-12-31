@@ -17,6 +17,7 @@ using AgentBoard.Git.Services.Presets;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -601,7 +602,7 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
             NullLogger<ExternalSessionMonitorBackgroundService>.Instance, wakeHub, vcs);
 
         Task dispatchTask = coord.DispatchClaimedTaskAsync(claimedConcurrent, CancellationToken.None);
-        await gateAdapter.EnteredLaunch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await gateAdapter.EnteredLaunch.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         // 派发中巡检不应误回收
         await monitor.PollManagedSessionHealthAsync(DateTimeOffset.UtcNow, CancellationToken.None);
@@ -691,7 +692,7 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
         // 入队 2 个测试（第 1 个阻塞运行中，第 2 个排队等待）
         TestRunRecord run1 = testQueue.EnqueueTaskTestRun(claimed.Id);
         TestRunRecord run2 = testQueue.EnqueueTaskTestRun(claimed.Id);
-        await blockingRunner.EnteredRun.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await blockingRunner.EnteredRun.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.True(testQueue.HasActiveOrQueuedRunForTask(claimed.Id));
 
         await coord.CancelTaskAsync(
@@ -1255,9 +1256,9 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
         // 认领后尚未进入/完成 LaunchSessionAsync 期间，in-flight 必须已生效
         Assert.True(coordinator.IsDispatchInFlight(tManual.Id));
         Assert.False(board.TryReturnOrphanedClaimedTaskToQueued(tManual.Id, "probe-manual", coordinator.IsDispatchInFlight));
-        await gateAdapter.EnteredLaunch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await gateAdapter.EnteredLaunch.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         gateAdapter.AllowFinish.TrySetResult("sess-manual");
-        await coordinator.WaitForInFlightDispatchesAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        await coordinator.WaitForInFlightDispatchesAsync(TestAsyncWaitHelper.DefaultTimeout, CancellationToken.None);
         Assert.False(coordinator.IsDispatchInFlight(tManual.Id));
 
         // 2. StartImplementationAsync(launchNewSession: true) 拉起会话期间受 in-flight 保护
@@ -1281,19 +1282,19 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
         board.TryClaimNextQueuedTask();
         board.MarkPlanSubmitted(t2.Id, "plan summary", null);
         Task<TaskItem> startTask = coordinator2.StartImplementationAsync(t2.Id, launchNewSession: true, cancellationToken: CancellationToken.None);
-        await gateAdapter2.EnteredLaunch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await gateAdapter2.EnteredLaunch.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.True(coordinator2.IsDispatchInFlight(t2.Id));
         Assert.False(board.TryReturnOrphanedClaimedTaskToQueued(t2.Id, "probe-start-impl", coordinator2.IsDispatchInFlight));
         gateAdapter2.AllowFinish.TrySetResult("sess-start-impl");
-        TaskItem started = await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+        TaskItem started = await startTask.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal("sess-start-impl", started.SessionId);
         Assert.False(coordinator2.IsDispatchInFlight(t2.Id));
 
         // 3. RequeueTaskAsync 重置前取消残留托管测试
         TestRunRecord run = testQueue.EnqueueTaskTestRun(t2.Id);
-        await testRunner.EnteredRun.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await testRunner.EnteredRun.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         await coordinator2.RequeueTaskAsync(t2.Id, "manual requeue", CancellationToken.None);
-        TestRunRecord? runAfter = await testQueue.WaitForCompletionAsync(run.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        TestRunRecord? runAfter = await testQueue.WaitForCompletionAsync(run.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(Enum_TestRunStatus.Cancelled, runAfter!.Status);
         Assert.True(testCancelled);
     }
@@ -1313,15 +1314,16 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
             psi.ArgumentList.Add(a);
         }
 
-        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 git");
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(15_000);
-        if (proc.ExitCode != 0)
+        TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(psi, TimeSpan.FromSeconds(30));
+        if (result.TimedOut)
         {
-            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({proc.ExitCode}): {stdout} {stderr}");
+            throw new TimeoutException($"git {string.Join(' ', args)} timed out (30s): {result.StandardOutput} {result.StandardError}");
         }
-        return stdout;
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({result.ExitCode}): {result.StandardOutput} {result.StandardError}");
+        }
+        return result.StandardOutput;
     }
 
     private static void RunGit(string workingDir, params string[] args)
@@ -1339,13 +1341,14 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
             psi.ArgumentList.Add(a);
         }
 
-        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 git");
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(15_000);
-        if (proc.ExitCode != 0)
+        TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(psi, TimeSpan.FromSeconds(30));
+        if (result.TimedOut)
         {
-            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({proc.ExitCode}): {stdout} {stderr}");
+            throw new TimeoutException($"git {string.Join(' ', args)} timed out (30s): {result.StandardOutput} {result.StandardError}");
+        }
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({result.ExitCode}): {result.StandardOutput} {result.StandardError}");
         }
     }
 

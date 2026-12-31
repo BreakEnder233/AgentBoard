@@ -18,6 +18,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -39,7 +40,7 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
     {
         try
         {
-            SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -899,7 +900,7 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
         };
         BoardChangeNotifier notifier = new();
         BoardRuntimeController runtime = new(config, notifier);
-        ConcurrencyCheckingCpuController slowCpu = new(delayMs: 120);
+        ConcurrencyCheckingCpuController slowCpu = new(delayMs: 0, useGate: true);
 
         PerformancePlanService service = new(
             Path.Combine(dataDir, "performance-plan.json"),
@@ -919,12 +920,13 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
             sendSystemNotification: false,
             CancellationToken.None);
 
-        // 等待在途任务进入 CPU 设置阶段后并发 Dispose
-        await Task.Delay(30);
+        // 确定性等待在途任务进入 CPU 设置阶段后并发 Dispose，随后放行在途调用
+        await slowCpu.WaitEnteredAsync();
         service.Dispose();
         service.Dispose(); // 幂等
+        slowCpu.Release();
 
-        PerformancePlanEventRecord completed = await inFlight;
+        PerformancePlanEventRecord completed = await inFlight.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         Assert.True(completed.Succeeded);
 
         // 释放后新调用应明确抛出 ObjectDisposedException
@@ -935,15 +937,25 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
     private sealed class ConcurrencyCheckingCpuController : ISystemCpuPerformanceController
     {
         private readonly int _delayMs;
+        private readonly bool _useGate;
+        private readonly TaskCompletionSource<bool> _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _inFlight;
         private int _maxConcurrent;
         private int _totalCalls;
 
-        public ConcurrencyCheckingCpuController(int delayMs) => _delayMs = delayMs;
+        public ConcurrencyCheckingCpuController(int delayMs, bool useGate = false)
+        {
+            _delayMs = delayMs;
+            _useGate = useGate;
+        }
 
         public bool IsSupported => true;
         public int MaxConcurrentCalls => Volatile.Read(ref _maxConcurrent);
         public int TotalCalls => Volatile.Read(ref _totalCalls);
+
+        public Task WaitEnteredAsync() => _entered.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
+        public void Release() => _release.TrySetResult(true);
 
         public Task<int?> GetMaxCpuPerformancePercentAsync(CancellationToken cancellationToken)
             => Task.FromResult<int?>(100);
@@ -953,9 +965,17 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
             Interlocked.Increment(ref _totalCalls);
             int current = Interlocked.Increment(ref _inFlight);
             UpdateMax(ref _maxConcurrent, current);
+            _entered.TrySetResult(true);
             try
             {
-                await Task.Delay(_delayMs, cancellationToken).ConfigureAwait(false);
+                if (_useGate)
+                {
+                    await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else if (_delayMs > 0)
+                {
+                    await Task.Delay(_delayMs, cancellationToken).ConfigureAwait(false);
+                }
                 return (true, null);
             }
             finally

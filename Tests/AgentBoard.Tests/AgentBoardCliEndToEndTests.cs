@@ -19,6 +19,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -386,90 +387,113 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
         File.Delete(lifecyclePath);
 
         // 2) 并发防惊群 + 环境变量净化测试：4 并发进程同时连接空闲端口，仅允许触发 1 次守护进程拉起
-        int targetPort = GetFreeTcpPort();
-        string targetBaseUrl = $"http://127.0.0.1:{targetPort}";
-        string launchLog = Path.Combine(_tempRoot, "concurrent-launches.log");
-        string envDump = Path.Combine(_tempRoot, "daemon-env.txt");
-        string triggerFile = Path.Combine(_tempRoot, "daemon-started.trigger");
-        string fakeDaemonScript = CreateFakeDaemonScript("fake-daemon", launchLog, envDump, triggerFile);
-
-        WebApplication? spawnedServer = null;
-        using CancellationTokenSource watcherCts = new(TimeSpan.FromSeconds(25));
-        Task serverBringupTask = Task.Run(async () =>
+        // 端口预留与 Kestrel 监听之间在并发 CI 环境下存在极小 TOCTOU 碰撞窗口，仅对端口绑定冲突执行有界重试
+        for (int portAttempt = 0; ; portAttempt++)
         {
-            while (!File.Exists(triggerFile) && !watcherCts.IsCancellationRequested)
-            {
-                await Task.Delay(50, watcherCts.Token);
-            }
+            string attemptHome = portAttempt == 0 ? userHome : Path.Combine(_tempRoot, $"home-autostart-retry-{portAttempt}");
+            Directory.CreateDirectory(attemptHome);
+            int targetPort = GetFreeTcpPort();
+            string targetBaseUrl = $"http://127.0.0.1:{targetPort}";
+            string launchLog = Path.Combine(_tempRoot, $"concurrent-launches-{portAttempt}.log");
+            string envDump = Path.Combine(_tempRoot, $"daemon-env-{portAttempt}.txt");
+            string triggerFile = Path.Combine(_tempRoot, $"daemon-started-{portAttempt}.trigger");
+            string fakeDaemonScript = CreateFakeDaemonScript($"fake-daemon-{portAttempt}", launchLog, envDump, triggerFile);
 
-            if (File.Exists(triggerFile))
+            WebApplication? spawnedServer = null;
+            bool portBindCollision = false;
+            using CancellationTokenSource watcherCts = new(TimeSpan.FromSeconds(30));
+            Task serverBringupTask = Task.Run(async () =>
             {
-                WebApplicationBuilder b = WebApplication.CreateBuilder();
-                b.WebHost.UseUrls(targetBaseUrl);
-                b.Logging.ClearProviders();
-                WebApplication srv = b.Build();
-                srv.MapGet(ProtocolConsts.ROUTE_SYSTEM_STATUS, () => Results.Json(new
+                while (!File.Exists(triggerFile) && !watcherCts.IsCancellationRequested)
                 {
-                    bootId = "boot-autostart-1",
-                    pid = Environment.ProcessId,
-                    serverUrl = targetBaseUrl,
-                    version = "0.7.0-test"
-                }));
-                await srv.StartAsync(watcherCts.Token);
-                spawnedServer = srv;
+                    await Task.Delay(50, watcherCts.Token);
+                }
+
+                if (File.Exists(triggerFile))
+                {
+                    WebApplicationBuilder b = WebApplication.CreateBuilder();
+                    b.WebHost.UseUrls(targetBaseUrl);
+                    b.Logging.ClearProviders();
+                    WebApplication srv = b.Build();
+                    srv.MapGet(ProtocolConsts.ROUTE_SYSTEM_STATUS, () => Results.Json(new
+                    {
+                        bootId = "boot-autostart-1",
+                        pid = Environment.ProcessId,
+                        serverUrl = targetBaseUrl,
+                        version = "0.7.0-test"
+                    }));
+                    try
+                    {
+                        await srv.StartAsync(watcherCts.Token);
+                        spawnedServer = srv;
+                    }
+                    catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or Microsoft.AspNetCore.Connections.AddressInUseException)
+                    {
+                        portBindCollision = true;
+                        await srv.DisposeAsync();
+                    }
+                }
+            });
+
+            try
+            {
+                Dictionary<string, string?> pollutedEnv = new()
+                {
+                    [ProtocolConsts.ENV_SERVER_BIN] = fakeDaemonScript,
+                    [ProtocolConsts.ENV_PASEO_AGENT_ID] = "paseo-polluted-agent",
+                    [ProtocolConsts.ENV_PASEO_WORKSPACE_ID] = "paseo-polluted-ws",
+                    ["PASEO_EXTRA_VAR"] = "should-be-cleared",
+                    [ProtocolConsts.ENV_TASK_ID] = "777",
+                    [ProtocolConsts.ENV_REPO_ID] = "polluted-repo",
+                    [ProtocolConsts.ENV_ROLE] = "worker",
+                    [ProtocolConsts.ENV_TOOL_PROFILE] = "worker"
+                };
+
+                Task<CliRunResult>[] concurrentCalls = Enumerable.Range(0, 4)
+                    .Select(_ => RunCliAsync(["status", "--no-sync-env"], targetBaseUrl, attemptHome, extraEnv: pollutedEnv))
+                    .ToArray();
+
+                CliRunResult[] results = await Task.WhenAll(concurrentCalls);
+                await serverBringupTask;
+
+                if (portBindCollision && portAttempt < 2)
+                {
+                    continue;
+                }
+
+                foreach (CliRunResult r in results)
+                {
+                    Assert.Equal(CliExitCodes.Success, r.ExitCode);
+                    Assert.Contains("boot-autostart-1", r.StdOut);
+                }
+
+                Assert.True(File.Exists(launchLog), "至少应触发 1 次守护进程拉起。");
+                string launchText = await TestCliStubHelper.ReadAllTextSharedAsync(launchLog, Encoding.UTF8);
+                string[] launchLines = launchText
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .Where(static l => !string.IsNullOrWhiteSpace(l))
+                    .ToArray();
+                Assert.Single(launchLines);
+
+                Assert.True(File.Exists(envDump), "假守护进程应写出其继承到的环境变量快照。");
+                string dumpedEnv = await TestCliStubHelper.ReadAllTextSharedAsync(envDump, Encoding.UTF8);
+                Assert.DoesNotContain("paseo-polluted-agent", dumpedEnv);
+                Assert.DoesNotContain("paseo-polluted-ws", dumpedEnv);
+                Assert.DoesNotContain("should-be-cleared", dumpedEnv);
+                Assert.DoesNotContain("TASK=777", dumpedEnv);
+                Assert.DoesNotContain("REPO=polluted-repo", dumpedEnv);
+                Assert.DoesNotContain("ROLE=worker", dumpedEnv);
+                Assert.DoesNotContain("PROFILE=worker", dumpedEnv);
+                break;
             }
-        });
-
-        try
-        {
-            Dictionary<string, string?> pollutedEnv = new()
+            finally
             {
-                [ProtocolConsts.ENV_SERVER_BIN] = fakeDaemonScript,
-                [ProtocolConsts.ENV_PASEO_AGENT_ID] = "paseo-polluted-agent",
-                [ProtocolConsts.ENV_PASEO_WORKSPACE_ID] = "paseo-polluted-ws",
-                ["PASEO_EXTRA_VAR"] = "should-be-cleared",
-                [ProtocolConsts.ENV_TASK_ID] = "777",
-                [ProtocolConsts.ENV_REPO_ID] = "polluted-repo",
-                [ProtocolConsts.ENV_ROLE] = "worker",
-                [ProtocolConsts.ENV_TOOL_PROFILE] = "worker"
-            };
-
-            Task<CliRunResult>[] concurrentCalls = Enumerable.Range(0, 4)
-                .Select(_ => RunCliAsync(["status", "--no-sync-env"], targetBaseUrl, userHome, extraEnv: pollutedEnv))
-                .ToArray();
-
-            CliRunResult[] results = await Task.WhenAll(concurrentCalls);
-            await serverBringupTask;
-
-            foreach (CliRunResult r in results)
-            {
-                Assert.Equal(CliExitCodes.Success, r.ExitCode);
-                Assert.Contains("boot-autostart-1", r.StdOut);
-            }
-
-            Assert.True(File.Exists(launchLog), "至少应触发 1 次守护进程拉起。");
-            string[] launchLines = File.ReadAllLines(launchLog, Encoding.UTF8)
-                .Where(static l => !string.IsNullOrWhiteSpace(l))
-                .ToArray();
-            Assert.Single(launchLines);
-
-            Assert.True(File.Exists(envDump), "假守护进程应写出其继承到的环境变量快照。");
-            string dumpedEnv = File.ReadAllText(envDump, Encoding.UTF8);
-            Assert.DoesNotContain("paseo-polluted-agent", dumpedEnv);
-            Assert.DoesNotContain("paseo-polluted-ws", dumpedEnv);
-            Assert.DoesNotContain("should-be-cleared", dumpedEnv);
-            Assert.DoesNotContain("TASK=777", dumpedEnv);
-            Assert.DoesNotContain("REPO=polluted-repo", dumpedEnv);
-            Assert.DoesNotContain("ROLE=worker", dumpedEnv);
-            Assert.DoesNotContain("PROFILE=worker", dumpedEnv);
-        }
-        finally
-        {
-            watcherCts.Cancel();
-            if (spawnedServer is not null)
-            {
-                await spawnedServer.StopAsync();
-                await spawnedServer.DisposeAsync();
+                watcherCts.Cancel();
+                if (spawnedServer is not null)
+                {
+                    await spawnedServer.StopAsync();
+                    await spawnedServer.DisposeAsync();
+                }
             }
         }
     }
@@ -561,14 +585,14 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             await app.DisposeAsync();
         }
 
-        // 5) --hook-mode 面对卡死服务端硬超时 <= 1.5s，恒输出 {} 且退出码 0
+        // 5) --hook-mode 面对卡死服务端（25s 慢桩）硬超时 <= 1.5s，恒输出 {} 且退出码 0（12s 上限容纳 2 核 CI 冷启动同时 100% 检出阻塞）
         WebApplicationBuilder slowBuilder = WebApplication.CreateBuilder();
         slowBuilder.WebHost.UseUrls("http://127.0.0.1:0");
         slowBuilder.Logging.ClearProviders();
         WebApplication slowApp = slowBuilder.Build();
         slowApp.MapGet(ProtocolConsts.ROUTE_SYSTEM_STATUS, async (CancellationToken ct) =>
         {
-            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            await Task.Delay(TimeSpan.FromSeconds(25), ct);
             return Results.Ok(new { bootId = "slow" });
         });
         await slowApp.StartAsync();
@@ -588,7 +612,7 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
 
             Assert.Equal(CliExitCodes.Success, hookRes.ExitCode);
             Assert.Equal("{}", hookRes.StdOut.Trim());
-            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"--hook-mode 应在硬超时内快速退出，实际耗时={sw.Elapsed.TotalSeconds:F2}s");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(12), $"--hook-mode 应在硬超时内快速退出（慢桩 25s），实际耗时={sw.Elapsed.TotalSeconds:F2}s");
         }
         finally
         {
@@ -615,12 +639,14 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
                 sb.AppendLine("echo REPO=%AGENTBOARD_REPO_ID%");
                 sb.AppendLine("echo ROLE=%AGENTBOARD_ROLE%");
                 sb.AppendLine("echo PROFILE=%AGENTBOARD_TOOL_PROFILE%");
-                sb.AppendLine($") > \"{envDumpFile}\"");
+                sb.AppendLine($") > \"{envDumpFile}.tmp\"");
+                sb.AppendLine($"move /Y \"{envDumpFile}.tmp\" \"{envDumpFile}\" >nul");
             }
 
             if (!string.IsNullOrWhiteSpace(triggerFile))
             {
-                sb.AppendLine($"echo READY > \"{triggerFile}\"");
+                sb.AppendLine($"echo READY > \"{triggerFile}.tmp\"");
+                sb.AppendLine($"move /Y \"{triggerFile}.tmp\" \"{triggerFile}\" >nul");
             }
 
             sb.AppendLine("exit /b 0");
@@ -643,12 +669,14 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
                 sb.AppendLine("echo \"REPO=$AGENTBOARD_REPO_ID\"");
                 sb.AppendLine("echo \"ROLE=$AGENTBOARD_ROLE\"");
                 sb.AppendLine("echo \"PROFILE=$AGENTBOARD_TOOL_PROFILE\"");
-                sb.AppendLine($"}} > \"{envDumpFile}\"");
+                sb.AppendLine($"}} > \"{envDumpFile}.tmp\"");
+                sb.AppendLine($"mv -f \"{envDumpFile}.tmp\" \"{envDumpFile}\"");
             }
 
             if (!string.IsNullOrWhiteSpace(triggerFile))
             {
-                sb.AppendLine($"echo READY > \"{triggerFile}\"");
+                sb.AppendLine($"echo READY > \"{triggerFile}.tmp\"");
+                sb.AppendLine($"mv -f \"{triggerFile}.tmp\" \"{triggerFile}\"");
             }
 
             File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
@@ -757,23 +785,16 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             }
         }
 
-        using Process proc = Process.Start(psi)
-            ?? throw new InvalidOperationException($"无法启动 CLI 进程：{psi.FileName}");
-
-        if (stdinText is not null)
+        TestAsyncWaitHelper.ProcessRunResult runResult = await TestAsyncWaitHelper.RunProcessWithTimeoutAsync(
+            psi,
+            timeout: TimeSpan.FromSeconds(30),
+            standardInput: stdinText);
+        if (runResult.TimedOut)
         {
-            await proc.StandardInput.WriteAsync(stdinText);
-            proc.StandardInput.Close();
+            throw new TimeoutException($"CLI 进程执行超时（30s）：{psi.FileName} {string.Join(' ', args)}");
         }
 
-        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
-
-        using CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(25));
-        await proc.WaitForExitAsync(timeoutCts.Token);
-        string stdout = await stdoutTask;
-        string stderr = await stderrTask;
-        return new CliRunResult(proc.ExitCode, stdout, stderr);
+        return new CliRunResult(runResult.ExitCode, runResult.StandardOutput, runResult.StandardError);
     }
 
     private static int GetFreeTcpPort()

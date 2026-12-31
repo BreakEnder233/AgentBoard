@@ -12,6 +12,7 @@ using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -450,17 +451,14 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         outsideDirtyOnDisk = true;
         File.WriteAllText(outsideFile, "leaked-out-of-scope-edit\n", new UTF8Encoding(false));
 
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
         bool cleanAfterLeak = true;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            cleanAfterLeak = await provider.VerifyCleanAsync(task, CancellationToken.None);
-            if (!cleanAfterLeak)
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            async () =>
             {
-                break;
-            }
-            await Task.Delay(25);
-        }
+                cleanAfterLeak = await provider.VerifyCleanAsync(task, CancellationToken.None);
+                return !cleanAfterLeak;
+            },
+            failureMessage: "等待 SVN watcher 捕获越界文件改动并使 VerifyCleanAsync 返回 false 超时");
 
         Assert.False(cleanAfterLeak);
         string[] leakArgs = fakeSvn.StatusArgHistory[^1];

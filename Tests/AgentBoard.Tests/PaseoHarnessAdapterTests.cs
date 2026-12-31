@@ -547,7 +547,7 @@ public sealed class PaseoHarnessAdapterTests
 
         PaseoHarnessAdapter adapter = new(runner)
         {
-            UsageBackfillMaxWait = TimeSpan.FromSeconds(2),
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(10),
             UsageBackfillPollInterval = TimeSpan.FromMilliseconds(20)
         };
 
@@ -573,7 +573,7 @@ public sealed class PaseoHarnessAdapterTests
 
         PaseoHarnessAdapter adapterNoUsage = new(runnerNoUsage)
         {
-            UsageBackfillMaxWait = TimeSpan.FromSeconds(3),
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(10),
             UsageBackfillPollInterval = TimeSpan.FromMilliseconds(250)
         };
 
@@ -590,7 +590,7 @@ public sealed class PaseoHarnessAdapterTests
 
         PaseoHarnessAdapter adapterFromLogs = new(runnerFromLogs)
         {
-            UsageBackfillMaxWait = TimeSpan.FromSeconds(3),
+            UsageBackfillMaxWait = TimeSpan.FromSeconds(10),
             UsageBackfillPollInterval = TimeSpan.FromMilliseconds(250)
         };
 
@@ -626,7 +626,7 @@ public sealed class PaseoHarnessAdapterTests
 
         PaseoHarnessAdapter adapter = new(runner)
         {
-            UsageBackfillMaxWait = TimeSpan.FromMilliseconds(60),
+            UsageBackfillMaxWait = TimeSpan.FromMilliseconds(400),
             UsageBackfillPollInterval = TimeSpan.FromMilliseconds(20)
         };
 

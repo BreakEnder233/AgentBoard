@@ -16,6 +16,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -33,7 +34,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempDir);
         try
         {
             if (Directory.Exists(_tempDir))
@@ -60,7 +61,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         ExpandedVerifyStep failStep = new() { DisplayCommand = "fail-step", ShellCommand = "exit 1", ParallelPolicy = Enum_TestParallelPolicy.LogicFast, ParallelBatchId = "b1" };
         ExpandedVerifyStep slowStep = new() { DisplayCommand = "slow-step", ShellCommand = "slow", ParallelPolicy = Enum_TestParallelPolicy.LogicFast, ParallelBatchId = "b1" };
 
-        FailFastControllableRunner ffRunner = new(failCommandContains: "exit 1");
+        FailFastControllableRunner ffRunner = new(failCommandContains: "exit 1", waitForSlowBeforeFail: true, slowBlocksUntilCancelled: true);
         VerifyBatchRunOutcome ffOutcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
         {
             Steps = [failStep, slowStep],
@@ -78,7 +79,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         Assert.Contains("Fail-Fast 提前终止", ffOutcome.FailureMessage);
 
         // 验证关闭 FailFastInBatch=false 时允许同批次全部运行完
-        FailFastControllableRunner noFfRunner = new(failCommandContains: "exit 1");
+        FailFastControllableRunner noFfRunner = new(failCommandContains: "exit 1", waitForSlowBeforeFail: true, slowBlocksUntilCancelled: false);
         VerifyBatchRunOutcome noFfOutcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
         {
             Steps = [failStep, slowStep],
@@ -94,7 +95,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
 
         // 外部 CancellationToken 取消仍正常向上抛出 OperationCanceledException
         using CancellationTokenSource externalCts = new();
-        FailFastControllableRunner cancelRunner = new(failCommandContains: "never")
+        FailFastControllableRunner cancelRunner = new(failCommandContains: "never", waitForSlowBeforeFail: false, slowBlocksUntilCancelled: true)
         {
             OnSlowEntered = () => externalCts.Cancel()
         };
@@ -915,8 +916,14 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         return JsonDocument.Parse(raw);
     }
 
-    private sealed class FailFastControllableRunner(string failCommandContains) : IProcessRunner
+    private sealed class FailFastControllableRunner(
+        string failCommandContains,
+        bool waitForSlowBeforeFail = true,
+        bool slowBlocksUntilCancelled = true) : IProcessRunner
     {
+        private readonly TaskCompletionSource<bool> _slowEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _failCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public bool SlowCancelledByToken { get; private set; }
         public bool SlowFinishedBeforeReturn { get; private set; }
         public Action? OnSlowEntered { get; set; }
@@ -928,14 +935,26 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         {
             if (shellCommand.Contains(failCommandContains, StringComparison.OrdinalIgnoreCase))
             {
-                await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+                if (waitForSlowBeforeFail)
+                {
+                    await _slowEntered.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                _failCompleted.TrySetResult(true);
                 return new CommandExecutionResult { ExitCode = 1, StandardError = "boom" };
             }
 
+            _slowEntered.TrySetResult(true);
             OnSlowEntered?.Invoke();
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(failCommandContains == "never" ? 5_000 : 800), cancellationToken).ConfigureAwait(false);
+                if (slowBlocksUntilCancelled)
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _failCompleted.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout, cancellationToken).ConfigureAwait(false);
+                }
                 return new CommandExecutionResult { ExitCode = 0, StandardOutput = "slow ok" };
             }
             catch (OperationCanceledException)
@@ -960,7 +979,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         public Task WaitEnteredAsync(long taskId, string workingDirectory)
         {
             TaskCompletionSource<bool> tcs = _entered.GetOrAdd(workingDirectory, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
-            return tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return tcs.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         }
 
         public void ResetGates()

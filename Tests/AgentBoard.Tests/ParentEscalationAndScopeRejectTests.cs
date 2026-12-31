@@ -14,6 +14,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -317,10 +318,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
             Content = "Godot 仅有一行引用 db.CarverDefs，请父单裁决是否允许兼容保留或调整范围。"
         });
 
-        for (int i = 0; i < 40 && adapter.SentPrompts.Count == 0; i++)
-        {
-            await Task.Delay(25);
-        }
+        await adapter.WaitForFirstPromptAsync();
 
         Assert.Single(adapter.SentPrompts);
         Assert.Equal("designer-session-404", adapter.SentPrompts[0].SessionId);
@@ -578,7 +576,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
             string scriptPath = Path.Combine(_tempRoot, "cli-resume-stub.cmd");
             await File.WriteAllTextAsync(
                 scriptPath,
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif /I \"%~1\"==\"resume\" (\r\n  > \"%~2\" echo %~3^|%~4\r\n)\r\nexit /b 0\r\n",
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif /I \"%~1\"==\"resume\" (\r\n  > \"%~2.tmp\" echo %~3^|%~4\r\n  move /Y \"%~2.tmp\" \"%~2\" >nul\r\n)\r\nexit /b 0\r\n",
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             exe = scriptPath;
             launchArgs = ["launch"];
@@ -588,7 +586,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         {
             exe = "sh";
             launchArgs = ["-c", "exit 0"];
-            resumeArgs = ["-c", $"printf '%s|%s' '{{sessionId}}' '{{prompt}}' > \"{outputFile}\""];
+            resumeArgs = ["-c", $"printf '%s|%s' '{{sessionId}}' '{{prompt}}' > \"{outputFile}.tmp\" && mv -f \"{outputFile}.tmp\" \"{outputFile}\""];
         }
 
         CliHarnessAdapter adapter = new(new CliHarnessProfile
@@ -614,18 +612,11 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         bool resumed = await adapter.SendPromptToSessionAsync(launched.SessionId, "review-child-391", CancellationToken.None);
         Assert.True(resumed);
 
-        for (int i = 0; i < 300; i++)
-        {
-            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(launched.SessionId, CancellationToken.None);
-            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(outputFile))
-            {
-                break;
-            }
-            await Task.Delay(50);
-        }
-
-        Assert.True(File.Exists(outputFile), $"等待恢复 CLI 输出文件超时：{outputFile}");
-        string recorded = (await File.ReadAllTextAsync(outputFile)).Trim();
+        string recorded = (await TestCliStubHelper.WaitForCaptureFileAsync(
+            outputFile,
+            adapter: adapter,
+            sessionId: launched.SessionId,
+            requiredMarker: null)).Trim();
         Assert.Contains(launched.SessionId, recorded, StringComparison.Ordinal);
         Assert.Contains("review-child-391", recorded, StringComparison.Ordinal);
     }
@@ -668,6 +659,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
     private sealed class FakeHarnessAdapter(bool sendPromptResult) : IHarnessAdapter
     {
         private int _launchSeq;
+        private readonly TaskCompletionSource<bool> _firstPromptSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string Name => "fake";
         public bool IsAvailable => true;
         public string StatusSummary => "ok";
@@ -678,6 +670,8 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         };
         public List<(string SessionId, string Prompt)> SentPrompts { get; } = [];
         public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
+
+        public Task WaitForFirstPromptAsync() => _firstPromptSent.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
         {
@@ -694,6 +688,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
         {
             SentPrompts.Add((sessionId, prompt));
+            _firstPromptSent.TrySetResult(true);
             return Task.FromResult(sendPromptResult);
         }
 

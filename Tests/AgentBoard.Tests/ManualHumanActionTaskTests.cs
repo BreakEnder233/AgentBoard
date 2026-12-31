@@ -246,7 +246,9 @@ public sealed class ManualHumanActionTaskTests : IDisposable
         Assert.Equal(Enum_WaitKind.HumanAction, created.WaitKind);
 
         // 等待异步桌面通知完成（默认开启 NotifyOnHumanActionReady = true）
-        await WaitUntilAsync(() => notificationSender.Messages.Count >= 1, TimeSpan.FromSeconds(5));
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => notificationSender.Messages.Count >= 1,
+            failureMessage: "等待人工工单异步桌面通知超时");
         Assert.Contains(notificationSender.Messages, m => m.Title.Contains("待人工处理") && m.Message.Contains($"#{manualTaskId}"));
 
         // 2) AI 通过 CLI 通道可以修改人工工单描述
@@ -405,7 +407,9 @@ public sealed class ManualHumanActionTaskTests : IDisposable
         Assert.Empty(sender.Messages);
 
         ctx.BoardService.PublishTask(first.Id);
-        await WaitUntilAsync(() => sender.Messages.Count >= 1, TimeSpan.FromSeconds(5));
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => sender.Messages.Count >= 1,
+            failureMessage: "等待首次人工工单桌面通知超时");
         Assert.Single(sender.Messages);
 
         // 关闭开关并验证持久化与 payload 透出
@@ -437,7 +441,9 @@ public sealed class ManualHumanActionTaskTests : IDisposable
             ExecutionMode = Enum_ExecutionMode.Manual,
             PublishImmediately = true
         });
-        await WaitUntilAsync(() => sender.Messages.Count >= 2, TimeSpan.FromSeconds(5));
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => sender.Messages.Count >= 2,
+            failureMessage: "等待恢复通知后第 2 条桌面通知超时");
         Assert.Equal(2, sender.Messages.Count);
     }
 
@@ -457,19 +463,11 @@ public sealed class ManualHumanActionTaskTests : IDisposable
         return doc.RootElement.GetProperty("Id").GetInt64();
     }
 
-    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
-    {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (predicate())
-            {
-                return;
-            }
-            await Task.Delay(25);
-        }
-        Assert.True(predicate(), "等待条件在超时时间内未满足。");
-    }
+    private static Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+        => TestAsyncWaitHelper.WaitUntilAsync(
+            predicate,
+            timeout: timeout < TestAsyncWaitHelper.DefaultTimeout ? TestAsyncWaitHelper.DefaultTimeout : timeout,
+            failureMessage: "等待条件在超时时间内未满足");
 
     private sealed class RecordingNotificationSender : ISystemNotificationSender
     {

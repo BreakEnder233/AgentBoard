@@ -13,6 +13,7 @@ using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -285,7 +286,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
         string okScript = OperatingSystem.IsWindows()
             ? "Write-Output \"[CP] $([Console]::OutputEncoding.CodePage)/$($OutputEncoding.CodePage)\"; Write-Output '{\"hasIssues\":false,\"summary\":\"健康检查通过\",\"tasks\":[]}'"
             : "echo '[LOG] start'; echo '{\"hasIssues\":false,\"summary\":\"健康检查通过\",\"tasks\":[]}'";
-        ScheduledPrecheckExecutionResult okRes = await runner.RunAsync(okScript, _tempDir, TimeSpan.FromSeconds(15), CancellationToken.None);
+        ScheduledPrecheckExecutionResult okRes = await runner.RunAsync(okScript, _tempDir, TimeSpan.FromSeconds(30), CancellationToken.None);
 
         Assert.Equal(0, okRes.ExitCode);
         Assert.False(okRes.TimedOut);
@@ -317,7 +318,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
         _stubRunner.EnqueueWaiter(gate.Task);
 
         Task<ScheduleTriggerResult> runningTrigger = _scheduleService.TriggerNowAsync(slowSchedule.Id, t0.AddMinutes(10));
-        await _stubRunner.WaitUntilEnteredAsync(TimeSpan.FromSeconds(3));
+        await _stubRunner.WaitUntilEnteredAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         // 锁外异步执行期间，查询、更新和认领均不被阻塞，且不会重复认领正在跑的定时任务
         IReadOnlyList<ScheduledTaskItem> all = _scheduleService.GetAllSchedules();
@@ -548,9 +549,9 @@ public sealed class ScheduledPrecheckTests : IDisposable
         using CancellationTokenSource cts = new();
         await bg.StartAsync(cts.Token);
 
-        await WaitUntilAsync(
+        await TestAsyncWaitHelper.WaitUntilAsync(
             () => _boardService.ListTasks().Any(t => t.ScheduledTaskId == fast.Id) && _stubRunner.EnteredCount == 1,
-            TimeSpan.FromSeconds(5));
+            failureMessage: "等待快速定时任务落库与慢任务进入前置检查超时");
         TaskItem createdFast = Assert.Single(_boardService.ListTasks());
         Assert.Equal(fast.Id, createdFast.ScheduledTaskId);
 
@@ -559,7 +560,9 @@ public sealed class ScheduledPrecheckTests : IDisposable
             ExitCode = 0,
             StandardOutput = """{"hasIssues":false,"summary":"慢任务完成","tasks":[]}"""
         });
-        await WaitUntilAsync(() => _scheduleService.GetSchedule(slow.Id)!.HealthySkipCount == 1, TimeSpan.FromSeconds(5));
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => _scheduleService.GetSchedule(slow.Id)!.HealthySkipCount == 1,
+            failureMessage: "等待慢定时任务记录 HealthySkipCount == 1 超时");
 
         cts.Cancel();
         await bg.StopAsync(CancellationToken.None);
@@ -621,19 +624,11 @@ public sealed class ScheduledPrecheckTests : IDisposable
         return JsonDocument.Parse(result.GetProperty("structuredContent").GetRawText());
     }
 
-    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
-    {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (predicate())
-            {
-                return;
-            }
-            await Task.Delay(25);
-        }
-        Assert.True(predicate(), "等待后台任务状态超时。");
-    }
+    private static Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+        => TestAsyncWaitHelper.WaitUntilAsync(
+            predicate,
+            timeout: timeout < TestAsyncWaitHelper.DefaultTimeout ? TestAsyncWaitHelper.DefaultTimeout : timeout,
+            failureMessage: "等待后台任务状态超时");
 
     private sealed class StubPrecheckRunner : IScheduledPrecheckRunner
     {

@@ -18,6 +18,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -395,11 +396,11 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             },
             CancellationToken.None);
 
-        await mergeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await mergeEntered.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         int cancelledDuringMerge = await queue.SuspendRunningTestsForHibernateAsync(CancellationToken.None);
         Assert.Equal(0, cancelledDuringMerge);
         releaseMerge.TrySetResult(true);
-        Assert.Equal("merge-preserved", await mergeVerifyTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("merge-preserved", await mergeVerifyTask.WaitAsync(TestAsyncWaitHelper.DefaultTimeout));
     }
 
     // 行为: AgentBoard/五大Harness中断能力位与会话原地续跑能力位矩阵及快照负载一致
@@ -657,6 +658,9 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         }, CancellationToken.None);
 
         Assert.True(File.Exists(storePath));
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            async () => (await adapterBeforeRestart.GetSessionStatusAsync(launched.SessionId, CancellationToken.None)).RunState == Enum_SessionRunState.Exited,
+            failureMessage: "等待重启前 Claude 假 CLI 进程退出超时");
 
         // 模拟服务重启：新实例无内存 _sessionWorkingDirs 且无 fallbackWorkingDir，必须从 claude-session-map.json 恢复工作目录
         CliHarnessAdapter adapterAfterRestart = new(BuildClaudeProfile(), fallbackWorkingDir: string.Empty);
@@ -707,7 +711,7 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         board.Runtime.SetHibernateState(hibernateActive: true, dispatchPaused: true, queuesPaused: true, persist: false);
         int suspended = await testQueue.SuspendRunningTestsForHibernateAsync(
             "休眠测试队列清空",
-            TimeSpan.FromSeconds(5),
+            TestAsyncWaitHelper.DefaultTimeout,
             CancellationToken.None);
         Assert.Equal(2, suspended);
         Assert.Equal(Enum_TestRunStatus.Cancelled, testQueue.GetRun(run1.RunId)?.Status);
@@ -734,7 +738,8 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             StringBuilder sb = new();
             sb.AppendLine("@echo off");
             sb.AppendLine("if /I \"%1\"==\"--resume\" (");
-            sb.AppendLine($"  > \"{resumeCapturePath}\" echo %2^|%4^|%CD%");
+            sb.AppendLine($"  > \"{resumeCapturePath}.tmp\" echo %2^|%4^|%CD%");
+            sb.AppendLine($"  move /Y \"{resumeCapturePath}.tmp\" \"{resumeCapturePath}\" >nul");
             sb.AppendLine("  exit /b 0");
             sb.AppendLine(")");
             sb.AppendLine("exit /b 0");
@@ -747,7 +752,8 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             StringBuilder sb = new();
             sb.AppendLine("#!/bin/sh");
             sb.AppendLine("if [ \"$1\" = \"--resume\" ]; then");
-            sb.AppendLine($"  printf '%s|%s|%s\\n' \"$2\" \"$4\" \"$(pwd)\" > \"{resumeCapturePath}\"");
+            sb.AppendLine($"  printf '%s|%s|%s\\n' \"$2\" \"$4\" \"$(pwd)\" > \"{resumeCapturePath}.tmp\"");
+            sb.AppendLine($"  mv -f \"{resumeCapturePath}.tmp\" \"{resumeCapturePath}\"");
             sb.AppendLine("  exit 0");
             sb.AppendLine("fi");
             sb.AppendLine("exit 0");
@@ -765,7 +771,8 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             StringBuilder sb = new();
             sb.AppendLine("@echo off");
             sb.AppendLine("if /I \"%1\"==\"exec\" if /I \"%2\"==\"resume\" (");
-            sb.AppendLine($"  > \"{resumeCapturePath}\" echo %3^|%4^|%CD%");
+            sb.AppendLine($"  > \"{resumeCapturePath}.tmp\" echo %3^|%4^|%CD%");
+            sb.AppendLine($"  move /Y \"{resumeCapturePath}.tmp\" \"{resumeCapturePath}\" >nul");
             sb.AppendLine("  exit /b 0");
             sb.AppendLine(")");
             if (!string.IsNullOrEmpty(emitStdout))
@@ -788,7 +795,8 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             StringBuilder sb = new();
             sb.AppendLine("#!/bin/sh");
             sb.AppendLine("if [ \"$1\" = \"exec\" ] && [ \"$2\" = \"resume\" ]; then");
-            sb.AppendLine($"  printf '%s|%s|%s\\n' \"$3\" \"$4\" \"$(pwd)\" > \"{resumeCapturePath}\"");
+            sb.AppendLine($"  printf '%s|%s|%s\\n' \"$3\" \"$4\" \"$(pwd)\" > \"{resumeCapturePath}.tmp\"");
+            sb.AppendLine($"  mv -f \"{resumeCapturePath}.tmp\" \"{resumeCapturePath}\"");
             sb.AppendLine("  exit 0");
             sb.AppendLine("fi");
             if (!string.IsNullOrEmpty(emitStdout))
@@ -806,21 +814,12 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         }
     }
 
-    private static async Task WaitUntilConditionAsync(Func<bool> predicate, string description, int timeoutMs = 15_000)
-    {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (predicate())
-            {
-                return;
-            }
-
-            await Task.Delay(30);
-        }
-
-        Assert.True(predicate(), $"等待条件超时：{description}");
-    }
+    private static Task WaitUntilConditionAsync(Func<bool> predicate, string description, int timeoutMs = 15_000)
+        => TestAsyncWaitHelper.WaitUntilAsync(
+            predicate,
+            timeout: TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 15_000)),
+            pollIntervalMs: 30,
+            failureMessage: $"等待条件超时：{description}");
 
     private TaskItem CreateRunningTaskWithWorktree(TaskBoardService board, string title, string wtFolder)
     {
@@ -837,16 +836,12 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _gates = new(StringComparer.OrdinalIgnoreCase);
         private int _startedCount;
 
-        public async Task WaitUntilStartedCountAsync(int expected)
-        {
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
-            while (Volatile.Read(ref _startedCount) < expected && DateTimeOffset.UtcNow < deadline)
-            {
-                await Task.Delay(20);
-            }
-
-            Assert.True(Volatile.Read(ref _startedCount) >= expected, $"等待测试进程启动数达到 {expected} 超时");
-        }
+        public Task WaitUntilStartedCountAsync(int expected)
+            => TestAsyncWaitHelper.WaitUntilAsync(
+                () => Volatile.Read(ref _startedCount) >= expected,
+                pollIntervalMs: 20,
+                failureMessage: $"等待测试进程启动数达到 {expected} 超时",
+                diagnosticsProvider: () => $"started={Volatile.Read(ref _startedCount)}");
 
         public Task<CommandExecutionResult> RunAsync(
             string executable,
@@ -930,34 +925,11 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             Task.FromResult<VcsCommitInspection?>(new VcsCommitInspection { TaskId = task.Id });
     }
 
-    private static async Task<string> WaitAndReadNonEmptyTextAsync(string path, string description, int timeoutMs = 15000)
-    {
-        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (File.Exists(path))
-            {
-                try
-                {
-                    using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using StreamReader reader = new(fs, Encoding.UTF8);
-                    string content = await reader.ReadToEndAsync();
-                    if (!string.IsNullOrWhiteSpace(content))
-                    {
-                        return content;
-                    }
-                }
-                catch (IOException)
-                {
-                    // Windows 子进程刚重定向文件时可能短暂独占句柄，重试等待释放。
-                }
-            }
-
-            await Task.Delay(30);
-        }
-
-        throw new TimeoutException($"等待超时：{description}（{path}）");
-    }
+    private static Task<string> WaitAndReadNonEmptyTextAsync(string path, string description, int timeoutMs = 25_000)
+        => TestCliStubHelper.WaitForCaptureFileAsync(
+            path,
+            timeout: TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 25_000)),
+            requiredMarker: null);
 
     private sealed class DummyPaseoCliRunner : IPaseoCliRunner
     {

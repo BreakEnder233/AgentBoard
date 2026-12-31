@@ -14,6 +14,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Engine;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -523,11 +524,10 @@ public sealed class Phase0EngineeringFixesTests : IDisposable
         board.MarkSubmittedForMerge(mergeTask.Id, "ready");
         runner.CompleteStep("step-one");
 
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (DateTimeOffset.UtcNow < deadline && queue.GetRun(devRun.RunId)?.Status != Enum_TestRunStatus.Queued)
-        {
-            await Task.Delay(20);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => queue.GetRun(devRun.RunId)?.Status == Enum_TestRunStatus.Queued,
+            failureMessage: "等待测试队列在让路后回归 Queued 超时",
+            diagnosticsProvider: () => $"status={queue.GetRun(devRun.RunId)?.Status}");
 
         IReadOnlyList<TestRunSpan> spans = timelineRepo.GetAllTestRunSpans();
         Assert.Contains(spans, s => s.RunId == devRun.RunId && s.Status == Enum_TestRunStatus.Yielded && s.EndedAtUtc.HasValue);
@@ -939,7 +939,7 @@ public sealed class Phase0EngineeringFixesTests : IDisposable
 
         public Task WaitStepStartedAsync(string cmd) =>
             _started.GetOrAdd(cmd, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
-                .Task.WaitAsync(TimeSpan.FromSeconds(5));
+                .Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         public void CompleteStep(string cmd) =>
             _release.GetOrAdd(cmd, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))

@@ -11,6 +11,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -27,7 +28,7 @@ public sealed class CoreEngineDecompositionTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempDir);
         try
         {
             if (Directory.Exists(_tempDir))
@@ -69,8 +70,8 @@ public sealed class CoreEngineDecompositionTests : IDisposable
         TaskCompletionSource<AdapterSessionStatus> firstGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         adapter.NextStatusTaskFactory = () => firstGate.Task;
 
-        Task<AdapterSessionStatus?> call1 = cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromSeconds(2));
-        Task<AdapterSessionStatus?> call2 = cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromSeconds(2));
+        Task<AdapterSessionStatus?> call1 = cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromSeconds(10));
+        Task<AdapterSessionStatus?> call2 = cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromSeconds(10));
         await adapter.WaitForProbeCountAsync(1);
 
         firstGate.SetResult(new AdapterSessionStatus
@@ -111,15 +112,13 @@ public sealed class CoreEngineDecompositionTests : IDisposable
 
         // 等待后台探测写入缓存后验证命中新值 v2
         AdapterSessionStatus? refreshed = null;
-        for (int i = 0; i < 40; i++)
-        {
-            refreshed = await cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromMilliseconds(50));
-            if (refreshed?.Summary == "v2")
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            async () =>
             {
-                break;
-            }
-            await Task.Delay(25);
-        }
+                refreshed = await cache.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None, TimeSpan.FromMilliseconds(50));
+                return refreshed?.Summary == "v2";
+            },
+            failureMessage: "等待后台探测刷新缓存至 v2 超时");
         Assert.Equal("v2", refreshed?.Summary);
 
         // 4) 终态或归档工单短路不探测
@@ -674,7 +673,7 @@ public sealed class CoreEngineDecompositionTests : IDisposable
             {
                 tcs.TrySetResult(true);
             }
-            return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return tcs.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
         }
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
@@ -725,7 +724,7 @@ public sealed class CoreEngineDecompositionTests : IDisposable
         public TaskCompletionSource<bool>? SendPromptGate { get; set; }
         public List<string> LiveSteeringPrompts { get; } = [];
 
-        public Task WaitEnteredSendPromptAsync() => _enteredSendPrompt.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        public Task WaitEnteredSendPromptAsync() => _enteredSendPrompt.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
             => Task.FromResult(new AdapterLaunchResult { SessionId = $"new-{Guid.NewGuid():N}", SessionTitle = request.SessionTitle });
@@ -772,7 +771,7 @@ public sealed class CoreEngineDecompositionTests : IDisposable
             Volatile.Write(ref _blockNext, 1);
         }
 
-        public Task WaitEnteredBlockingUpsertAsync() => _enteredBlocking.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        public Task WaitEnteredBlockingUpsertAsync() => _enteredBlocking.Task.WaitAsync(TestAsyncWaitHelper.DefaultTimeout);
 
         public void ReleaseBlockingUpsert() => _releaseGate.Set();
 
@@ -784,7 +783,7 @@ public sealed class CoreEngineDecompositionTests : IDisposable
             if (Interlocked.Exchange(ref _blockNext, 0) == 1)
             {
                 _enteredBlocking.TrySetResult(true);
-                _releaseGate.Wait(TimeSpan.FromSeconds(5));
+                _releaseGate.Wait(TestAsyncWaitHelper.DefaultTimeout);
             }
             UpsertedRunIds.Add(run.RunId);
         }

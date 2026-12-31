@@ -318,7 +318,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             ExplicitRepoIdOverride = "repo-env-1",
             ExplicitToolProfileOverride = "worker",
             FallbackCwdOverride = fallbackCwd,
-            RootsRequestTimeout = TimeSpan.FromMilliseconds(500)
+            RootsRequestTimeout = TimeSpan.FromSeconds(10)
         };
 
         await using InteractiveStdioPair stdioA = new();
@@ -341,11 +341,11 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             CancellationToken.None);
 
         await stdioA.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true}}}}""");
-        string? initReply = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? initReply = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(initReply);
 
         await stdioA.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
-        string? rootsReqLine = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? rootsReqLine = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(rootsReqLine);
         using (JsonDocument rootsReqDoc = JsonDocument.Parse(rootsReqLine!))
         {
@@ -368,7 +368,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         }
 
         await stdioA.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
-        string? listReply = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? listReply = await stdioA.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(listReply);
 
         stdioA.CompleteClientInput();
@@ -408,15 +408,15 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             CancellationToken.None);
 
         await stdioB.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}}}}""");
-        Assert.NotNull(await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(15)));
 
         await stdioB.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
         // 读取 bridge 发出的 roots/list 但故意不回复，立即发送 tools/list 验证有界超时回退
-        string? ignoredRootsReq = await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? ignoredRootsReq = await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.Contains("roots/list", ignoredRootsReq!, StringComparison.Ordinal);
 
         await stdioB.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
-        string? listReplyB = await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? listReplyB = await stdioB.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(listReplyB);
 
         stdioB.CompleteClientInput();
@@ -802,18 +802,17 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             CancellationToken.None);
 
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true}}}}""");
-        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(15)));
 
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
-        string? firstRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? firstRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         string firstRootsId = JsonDocument.Parse(firstRootsReq!).RootElement.GetProperty("id").GetString()!;
 
-        // 故意等超时后再经 notifications/roots/list_changed 刷新为 refreshedWorkspace，随后再发送第一轮的乱序迟到响应 lateWorkspace，
-        // 验证：1) 迟到响应绝不转发给后端 /mcp；2) 乱序旧响应绝不回滚覆盖已应用的新目录 refreshedWorkspace。
-        await Task.Delay(180);
+        // 故意不回复首轮 roots/list 并立即发送 notifications/roots/list_changed：
+        // 单飞状态机仅在首轮超时收尾后才会发出 secondRootsReq，从而以协议消息本身作为确定性屏障，无需固定 Task.Delay 盲等。
         int countBeforeRefresh = captured.Count;
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}""");
-        string? secondRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string? secondRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(15));
         Assert.Contains("roots/list", secondRootsReq!, StringComparison.Ordinal);
         string secondRootsId = JsonDocument.Parse(secondRootsReq!).RootElement.GetProperty("id").GetString()!;
         await stdio.ClientWriteLineAsync(JsonSerializer.Serialize(new
@@ -832,7 +831,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         }));
 
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
-        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
+        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(15)));
 
         stdio.CompleteClientInput();
         await loop;

@@ -544,11 +544,9 @@ public sealed class ServerEndpointsHttpParityTests
         }
 
         Task<HttpResponseMessage> waitTask = host.Client.GetAsync($"/api/tasks/{parentTask.Id}/wait-collaboration");
-        DateTimeOffset waiterDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (!gitCtx.CollaborationWaitHub.HasActiveWaiter(parentTask.Id) && DateTimeOffset.UtcNow < waiterDeadline)
-        {
-            await Task.Delay(20);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => gitCtx.CollaborationWaitHub.HasActiveWaiter(parentTask.Id),
+            failureMessage: "等待 CollaborationWaitHub 注册活跃等待者超时");
 
         using (HttpResponseMessage wakeResp = await host.Client.PostAsJsonAsync($"/api/tasks/{parentTask.Id}/force-wake", new
         {
@@ -561,7 +559,7 @@ public sealed class ServerEndpointsHttpParityTests
             Assert.True(doc.RootElement.GetProperty("wokeActiveWaiter").GetBoolean());
         }
 
-        using (HttpResponseMessage waitResp = await waitTask.WaitAsync(TimeSpan.FromSeconds(10)))
+        using (HttpResponseMessage waitResp = await waitTask.WaitAsync(TestAsyncWaitHelper.DefaultTimeout))
         {
             Assert.Equal(HttpStatusCode.OK, waitResp.StatusCode);
             using JsonDocument doc = JsonDocument.Parse(await waitResp.Content.ReadAsStringAsync());

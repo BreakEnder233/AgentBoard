@@ -10,6 +10,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -160,7 +161,7 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         // 2. 独占锁持有者（冲突修复单）不受普通让路阻塞，必须立刻开跑以尽快解锁合并队列。
         board.Runtime.SetMergeLockTaskId(lockTask.Id);
         TestRunRecord lockRun = queue.EnqueueTaskTestRun(lockTask.Id);
-        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+        await runner.WaitStepStartedAsync(1, TestAsyncWaitHelper.DefaultTimeout);
         runner.ReleaseAll();
         TestRunRecord lockDone = (await queue.WaitForCompletionAsync(lockRun.RunId, CancellationToken.None))!;
         Assert.Equal(Enum_TestRunStatus.Succeeded, lockDone.Status);
@@ -195,17 +196,16 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         TaskItem incomingMerge = CreateRunningTaskWithWorktree(board, "新到合并单", priority: 50);
 
         TestRunRecord devRun = queue.EnqueueTaskTestRun(devTask.Id);
-        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+        await runner.WaitStepStartedAsync(1, TestAsyncWaitHelper.DefaultTimeout);
 
         // 在第 1 分片运行期间有新单进入合并队列：放行第 1 分片后，应立刻在分片边界让出槽位，不继续跑第 2 分片。
         board.MarkSubmittedForMerge(incomingMerge.Id, "ready");
         runner.ReleaseStep(1);
 
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (DateTimeOffset.UtcNow < deadline && queue.GetRun(devRun.RunId)?.Status != Enum_TestRunStatus.Queued)
-        {
-            await Task.Delay(25);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => queue.GetRun(devRun.RunId)?.Status == Enum_TestRunStatus.Queued,
+            failureMessage: "等待多步测试在分片边界让出槽位回归 Queued 超时",
+            diagnosticsProvider: () => $"status={queue.GetRun(devRun.RunId)?.Status}");
 
         TestRunRecord paused = queue.GetRun(devRun.RunId)!;
         Assert.Equal(Enum_TestRunStatus.Queued, paused.Status);
@@ -242,7 +242,7 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         File.WriteAllText(coreTestsProjPath, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
 
         TestRunRecord runningRun = queue.EnqueueTaskTestRun(runningTask.Id);
-        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+        await runner.WaitStepStartedAsync(1, TestAsyncWaitHelper.DefaultTimeout);
 
         TestRunRecord heavyRun = queue.EnqueueTaskTestRun(heavyQueuedTask.Id);
 

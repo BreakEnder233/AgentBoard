@@ -15,6 +15,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -596,11 +597,9 @@ public sealed class SelfUpdateTests : IDisposable
             Assert.Equal(HttpStatusCode.Accepted, validResp.StatusCode);
         }
 
-        DateTimeOffset stopDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
-        while (!app.Lifetime.ApplicationStopping.IsCancellationRequested && DateTimeOffset.UtcNow < stopDeadline)
-        {
-            await Task.Delay(25);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => app.Lifetime.ApplicationStopping.IsCancellationRequested,
+            failureMessage: "等待 /api/system/shutdown 触发 ApplicationStopping 超时");
 
         Assert.True(app.Lifetime.ApplicationStopping.IsCancellationRequested);
     }
@@ -747,14 +746,14 @@ public sealed class SelfUpdateTests : IDisposable
             psi.ArgumentList.Add(arg);
         }
 
-        using Process proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("无法启动 git 进程。");
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(15000);
-        if (proc.ExitCode != 0)
+        TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(psi, TimeSpan.FromSeconds(30));
+        if (result.TimedOut)
         {
-            throw new InvalidOperationException($"git {string.Join(' ', args)} 失败（exit={proc.ExitCode}）：{stderr}\n{stdout}");
+            throw new TimeoutException($"git {string.Join(' ', args)} 执行超时（30s）：{result.StandardError}\n{result.StandardOutput}");
+        }
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} 失败（exit={result.ExitCode}）：{result.StandardError}\n{result.StandardOutput}");
         }
     }
 
