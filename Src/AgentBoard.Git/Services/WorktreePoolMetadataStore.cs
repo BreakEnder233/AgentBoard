@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Git.Services;
 
@@ -37,7 +38,7 @@ internal sealed class WorktreePoolMetadataStore
 
             try
             {
-                string json = File.ReadAllText(metaPath);
+                string json = VcsFileSystemHelper.ReadAllTextSharedWithRetry(metaPath);
                 WorktreePoolSlotMetadata? parsed = JsonSerializer.Deserialize<WorktreePoolSlotMetadata>(json, JsonOptions);
                 if (parsed is not null)
                 {
@@ -64,10 +65,8 @@ internal sealed class WorktreePoolMetadataStore
             string metaDir = GetMetadataRoot(worktreeRoot);
             Directory.CreateDirectory(metaDir);
             string metaPath = GetMetadataFilePath(worktreeRoot, metadata.SlotName);
-            string tempPath = $"{metaPath}{WorktreePoolConsts.META_TEMP_FILE_EXTENSION}";
             string json = JsonSerializer.Serialize(metadata, JsonOptions);
-            File.WriteAllText(tempPath, json);
-            File.Move(tempPath, metaPath, overwrite: true);
+            VcsFileSystemHelper.WriteTextAtomicWithRetry(metaPath, json);
         }
     }
 

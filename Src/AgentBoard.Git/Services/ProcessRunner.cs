@@ -6,6 +6,9 @@ namespace AgentBoard.Git.Services;
 
 public sealed class ProcessRunner : IProcessRunner
 {
+    private static readonly TimeSpan TimeoutStreamDrainWait = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan CancelStreamDrainWait = TimeSpan.FromMilliseconds(500);
+
     public Task<CommandExecutionResult> RunAsync(
         string fileName,
         IReadOnlyList<string> arguments,
@@ -49,8 +52,9 @@ public sealed class ProcessRunner : IProcessRunner
         process.Start();
         ProcessExecutionPolicyHelper.ApplyRunningProcessOptions(process, options);
 
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        using CancellationTokenSource streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(streamCts.Token);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(streamCts.Token);
 
         bool timedOut = false;
         if (ProcessTimeoutHelper.IsFinite(timeout))
@@ -70,6 +74,7 @@ public sealed class ProcessRunner : IProcessRunner
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                await DrainStreamsSafelyOnCancelAsync(stdoutTask, stderrTask, streamCts).ConfigureAwait(false);
                 throw;
             }
         }
@@ -82,12 +87,22 @@ public sealed class ProcessRunner : IProcessRunner
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                await DrainStreamsSafelyOnCancelAsync(stdoutTask, stderrTask, streamCts).ConfigureAwait(false);
                 throw;
             }
         }
 
-        string stdout = await SafeAwaitOutputAsync(stdoutTask).ConfigureAwait(false);
-        string stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+        string stdout;
+        string stderr;
+        if (timedOut)
+        {
+            (stdout, stderr) = await DrainTextStreamsBoundedAsync(stdoutTask, stderrTask, streamCts, TimeoutStreamDrainWait).ConfigureAwait(false);
+        }
+        else
+        {
+            stdout = await SafeAwaitOutputAsync(stdoutTask).ConfigureAwait(false);
+            stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+        }
 
         return new CommandExecutionResult
         {
@@ -140,8 +155,9 @@ public sealed class ProcessRunner : IProcessRunner
         process.Start();
         ProcessExecutionPolicyHelper.ApplyRunningProcessOptions(process, options);
 
-        Task<byte[]> stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream, cancellationToken);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        using CancellationTokenSource streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<byte[]> stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream, streamCts.Token);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(streamCts.Token);
 
         bool timedOut = false;
         if (ProcessTimeoutHelper.IsFinite(timeout))
@@ -161,6 +177,7 @@ public sealed class ProcessRunner : IProcessRunner
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                await DrainStreamsSafelyOnCancelAsync(stdoutTask, stderrTask, streamCts).ConfigureAwait(false);
                 throw;
             }
         }
@@ -173,12 +190,22 @@ public sealed class ProcessRunner : IProcessRunner
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                await DrainStreamsSafelyOnCancelAsync(stdoutTask, stderrTask, streamCts).ConfigureAwait(false);
                 throw;
             }
         }
 
-        byte[] stdoutBytes = await SafeAwaitBytesAsync(stdoutTask).ConfigureAwait(false);
-        string stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+        byte[] stdoutBytes;
+        string stderr;
+        if (timedOut)
+        {
+            (stdoutBytes, stderr) = await DrainRawStreamsBoundedAsync(stdoutTask, stderrTask, streamCts, TimeoutStreamDrainWait).ConfigureAwait(false);
+        }
+        else
+        {
+            stdoutBytes = await SafeAwaitBytesAsync(stdoutTask).ConfigureAwait(false);
+            stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+        }
 
         return new RawCommandExecutionResult
         {
@@ -187,6 +214,107 @@ public sealed class ProcessRunner : IProcessRunner
             StandardError = timedOut ? $"{stderr}\n命令执行超时（超过 {timeout.TotalSeconds:F0} 秒）。".Trim() : stderr,
             TimedOut = timedOut
         };
+    }
+
+    private static async Task<(string Stdout, string Stderr)> DrainTextStreamsBoundedAsync(
+        Task<string> stdoutTask,
+        Task<string> stderrTask,
+        CancellationTokenSource streamCts,
+        TimeSpan maxWait)
+    {
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(maxWait).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            TryCancelSafe(streamCts);
+        }
+        catch
+        {
+            // 单个流任务异常由下方分别安全读取，避免中断超时结果返回。
+        }
+
+        ObserveUnfinishedTask(stdoutTask);
+        ObserveUnfinishedTask(stderrTask);
+        string stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+        string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+        return (stdout, stderr);
+    }
+
+    private static async Task<(byte[] StdoutBytes, string Stderr)> DrainRawStreamsBoundedAsync(
+        Task<byte[]> stdoutTask,
+        Task<string> stderrTask,
+        CancellationTokenSource streamCts,
+        TimeSpan maxWait)
+    {
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(maxWait).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            TryCancelSafe(streamCts);
+        }
+        catch
+        {
+            // 单个流任务异常由下方分别安全读取，避免中断超时结果返回。
+        }
+
+        ObserveUnfinishedTask(stdoutTask);
+        ObserveUnfinishedTask(stderrTask);
+        byte[] stdoutBytes = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : [];
+        string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+        return (stdoutBytes, stderr);
+    }
+
+    private static async Task DrainStreamsSafelyOnCancelAsync(
+        Task stdoutTask,
+        Task stderrTask,
+        CancellationTokenSource streamCts)
+    {
+        TryCancelSafe(streamCts);
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(CancelStreamDrainWait).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 取消路径仅做有界安全排空，吞并 TimeoutException/OperationCanceledException/IOException 防止退出 using 泄漏异常。
+        }
+
+        ObserveUnfinishedTask(stdoutTask);
+        ObserveUnfinishedTask(stderrTask);
+    }
+
+    private static void TryCancelSafe(CancellationTokenSource cts)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch
+        {
+            // 忽略已释放/并发取消异常。
+        }
+    }
+
+    private static void ObserveUnfinishedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static async Task<byte[]> ReadAllBytesAsync(Stream stream, CancellationToken cancellationToken)

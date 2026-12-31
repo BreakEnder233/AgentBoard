@@ -33,6 +33,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
     private readonly InPlaceWorkspaceEngine.IsolationModeProbeCache _probeCache = new();
     private readonly InPlaceLeaseLockStore _leaseLockStore;
     private readonly InPlaceFileWatcherRegistry _watcherRegistry = new();
+    private readonly RefCountedAsyncLock _repoWriteLock = new();
+    private readonly ConcurrentDictionary<long, RefCountedAsyncLock> _manifestLocks = new();
 
     internal Func<TimeSpan, CancellationToken, Task> TransientNetworkRetryDelayAsync { get; set; } =
         static (delay, ct) => Task.Delay(delay, ct);
@@ -51,9 +53,15 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         _leaseLockStore = new InPlaceLeaseLockStore(config, InPlaceLeaseLockStore.SVN_MARKER_FILE);
     }
 
+    internal void SimulateWatcherOverflowForTest(long taskId) => _watcherRegistry.MarkOverflowed(taskId);
+
+    internal int? GetActiveWatcherBufferSizeForTest(long taskId) => _watcherRegistry.GetActiveWatcherBufferSizeForDiagnostics(taskId);
+
     public void Dispose()
     {
         _watcherRegistry.Dispose();
+        _repoWriteLock.RetireAndDisposeIfUnreferenced();
+        VcsFileSystemHelper.RetireAllKeyed(_manifestLocks);
         _snapshotEngine.Dispose();
     }
 
@@ -191,25 +199,36 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
     public async Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
     {
-        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
-        if (inPlaceManifest is not null)
+        SvnInPlaceManifest? probeManifest = TryLoadInPlaceManifest(task.Id);
+        if (probeManifest is not null)
         {
-            await InPlaceReleaseWorkflow.ExecuteAsync(
-                _config,
-                Enum_VcsKind.Svn,
-                task.Id,
-                treatAsDelivered: task.Status == Enum_TaskStatus.Done,
-                isDelivered: inPlaceManifest.IsDelivered,
-                isRolledBack: inPlaceManifest.IsRolledBack,
-                _leaseLockStore,
-                rollbackAsync: ct => RollbackInPlaceAsync(task, inPlaceManifest, ct),
-                markRolledBack: () => inPlaceManifest.IsRolledBack = true,
-                markDelivered: () => inPlaceManifest.IsDelivered = true,
-                saveManifest: () => SaveInPlaceManifest(task.Id, inPlaceManifest),
-                cancellationToken,
-                watcherRegistry: _watcherRegistry,
-                cleanupBackups: () => CleanBackupFoldersSafe(inPlaceManifest)).ConfigureAwait(false);
-            return;
+            using (await VcsFileSystemHelper.AcquireAsync(_repoWriteLock, cancellationToken).ConfigureAwait(false))
+            using (VcsFileSystemHelper.RefCountedLockHandle manifestGate = await VcsFileSystemHelper.AcquireKeyedAsync(_manifestLocks, task.Id, cancellationToken).ConfigureAwait(false))
+            {
+                SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+                if (inPlaceManifest is not null)
+                {
+                    await InPlaceReleaseWorkflow.ExecuteAsync(
+                        _config,
+                        Enum_VcsKind.Svn,
+                        task.Id,
+                        treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                        isDelivered: inPlaceManifest.IsDelivered,
+                        isRolledBack: inPlaceManifest.IsRolledBack,
+                        _leaseLockStore,
+                        rollbackAsync: ct => RollbackInPlaceAsync(task, inPlaceManifest, ct),
+                        markRolledBack: () => inPlaceManifest.IsRolledBack = true,
+                        markDelivered: () => inPlaceManifest.IsDelivered = true,
+                        saveManifest: () => SaveInPlaceManifest(task.Id, inPlaceManifest),
+                        cancellationToken,
+                        watcherRegistry: _watcherRegistry,
+                        cleanupBackups: () => CleanBackupFoldersSafe(inPlaceManifest)).ConfigureAwait(false);
+                    VcsFileSystemHelper.RetireKeyed(_manifestLocks, task.Id, manifestGate.Gate);
+                    return;
+                }
+
+                VcsFileSystemHelper.RetireKeyed(_manifestLocks, task.Id, manifestGate.Gate);
+            }
         }
 
         await _snapshotEngine.ReleaseIsolationAsync(task, deleteBranch, cancellationToken).ConfigureAwait(false);
@@ -408,7 +427,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is not null)
         {
-            await HydrateInPlaceExpandedScopesAsync(task.Id, inPlaceManifest, normalizedAddedPaths, cancellationToken).ConfigureAwait(false);
+            await HydrateInPlaceExpandedScopesAsync(task.Id, normalizedAddedPaths, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -421,29 +440,36 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
         CancellationToken cancellationToken)
     {
-        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
-        if (inPlaceManifest is not null)
+        using (await VcsFileSystemHelper.AcquireAsync(_repoWriteLock, cancellationToken).ConfigureAwait(false))
         {
-            return await ApplyInPlaceToBaselineAsync(
+            SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+            if (inPlaceManifest is not null)
+            {
+                using (await VcsFileSystemHelper.AcquireKeyedAsync(_manifestLocks, task.Id, cancellationToken).ConfigureAwait(false))
+                {
+                    SvnInPlaceManifest freshManifest = TryLoadInPlaceManifest(task.Id) ?? inPlaceManifest;
+                    return await ApplyInPlaceToBaselineAsync(
+                        task,
+                        freshManifest,
+                        expectedSubmittedCandidate,
+                        preCommitGuard,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            VcsApplyResult applyResult = await _snapshotEngine.ApplyToBaselineAsync(
                 task,
-                inPlaceManifest,
                 expectedSubmittedCandidate,
                 preCommitGuard,
                 cancellationToken).ConfigureAwait(false);
+
+            if (!applyResult.Succeeded)
+            {
+                return applyResult;
+            }
+
+            return await ApplySvnMetadataAndOptionalCommitAsync(task, applyResult, cancellationToken).ConfigureAwait(false);
         }
-
-        VcsApplyResult applyResult = await _snapshotEngine.ApplyToBaselineAsync(
-            task,
-            expectedSubmittedCandidate,
-            preCommitGuard,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!applyResult.Succeeded)
-        {
-            return applyResult;
-        }
-
-        return await ApplySvnMetadataAndOptionalCommitAsync(task, applyResult, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
@@ -650,188 +676,198 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         public VcsCandidateSnapshot? Current { get; set; }
     }
 
-    public Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
+    public async Task<VcsCheckpointRollbackResult> RollbackToCheckpointAsync(
         TaskItem task,
         string checkpointId,
         VcsCheckpointRollbackOptions? options,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(task);
-        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
-        if (inPlaceManifest is null)
+        SvnInPlaceManifest? probeManifest = TryLoadInPlaceManifest(task.Id);
+        if (probeManifest is null)
         {
-            return _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, options, cancellationToken);
+            return await _snapshotEngine.RollbackToCheckpointAsync(task, checkpointId, options, cancellationToken).ConfigureAwait(false);
         }
 
-        var strategy = new VcsCheckpointRollbackCoordinator.RollbackStrategy<SvnInPlaceRollbackContext>
+        using (await VcsFileSystemHelper.AcquireAsync(_repoWriteLock, cancellationToken).ConfigureAwait(false))
         {
-            PreserveLastWriteTicksOnDeltaWrite = true,
-            TrackDeletedDeltaPathsAsDirtyRemoved = true,
-            PrepareBeforeIdCheckAsync = _ =>
+            var strategy = new VcsCheckpointRollbackCoordinator.RollbackStrategy<SvnInPlaceRollbackContext>
             {
-                string repoRoot = RequireActiveSvnInPlaceWorkspace(task, inPlaceManifest);
-                return Task.FromResult(new SvnInPlaceRollbackContext
+                PreserveLastWriteTicksOnDeltaWrite = true,
+                TrackDeletedDeltaPathsAsDirtyRemoved = true,
+                PrepareBeforeIdCheckAsync = _ =>
                 {
-                    Manifest = inPlaceManifest,
-                    RepoRoot = repoRoot,
-                    IgnoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config)
-                });
-            },
-            CollectStateAsync = async (preCtx, _, ct) =>
-            {
-                SvnInPlaceRollbackContext ctx = preCtx!;
-                VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(ctx.Manifest, ct).ConfigureAwait(false);
-                ctx.Current = current;
-                VcsCheckpointRollbackCoordinator.RollbackExecutionState state = new()
-                {
-                    WorkDir = ctx.RepoRoot,
-                    CurrentGitHeadCommit = null,
-                    CurrentDelta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, ctx.RepoRoot)
-                };
-                return (ctx, state);
-            },
-            PreflightBaselineAsync = (ctx, cp, _, _) =>
-            {
-                List<string> missingBaselineFiles = [];
-                foreach (string rel in ctx.Current!.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-                {
-                    if (cp.DeltaFromBaseline.ContainsKey(rel))
+                    SvnInPlaceManifest freshManifest = TryLoadInPlaceManifest(task.Id)
+                        ?? throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 缺少 SVN 原地工作区清单。");
+                    string repoRoot = RequireActiveSvnInPlaceWorkspace(task, freshManifest, forRollback: true);
+                    return Task.FromResult(new SvnInPlaceRollbackContext
                     {
-                        continue;
-                    }
-
-                    if (ctx.Manifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty) &&
-                        preDirty.ExistedOnDisk)
+                        Manifest = freshManifest,
+                        RepoRoot = repoRoot,
+                        IgnoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config)
+                    });
+                },
+                CollectStateAsync = async (preCtx, _, ct) =>
+                {
+                    SvnInPlaceRollbackContext ctx = preCtx!;
+                    VcsCandidateSnapshot current = await CaptureInPlaceCandidateAsync(ctx.Manifest, ct).ConfigureAwait(false);
+                    ctx.Current = current;
+                    VcsCheckpointRollbackCoordinator.RollbackExecutionState state = new()
                     {
-                        if (string.IsNullOrWhiteSpace(ctx.Manifest.PreExistingBackupRootPath) ||
-                            string.IsNullOrWhiteSpace(preDirty.BackupRelativePath))
+                        WorkDir = ctx.RepoRoot,
+                        CurrentGitHeadCommit = null,
+                        CurrentDelta = VcsFileSystemHelper.BuildCheckpointDeltaMap(current, ctx.RepoRoot)
+                    };
+                    return (ctx, state);
+                },
+                PreflightBaselineAsync = (ctx, cp, _, _) =>
+                {
+                    List<string> missingBaselineFiles = [];
+                    foreach (string rel in ctx.Current!.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if (cp.DeltaFromBaseline.ContainsKey(rel))
                         {
-                            missingBaselineFiles.Add(rel);
                             continue;
                         }
 
-                        string preBackupFull = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.Manifest.PreExistingBackupRootPath, preDirty.BackupRelativePath);
-                        if (!File.Exists(preBackupFull))
+                        if (ctx.Manifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty) &&
+                            preDirty.ExistedOnDisk)
                         {
-                            missingBaselineFiles.Add(rel);
-                        }
-                    }
-                }
-
-                if (missingBaselineFiles.Count > 0)
-                {
-                    return Task.FromResult<VcsCheckpointRollbackResult?>(new VcsCheckpointRollbackResult
-                    {
-                        Succeeded = false,
-                        CheckpointId = cp.CheckpointId,
-                        ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
-                        ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] SVN 原地备份模式回滚前预检失败：以下预存脏文件缺少备份副本（已中止且零写入）：{string.Join("、", missingBaselineFiles.Take(8))}",
-                        MissingBaselineFiles = missingBaselineFiles
-                    });
-                }
-
-                return Task.FromResult<VcsCheckpointRollbackResult?>(null);
-            },
-            BeginMutationScope = _ => _watcherRegistry.Stop(task.Id, clearDirtyPaths: false),
-            RestoreNonCheckpointFilesAsync = async (ctx, cp, state, ct) =>
-            {
-                List<string> svnRevertCleanTargets = [];
-                foreach (string rel in ctx.Current!.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-                {
-                    if (cp.DeltaFromBaseline.ContainsKey(rel))
-                    {
-                        continue;
-                    }
-
-                    VcsFileEntry curEntry = ctx.Current.Files[rel];
-                    string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.RepoRoot, rel);
-
-                    // 1) PreExistingDirty：严禁执行 svn revert，必须从 PreExistingBackupRootPath 拷贝还原并恢复原始 ticks。
-                    if (ctx.Manifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty))
-                    {
-                        InPlaceWorkspaceEngine.RestoreOutcome outcome = InPlaceWorkspaceEngine.RestorePreExistingDirtyFile(
-                            ctx.RepoRoot,
-                            ctx.Manifest.PreExistingBackupRootPath,
-                            rel,
-                            preDirty.ExistedOnDisk,
-                            preDirty.BackupRelativePath,
-                            preDirty.LastWriteTicksUtc);
-                        if (outcome == InPlaceWorkspaceEngine.RestoreOutcome.Restored)
-                        {
-                            state.RestoredFiles.Add(rel);
-                        }
-                        else if (outcome == InPlaceWorkspaceEngine.RestoreOutcome.Deleted)
-                        {
-                            state.DeletedFiles.Add(rel);
-                        }
-                        state.PathsToRemoveDirty.Add(rel);
-                        continue;
-                    }
-
-                    // 2) 检查点后新建文件：删除前先 svn revert --depth=empty <rel> 清理潜在 svn add 调度态。
-                    bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
-                                        !ctx.Manifest.ScopeBackups.ContainsKey(rel) &&
-                                        !ctx.Manifest.StatIndex.ContainsKey(rel);
-                    if (isNewlyAdded)
-                    {
-                        await RunSvnSafeAsync(["revert", "--depth=empty", rel], ct).ConfigureAwait(false);
-                        if (VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, ctx.RepoRoot))
-                        {
-                            state.DeletedFiles.Add(rel);
-                        }
-                        state.PathsToRemoveDirty.Add(rel);
-                        continue;
-                    }
-
-                    // 3) 干净基线追踪文件：统一批处理 svn revert --depth=empty。
-                    svnRevertCleanTargets.Add(rel);
-                }
-
-                if (svnRevertCleanTargets.Count > 0)
-                {
-                    const int chunkSize = 100;
-                    for (int i = 0; i < svnRevertCleanTargets.Count; i += chunkSize)
-                    {
-                        List<string> chunk = svnRevertCleanTargets.Skip(i).Take(chunkSize).ToList();
-                        await RunSvnSafeAsync(["revert", "--depth=empty", .. chunk], ct).ConfigureAwait(false);
-
-                        foreach (string rel in chunk)
-                        {
-                            string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.RepoRoot, rel);
-                            if (ctx.Manifest.ScopeBackups.TryGetValue(rel, out var scopeEntry))
+                            if (string.IsNullOrWhiteSpace(ctx.Manifest.PreExistingBackupRootPath) ||
+                                string.IsNullOrWhiteSpace(preDirty.BackupRelativePath))
                             {
-                                InPlaceWorkspaceEngine.RestoreScopeBackupIfNeeded(targetPath, ctx.Manifest.ScopeBackupRootPath, scopeEntry, checkShaFirst: true);
-                            }
-                            else if (ctx.Manifest.StatIndex.TryGetValue(rel, out var statEntry) &&
-                                     File.Exists(targetPath) &&
-                                     statEntry.LastWriteTicksUtc > 0)
-                            {
-                                File.SetLastWriteTimeUtc(targetPath, new DateTime(statEntry.LastWriteTicksUtc, DateTimeKind.Utc));
+                                missingBaselineFiles.Add(rel);
+                                continue;
                             }
 
-                            state.RestoredFiles.Add(rel);
+                            string preBackupFull = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.Manifest.PreExistingBackupRootPath, preDirty.BackupRelativePath);
+                            if (!File.Exists(preBackupFull))
+                            {
+                                missingBaselineFiles.Add(rel);
+                            }
+                        }
+                    }
+
+                    if (missingBaselineFiles.Count > 0)
+                    {
+                        return Task.FromResult<VcsCheckpointRollbackResult?>(new VcsCheckpointRollbackResult
+                        {
+                            Succeeded = false,
+                            CheckpointId = cp.CheckpointId,
+                            ErrorCode = "CHECKPOINT_BASELINE_UNAVAILABLE",
+                            ErrorMessage = $"[CHECKPOINT_BASELINE_UNAVAILABLE] SVN 原地备份模式回滚前预检失败：以下预存脏文件缺少备份副本（已中止且零写入）：{string.Join("、", missingBaselineFiles.Take(8))}",
+                            MissingBaselineFiles = missingBaselineFiles
+                        });
+                    }
+
+                    return Task.FromResult<VcsCheckpointRollbackResult?>(null);
+                },
+                BeginMutationScope = _ => _watcherRegistry.Stop(task.Id, clearDirtyPaths: false),
+                RestoreNonCheckpointFilesAsync = async (ctx, cp, state, ct) =>
+                {
+                    List<string> svnRevertCleanTargets = [];
+                    foreach (string rel in ctx.Current!.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if (cp.DeltaFromBaseline.ContainsKey(rel))
+                        {
+                            continue;
+                        }
+
+                        VcsFileEntry curEntry = ctx.Current.Files[rel];
+                        string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.RepoRoot, rel);
+
+                        // 1) PreExistingDirty：严禁执行 svn revert，必须从 PreExistingBackupRootPath 拷贝还原并恢复原始 ticks。
+                        if (ctx.Manifest.PreExistingDirty.TryGetValue(rel, out SvnPreDirtyEntry? preDirty))
+                        {
+                            InPlaceWorkspaceEngine.RestoreOutcome outcome = InPlaceWorkspaceEngine.RestorePreExistingDirtyFile(
+                                ctx.RepoRoot,
+                                ctx.Manifest.PreExistingBackupRootPath,
+                                rel,
+                                preDirty.ExistedOnDisk,
+                                preDirty.BackupRelativePath,
+                                preDirty.LastWriteTicksUtc);
+                            if (outcome == InPlaceWorkspaceEngine.RestoreOutcome.Restored)
+                            {
+                                state.RestoredFiles.Add(rel);
+                            }
+                            else if (outcome == InPlaceWorkspaceEngine.RestoreOutcome.Deleted)
+                            {
+                                state.DeletedFiles.Add(rel);
+                            }
                             state.PathsToRemoveDirty.Add(rel);
+                            continue;
+                        }
+
+                        // 2) 检查点后新建文件：删除前先 svn revert --depth=empty <rel> 清理潜在 svn add 调度态。
+                        bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
+                                            !ctx.Manifest.ScopeBackups.ContainsKey(rel) &&
+                                            !ctx.Manifest.StatIndex.ContainsKey(rel);
+                        if (isNewlyAdded)
+                        {
+                            await RunSvnSafeAsync(["revert", "--depth=empty", rel], ct).ConfigureAwait(false);
+                            if (VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, ctx.RepoRoot))
+                            {
+                                state.DeletedFiles.Add(rel);
+                            }
+                            state.PathsToRemoveDirty.Add(rel);
+                            continue;
+                        }
+
+                        // 3) 干净基线追踪文件：统一批处理 svn revert --depth=empty。
+                        svnRevertCleanTargets.Add(rel);
+                    }
+
+                    if (svnRevertCleanTargets.Count > 0)
+                    {
+                        const int chunkSize = 100;
+                        for (int i = 0; i < svnRevertCleanTargets.Count; i += chunkSize)
+                        {
+                            List<string> chunk = svnRevertCleanTargets.Skip(i).Take(chunkSize).ToList();
+                            await RunSvnSafeAsync(["revert", "--depth=empty", .. chunk], ct).ConfigureAwait(false);
+
+                            foreach (string rel in chunk)
+                            {
+                                string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(ctx.RepoRoot, rel);
+                                if (ctx.Manifest.ScopeBackups.TryGetValue(rel, out var scopeEntry))
+                                {
+                                    InPlaceWorkspaceEngine.RestoreScopeBackupIfNeeded(targetPath, ctx.Manifest.ScopeBackupRootPath, scopeEntry, checkShaFirst: true);
+                                }
+                                else if (ctx.Manifest.StatIndex.TryGetValue(rel, out var statEntry) &&
+                                         File.Exists(targetPath) &&
+                                         statEntry.LastWriteTicksUtc > 0)
+                                {
+                                    File.SetLastWriteTimeUtc(targetPath, new DateTime(statEntry.LastWriteTicksUtc, DateTimeKind.Utc));
+                                }
+
+                                state.RestoredFiles.Add(rel);
+                                state.PathsToRemoveDirty.Add(rel);
+                            }
                         }
                     }
+
+                    return null;
+                },
+                EndMutationScope = (ctx, state) =>
+                {
+                    _watcherRegistry.RemoveDirtyPaths(task.Id, state.PathsToRemoveDirty);
+                    _watcherRegistry.Start(task.Id, ctx.RepoRoot, ctx.IgnoreRules, clearExistingDirty: false);
                 }
+            };
 
-                return null;
-            },
-            EndMutationScope = (ctx, state) =>
-            {
-                _watcherRegistry.RemoveDirtyPaths(task.Id, state.PathsToRemoveDirty);
-                _watcherRegistry.Start(task.Id, ctx.RepoRoot, ctx.IgnoreRules, clearExistingDirty: false);
-            }
-        };
-
-        return _checkpointCoordinator.ExecuteRollbackAsync(task, checkpointId, options, strategy, cancellationToken);
+            return await _checkpointCoordinator.ExecuteRollbackAsync(task, checkpointId, options, strategy, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private string RequireActiveSvnInPlaceWorkspace(TaskItem task, SvnInPlaceManifest inPlaceManifest)
+    private string RequireActiveSvnInPlaceWorkspace(TaskItem task, SvnInPlaceManifest inPlaceManifest, bool forRollback = false)
     {
         if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
         {
             throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task?.Id} 尚未绑定有效 SVN 原地工作区。");
+        }
+
+        if (forRollback && TaskStateMachine.IsTerminal(task.Status))
+        {
+            throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 已进入终态（{task.Status}），禁止执行检查点回滚。");
         }
 
         if (inPlaceManifest.IsDelivered || inPlaceManifest.IsRolledBack)
@@ -903,334 +939,363 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         WorkspaceSizeProbeResult probe,
         CancellationToken cancellationToken)
     {
-        EnsureAndAcquireInPlaceLock(task.Id);
-        try
+        using (await VcsFileSystemHelper.AcquireAsync(_repoWriteLock, cancellationToken).ConfigureAwait(false))
+        using (await VcsFileSystemHelper.AcquireKeyedAsync(_manifestLocks, task.Id, cancellationToken).ConfigureAwait(false))
         {
-            DateTimeOffset isolationStartedAtUtc = DateTimeOffset.UtcNow;
-            long totalStart = Stopwatch.GetTimestamp();
-            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-            string taskSnapshotDir = GetInPlaceTaskDir(task.Id);
-            string preExistingBackupDir = Path.Combine(taskSnapshotDir, "pre-existing");
-            string scopeBackupDir = Path.Combine(taskSnapshotDir, "scope-backup");
-            VcsFileSystemHelper.CleanDirectorySafe(preExistingBackupDir);
-            VcsFileSystemHelper.CleanDirectorySafe(scopeBackupDir);
-            Directory.CreateDirectory(preExistingBackupDir);
-            Directory.CreateDirectory(scopeBackupDir);
-
-            // 阶段 1：svn info 获取基线修订号
-            long svnInfoStart = Stopwatch.GetTimestamp();
-            string? svnRev = await TryGetSvnRevisionAsync(cancellationToken).ConfigureAwait(false);
-            double svnInfoMs = Stopwatch.GetElapsedTime(svnInfoStart).TotalMilliseconds;
-
-            ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
-            List<string> preBackupPatterns = InPlaceWorkspaceEngine.BuildPreBackupPatterns(task);
-
-            // 阶段 2：按 AllowedScopes / ContextRefs 定点执行 svn status 并备份既有脏文件
-            long svnStatusStart = Stopwatch.GetTimestamp();
-            Dictionary<string, SvnPreDirtyEntry> preExistingDirty = new(StringComparer.OrdinalIgnoreCase);
-            List<string> statusArgs = BuildSvnStatusArgs(repoRoot, preBackupPatterns, out List<string>? scopedTargets);
-            CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
-            if (statusRes is { Succeeded: true } && TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
+            EnsureAndAcquireInPlaceLock(task.Id);
+            try
             {
-                BackupPreExistingDirtyEntries(
-                    repoRoot,
-                    preExistingBackupDir,
-                    statusEntries,
-                    preExistingDirty,
-                    shouldInclude: null,
-                    cancellationToken);
-            }
-            double svnStatusMs = Stopwatch.GetElapsedTime(svnStatusStart).TotalMilliseconds;
+                DateTimeOffset isolationStartedAtUtc = DateTimeOffset.UtcNow;
+                long totalStart = Stopwatch.GetTimestamp();
+                string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+                string taskSnapshotDir = GetInPlaceTaskDir(task.Id);
+                string preExistingBackupDir = Path.Combine(taskSnapshotDir, "pre-existing");
+                string scopeBackupDir = Path.Combine(taskSnapshotDir, "scope-backup");
+                VcsFileSystemHelper.CleanDirectorySafe(preExistingBackupDir);
+                VcsFileSystemHelper.CleanDirectorySafe(scopeBackupDir);
+                Directory.CreateDirectory(preExistingBackupDir);
+                Directory.CreateDirectory(scopeBackupDir);
 
-            // 阶段 3：扫描并预备份批准范围（scopeBackup）内的干净基线文件
-            long scopeBackupStart = Stopwatch.GetTimestamp();
-            Dictionary<string, BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
-            bool scopeTruncated = false;
-            if (preBackupPatterns.Count > 0)
-            {
-                ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
-                (List<ProbedFileInfo> scopeFiles, scopeTruncated) = RepositorySizeProber.ScanFiles(
-                    repoRoot,
-                    ignoreRules,
-                    scopeRules,
-                    _config.SnapshotMaxFiles,
-                    _config.SnapshotMaxTotalBytes,
-                    throwOnLimit: false,
-                    cancellationToken);
+                ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
+                // 在 svn status 与扫描基线前先启动 FileSystemWatcher（64KB 缓冲 + Error 溢出标志），防止窗口期漏事件。
+                _watcherRegistry.Start(task.Id, repoRoot, ignoreRules, clearExistingDirty: true);
 
-                List<ProbedFileInfo> nonDirtyScopeFiles = scopeFiles
-                    .Where(f => !preExistingDirty.ContainsKey(f.RelativePath))
-                    .ToList();
-                InPlaceWorkspaceEngine.CopyFilesToBackupMap(nonDirtyScopeFiles, scopeBackupDir, scopeBackups, cancellationToken);
-            }
-            double scopeBackupMs = Stopwatch.GetElapsedTime(scopeBackupStart).TotalMilliseconds;
+                // 阶段 1：svn info 获取基线修订号
+                long svnInfoStart = Stopwatch.GetTimestamp();
+                string? svnRev = await TryGetSvnRevisionAsync(cancellationToken).ConfigureAwait(false);
+                double svnInfoMs = Stopwatch.GetElapsedTime(svnInfoStart).TotalMilliseconds;
 
-            // 阶段 4：StatIndex（已声明范围时直接跳过全仓扫描；未声明范围时默认在 InPlaceBackup 大仓模式下亦跳过，仅显式开启开关时构建）
-            long statIndexStart = Stopwatch.GetTimestamp();
-            Dictionary<string, StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
-            bool statTruncated = scopeTruncated;
-            bool fullStatIndexBuilt = false;
-            bool statSkipped = true;
-            if (preBackupPatterns.Count == 0 &&
-                _config.SvnInPlaceEnableFullStatIndex &&
-                _config.InPlaceStatIndexMaxFiles > 0)
-            {
-                statSkipped = false;
-                (List<ProbedFileInfo> allFiles, bool fullTruncated) = RepositorySizeProber.ScanFiles(
-                    repoRoot,
-                    ignoreRules,
-                    scopeRules: null,
-                    _config.InPlaceStatIndexMaxFiles,
-                    long.MaxValue,
-                    throwOnLimit: false,
-                    cancellationToken);
+                List<string> preBackupPatterns = InPlaceWorkspaceEngine.BuildPreBackupPatterns(task);
 
-                statTruncated = fullTruncated;
-                fullStatIndexBuilt = !fullTruncated;
-                foreach (ProbedFileInfo file in allFiles)
+                // 阶段 2：按 AllowedScopes / ContextRefs 定点执行 svn status 并备份既有脏文件
+                long svnStatusStart = Stopwatch.GetTimestamp();
+                Dictionary<string, SvnPreDirtyEntry> preExistingDirty = new(StringComparer.OrdinalIgnoreCase);
+                List<string> statusArgs = BuildSvnStatusArgs(repoRoot, preBackupPatterns, out List<string>? scopedTargets);
+                CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
+                if (statusRes is { Succeeded: true } && TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
                 {
-                    if (!preExistingDirty.ContainsKey(file.RelativePath) && !scopeBackups.ContainsKey(file.RelativePath))
+                    BackupPreExistingDirtyEntries(
+                        repoRoot,
+                        preExistingBackupDir,
+                        statusEntries,
+                        preExistingDirty,
+                        shouldInclude: null,
+                        cancellationToken);
+                }
+                double svnStatusMs = Stopwatch.GetElapsedTime(svnStatusStart).TotalMilliseconds;
+
+                // 阶段 3：扫描并预备份批准范围（scopeBackup）内的干净基线文件
+                long scopeBackupStart = Stopwatch.GetTimestamp();
+                Dictionary<string, BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
+                bool scopeTruncated = false;
+                if (preBackupPatterns.Count > 0)
+                {
+                    ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
+                    (List<ProbedFileInfo> scopeFiles, scopeTruncated) = RepositorySizeProber.ScanFiles(
+                        repoRoot,
+                        ignoreRules,
+                        scopeRules,
+                        _config.SnapshotMaxFiles,
+                        _config.SnapshotMaxTotalBytes,
+                        throwOnLimit: false,
+                        cancellationToken);
+
+                    List<ProbedFileInfo> nonDirtyScopeFiles = scopeFiles
+                        .Where(f => !preExistingDirty.ContainsKey(f.RelativePath))
+                        .ToList();
+                    InPlaceWorkspaceEngine.CopyFilesToBackupMap(nonDirtyScopeFiles, scopeBackupDir, scopeBackups, cancellationToken);
+                }
+                double scopeBackupMs = Stopwatch.GetElapsedTime(scopeBackupStart).TotalMilliseconds;
+
+                // 阶段 4：StatIndex（已声明范围时直接跳过全仓扫描；未声明范围时默认在 InPlaceBackup 大仓模式下亦跳过，仅显式开启开关时构建）
+                long statIndexStart = Stopwatch.GetTimestamp();
+                Dictionary<string, StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
+                bool statTruncated = scopeTruncated;
+                bool fullStatIndexBuilt = false;
+                bool statSkipped = true;
+                if (preBackupPatterns.Count == 0 &&
+                    _config.SvnInPlaceEnableFullStatIndex &&
+                    _config.InPlaceStatIndexMaxFiles > 0)
+                {
+                    statSkipped = false;
+                    (List<ProbedFileInfo> allFiles, bool fullTruncated) = RepositorySizeProber.ScanFiles(
+                        repoRoot,
+                        ignoreRules,
+                        scopeRules: null,
+                        _config.InPlaceStatIndexMaxFiles,
+                        long.MaxValue,
+                        throwOnLimit: false,
+                        cancellationToken);
+
+                    statTruncated = fullTruncated;
+                    fullStatIndexBuilt = !fullTruncated;
+                    foreach (ProbedFileInfo file in allFiles)
                     {
-                        statIndex[file.RelativePath] = new StatIndexEntry
+                        if (!preExistingDirty.ContainsKey(file.RelativePath) && !scopeBackups.ContainsKey(file.RelativePath))
                         {
-                            SizeBytes = file.SizeBytes,
-                            LastWriteTicksUtc = file.LastWriteTicksUtc
-                        };
+                            statIndex[file.RelativePath] = new StatIndexEntry
+                            {
+                                SizeBytes = file.SizeBytes,
+                                LastWriteTicksUtc = file.LastWriteTicksUtc
+                            };
+                        }
                     }
                 }
+                double statIndexMs = Stopwatch.GetElapsedTime(statIndexStart).TotalMilliseconds;
+
+                string statusDigest = preExistingDirty.Count == 0
+                    ? "clean"
+                    : TaskGovernanceService.ComputeBytesSha256(
+                        Encoding.UTF8.GetBytes(string.Join('\n', preExistingDirty.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))))[..8];
+                string baselineId = string.IsNullOrWhiteSpace(svnRev)
+                    ? $"svn-inplace:{statusDigest}"
+                    : $"r{svnRev}:inplace:{statusDigest}";
+
+                SvnInPlaceManifest manifest = new()
+                {
+                    BaselineId = baselineId,
+                    SvnRevision = svnRev,
+                    CreatedAtUtc = isolationStartedAtUtc,
+                    PreExistingBackupRootPath = preExistingBackupDir,
+                    ScopeBackupRootPath = scopeBackupDir,
+                    ScopedRoots = preBackupPatterns,
+                    PreExistingDirty = preExistingDirty,
+                    ScopeBackups = scopeBackups,
+                    StatIndex = statIndex,
+                    StatIndexTruncated = statTruncated,
+                    FullStatIndexBuilt = fullStatIndexBuilt
+                };
+                SaveInPlaceManifest(task.Id, manifest);
+
+                double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
+                _logger.LogInformation(
+                    "SVN 原地隔离完成：task=#{TaskId} total={TotalMs:F0}ms [svnInfo={SvnInfoMs:F0}ms, svnStatus={SvnStatusMs:F0}ms(targets={StatusTargets}, dirty={DirtyCount}), scopeBackup={ScopeBackupMs:F0}ms(files={ScopeFileCount}, truncated={ScopeTruncated}), statIndex={StatIndexMs:F0}ms(skipped={StatSkipped}, files={StatFileCount}, truncated={StatTruncated})]",
+                    task.Id,
+                    totalMs,
+                    svnInfoMs,
+                    svnStatusMs,
+                    scopedTargets is { Count: > 0 } ? $"{scopedTargets.Count}" : "full-repo",
+                    preExistingDirty.Count,
+                    scopeBackupMs,
+                    scopeBackups.Count,
+                    scopeTruncated,
+                    statIndexMs,
+                    statSkipped,
+                    statIndex.Count,
+                    statTruncated);
+
+                return new VcsWorkspaceLease
+                {
+                    WorkspacePath = repoRoot,
+                    BaselineId = baselineId,
+                    MetadataPath = GetInPlaceManifestPath(task.Id),
+                    IsInPlace = true,
+                    BackupPath = taskSnapshotDir,
+                    IsolationReason = probe.Reason
+                };
             }
-            double statIndexMs = Stopwatch.GetElapsedTime(statIndexStart).TotalMilliseconds;
-
-            string statusDigest = preExistingDirty.Count == 0
-                ? "clean"
-                : TaskGovernanceService.ComputeBytesSha256(
-                    Encoding.UTF8.GetBytes(string.Join('\n', preExistingDirty.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))))[..8];
-            string baselineId = string.IsNullOrWhiteSpace(svnRev)
-                ? $"svn-inplace:{statusDigest}"
-                : $"r{svnRev}:inplace:{statusDigest}";
-
-            SvnInPlaceManifest manifest = new()
+            catch
             {
-                BaselineId = baselineId,
-                SvnRevision = svnRev,
-                CreatedAtUtc = isolationStartedAtUtc,
-                PreExistingBackupRootPath = preExistingBackupDir,
-                ScopeBackupRootPath = scopeBackupDir,
-                ScopedRoots = preBackupPatterns,
-                PreExistingDirty = preExistingDirty,
-                ScopeBackups = scopeBackups,
-                StatIndex = statIndex,
-                StatIndexTruncated = statTruncated,
-                FullStatIndexBuilt = fullStatIndexBuilt
-            };
-            SaveInPlaceManifest(task.Id, manifest);
-            _watcherRegistry.Start(task.Id, repoRoot, ignoreRules);
-
-            double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
-            _logger.LogInformation(
-                "SVN 原地隔离完成：task=#{TaskId} total={TotalMs:F0}ms [svnInfo={SvnInfoMs:F0}ms, svnStatus={SvnStatusMs:F0}ms(targets={StatusTargets}, dirty={DirtyCount}), scopeBackup={ScopeBackupMs:F0}ms(files={ScopeFileCount}, truncated={ScopeTruncated}), statIndex={StatIndexMs:F0}ms(skipped={StatSkipped}, files={StatFileCount}, truncated={StatTruncated})]",
-                task.Id,
-                totalMs,
-                svnInfoMs,
-                svnStatusMs,
-                scopedTargets is { Count: > 0 } ? $"{scopedTargets.Count}" : "full-repo",
-                preExistingDirty.Count,
-                scopeBackupMs,
-                scopeBackups.Count,
-                scopeTruncated,
-                statIndexMs,
-                statSkipped,
-                statIndex.Count,
-                statTruncated);
-
-            return new VcsWorkspaceLease
-            {
-                WorkspacePath = repoRoot,
-                BaselineId = baselineId,
-                MetadataPath = GetInPlaceManifestPath(task.Id),
-                IsInPlace = true,
-                BackupPath = taskSnapshotDir,
-                IsolationReason = probe.Reason
-            };
-        }
-        catch
-        {
-            _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
-            ReleaseInPlaceLock(task.Id);
-            throw;
+                _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
+                ReleaseInPlaceLock(task.Id);
+                throw;
+            }
         }
     }
 
     private async Task HydrateInPlaceExpandedScopesAsync(
         long taskId,
-        SvnInPlaceManifest manifest,
         IReadOnlyList<string> addedPaths,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(manifest.PreExistingBackupRootPath))
+        using (await VcsFileSystemHelper.AcquireAsync(_repoWriteLock, cancellationToken).ConfigureAwait(false))
+        using (await VcsFileSystemHelper.AcquireKeyedAsync(_manifestLocks, taskId, cancellationToken).ConfigureAwait(false))
         {
-            manifest.PreExistingBackupRootPath = Path.Combine(GetInPlaceTaskDir(taskId), "pre-existing");
-        }
-        Directory.CreateDirectory(manifest.PreExistingBackupRootPath);
-
-        if (string.IsNullOrWhiteSpace(manifest.ScopeBackupRootPath))
-        {
-            manifest.ScopeBackupRootPath = Path.Combine(GetInPlaceTaskDir(taskId), "scope-backup");
-        }
-        Directory.CreateDirectory(manifest.ScopeBackupRootPath);
-
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-        ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
-        ScopePathMatcher.ScopeRuleSet existingScopeRules = ScopePathMatcher.Compile(manifest.ScopedRoots);
-        bool modified = false;
-
-        _watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
-
-        bool IsUnchangedSinceIsolationStart(string relPath)
-        {
-            // 隔离后由 FileSystemWatcher 实时捕获发生写入/重命名/删除的文件，必为本工单所改（不受 Windows 15.6ms NTFS 粗时钟影响）。
-            if (watchedDirty is not null && watchedDirty.ContainsKey(relPath))
+            SvnInPlaceManifest? manifest = TryLoadInPlaceManifest(taskId);
+            if (manifest is null)
             {
-                return false;
+                return;
             }
 
-            string full;
-            try
+            if (string.IsNullOrWhiteSpace(manifest.PreExistingBackupRootPath))
             {
-                full = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, relPath);
+                manifest.PreExistingBackupRootPath = Path.Combine(GetInPlaceTaskDir(taskId), "pre-existing");
             }
-            catch
-            {
-                return false;
-            }
+            Directory.CreateDirectory(manifest.PreExistingBackupRootPath);
 
-            if (!File.Exists(full))
+            if (string.IsNullOrWhiteSpace(manifest.ScopeBackupRootPath))
             {
-                return false;
+                manifest.ScopeBackupRootPath = Path.Combine(GetInPlaceTaskDir(taskId), "scope-backup");
             }
+            Directory.CreateDirectory(manifest.ScopeBackupRootPath);
 
-            FileInfo fi = new(full);
-            if (manifest.StatIndex.TryGetValue(relPath, out StatIndexEntry? origStat))
-            {
-                return fi.Length == origStat.SizeBytes && fi.LastWriteTimeUtc.Ticks == origStat.LastWriteTicksUtc;
-            }
+            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+            ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
+            ScopePathMatcher.ScopeRuleSet existingScopeRules = ScopePathMatcher.Compile(manifest.ScopedRoots);
+            bool modified = false;
 
-            if (manifest.FullStatIndexBuilt)
+            bool watcherOverflowed = _watcherRegistry.HasOverflowed(taskId);
+            if (watcherOverflowed)
             {
-                // FullStatIndexBuilt 为真却不在 StatIndex 中说明是隔离后新建文件，绝非任务前已脏文件。
-                return false;
+                _logger.LogWarning(
+                    "SVN 原地扩范围触发 fail-closed 保守保护：task=#{TaskId} FileSystemWatcher 已发生缓冲区溢出，拒绝将新扩范围文件补录进 PreExistingDirty/ScopeBackups。",
+                    taskId);
             }
 
-            // 未构建全仓 StatIndex（例如按 AllowedScopes 精准隔离的大仓模式）时，以隔离开始前采集的 CreatedAtUtc 作为第二层兜底。
-            return fi.LastWriteTimeUtc <= manifest.CreatedAtUtc.UtcDateTime;
-        }
+            _watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
 
-        // 1. 先对新扩路径执行定点 svn status --ignore-externals：
-        //    仅将“自隔离起点 StatIndex 未发生任何漂移”的原有脏文件补录进 PreExistingDirty 并备份；
-        //    若文件自隔离起点后已被本工单提前改脏/新建/删除（先改后扩），严禁写入 PreExistingDirty 或 ScopeBackups，
-        //    让 CaptureInPlaceCandidateAsync 真实上报改动且 ExportBaselineBytesAsync 回退 svn cat -r BASE 读取真实基线。
-        HashSet<string> currentlyDirtyPaths = new(StringComparer.OrdinalIgnoreCase);
-        List<string> statusArgs = BuildSvnStatusArgs(repoRoot, addedPaths, out _);
-        CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
-        int addedPreDirtyCount = 0;
-        if (statusRes is { Succeeded: true } &&
-            TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
-        {
-            foreach (SvnStatusEntry entry in statusEntries)
+            bool IsUnchangedSinceIsolationStart(string relPath)
             {
-                currentlyDirtyPaths.Add(entry.RelativePath);
-            }
-
-            addedPreDirtyCount = BackupPreExistingDirtyEntries(
-                repoRoot,
-                manifest.PreExistingBackupRootPath,
-                statusEntries,
-                manifest.PreExistingDirty,
-                shouldInclude: rel =>
-                    !manifest.PreExistingDirty.ContainsKey(rel) &&
-                    !manifest.ScopeBackups.ContainsKey(rel) &&
-                    (existingScopeRules.IsEmpty || !existingScopeRules.IsMatch(rel)) &&
-                    IsUnchangedSinceIsolationStart(rel),
-                cancellationToken);
-            if (addedPreDirtyCount > 0)
-            {
-                foreach (string preRel in manifest.PreExistingDirty.Keys)
+                // Watcher 缓冲区发生溢出时，无法证明新扩路径在隔离后未被修改，采取 fail-closed 保守保护。
+                if (watcherOverflowed)
                 {
-                    manifest.StatIndex.Remove(preRel);
+                    return false;
+                }
+
+                // 隔离后由 FileSystemWatcher 实时捕获发生写入/重命名/删除的文件，必为本工单所改（不受 Windows 15.6ms NTFS 粗时钟影响）。
+                if (watchedDirty is not null && watchedDirty.ContainsKey(relPath))
+                {
+                    return false;
+                }
+
+                string full;
+                try
+                {
+                    full = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, relPath);
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (!File.Exists(full))
+                {
+                    return false;
+                }
+
+                FileInfo fi = new(full);
+                if (manifest.StatIndex.TryGetValue(relPath, out StatIndexEntry? origStat))
+                {
+                    return fi.Length == origStat.SizeBytes && fi.LastWriteTimeUtc.Ticks == origStat.LastWriteTicksUtc;
+                }
+
+                if (manifest.FullStatIndexBuilt)
+                {
+                    // FullStatIndexBuilt 为真却不在 StatIndex 中说明是隔离后新建文件，绝非任务前已脏文件。
+                    return false;
+                }
+
+                // 未构建全仓 StatIndex（例如按 AllowedScopes 精准隔离的大仓模式）时，以隔离开始前采集的 CreatedAtUtc 作为第二层兜底。
+                return fi.LastWriteTimeUtc <= manifest.CreatedAtUtc.UtcDateTime;
+            }
+
+            // 1. 先对新扩路径执行定点 svn status --ignore-externals：
+            //    仅将“自隔离起点 StatIndex 未发生任何漂移”的原有脏文件补录进 PreExistingDirty 并备份；
+            //    若文件自隔离起点后已被本工单提前改脏/新建/删除（先改后扩），严禁写入 PreExistingDirty 或 ScopeBackups，
+            //    让 CaptureInPlaceCandidateAsync 真实上报改动且 ExportBaselineBytesAsync 回退 svn cat -r BASE 读取真实基线。
+            HashSet<string> currentlyDirtyPaths = new(StringComparer.OrdinalIgnoreCase);
+            List<string> statusArgs = BuildSvnStatusArgs(repoRoot, addedPaths, out _);
+            CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
+            int addedPreDirtyCount = 0;
+            if (statusRes is { Succeeded: true } &&
+                TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
+            {
+                foreach (SvnStatusEntry entry in statusEntries)
+                {
+                    currentlyDirtyPaths.Add(entry.RelativePath);
+                }
+
+                addedPreDirtyCount = BackupPreExistingDirtyEntries(
+                    repoRoot,
+                    manifest.PreExistingBackupRootPath,
+                    statusEntries,
+                    manifest.PreExistingDirty,
+                    shouldInclude: rel =>
+                        !manifest.PreExistingDirty.ContainsKey(rel) &&
+                        !manifest.ScopeBackups.ContainsKey(rel) &&
+                        (existingScopeRules.IsEmpty || !existingScopeRules.IsMatch(rel)) &&
+                        IsUnchangedSinceIsolationStart(rel),
+                    cancellationToken);
+                if (addedPreDirtyCount > 0)
+                {
+                    foreach (string preRel in manifest.PreExistingDirty.Keys)
+                    {
+                        manifest.StatIndex.Remove(preRel);
+                    }
+                    modified = true;
+                }
+            }
+
+            // 2. 扫描新扩范围内的干净文件并补入 ScopeBackups（跳过已脏、StatIndex 已漂移及隔离后新建文件）。
+            ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(addedPaths);
+            (List<ProbedFileInfo> extraFiles, _) = RepositorySizeProber.ScanFiles(
+                repoRoot,
+                ignoreRules,
+                addedRules,
+                _config.SnapshotMaxFiles,
+                _config.SnapshotMaxTotalBytes,
+                throwOnLimit: false,
+                cancellationToken);
+
+            List<ProbedFileInfo> toBackup = [];
+            int skippedDirtyCount = 0;
+            foreach (ProbedFileInfo f in extraFiles)
+            {
+                if (manifest.ScopeBackups.ContainsKey(f.RelativePath) ||
+                    manifest.PreExistingDirty.ContainsKey(f.RelativePath))
+                {
+                    continue;
+                }
+
+                if (currentlyDirtyPaths.Contains(f.RelativePath))
+                {
+                    skippedDirtyCount++;
+                    continue;
+                }
+
+                if (!IsUnchangedSinceIsolationStart(f.RelativePath))
+                {
+                    skippedDirtyCount++;
+                    continue;
+                }
+
+                toBackup.Add(f);
+            }
+
+            if (toBackup.Count > 0)
+            {
+                InPlaceWorkspaceEngine.CopyFilesToBackupMap(toBackup, manifest.ScopeBackupRootPath, manifest.ScopeBackups, cancellationToken);
+                foreach (ProbedFileInfo f in toBackup)
+                {
+                    manifest.StatIndex.Remove(f.RelativePath);
                 }
                 modified = true;
             }
-        }
 
-        // 2. 扫描新扩范围内的干净文件并补入 ScopeBackups（跳过已脏、StatIndex 已漂移及隔离后新建文件）。
-        ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(addedPaths);
-        (List<ProbedFileInfo> extraFiles, _) = RepositorySizeProber.ScanFiles(
-            repoRoot,
-            ignoreRules,
-            addedRules,
-            _config.SnapshotMaxFiles,
-            _config.SnapshotMaxTotalBytes,
-            throwOnLimit: false,
-            cancellationToken);
-
-        List<ProbedFileInfo> toBackup = [];
-        int skippedDirtyCount = 0;
-        foreach (ProbedFileInfo f in extraFiles)
-        {
-            if (manifest.ScopeBackups.ContainsKey(f.RelativePath) ||
-                manifest.PreExistingDirty.ContainsKey(f.RelativePath))
+            // 3. 将新增范围并入 manifest.ScopedRoots 并持久化，确保后续 CaptureInPlaceCandidateAsync 覆盖新扩范围。
+            foreach (string rawPath in addedPaths)
             {
-                continue;
+                string trimmed = rawPath.Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed) &&
+                    !manifest.ScopedRoots.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                {
+                    manifest.ScopedRoots.Add(trimmed);
+                    modified = true;
+                }
             }
 
-            if (currentlyDirtyPaths.Contains(f.RelativePath))
+            if (modified)
             {
-                skippedDirtyCount++;
-                continue;
+                SaveInPlaceManifest(taskId, manifest);
+                _logger.LogInformation(
+                    "SVN 原地扩范围水合完成：task=#{TaskId} addedScopes={AddedScopeCount} newPreDirty={NewPreDirtyCount} skippedDirty={SkippedDirtyCount} newScopeBackups={NewScopeBackupCount} totalScopedRoots={TotalScopedRoots}",
+                    taskId,
+                    addedPaths.Count,
+                    addedPreDirtyCount,
+                    skippedDirtyCount,
+                    toBackup.Count,
+                    manifest.ScopedRoots.Count);
             }
-
-            if (!IsUnchangedSinceIsolationStart(f.RelativePath))
-            {
-                skippedDirtyCount++;
-                continue;
-            }
-
-            toBackup.Add(f);
-        }
-
-        if (toBackup.Count > 0)
-        {
-            InPlaceWorkspaceEngine.CopyFilesToBackupMap(toBackup, manifest.ScopeBackupRootPath, manifest.ScopeBackups, cancellationToken);
-            foreach (ProbedFileInfo f in toBackup)
-            {
-                manifest.StatIndex.Remove(f.RelativePath);
-            }
-            modified = true;
-        }
-
-        // 3. 将新增范围并入 manifest.ScopedRoots 并持久化，确保后续 CaptureInPlaceCandidateAsync 覆盖新扩范围。
-        foreach (string rawPath in addedPaths)
-        {
-            string trimmed = rawPath.Trim();
-            if (!string.IsNullOrWhiteSpace(trimmed) &&
-                !manifest.ScopedRoots.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
-            {
-                manifest.ScopedRoots.Add(trimmed);
-                modified = true;
-            }
-        }
-
-        if (modified)
-        {
-            SaveInPlaceManifest(taskId, manifest);
-            _logger.LogInformation(
-                "SVN 原地扩范围水合完成：task=#{TaskId} addedScopes={AddedScopeCount} newPreDirty={NewPreDirtyCount} skippedDirty={SkippedDirtyCount} newScopeBackups={NewScopeBackupCount} totalScopedRoots={TotalScopedRoots}",
-                taskId,
-                addedPaths.Count,
-                addedPreDirtyCount,
-                skippedDirtyCount,
-                toBackup.Count,
-                manifest.ScopedRoots.Count);
         }
     }
 
@@ -1865,7 +1930,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         try
         {
             SvnInPlaceManifest? parsed = JsonSerializer.Deserialize<SvnInPlaceManifest>(
-                File.ReadAllText(path),
+                VcsFileSystemHelper.ReadAllTextSharedWithRetry(path),
                 BoardJsonOptions.McpCompact);
             if (parsed is not null)
             {
@@ -1883,7 +1948,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
 
     private void SaveInPlaceManifest(long taskId, SvnInPlaceManifest manifest)
     {
-        InPlaceLeaseLockStore.WriteTextAtomic(
+        VcsFileSystemHelper.WriteTextAtomicWithRetry(
             GetInPlaceManifestPath(taskId),
             JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
     }

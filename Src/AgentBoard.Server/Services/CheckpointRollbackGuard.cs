@@ -72,12 +72,15 @@ public static class CheckpointRollbackGuard
         EnsureRollbackAllowed(task, workflowStateProbe);
 
         if (vcsProvider.Capabilities.UsesInPlaceWorkspace
-            && boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+            && boardService.HasActiveInPlaceContention(task.Id, out long holderTaskId, out bool blockedByReadLease))
         {
+            string reason = blockedByReadLease
+                ? $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 当前原地工作区存在活跃只读委派租约，工单 #{task.Id} 严禁执行检查点回滚。"
+                : $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 严禁执行检查点回滚。";
             throw new GovernanceGateException(
                 CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN,
                 task.Id,
-                $"[{CliErrorCodes.CHECKPOINT_ROLLBACK_FORBIDDEN}] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{task.Id} 严禁执行检查点回滚。");
+                reason);
         }
 
         VcsCheckpointRollbackResult result = await vcsProvider

@@ -74,7 +74,7 @@ internal sealed class GitInPlaceWorkspaceManager
         try
         {
             GitInPlaceManifest? parsed = JsonSerializer.Deserialize<GitInPlaceManifest>(
-                File.ReadAllText(path),
+                VcsFileSystemHelper.ReadAllTextSharedWithRetry(path),
                 BoardJsonOptions.McpCompact);
             if (parsed is not null)
             {
@@ -722,7 +722,7 @@ internal sealed class GitInPlaceWorkspaceManager
 
     private void SaveManifest(long taskId, GitInPlaceManifest manifest)
     {
-        InPlaceLeaseLockStore.WriteTextAtomic(
+        VcsFileSystemHelper.WriteTextAtomicWithRetry(
             GetManifestPath(taskId),
             JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
     }

@@ -55,11 +55,14 @@ internal sealed class InPlaceLeaseLockStore
         {
             if (_activeTaskId.HasValue)
             {
-                if (manifestStateResolver(_activeTaskId.Value) == InPlaceManifestState.Active)
+                InPlaceManifestState memState = manifestStateResolver(_activeTaskId.Value);
+                if (memState != InPlaceManifestState.Released)
                 {
                     holderTaskId = _activeTaskId.Value;
                     return true;
                 }
+
+                _activeTaskId = null;
             }
 
             if (TryReadActiveMarkerUnsafe(out long diskId) &&
@@ -163,15 +166,7 @@ internal sealed class InPlaceLeaseLockStore
 
     public static void WriteTextAtomic(string targetPath, string content)
     {
-        string? dir = Path.GetDirectoryName(targetPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        string tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, content);
-        File.Move(tmp, targetPath, overwrite: true);
+        VcsFileSystemHelper.WriteTextAtomicWithRetry(targetPath, content);
     }
 
     public static bool TryReadActiveMarkerTaskId(string markerPath, out long taskId)
@@ -185,7 +180,7 @@ internal sealed class InPlaceLeaseLockStore
         try
         {
             ActiveInPlaceMarker? marker = JsonSerializer.Deserialize<ActiveInPlaceMarker>(
-                File.ReadAllText(markerPath),
+                VcsFileSystemHelper.ReadAllTextSharedWithRetry(markerPath),
                 BoardJsonOptions.McpCompact);
             if (marker is not null && marker.TaskId > 0)
             {

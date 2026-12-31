@@ -367,7 +367,7 @@ internal sealed class VcsSnapshotOrphanService
 
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            using JsonDocument doc = JsonDocument.Parse(VcsFileSystemHelper.ReadAllTextSharedWithRetry(manifestPath));
             JsonElement root = doc.RootElement;
             if (requireIsInPlaceFlag)
             {

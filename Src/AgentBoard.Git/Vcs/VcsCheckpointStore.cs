@@ -22,7 +22,7 @@ internal sealed class VcsCheckpointStore
     public const int DEFAULT_MAX_DELTA_FILES = 500;
     public const long DEFAULT_MAX_DELTA_BYTES = 100L * 1024 * 1024;
 
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathLocks =
+    private static readonly ConcurrentDictionary<string, RefCountedAsyncLock> PathLocks =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     private readonly BoardProjectConfig _config;
@@ -76,29 +76,24 @@ internal sealed class VcsCheckpointStore
             return;
         }
 
-        SemaphoreSlim gate = GetLockForPath(checkpointsRoot);
-        gate.Wait();
+        string normalizedKey = NormalizeLockPath(checkpointsRoot);
+        using VcsFileSystemHelper.RefCountedLockHandle gate = VcsFileSystemHelper.AcquireKeyedSync(PathLocks, normalizedKey);
+        VcsFileSystemHelper.CleanDirectorySafe(checkpointsRoot);
         try
         {
-            VcsFileSystemHelper.CleanDirectorySafe(checkpointsRoot);
-            try
+            if (Directory.Exists(taskRoot) &&
+                !RepositorySizeProber.IsSameOrAncestorPath(taskRoot, config.RepositoryRoot) &&
+                !Directory.EnumerateFileSystemEntries(taskRoot).Any())
             {
-                if (Directory.Exists(taskRoot) &&
-                    !RepositorySizeProber.IsSameOrAncestorPath(taskRoot, config.RepositoryRoot) &&
-                    !Directory.EnumerateFileSystemEntries(taskRoot).Any())
-                {
-                    Directory.Delete(taskRoot);
-                }
-            }
-            catch
-            {
-                // 忽略非空或并发占用。
+                Directory.Delete(taskRoot);
             }
         }
-        finally
+        catch
         {
-            gate.Release();
+            // 忽略非空或并发占用。
         }
+
+        VcsFileSystemHelper.RetireKeyed(PathLocks, normalizedKey, gate.Gate);
     }
 
     public async Task<VcsCheckpointInfo> SaveAsync(
@@ -171,9 +166,7 @@ internal sealed class VcsCheckpointStore
         string manifestsDir = Path.Combine(root, "manifests");
         string indexPath = Path.Combine(root, "index.json");
 
-        SemaphoreSlim gate = GetLockForPath(root);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using VcsFileSystemHelper.RefCountedLockHandle gate = await AcquireLockForPathAsync(root, cancellationToken).ConfigureAwait(false);
         {
             Directory.CreateDirectory(blobsDir);
             Directory.CreateDirectory(manifestsDir);
@@ -238,7 +231,7 @@ internal sealed class VcsCheckpointStore
             };
 
             string manifestPath = Path.Combine(manifestsDir, $"{checkpointId}.json");
-            InPlaceLeaseLockStore.WriteTextAtomic(
+            VcsFileSystemHelper.WriteTextAtomicWithRetry(
                 manifestPath,
                 JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
 
@@ -311,7 +304,7 @@ internal sealed class VcsCheckpointStore
                 DeleteFileSafe(evictedManifest);
             }
 
-            InPlaceLeaseLockStore.WriteTextAtomic(
+            VcsFileSystemHelper.WriteTextAtomicWithRetry(
                 indexPath,
                 JsonSerializer.Serialize(index, BoardJsonOptions.McpCompact));
 
@@ -321,10 +314,6 @@ internal sealed class VcsCheckpointStore
             }
 
             return info;
-        }
-        finally
-        {
-            gate.Release();
         }
     }
 
@@ -410,25 +399,17 @@ internal sealed class VcsCheckpointStore
         string root = GetCheckpointsRootPath(taskId);
         string indexPath = Path.Combine(root, "index.json");
 
-        SemaphoreSlim gate = GetLockForPath(root);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            Directory.CreateDirectory(root);
-            VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
-            index.LastTrackedCheckpointId = checkpointId;
-            index.LastTrackedWorkspaceFingerprint = workspaceFingerprint;
-            index.LastTrackedGitHeadCommit = string.IsNullOrWhiteSpace(gitHeadCommit) ? null : gitHeadCommit.Trim();
-            index.LastTrackedFiles = new Dictionary<string, string>(trackedFiles, StringComparer.OrdinalIgnoreCase);
+        using VcsFileSystemHelper.RefCountedLockHandle gate = await AcquireLockForPathAsync(root, cancellationToken).ConfigureAwait(false);
+        Directory.CreateDirectory(root);
+        VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
+        index.LastTrackedCheckpointId = checkpointId;
+        index.LastTrackedWorkspaceFingerprint = workspaceFingerprint;
+        index.LastTrackedGitHeadCommit = string.IsNullOrWhiteSpace(gitHeadCommit) ? null : gitHeadCommit.Trim();
+        index.LastTrackedFiles = new Dictionary<string, string>(trackedFiles, StringComparer.OrdinalIgnoreCase);
 
-            InPlaceLeaseLockStore.WriteTextAtomic(
-                indexPath,
-                JsonSerializer.Serialize(index, BoardJsonOptions.McpCompact));
-        }
-        finally
-        {
-            gate.Release();
-        }
+        VcsFileSystemHelper.WriteTextAtomicWithRetry(
+            indexPath,
+            JsonSerializer.Serialize(index, BoardJsonOptions.McpCompact));
     }
 
     public async Task<RollbackDivergenceEvaluation> EvaluateRollbackDivergenceAsync(
@@ -453,9 +434,7 @@ internal sealed class VcsCheckpointStore
             ? null
             : options!.ExpectedWorkspaceFingerprint!.Trim();
 
-        SemaphoreSlim gate = GetLockForPath(root);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await AcquireLockForPathAsync(root, cancellationToken).ConfigureAwait(false))
         {
             VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
             if (!string.IsNullOrWhiteSpace(index.LastTrackedWorkspaceFingerprint))
@@ -502,10 +481,6 @@ internal sealed class VcsCheckpointStore
                     }
                 }
             }
-        }
-        finally
-        {
-            gate.Release();
         }
 
         if (string.IsNullOrWhiteSpace(trackedFingerprint))
@@ -618,16 +593,10 @@ internal sealed class VcsCheckpointStore
             return [];
         }
 
-        SemaphoreSlim gate = GetLockForPath(root);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await AcquireLockForPathAsync(root, cancellationToken).ConfigureAwait(false))
         {
             VcsCheckpointIndex index = LoadIndexUnsafe(indexPath);
             return index.Checkpoints.ToList();
-        }
-        finally
-        {
-            gate.Release();
         }
     }
 
@@ -646,15 +615,9 @@ internal sealed class VcsCheckpointStore
             return null;
         }
 
-        SemaphoreSlim gate = GetLockForPath(root);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await AcquireLockForPathAsync(root, cancellationToken).ConfigureAwait(false))
         {
             return LoadManifestFileUnsafe(manifestPath);
-        }
-        finally
-        {
-            gate.Release();
         }
     }
 
@@ -875,7 +838,7 @@ internal sealed class VcsCheckpointStore
             await File.WriteAllBytesAsync(tmpPath, bytes, cancellationToken).ConfigureAwait(false);
             if (!File.Exists(blobPath))
             {
-                File.Move(tmpPath, blobPath, overwrite: true);
+                VcsFileSystemHelper.MoveFileWithRetry(tmpPath, blobPath, overwrite: true);
             }
             else
             {
@@ -945,7 +908,7 @@ internal sealed class VcsCheckpointStore
         try
         {
             VcsCheckpointIndex? parsed = JsonSerializer.Deserialize<VcsCheckpointIndex>(
-                File.ReadAllText(indexPath),
+                VcsFileSystemHelper.ReadAllTextSharedWithRetry(indexPath),
                 BoardJsonOptions.McpCompact);
             if (parsed is not null)
             {
@@ -972,7 +935,7 @@ internal sealed class VcsCheckpointStore
         try
         {
             VcsCheckpointManifest? parsed = JsonSerializer.Deserialize<VcsCheckpointManifest>(
-                File.ReadAllText(manifestPath),
+                VcsFileSystemHelper.ReadAllTextSharedWithRetry(manifestPath),
                 BoardJsonOptions.McpCompact);
             if (parsed is not null)
             {
@@ -1025,11 +988,16 @@ internal sealed class VcsCheckpointStore
         return true;
     }
 
-    private static SemaphoreSlim GetLockForPath(string path)
-    {
-        string normalized = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return PathLocks.GetOrAdd(normalized, _ => new SemaphoreSlim(1, 1));
-    }
+    internal static bool HasCachedPathLockForDiagnostics(string path)
+        => PathLocks.ContainsKey(NormalizeLockPath(path));
+
+    private static string NormalizeLockPath(string path)
+        => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private static Task<VcsFileSystemHelper.RefCountedLockHandle> AcquireLockForPathAsync(
+        string path,
+        CancellationToken cancellationToken)
+        => VcsFileSystemHelper.AcquireKeyedAsync(PathLocks, NormalizeLockPath(path), cancellationToken);
 
     private static void DeleteFileSafe(string filePath)
     {

@@ -206,15 +206,21 @@ internal sealed class WorktreeOccupancyTracker
             List<string> staleKeys = [];
             foreach (KeyValuePair<string, long> kvp in _pendingOrUnboundLeases)
             {
-                if (_creatingSlotOwners.ContainsKey(kvp.Key) ||
-                    !byId.TryGetValue(kvp.Value, out TaskItem? task) ||
-                    (!TaskStateMachine.IsTerminal(task.Status) && string.IsNullOrWhiteSpace(task.WorktreePath)))
+                bool canPrune = !_creatingSlotOwners.ContainsKey(kvp.Key) &&
+                                byId.TryGetValue(kvp.Value, out TaskItem? task) &&
+                                (TaskStateMachine.IsTerminal(task.Status) ||
+                                 (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                                  string.Equals(
+                                      WorktreeGitCommandHelper.NormalizePath(task.WorktreePath),
+                                      kvp.Key,
+                                      StringComparison.OrdinalIgnoreCase)));
+                if (canPrune)
                 {
-                    occupied.Add(kvp.Key);
+                    staleKeys.Add(kvp.Key);
                 }
                 else
                 {
-                    staleKeys.Add(kvp.Key);
+                    occupied.Add(kvp.Key);
                 }
             }
 

@@ -129,13 +129,22 @@ internal sealed class WorktreeOrphanService
         bool deleteBranches,
         Action<string> untrackLease,
         CancellationToken cancellationToken)
-        => CleanupOrphansAsync(targets, deleteBranches, untrackLease, taskById: null, cancellationToken);
+        => CleanupOrphansAsync(targets, deleteBranches, untrackLease, taskById: null, occupiedPaths: null, cancellationToken);
+
+    public Task<int> CleanupOrphansAsync(
+        IReadOnlyList<OrphanWorktreeInfo> targets,
+        bool deleteBranches,
+        Action<string> untrackLease,
+        IReadOnlyDictionary<long, TaskItem>? taskById,
+        CancellationToken cancellationToken)
+        => CleanupOrphansAsync(targets, deleteBranches, untrackLease, taskById, occupiedPaths: null, cancellationToken);
 
     public async Task<int> CleanupOrphansAsync(
         IReadOnlyList<OrphanWorktreeInfo> targets,
         bool deleteBranches,
         Action<string> untrackLease,
         IReadOnlyDictionary<long, TaskItem>? taskById,
+        HashSet<string>? occupiedPaths,
         CancellationToken cancellationToken)
     {
         string worktreeRoot = WorktreeGitCommandHelper.NormalizePath(_config.ResolveWorktreeRootPath());
@@ -148,6 +157,13 @@ internal sealed class WorktreeOrphanService
             {
                 continue;
             }
+
+            // 锁内二次复核占用集与活跃测试槽位：防止 ListOrphans -> CleanupOrphans 间隙内被并发派发认领的槽位遭误删。
+            if (IsTargetProtectedInCleanup(worktreeRoot, normalizedTarget, target, occupiedPaths))
+            {
+                continue;
+            }
+
             untrackLease(normalizedTarget);
 
             if (target.ResetPoolSlotToDetached &&
@@ -199,6 +215,44 @@ internal sealed class WorktreeOrphanService
             .RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout)
             .ConfigureAwait(false);
         return cleaned;
+    }
+
+    private bool IsTargetProtectedInCleanup(
+        string worktreeRoot,
+        string normalizedTarget,
+        OrphanWorktreeInfo target,
+        HashSet<string>? occupiedPaths)
+    {
+        if (occupiedPaths is not null && occupiedPaths.Contains(normalizedTarget))
+        {
+            return true;
+        }
+
+        if (target.ParsedTaskId.HasValue &&
+            _testSlotCoordinator?.HasActiveOrQueuedRunForTask(target.ParsedTaskId.Value) == true)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(target.BranchName) &&
+            TryParseTaskIdFromBranch(target.BranchName, out long branchTaskId) &&
+            _testSlotCoordinator?.HasActiveOrQueuedRunForTask(branchTaskId) == true)
+        {
+            return true;
+        }
+
+        if (WorktreeGitCommandHelper.IsPoolSlotPath(worktreeRoot, normalizedTarget))
+        {
+            WorktreePoolSlotMetadata meta = _metadataStore.Read(worktreeRoot, Path.GetFileName(normalizedTarget));
+            if (meta.Quarantined &&
+                meta.QuarantinedTaskId.HasValue &&
+                _testSlotCoordinator?.HasActiveOrQueuedRunForTask(meta.QuarantinedTaskId.Value) == true)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

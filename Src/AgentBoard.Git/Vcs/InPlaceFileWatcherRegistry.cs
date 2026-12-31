@@ -9,8 +9,11 @@ namespace AgentBoard.Git.Vcs;
 /// </summary>
 internal sealed class InPlaceFileWatcherRegistry : IDisposable
 {
+    public const int WATCHER_INTERNAL_BUFFER_SIZE_BYTES = 64 * 1024;
+
     private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _watchedDirtyPaths = new();
     private readonly ConcurrentDictionary<long, FileSystemWatcher> _watchers = new();
+    private readonly ConcurrentDictionary<long, int> _overflowFlags = new();
     private readonly Lock _syncRoot = new();
     private int _disposed;
 
@@ -28,6 +31,7 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
         if (clearExistingDirty)
         {
             dirtySet.Clear();
+            _overflowFlags[taskId] = 0;
         }
 
         FileSystemWatcher? watcher = null;
@@ -38,6 +42,14 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
             };
+            try
+            {
+                watcher.InternalBufferSize = WATCHER_INTERNAL_BUFFER_SIZE_BYTES;
+            }
+            catch
+            {
+                // 某些文件系统不支持扩大缓冲时保留默认缓冲，继续依赖 Error 事件与有界降级兜底。
+            }
 
             void RecordPath(string fullPath)
             {
@@ -69,6 +81,7 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
                 RecordPath(e.OldFullPath);
                 RecordPath(e.FullPath);
             };
+            watcher.Error += (_, _) => MarkOverflowed(taskId);
             watcher.EnableRaisingEvents = true;
 
             FileSystemWatcher? replaced = null;
@@ -103,7 +116,28 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
             {
                 DisposeWatcherSafe(watcher);
             }
-            // 某些虚拟文件系统/句柄上限不支持 FileSystemWatcher 时安全降级至时间戳/stat 兜底。
+            // 某些虚拟文件系统/句柄上限不支持 FileSystemWatcher 时标记溢出以启用有界补扫/fail-closed 兜底。
+            MarkOverflowed(taskId);
+        }
+    }
+
+    public bool HasOverflowed(long taskId)
+    {
+        return _overflowFlags.TryGetValue(taskId, out int flag) && flag != 0;
+    }
+
+    public void MarkOverflowed(long taskId)
+    {
+        _overflowFlags[taskId] = 1;
+    }
+
+    public int? GetActiveWatcherBufferSizeForDiagnostics(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _watchers.TryGetValue(taskId, out FileSystemWatcher? watcher)
+                ? watcher.InternalBufferSize
+                : null;
         }
     }
 
@@ -123,12 +157,14 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
         if (clearDirtyPaths)
         {
             _watchedDirtyPaths.TryRemove(taskId, out _);
+            _overflowFlags.TryRemove(taskId, out _);
         }
     }
 
     public void ClearDirtyPaths(long taskId)
     {
         _watchedDirtyPaths.TryRemove(taskId, out _);
+        _overflowFlags.TryRemove(taskId, out _);
     }
 
     public void RemoveDirtyPaths(long taskId, IEnumerable<string> paths)
@@ -174,6 +210,7 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
         }
 
         _watchedDirtyPaths.Clear();
+        _overflowFlags.Clear();
     }
 
     private static void DisposeWatcherSafe(FileSystemWatcher watcher)

@@ -138,8 +138,14 @@ public sealed class ReadOnlyWorkspaceGuardService
         "**/.gradle/**"
     ];
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly BoardProjectConfig _config;
+    private readonly Lock _stateLock = new();
     private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _activeScopeGenerations = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _clearedScopes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _persistedScopes = new(StringComparer.Ordinal);
+    private long _nextGeneration;
 
     public ReadOnlyWorkspaceGuardService(BoardProjectConfig config)
     {
@@ -213,8 +219,20 @@ public sealed class ReadOnlyWorkspaceGuardService
             CapturedAtUtc = DateTimeOffset.UtcNow
         };
 
-        _readOnlyBaselines[baseline.ScopeKey] = baseline;
-        TryPersistReadOnlyBaseline(baseline);
+        lock (_stateLock)
+        {
+            _clearedScopes.Remove(baseline.ScopeKey);
+            _activeScopeGenerations[baseline.ScopeKey] = ++_nextGeneration;
+            _readOnlyBaselines[baseline.ScopeKey] = baseline;
+            if (TryPersistReadOnlyBaseline(baseline))
+            {
+                _persistedScopes.Add(baseline.ScopeKey);
+            }
+            else
+            {
+                _persistedScopes.Remove(baseline.ScopeKey);
+            }
+        }
         return baseline;
     }
 
@@ -399,18 +417,13 @@ public sealed class ReadOnlyWorkspaceGuardService
         }
 
         string normalizedKey = scopeKey.Trim();
-        _readOnlyBaselines.TryRemove(normalizedKey, out _);
-        string? filePath = ResolveReadOnlyBaselineFilePath(normalizedKey);
-        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+        lock (_stateLock)
         {
-            try
-            {
-                File.Delete(filePath);
-            }
-            catch
-            {
-                // 忽略清理异常
-            }
+            _readOnlyBaselines.TryRemove(normalizedKey, out _);
+            _activeScopeGenerations.Remove(normalizedKey);
+            _persistedScopes.Remove(normalizedKey);
+            _clearedScopes.Add(normalizedKey);
+            DeleteBaselineFileQuietly(ResolveReadOnlyBaselineFilePath(normalizedKey));
         }
     }
 
@@ -435,50 +448,63 @@ public sealed class ReadOnlyWorkspaceGuardService
         }
 
         string normalizedOwnerKey = ownerKey.Trim();
-        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        lock (_stateLock)
         {
-            if (string.Equals(ResolveEffectiveOwnerKey(kv.Value), normalizedOwnerKey, StringComparison.Ordinal))
+            foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines.ToArray())
             {
-                ClearReadOnlyWorkspaceBaseline(kv.Key);
-            }
-        }
-
-        string? effectiveDataDir = ResolveEffectiveDataDirectory();
-        if (string.IsNullOrWhiteSpace(effectiveDataDir))
-        {
-            return;
-        }
-
-        string dir = Path.Combine(effectiveDataDir, "readonly-baselines");
-        if (!Directory.Exists(dir))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
-            {
-                try
+                if (string.Equals(ResolveEffectiveOwnerKey(kv.Value), normalizedOwnerKey, StringComparison.Ordinal))
                 {
-                    string json = File.ReadAllText(file, Encoding.UTF8);
-                    ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
-                    if (loaded is not null &&
-                        string.Equals(ResolveEffectiveOwnerKey(loaded), normalizedOwnerKey, StringComparison.Ordinal))
+                    _readOnlyBaselines.TryRemove(kv.Key, out _);
+                    _activeScopeGenerations.Remove(kv.Key);
+                    _persistedScopes.Remove(kv.Key);
+                    _clearedScopes.Add(kv.Key);
+                    DeleteBaselineFileQuietly(ResolveReadOnlyBaselineFilePath(kv.Key));
+                }
+            }
+
+            string? effectiveDataDir = ResolveEffectiveDataDirectory();
+            if (string.IsNullOrWhiteSpace(effectiveDataDir))
+            {
+                return;
+            }
+
+            string dir = Path.Combine(effectiveDataDir, "readonly-baselines");
+            if (!Directory.Exists(dir))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+                {
+                    try
                     {
-                        _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
-                        File.Delete(file);
+                        string json = ReadAllTextSharedWithRetry(file);
+                        ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                        if (loaded is not null &&
+                            string.Equals(ResolveEffectiveOwnerKey(loaded), normalizedOwnerKey, StringComparison.Ordinal))
+                        {
+                            if (!string.IsNullOrWhiteSpace(loaded.ScopeKey))
+                            {
+                                _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
+                                _activeScopeGenerations.Remove(loaded.ScopeKey);
+                                _persistedScopes.Remove(loaded.ScopeKey);
+                                _clearedScopes.Add(loaded.ScopeKey);
+                            }
+                            DeleteBaselineFileQuietly(file);
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略单个损坏或锁定文件
                     }
                 }
-                catch
-                {
-                    // 忽略单个损坏或锁定文件
-                }
             }
-        }
-        catch
-        {
-            // 忽略目录枚举异常
+            catch
+            {
+                // 忽略目录枚举异常
+            }
         }
     }
 
@@ -508,51 +534,85 @@ public sealed class ReadOnlyWorkspaceGuardService
         string fullMain = Path.GetFullPath(mainDirectory.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-        // 合并内存与磁盘上的活跃只读基线（覆盖服务端重启场景）
-        Dictionary<string, ReadOnlyWorkspaceBaseline> targets = new(StringComparer.Ordinal);
-        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        // 1) 在状态锁下采集活跃目标及其代次快照（合并内存与重启后磁盘基线），严禁在快照采集期间持锁。
+        Dictionary<string, (ReadOnlyWorkspaceBaseline Baseline, long ExpectedGeneration, bool TrackDiskExistence)> targets = new(StringComparer.Ordinal);
+        lock (_stateLock)
         {
-            string baseDir = Path.GetFullPath(kv.Value.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.Equals(baseDir, fullMain, cmp))
+            foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines.ToArray())
             {
-                targets[kv.Key] = kv.Value;
-            }
-        }
-
-        string? effectiveDataDirForRefresh = ResolveEffectiveDataDirectory();
-        if (!string.IsNullOrWhiteSpace(effectiveDataDirForRefresh))
-        {
-            string dir = Path.Combine(effectiveDataDirForRefresh, "readonly-baselines");
-            if (Directory.Exists(dir))
-            {
-                try
+                string baseDir = Path.GetFullPath(kv.Value.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(baseDir, fullMain, cmp))
                 {
-                    foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+                    string? filePath = ResolveReadOnlyBaselineFilePath(kv.Key);
+                    bool wasPersisted = _persistedScopes.Contains(kv.Key);
+                    if (wasPersisted && !string.IsNullOrWhiteSpace(filePath) && !File.Exists(filePath))
                     {
-                        try
-                        {
-                            string json = File.ReadAllText(file, Encoding.UTF8);
-                            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
-                            if (loaded is null || string.IsNullOrWhiteSpace(loaded.TargetDirectory))
-                            {
-                                continue;
-                            }
+                        // 磁盘基线文件已被外部实例清理，同步淘汰内存项禁止复活。
+                        _readOnlyBaselines.TryRemove(kv.Key, out _);
+                        _activeScopeGenerations.Remove(kv.Key);
+                        _persistedScopes.Remove(kv.Key);
+                        continue;
+                    }
 
-                            string baseDir = Path.GetFullPath(loaded.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                            if (string.Equals(baseDir, fullMain, cmp))
-                            {
-                                targets.TryAdd(loaded.ScopeKey, loaded);
-                            }
-                        }
-                        catch
+                    if (!_activeScopeGenerations.TryGetValue(kv.Key, out long gen))
+                    {
+                        gen = ++_nextGeneration;
+                        _activeScopeGenerations[kv.Key] = gen;
+                    }
+
+                    bool trackDisk = wasPersisted || (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath));
+                    targets[kv.Key] = (kv.Value, gen, trackDisk);
+                }
+            }
+
+            string? effectiveDataDirForRefresh = ResolveEffectiveDataDirectory();
+            if (!string.IsNullOrWhiteSpace(effectiveDataDirForRefresh))
+            {
+                string dir = Path.Combine(effectiveDataDirForRefresh, "readonly-baselines");
+                if (Directory.Exists(dir))
+                {
+                    try
+                    {
+                        foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
                         {
-                            // 忽略损坏基线文件
+                            try
+                            {
+                                string json = ReadAllTextSharedWithRetry(file);
+                                ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                                if (loaded is null ||
+                                    string.IsNullOrWhiteSpace(loaded.ScopeKey) ||
+                                    string.IsNullOrWhiteSpace(loaded.TargetDirectory))
+                                {
+                                    continue;
+                                }
+
+                                string scopeKey = loaded.ScopeKey.Trim();
+                                if (targets.ContainsKey(scopeKey) || _clearedScopes.Contains(scopeKey))
+                                {
+                                    continue;
+                                }
+
+                                string baseDir = Path.GetFullPath(loaded.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                                if (string.Equals(baseDir, fullMain, cmp))
+                                {
+                                    loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
+                                    long gen = ++_nextGeneration;
+                                    _readOnlyBaselines[scopeKey] = loaded;
+                                    _activeScopeGenerations[scopeKey] = gen;
+                                    _persistedScopes.Add(scopeKey);
+                                    targets[scopeKey] = (loaded, gen, TrackDiskExistence: true);
+                                }
+                            }
+                            catch
+                            {
+                                // 忽略损坏基线文件
+                            }
                         }
                     }
-                }
-                catch
-                {
-                    // 忽略枚举异常
+                    catch
+                    {
+                        // 忽略枚举异常
+                    }
                 }
             }
         }
@@ -562,30 +622,59 @@ public sealed class ReadOnlyWorkspaceGuardService
             return 0;
         }
 
+        // 2) 锁外采集共享主仓新快照。
         (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
             CaptureReadOnlyDirectorySnapshot(fullMain);
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
-        foreach ((string scopeKey, ReadOnlyWorkspaceBaseline existing) in targets)
+        // 3) 锁内逐项校验存在性与代次，严禁复活在快照期间被 Clear* 清理的基线或覆盖新记录的更高代次基线。
+        int refreshedCount = 0;
+        lock (_stateLock)
         {
-            ReadOnlyWorkspaceBaseline refreshed = new()
+            foreach ((string scopeKey, (ReadOnlyWorkspaceBaseline existing, long expectedGen, bool trackDiskExistence)) in targets)
             {
-                ScopeKey = scopeKey,
-                OwnerKey = existing.OwnerKey,
-                TaskId = existing.TaskId,
-                TargetDirectory = existing.TargetDirectory,
-                VcsKind = existing.VcsKind,
-                IsolationMode = existing.IsolationMode,
-                GitHeadSignature = gitHeadSig,
-                TreeFingerprint = fingerprint,
-                FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
-                CapturedAtUtc = now
-            };
-            _readOnlyBaselines[scopeKey] = refreshed;
-            TryPersistReadOnlyBaseline(refreshed);
+                if (_clearedScopes.Contains(scopeKey) ||
+                    !_readOnlyBaselines.ContainsKey(scopeKey) ||
+                    !_activeScopeGenerations.TryGetValue(scopeKey, out long currentGen) ||
+                    currentGen != expectedGen)
+                {
+                    continue;
+                }
+
+                string? filePath = ResolveReadOnlyBaselineFilePath(scopeKey);
+                if (trackDiskExistence && !string.IsNullOrWhiteSpace(filePath) && !File.Exists(filePath))
+                {
+                    // 外部实例或并发清理已删除磁盘基线，同步淘汰内存项防复活。
+                    _readOnlyBaselines.TryRemove(scopeKey, out _);
+                    _activeScopeGenerations.Remove(scopeKey);
+                    _persistedScopes.Remove(scopeKey);
+                    continue;
+                }
+
+                ReadOnlyWorkspaceBaseline refreshed = new()
+                {
+                    ScopeKey = scopeKey,
+                    OwnerKey = existing.OwnerKey,
+                    TaskId = existing.TaskId,
+                    TargetDirectory = existing.TargetDirectory,
+                    VcsKind = existing.VcsKind,
+                    IsolationMode = existing.IsolationMode,
+                    GitHeadSignature = gitHeadSig,
+                    TreeFingerprint = fingerprint,
+                    FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
+                    CapturedAtUtc = now
+                };
+                _activeScopeGenerations[scopeKey] = ++_nextGeneration;
+                _readOnlyBaselines[scopeKey] = refreshed;
+                if (TryPersistReadOnlyBaseline(refreshed))
+                {
+                    _persistedScopes.Add(scopeKey);
+                }
+                refreshedCount++;
+            }
         }
 
-        return targets.Count;
+        return refreshedCount;
     }
 
     private (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) CaptureReadOnlyDirectorySnapshot(string targetDir)
@@ -999,12 +1088,42 @@ public sealed class ReadOnlyWorkspaceGuardService
             {
                 // 忽略超时进程清理异常
             }
+
+            try
+            {
+                Task.WhenAll(outTask, errTask).Wait(500);
+            }
+            catch
+            {
+                // 有界观察异常，防退出 using 泄漏 UnobservedTaskException
+            }
+
+            ObserveFaultedTask(outTask);
+            ObserveFaultedTask(errTask);
             return false;
         }
 
         stdout = outTask.GetAwaiter().GetResult();
         _ = errTask.GetAwaiter().GetResult();
         return process.ExitCode == 0;
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static string ReadGitHeadSignature(string rootDir)
@@ -1165,26 +1284,120 @@ public sealed class ReadOnlyWorkspaceGuardService
             return null;
         }
 
-        try
+        lock (_stateLock)
         {
-            string json = File.ReadAllText(filePath, Encoding.UTF8);
-            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
-            if (loaded is not null)
+            if (_readOnlyBaselines.TryGetValue(scopeKey, out cached))
             {
-                loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
-                _readOnlyBaselines[scopeKey] = loaded;
+                return cached;
             }
-            return loaded;
-        }
-        catch
-        {
-            return null;
+
+            if (!File.Exists(filePath))
+            {
+                return null;
+            }
+
+            try
+            {
+                string json = ReadAllTextSharedWithRetry(filePath);
+                ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                if (loaded is not null)
+                {
+                    loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
+                    _clearedScopes.Remove(scopeKey);
+                    _persistedScopes.Add(scopeKey);
+                    _activeScopeGenerations[scopeKey] = ++_nextGeneration;
+                    _readOnlyBaselines[scopeKey] = loaded;
+                }
+                return loaded;
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
-    private void TryPersistReadOnlyBaseline(ReadOnlyWorkspaceBaseline baseline)
+    private bool TryPersistReadOnlyBaseline(ReadOnlyWorkspaceBaseline baseline)
     {
         string? filePath = ResolveReadOnlyBaselineFilePath(baseline.ScopeKey);
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string json = JsonSerializer.Serialize(baseline, ReadOnlyBaselineJsonOptions);
+            WriteTextAtomicWithRetry(filePath, json);
+            return true;
+        }
+        catch
+        {
+            // 内存缓存已生效，磁盘落盘失败不阻塞派发。
+            return false;
+        }
+    }
+
+    private static void WriteTextAtomicWithRetry(string targetPath, string content, int maxAttempts = 6)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tmpPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmpPath, content, Utf8NoBom);
+            int attempts = Math.Max(1, maxAttempts);
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tmpPath, targetPath, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt + 1 < attempts)
+                {
+                    Thread.Sleep(Math.Min(150, 15 * (1 << Math.Min(attempt, 4))));
+                }
+            }
+        }
+        finally
+        {
+            DeleteBaselineFileQuietly(tmpPath);
+        }
+    }
+
+    private static string ReadAllTextSharedWithRetry(string filePath, int maxAttempts = 6)
+    {
+        int attempts = Math.Max(1, maxAttempts);
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using FileStream stream = new(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                return reader.ReadToEnd();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                throw;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt + 1 < attempts)
+            {
+                Thread.Sleep(Math.Min(150, 15 * (1 << Math.Min(attempt, 4))));
+            }
+        }
+    }
+
+    private static void DeleteBaselineFileQuietly(string? filePath)
+    {
         if (string.IsNullOrWhiteSpace(filePath))
         {
             return;
@@ -1192,18 +1405,14 @@ public sealed class ReadOnlyWorkspaceGuardService
 
         try
         {
-            string? dir = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrWhiteSpace(dir))
+            if (File.Exists(filePath))
             {
-                Directory.CreateDirectory(dir);
+                File.Delete(filePath);
             }
-
-            string json = JsonSerializer.Serialize(baseline, ReadOnlyBaselineJsonOptions);
-            File.WriteAllText(filePath, json, Encoding.UTF8);
         }
         catch
         {
-            // 内存缓存已生效，磁盘落盘失败不阻塞派发。
+            // 忽略清理异常
         }
     }
 

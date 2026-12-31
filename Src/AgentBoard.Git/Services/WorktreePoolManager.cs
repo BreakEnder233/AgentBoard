@@ -333,7 +333,10 @@ public sealed class WorktreePoolManager
         IReadOnlyDictionary<long, TaskItem>? taskById,
         CancellationToken cancellationToken)
     {
-        return _orphanService.CleanupOrphansAsync(targets, deleteBranches, _occupancyTracker.UntrackLease, taskById, cancellationToken);
+        HashSet<string> occupiedPaths = taskById is not null
+            ? _occupancyTracker.BuildOccupiedPathSetForOrphanScan(taskById)
+            : _occupancyTracker.BuildOccupiedPathSet();
+        return _orphanService.CleanupOrphansAsync(targets, deleteBranches, _occupancyTracker.UntrackLease, taskById, occupiedPaths, cancellationToken);
     }
 
     public Task<IReadOnlyList<string>> ListOrphanTaskBranchesAsync(

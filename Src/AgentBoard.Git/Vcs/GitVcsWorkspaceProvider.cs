@@ -996,8 +996,8 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     private sealed class GitRollbackContext
     {
         public required string WorkDir { get; init; }
-        public required string BaselineCommit { get; init; }
-        public required HashSet<string> ProtectedUntracked { get; init; }
+        public string BaselineCommit { get; set; } = string.Empty;
+        public HashSet<string> ProtectedUntracked { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool ResetHeadSucceeded { get; set; }
     }
 
@@ -1010,22 +1010,26 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         var strategy = new VcsCheckpointRollbackCoordinator.RollbackStrategy<GitRollbackContext>
         {
             PreserveLastWriteTicksOnDeltaWrite = false,
-            CollectStateAsync = async (_, _, ct) =>
+            PrepareBeforeIdCheckAsync = _ =>
             {
-                string workDir = RequireActiveGitWorkDir(task);
-                var (baselineCommit, headCommit, _, currentDelta, inPlaceManifest) =
-                    await CollectGitCheckpointDeltaAsync(task, workDir, ct).ConfigureAwait(false);
-                GitRollbackContext ctx = new()
+                string workDir = RequireActiveGitWorkDir(task, forRollback: true);
+                return Task.FromResult(new GitRollbackContext
                 {
-                    WorkDir = workDir,
-                    BaselineCommit = baselineCommit,
-                    ProtectedUntracked = inPlaceManifest is not null
-                        ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
-                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                };
+                    WorkDir = workDir
+                });
+            },
+            CollectStateAsync = async (preCtx, _, ct) =>
+            {
+                GitRollbackContext ctx = preCtx!;
+                var (baselineCommit, headCommit, _, currentDelta, inPlaceManifest) =
+                    await CollectGitCheckpointDeltaAsync(task, ctx.WorkDir, ct).ConfigureAwait(false);
+                ctx.BaselineCommit = baselineCommit;
+                ctx.ProtectedUntracked = inPlaceManifest is not null
+                    ? new HashSet<string>(inPlaceManifest.PreExistingUntracked.Keys, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 VcsCheckpointRollbackCoordinator.RollbackExecutionState state = new()
                 {
-                    WorkDir = workDir,
+                    WorkDir = ctx.WorkDir,
                     CurrentGitHeadCommit = headCommit,
                     CurrentDelta = currentDelta
                 };
@@ -1234,16 +1238,54 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return res.Succeeded;
     }
 
-    private string RequireActiveGitWorkDir(TaskItem task)
+    private string RequireActiveGitWorkDir(TaskItem task, bool forRollback = false)
     {
         if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
         {
             throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task?.Id} 尚未绑定有效 Git 工作区。");
         }
 
+        if (forRollback && TaskStateMachine.IsTerminal(task.Status))
+        {
+            throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 已进入终态（{task.Status}），禁止执行检查点回滚。");
+        }
+
         if (!VcsDetectionHelper.IsGitDirectory(task.WorktreePath))
         {
             throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 工作区 '{task.WorktreePath}' 不是有效的 Git 工作树。");
+        }
+
+        bool isInPlace = _gitManager.IsInPlaceTaskWorkspace(task.Id) ||
+                         RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot);
+        if (isInPlace)
+        {
+            GitInPlaceWorkspaceManager.GitInPlaceManifest? manifest = _gitManager.TryLoadInPlaceManifest(task.Id);
+            if (manifest is null)
+            {
+                throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 缺少 Git 原地工作区清单。");
+            }
+
+            if (manifest.IsDelivered || manifest.IsRolledBack)
+            {
+                string stateDesc = manifest.IsDelivered ? "已交付" : "已回滚";
+                throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 的 Git 原地工作区{stateDesc}，已不再处于活跃隔离状态。");
+            }
+
+            if (!_gitManager.HasActiveInPlaceLease(task.Id))
+            {
+                throw new InvalidOperationException($"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 未持有活跃的 Git 原地工作区租约。");
+            }
+
+            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+            string normWorktree = VcsFileSystemHelper.NormalizeComparableDirectoryPath(task.WorktreePath);
+            string normRepoRoot = VcsFileSystemHelper.NormalizeComparableDirectoryPath(repoRoot);
+            if (!string.Equals(normWorktree, normRepoRoot, VcsFileSystemHelper.PathComparison))
+            {
+                throw new InvalidOperationException(
+                    $"[CHECKPOINT_WORKSPACE_INVALID] 工单 #{task.Id} 的工作区路径 '{task.WorktreePath}' 与 Git 原地仓库根目录 '{repoRoot}' 不一致。");
+            }
+
+            return repoRoot;
         }
 
         return Path.GetFullPath(task.WorktreePath);
