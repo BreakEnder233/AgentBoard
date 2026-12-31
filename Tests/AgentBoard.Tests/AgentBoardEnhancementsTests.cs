@@ -231,7 +231,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
 
         // 启动协作等待连接，并在其等待期间写入一条消息 -> 应立即唤醒并吐出该消息
         Task<CollaborationWakeSignal> waitTask = _collabWaitHub.WaitAsync(parent.Id, CancellationToken.None);
-        await Task.Delay(80);
+        Assert.True(_collabWaitHub.HasActiveWaiter(parent.Id));
         _messageService.SendMessage(parent.Id, new SendTaskMessageRequest
         {
             FromTaskId = child.Id,
@@ -248,7 +248,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         // 再次进入等待并测试 UI 强制唤醒
         _boardService.BeginWaitingForTasks(parent.Id, [child.Id], Enum_WaitMode.All, timeoutSeconds: 300, reason: "继续等子单");
         Task<CollaborationWakeSignal> forceWaitTask = _collabWaitHub.WaitAsync(parent.Id, CancellationToken.None);
-        await Task.Delay(80);
+        Assert.True(_collabWaitHub.HasActiveWaiter(parent.Id));
         Assert.True(_collabWaitHub.ForceWake(parent.Id, "人工强行唤醒继续"));
 
         CollaborationWakeSignal forceSignal = await forceWaitTask.WaitAsync(TimeSpan.FromSeconds(5));

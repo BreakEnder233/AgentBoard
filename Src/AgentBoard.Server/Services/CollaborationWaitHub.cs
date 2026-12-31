@@ -30,6 +30,14 @@ public sealed class CollaborationWaitHub
         }
     }
 
+    private bool IsWaiterStillRegistered(long callerTaskId, Guid waiterId)
+    {
+        lock (_syncRoot)
+        {
+            return _waiters.TryGetValue(callerTaskId, out ActiveWaitRegistration? current) && current.WaiterId == waiterId;
+        }
+    }
+
     public IReadOnlySet<long> GetConnectedCallerTaskIds()
     {
         lock (_syncRoot)
@@ -136,10 +144,20 @@ public sealed class CollaborationWaitHub
             {
                 while (!loopCts.Token.IsCancellationRequested && !tcs.Task.IsCompleted)
                 {
+                    if (!IsWaiterStillRegistered(callerTaskId, waiterId))
+                    {
+                        return;
+                    }
+
                     CollaborationWakeSignal? triggered = EvaluateWakeCondition(callerTaskId);
                     if (triggered is not null)
                     {
-                        tcs.TrySetResult(triggered);
+                        // 仅当该 waiter 仍由 _waiters 持有（未被 ForceWakeWithDetails 或新连接 REPLACED 原子摘除）时才结算，
+                        // 防止 ForceWake 调 ResumeFromWaiting 触发通知后 monitorTask 抢先以 RESUMED 覆盖 FORCE_WOKEN。
+                        if (IsWaiterStillRegistered(callerTaskId, waiterId))
+                        {
+                            tcs.TrySetResult(triggered);
+                        }
                         return;
                     }
 
