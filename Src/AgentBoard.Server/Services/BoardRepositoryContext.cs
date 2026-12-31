@@ -775,8 +775,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
             // 严格停机顺序：
             // 1) 停止全部后台 Worker
-            // 2) 释放 Coordinator 与 WorkflowCoordinator
-            // 3) 排空 TestQueueService 后台持久化 Channel
+            // 2) 释放仓级自有的 Coordinator、WorkflowCoordinator 与 ParentEscalationCoordinator
+            //    （严禁在此释放服务器全局 DI 单例 DelegatedWorkflowService）
+            // 3) 排空 TestQueueService 运行中测试与后台持久化 Channel
             // 4) 释放 VcsProvider
             // 5) 仅清理当前仓库 SQLite 连接池（严禁 ClearAllPools 误伤其他活跃仓库）
             using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
@@ -789,6 +790,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
             Coordinator.Dispose();
             WorkflowCoordinator.Dispose();
+            ParentEscalationCoordinator.Dispose();
             InPlaceReadLeaseRegistry.ReleaseAll();
             ResourceLockManager.ReleaseAllForRepo(RepoId);
 

@@ -139,7 +139,7 @@ public interface IDelegatedStepLauncher
 /// - 子额度切片 <c>childMaxTokens &lt;= remainingRootBudget</c>，异步 Token 回填触发根超支或父终结时原子级联取消全部后代 <c>wfd_*</c>；
 /// - <c>caller_driven</c> 降级显式标 <c>caller_driven_degraded</c> / <c>best_effort</c>，绝不豁免 <c>TaskBound</c> Policy。
 /// </summary>
-public sealed class DelegatedWorkflowService
+public sealed class DelegatedWorkflowService : IDisposable
 {
     public const int MaxDelegationDepth = 2;
     public const int DefaultMaxConcurrentDelegations = 6;
@@ -169,6 +169,7 @@ public sealed class DelegatedWorkflowService
     private readonly ILogger<DelegatedWorkflowService>? _logger;
     private readonly Lock _syncRoot = new();
     private readonly SemaphoreSlim _roWorktreeGate = new(1, 1);
+    private int _disposed;
 
     private readonly Dictionary<string, int> _inFlightSlotDepths = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DelegatedRunRuntimeState> _runtimeStates = new(StringComparer.Ordinal);
@@ -345,6 +346,7 @@ public sealed class DelegatedWorkflowService
         long? allocatedMaxTokens;
         decimal? allocatedMaxCostUsd;
         string reservationKey = $"pending:{Guid.NewGuid():N}";
+        bool slotReserved = false;
 
         lock (_syncRoot)
         {
@@ -402,6 +404,7 @@ public sealed class DelegatedWorkflowService
 
             EnforceStratifiedConcurrencyLimitLocked(delegationDepth);
             _inFlightSlotDepths[reservationKey] = delegationDepth;
+            slotReserved = true;
         }
 
         WorkflowRunRecord? run = null;
@@ -498,6 +501,26 @@ public sealed class DelegatedWorkflowService
             {
                 (autoAdvanced, allExecutions, prunedRunIds) = _repository.ExecuteInTransaction(() =>
                 {
+                    if (normalizedParentRunId is not null)
+                    {
+                        WorkflowRunRecord? latestParent = _repository.GetRun(normalizedParentRunId);
+                        if (latestParent is null || latestParent.IsTerminal)
+                        {
+                            throw new GovernanceGateException(
+                                "DELEGATION_PARENT_TERMINAL",
+                                0,
+                                $"父委派运行 '{normalizedParentRunId}' 在工作区准备期间已终结（状态：{latestParent?.Status.ToString() ?? "Missing"}），拒绝派发子委派。");
+                        }
+
+                        (long? recheckedMaxTokens, decimal? recheckedMaxCostUsd) = ValidateAndSliceChildBudgetLocked(
+                            effectiveRootRunId,
+                            request.MaxTokens,
+                            request.MaxCostUsd,
+                            effectiveGraph.Budgets);
+                        run.AllocatedMaxTokens = recheckedMaxTokens;
+                        run.AllocatedMaxCostUsd = recheckedMaxCostUsd;
+                    }
+
                     _repository.InsertRun(run);
                     _repository.InsertStepExecution(initialExecution);
                     if (startResult.BranchExecutions is { Count: > 0 })
@@ -520,6 +543,7 @@ public sealed class DelegatedWorkflowService
                 });
 
                 _inFlightSlotDepths.Remove(reservationKey);
+                slotReserved = false;
             }
 
             DelegatedRunRuntimeState runtimeState = new(
@@ -540,11 +564,18 @@ public sealed class DelegatedWorkflowService
 
             if (run.IsTerminal)
             {
-                await ReleaseRunResourcesAsync(run.RunId, cancellationToken).ConfigureAwait(false);
-                await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
-                await TryNotifyCreatorOnTerminalAsync(run, cancellationToken).ConfigureAwait(false);
+                // 终态落库后统一免疫调用方取消，按 NotifyWaitHub -> ReleaseRunResources -> NotifyCreator 严格排序
                 _waitHub.NotifyRunChanged(run.RunId, effectiveRootRunId);
                 _notifier?.NotifyChanged($"delegated_run_completed:{run.RunId}");
+                try
+                {
+                    await ReleaseRunResourcesAsync(run.RunId, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, CancellationToken.None).ConfigureAwait(false);
+                    await TryNotifyCreatorOnTerminalAsync(run, CancellationToken.None).ConfigureAwait(false);
+                }
             }
             else if (!useCallerDriven)
             {
@@ -596,11 +627,6 @@ public sealed class DelegatedWorkflowService
         }
         catch
         {
-            lock (_syncRoot)
-            {
-                _inFlightSlotDepths.Remove(reservationKey);
-            }
-
             if (acquiredWorkspace is not null && run is not null)
             {
                 await ReleaseWorkspaceAcquisitionOnStartFailureAsync(
@@ -611,6 +637,16 @@ public sealed class DelegatedWorkflowService
             }
 
             throw;
+        }
+        finally
+        {
+            if (slotReserved)
+            {
+                lock (_syncRoot)
+                {
+                    _inFlightSlotDepths.Remove(reservationKey);
+                }
+            }
         }
     }
 
@@ -799,29 +835,40 @@ public sealed class DelegatedWorkflowService
 
         if (becameTerminal)
         {
-            // 终态后的级联取消、资源释放、发起者回调与 WaitHub 信号必须使用 CancellationToken.None，
-            // 且必须在归档委派自身会话之前完成：托管子会话自身调用 `wf advance` 触发终态时，
-            // Archive 会关闭子会话并终止其 CLI 子进程（取消 HTTP RequestAborted），绝不能因此截断回调与唤醒。
+            // 终态后的 WaitHub 唤醒、资源释放、发起者回调与会话归档必须使用 CancellationToken.None，
+            // 且严格按 NotifyWaitHub -> ReleaseRunResources -> NotifyCreator -> ArchiveSession 排序，
+            // 杜绝托管子会话自杀关闭截断后续清理与通知。
             CancellationToken terminalCt = CancellationToken.None;
-            IReadOnlyList<string> orphanCancelled = await CancelActiveDescendantsAsync(
-                runId,
-                $"父委派运行 '{runId}' 已进入终态（{result.Run?.Status}），自动级联取消全部活跃后代委派。",
-                terminalCt).ConfigureAwait(false);
-            if (orphanCancelled.Count > 0)
-            {
-                cascadeCancelled = cascadeCancelled.Concat(orphanCancelled).Distinct(StringComparer.Ordinal).ToList();
-                result = result with { CascadeCancelledRunIds = cascadeCancelled };
-            }
-
-            await ReleaseRunResourcesAsync(runId, terminalCt).ConfigureAwait(false);
-            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, terminalCt).ConfigureAwait(false);
-            if (result.Run is not null)
-            {
-                await TryNotifyCreatorOnTerminalAsync(result.Run, terminalCt).ConfigureAwait(false);
-            }
             _waitHub.NotifyRunChanged(runId, rootRunId);
             _notifier?.NotifyChanged($"delegated_run_terminal:{runId}");
-            await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, terminalCt).ConfigureAwait(false);
+            try
+            {
+                IReadOnlyList<string> orphanCancelled = await CancelActiveDescendantsAsync(
+                    runId,
+                    $"父委派运行 '{runId}' 已进入终态（{result.Run?.Status}），自动级联取消全部活跃后代委派。",
+                    terminalCt).ConfigureAwait(false);
+                if (orphanCancelled.Count > 0)
+                {
+                    cascadeCancelled = cascadeCancelled.Concat(orphanCancelled).Distinct(StringComparer.Ordinal).ToList();
+                    result = result with { CascadeCancelledRunIds = cascadeCancelled };
+                }
+            }
+            finally
+            {
+                try
+                {
+                    await ReleaseRunResourcesAsync(runId, terminalCt).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, terminalCt).ConfigureAwait(false);
+                    if (result.Run is not null)
+                    {
+                        await TryNotifyCreatorOnTerminalAsync(result.Run, terminalCt).ConfigureAwait(false);
+                    }
+                    await ArchiveRunAdapterSessionsAsync(result.Run, result.Executions, terminalCt).ConfigureAwait(false);
+                }
+            }
         }
         else if (result.Succeeded && result.Run is not null && result.Graph is not null)
         {
@@ -1108,20 +1155,34 @@ public sealed class DelegatedWorkflowService
             return false;
         }
 
-        await TryCancelLiveAdapterSessionAsync(liveAdapter, liveSession, cancellationToken).ConfigureAwait(false);
-        await CancelActiveDescendantsAsync(
-            runId,
-            $"父委派运行 '{runId}' 异常终止（{errorReason}），自动级联取消活跃后代委派。",
-            cancellationToken).ConfigureAwait(false);
-        await ReleaseRunResourcesAsync(runId, cancellationToken).ConfigureAwait(false);
-        await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
-        WorkflowRunRecord? failedRunSnap = GetRun(runId);
-        if (failedRunSnap is not null)
-        {
-            await TryNotifyCreatorOnTerminalAsync(failedRunSnap, cancellationToken).ConfigureAwait(false);
-        }
+        // 终态落库后统一免疫调用方取消，严格按 NotifyWaitHub -> ReleaseRunResources -> NotifyCreator -> CancelSession 排序
+        CancellationToken terminalCt = CancellationToken.None;
         _waitHub.NotifyRunChanged(runId, rootRunId);
         _notifier?.NotifyChanged($"delegated_run_failed:{runId}");
+        try
+        {
+            await ReleaseRunResourcesAsync(runId, terminalCt).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await CancelActiveDescendantsAsync(
+                    runId,
+                    $"父委派运行 '{runId}' 异常终止（{errorReason}），自动级联取消活跃后代委派。",
+                    terminalCt).ConfigureAwait(false);
+                await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, terminalCt).ConfigureAwait(false);
+                WorkflowRunRecord? failedRunSnap = GetRun(runId);
+                if (failedRunSnap is not null)
+                {
+                    await TryNotifyCreatorOnTerminalAsync(failedRunSnap, terminalCt).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                await TryCancelLiveAdapterSessionAsync(liveAdapter, liveSession, terminalCt).ConfigureAwait(false);
+            }
+        }
         return true;
     }
 
@@ -1991,33 +2052,46 @@ public sealed class DelegatedWorkflowService
                 continue;
             }
 
-            WorkflowRunRecord? rootRun = null;
-            bool hasActiveInTree = false;
-            lock (_syncRoot)
+            await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                rootRun = _repository.GetRun(folderName);
-                IReadOnlyList<WorkflowRunRecord> activeInTree = _repository.ListRunsByRootRunId(folderName, activeOnly: true);
-                hasActiveInTree = activeInTree.Count > 0;
-            }
+                if (!Directory.Exists(roPath) || _sharedRoWorktrees.ContainsKey(folderName))
+                {
+                    continue;
+                }
 
-            if (hasActiveInTree)
+                WorkflowRunRecord? rootRun = null;
+                bool hasActiveInTree = false;
+                lock (_syncRoot)
+                {
+                    rootRun = _repository.GetRun(folderName);
+                    IReadOnlyList<WorkflowRunRecord> activeInTree = _repository.ListRunsByRootRunId(folderName, activeOnly: true);
+                    hasActiveInTree = activeInTree.Count > 0;
+                }
+
+                if (hasActiveInTree)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(repoIdFilter)
+                    && rootRun is not null
+                    && !string.IsNullOrWhiteSpace(rootRun.RepoId)
+                    && !string.Equals(rootRun.RepoId, repoIdFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                BoardRepositoryContext? ctx = rootRun is not null ? ResolveRepositoryContext(rootRun.RepoId) : null;
+                string? repoRoot = ctx?.Config.RepositoryRoot ?? TryResolveGitRepoRootFromWorktreePointer(roPath);
+                await ForceRemoveAndPruneGitWorktreeAsync(repoRoot ?? string.Empty, roPath, ctx?.Config, cancellationToken)
+                    .ConfigureAwait(false);
+                cleaned++;
+            }
+            finally
             {
-                continue;
+                _roWorktreeGate.Release();
             }
-
-            if (!string.IsNullOrWhiteSpace(repoIdFilter)
-                && rootRun is not null
-                && !string.IsNullOrWhiteSpace(rootRun.RepoId)
-                && !string.Equals(rootRun.RepoId, repoIdFilter.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            BoardRepositoryContext? ctx = rootRun is not null ? ResolveRepositoryContext(rootRun.RepoId) : null;
-            string? repoRoot = ctx?.Config.RepositoryRoot ?? TryResolveGitRepoRootFromWorktreePointer(roPath);
-            await ForceRemoveAndPruneGitWorktreeAsync(repoRoot ?? string.Empty, roPath, ctx?.Config, cancellationToken)
-                .ConfigureAwait(false);
-            cleaned++;
         }
 
         return cleaned;
@@ -2107,8 +2181,16 @@ public sealed class DelegatedWorkflowService
                 CombineStricterLimit(requestedMaxCostUsd, graphBudgets?.MaxEstimatedCostUsd));
         }
 
+        if (root.BudgetExceededTriggered)
+        {
+            throw new GovernanceGateException(
+                "DELEGATION_BUDGET_EXCEEDED",
+                0,
+                $"根委派运行 '{rootRunId}' 已触发预算超支，拒绝派发子委派。");
+        }
+
         IReadOnlyList<WorkflowRunRecord> treeRuns = _repository.ListRunsByRootRunId(rootRunId, activeOnly: false);
-        long consumedTokens = treeRuns.Sum(r => Math.Max(0L, r.TotalInputTokens) + Math.Max(0L, r.TotalOutputTokens));
+        long consumedTokens = treeRuns.Sum(ComputeEffectiveBudgetTokens);
         decimal consumedCost = treeRuns.Sum(r => Math.Max(0m, r.TotalEstimatedCostUsd));
 
         long? childMaxTokens;
@@ -2248,7 +2330,7 @@ public sealed class DelegatedWorkflowService
 
         if (rootExceeded && rootRunId is not null)
         {
-            IReadOnlyList<string> cancelled = await CancelRunAsync(rootRunId, reason, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<string> cancelled = await CancelRunAsync(rootRunId, reason, CancellationToken.None).ConfigureAwait(false);
             WorkflowRunRecord? cancelledRoot = GetRun(rootRunId);
             if (cancelledRoot is not null)
             {
@@ -2259,7 +2341,7 @@ public sealed class DelegatedWorkflowService
 
         if (selfExceeded)
         {
-            IReadOnlyList<string> cancelled = await CancelRunAsync(runId, reason, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<string> cancelled = await CancelRunAsync(runId, reason, CancellationToken.None).ConfigureAwait(false);
             WorkflowRunRecord? cancelledRun = GetRun(runId);
             if (cancelledRun is not null)
             {
@@ -2572,6 +2654,7 @@ public sealed class DelegatedWorkflowService
 
         if (launched is not null && !string.IsNullOrWhiteSpace(launched.SessionId))
         {
+            bool boundToActiveRun = false;
             lock (_syncRoot)
             {
                 _repository.ExecuteInTransaction(() =>
@@ -2586,17 +2669,24 @@ public sealed class DelegatedWorkflowService
                         _repository.UpdateRun(latestRun);
                         run.SessionId = latestRun.SessionId;
                         run.AdapterName = latestRun.AdapterName;
-                    }
+                        boundToActiveRun = true;
 
-                    if (latestExec is not null && !latestExec.EndedAtUtc.HasValue)
-                    {
-                        latestExec.SessionId = launched.SessionId;
-                        latestExec.AdapterName = effectiveAdapterName ?? latestExec.AdapterName;
-                        _repository.UpdateStepExecution(latestExec);
+                        if (latestExec is not null && !latestExec.EndedAtUtc.HasValue)
+                        {
+                            latestExec.SessionId = launched.SessionId;
+                            latestExec.AdapterName = effectiveAdapterName ?? latestExec.AdapterName;
+                            _repository.UpdateStepExecution(latestExec);
+                        }
                     }
 
                     return 0;
                 });
+            }
+
+            if (!boundToActiveRun)
+            {
+                await TryCancelLiveAdapterSessionAsync(effectiveAdapterName, launched.SessionId, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -2717,18 +2807,62 @@ public sealed class DelegatedWorkflowService
         List<string> prunedRunIds,
         CancellationToken cancellationToken)
     {
-        foreach ((string id, _, string? adapterName, string? sessionId) in cancelledTargets)
-        {
-            await TryCancelLiveAdapterSessionAsync(adapterName, sessionId, cancellationToken).ConfigureAwait(false);
-            await ReleaseRunResourcesAsync(id, cancellationToken).ConfigureAwait(false);
-        }
-
-        await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, cancellationToken).ConfigureAwait(false);
+        // 终态已提交：取消后清理与通知免疫调用方 CancellationToken，
+        // 严格按 NotifyWaitHub -> ReleaseRunResources -> NotifyCreator -> CancelLiveAdapterSession 排序。
+        _ = cancellationToken;
+        CancellationToken terminalCt = CancellationToken.None;
 
         if (cancelledTargets.Count > 0)
         {
             _waitHub.NotifyRunsChanged(cancelledTargets.Select(t => t.RunId), rootRunIdForNotify);
             _notifier?.NotifyChanged($"delegated_run_cancelled:{cancelledTargets[0].RunId}");
+        }
+
+        try
+        {
+            foreach ((string id, _, _, _) in cancelledTargets)
+            {
+                try
+                {
+                    await ReleaseRunResourcesAsync(id, terminalCt).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning(ex, "取消委派运行 {RunId} 释放资源失败，继续清理其余目标。", id);
+                }
+            }
+
+            await CleanupPrunedDelegationDirectoriesAsync(prunedRunIds, terminalCt).ConfigureAwait(false);
+
+            foreach ((string id, _, _, _) in cancelledTargets)
+            {
+                try
+                {
+                    WorkflowRunRecord? snap = GetRun(id);
+                    if (snap is not null)
+                    {
+                        await TryNotifyCreatorOnTerminalAsync(snap, terminalCt).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning(ex, "取消委派运行 {RunId} 回调发起者失败，继续清理其余目标。", id);
+                }
+            }
+        }
+        finally
+        {
+            foreach ((string _, string _, string? adapterName, string? sessionId) in cancelledTargets)
+            {
+                try
+                {
+                    await TryCancelLiveAdapterSessionAsync(adapterName, sessionId, terminalCt).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning(ex, "取消委派会话 {SessionId}（{Adapter}）时出现异常，继续清理其余会话。", sessionId, adapterName);
+                }
+            }
         }
     }
 
@@ -2815,6 +2949,8 @@ public sealed class DelegatedWorkflowService
 
     private async Task ReleaseRunResourcesAsync(string runId, CancellationToken cancellationToken)
     {
+        _amendmentLocks.TryRemove(runId, out _);
+
         if (!_runtimeStates.TryRemove(runId, out DelegatedRunRuntimeState? state))
         {
             return;
@@ -3131,11 +3267,29 @@ public sealed class DelegatedWorkflowService
 
     private List<string> PruneTerminalRecordsInTransaction(DateTimeOffset now)
     {
-        return _repository.PruneTerminalRuns(
+        List<string> pruned = _repository.PruneTerminalRuns(
             WorkflowCarrierKind.Delegated,
             MaxRetainedTerminalRuns,
             TerminalRunRetention,
             now).ToList();
+
+        foreach (string prunedRunId in pruned)
+        {
+            _amendmentLocks.TryRemove(prunedRunId, out _);
+            _terminalNotificationSent.TryRemove(prunedRunId, out _);
+        }
+
+        return pruned;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _roWorktreeGate.Dispose();
     }
 
     private async Task CleanupPrunedDelegationDirectoriesAsync(

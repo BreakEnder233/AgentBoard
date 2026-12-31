@@ -671,6 +671,11 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         public string Name => "fake";
         public bool IsAvailable => true;
         public string StatusSummary => "ok";
+        public HarnessCapabilities Capabilities => new()
+        {
+            DisplayName = "fake",
+            SupportsSessionResume = true
+        };
         public List<(string SessionId, string Prompt)> SentPrompts { get; } = [];
         public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
 

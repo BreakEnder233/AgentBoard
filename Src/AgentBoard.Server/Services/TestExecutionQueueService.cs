@@ -43,7 +43,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private readonly LinkedList<string> _completedOrder = [];
     private readonly Dictionary<long, TestFailureEvidence> _latestFailureEvidence = [];
     private readonly Dictionary<string, TestRunFailureAnalysis> _runFailureAnalysis = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task> _activeExecutionTasks = new(StringComparer.OrdinalIgnoreCase);
     private long _nextEnqueueSequence;
+    private bool _disposing;
 
     public TestExecutionQueueService(
         TaskBoardService boardService,
@@ -334,6 +336,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
         lock (_syncRoot)
         {
+            if (_disposing)
+            {
+                entry.DisposeCancellation();
+                throw new ObjectDisposedException(nameof(TestExecutionQueueService));
+            }
+
             // 并发锁序不变量（严禁移出 _syncRoot）：
             // CancelTaskAsync 先将工单置为 Cancelled 再调用 CancelRunsForTask 获取 _syncRoot 清理排队/运行项；
             // 本处必须在持有 _syncRoot 期间读取 _boardService.GetTask(task.Id)，与取消路径构成严格 happens-before，
@@ -426,6 +434,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
         lock (_syncRoot)
         {
+            if (_disposing)
+            {
+                entry.DisposeCancellation();
+                throw new ObjectDisposedException(nameof(TestExecutionQueueService));
+            }
+
             _allRuns[runId] = entry;
             _runEnqueueSequence[runId] = ++_nextEnqueueSequence;
             InsertQueuedSortedUnderLock(entry);
@@ -828,6 +842,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             : reason.Trim();
         List<TestQueueEntry> cancelledQueued = [];
         List<TestQueueEntry> runningToCancel = [];
+        List<TestQueueEntry> callbacksToTrigger = [];
 
         lock (_syncRoot)
         {
@@ -859,11 +874,21 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     continue;
                 }
 
-                runningEntry.RequestCancellation(effectiveReason);
+                if (runningEntry.ReserveCancellation(effectiveReason))
+                {
+                    callbacksToTrigger.Add(runningEntry);
+                }
+
                 runningToCancel.Add(runningEntry);
             }
 
             _latestFailureEvidence.Remove(taskId);
+        }
+
+        // 严禁在持有 _syncRoot 期间触发 RunCancellation.Cancel()，在锁外执行取消回调。
+        foreach (TestQueueEntry runningEntry in callbacksToTrigger)
+        {
+            runningEntry.TriggerCancellationCallbacks();
         }
 
         SignalCancelledQueuedEntries(cancelledQueued, effectiveReason, "回调处理工作流托管测试取消事件失败");
@@ -895,6 +920,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             : reason.Trim();
         List<TestQueueEntry> cancelledQueued = [];
         List<TestQueueEntry> runningToCancel = [];
+        List<TestQueueEntry> callbacksToTrigger = [];
 
         lock (_syncRoot)
         {
@@ -922,9 +948,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     continue;
                 }
 
-                runningEntry.RequestCancellation(effectiveReason);
+                if (runningEntry.ReserveCancellation(effectiveReason))
+                {
+                    callbacksToTrigger.Add(runningEntry);
+                }
+
                 runningToCancel.Add(runningEntry);
             }
+        }
+
+        foreach (TestQueueEntry runningEntry in callbacksToTrigger)
+        {
+            runningEntry.TriggerCancellationCallbacks();
         }
 
         SignalCancelledQueuedEntries(cancelledQueued, effectiveReason, "休眠取消排队中工作流托管测试回调失败");
@@ -1273,6 +1308,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
     private bool PumpQueueUnderLock(bool hasExecutableMergeWork)
     {
+        if (_disposing)
+        {
+            return false;
+        }
+
         int limit = GetEffectiveMaxConcurrentTestRuns();
         bool queuesPaused = _boardService.Runtime.QueuesPaused || _boardService.Runtime.HibernateActive;
         long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
@@ -1342,11 +1382,28 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
             else
             {
-                _ = Task.Run(() => ExecuteManagedTestEntryAsync(next));
+                string trackedRunId = next.RunId;
+                Task execTask = Task.Run(() => ExecuteManagedTestEntryTrackedAsync(next));
+                _activeExecutionTasks[trackedRunId] = execTask;
             }
         }
 
         return startedAny;
+    }
+
+    private async Task ExecuteManagedTestEntryTrackedAsync(TestQueueEntry entry)
+    {
+        try
+        {
+            await ExecuteManagedTestEntryAsync(entry).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_syncRoot)
+            {
+                _activeExecutionTasks.Remove(entry.RunId);
+            }
+        }
     }
 
     private int FindNextEligibleIndexUnderLock(
@@ -1637,7 +1694,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
                     if (reloadResult.Diagnostics.Count > 0)
                     {
-                        entry.AddDiagnostics(reloadResult.Diagnostics);
+                        lock (_syncRoot)
+                        {
+                            entry.AddDiagnostics(reloadResult.Diagnostics);
+                        }
                     }
 
                     if (entry.Kind == Enum_TestRunKind.Preset)
@@ -1669,7 +1729,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                         fullLog.AppendLine($"[SmartTest] 已复用入队前按改动面展开的 {entry.Steps.Count} 个步骤。");
                     }
 
-                    foreach (TestDiagnosticItem diag in entry.Diagnostics)
+                    List<TestDiagnosticItem> diagnosticsSnapshot;
+                    lock (_syncRoot)
+                    {
+                        diagnosticsSnapshot = [.. entry.Diagnostics];
+                    }
+
+                    foreach (TestDiagnosticItem diag in diagnosticsSnapshot)
                     {
                         fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
                     }
@@ -1871,6 +1937,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                 int defaultCores = _boardService.Runtime.EffectiveTestMaxCpuCores > 0
                     ? _boardService.Runtime.EffectiveTestMaxCpuCores
                     : Math.Max(1, CpuTopologyHelper.GetSystemTopology().Count);
+                List<TestDiagnosticItem> initialDiagnosticsSnapshot;
+                lock (_syncRoot)
+                {
+                    initialDiagnosticsSnapshot = [.. entry.Diagnostics];
+                }
+
                 TestRunProfileSummary profile = _testProfiler.RecordRunResults(new TestRunProfileInput
                 {
                     RunId = entry.RunId,
@@ -1883,7 +1955,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
                     Steps = stepResults,
                     StepLabelRules = effectiveConfig.StepLabelRules,
                     ProfilingConfig = effectiveConfig.SmartTest?.Profiling,
-                    InitialDiagnostics = entry.Diagnostics
+                    InitialDiagnostics = initialDiagnosticsSnapshot
                 });
                 capturedProfile = profile;
                 lock (_syncRoot)
@@ -2144,15 +2216,39 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
 
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
+        bool cancelledDuringYield = false;
         lock (_syncRoot)
         {
-            _running.Remove(entry.RunId);
-            entry.StepResults = [.. entry.AccumulatedStepResults];
-            entry.MarkYieldedToQueue(nextStepIndex, waitReason);
-            InsertQueuedSortedUnderLock(entry);
-            _persistenceWorker.EnqueuePersistQueuedRun(entry, entry.TestTarget);
-            _persistenceWorker.EnqueueRecordSpanEnqueued(entry, yieldedAtUtc);
-            PumpQueueUnderLock(hasExecutableMergeWork);
+            if (entry.IsRunCancellationRequested || _disposing)
+            {
+                cancelledDuringYield = true;
+                string cancelReason = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试在让步边界期间被取消。";
+                _running.Remove(entry.RunId);
+                entry.StepResults = [.. entry.AccumulatedStepResults];
+                entry.MarkCancelled(cancelReason);
+                RecordCompletedUnderLock(entry);
+                _persistenceWorker.EnqueueRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                PumpQueueUnderLock(hasExecutableMergeWork);
+            }
+            else
+            {
+                _running.Remove(entry.RunId);
+                entry.StepResults = [.. entry.AccumulatedStepResults];
+                entry.MarkYieldedToQueue(nextStepIndex, waitReason);
+                InsertQueuedSortedUnderLock(entry);
+                _persistenceWorker.EnqueuePersistQueuedRun(entry, entry.TestTarget);
+                _persistenceWorker.EnqueueRecordSpanEnqueued(entry, yieldedAtUtc);
+                PumpQueueUnderLock(hasExecutableMergeWork);
+            }
+        }
+
+        if (cancelledDuringYield)
+        {
+            entry.DisposeCancellation();
+            await FlushPersistenceAsync(CancellationToken.None).ConfigureAwait(false);
+            entry.SignalCompleted();
+            _notifier.NotifyChanged($"test_queue_cancelled:{entry.TaskId}");
+            return;
         }
 
         _notifier.NotifyChanged($"test_queue_yielded:{entry.TaskId}");
@@ -2332,6 +2428,61 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     public Task FlushPersistenceAsync(CancellationToken cancellationToken = default)
         => _persistenceWorker.FlushAsync(cancellationToken);
 
-    public ValueTask DisposeAsync()
-        => _persistenceWorker.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        const string shutdownReason = "测试队列服务停机卸载，已优雅取消运行与排队中的托管测试。";
+        List<TestQueueEntry> cancelledQueued = [];
+        List<TestQueueEntry> callbacksToTrigger = [];
+        List<Task> activeTasksSnapshot;
+
+        lock (_syncRoot)
+        {
+            if (!_disposing)
+            {
+                _disposing = true;
+                for (int i = _queued.Count - 1; i >= 0; i--)
+                {
+                    TestQueueEntry queuedEntry = _queued[i];
+                    _queued.RemoveAt(i);
+                    queuedEntry.MarkCancelled(shutdownReason);
+                    queuedEntry.DisposeCancellation();
+                    RecordCompletedUnderLock(queuedEntry);
+                    cancelledQueued.Add(queuedEntry);
+                }
+
+                foreach (TestQueueEntry runningEntry in _running.Values)
+                {
+                    if (runningEntry.ReserveCancellation(shutdownReason))
+                    {
+                        callbacksToTrigger.Add(runningEntry);
+                    }
+                }
+            }
+
+            activeTasksSnapshot = [.. _activeExecutionTasks.Values];
+        }
+
+        foreach (TestQueueEntry runningEntry in callbacksToTrigger)
+        {
+            runningEntry.TriggerCancellationCallbacks();
+        }
+
+        // 停机卸载阶段不触发工作流业务失败回调，仅解除排队项等待
+        foreach (TestQueueEntry q in cancelledQueued)
+        {
+            q.SlotGrantedTcs?.TrySetCanceled();
+            q.SignalCompleted();
+        }
+
+        if (activeTasksSnapshot.Count > 0)
+        {
+            await WaitForRunningCancellationsAsync(
+                activeTasksSnapshot,
+                TimeSpan.FromSeconds(5),
+                $"停机卸载等待 {activeTasksSnapshot.Count} 个运行中托管测试任务排空超时",
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        await _persistenceWorker.DisposeAsync().ConfigureAwait(false);
+    }
 }

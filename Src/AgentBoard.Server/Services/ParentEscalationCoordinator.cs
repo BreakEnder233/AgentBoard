@@ -34,9 +34,10 @@ public sealed record OrchestratorSessionResolution(
 /// 3) 当离线 Waiting 工单收到可唤醒消息、挂起工单收到用户指令或执行 ForceWake 且无在线 waiter 时，
 ///    自动向绑定会话追发唤醒提示。
 /// </summary>
-public sealed class ParentEscalationCoordinator
+public sealed class ParentEscalationCoordinator : IDisposable
 {
     private static readonly TimeSpan DedupeWindow = TimeSpan.FromSeconds(30);
+    private const int MAX_ARBITRATION_TURNS_CACHE_SIZE = 512;
     public const int MAX_ARBITRATION_CONTEXT_BYTES = 2560;
     public const int MAX_OFFLINE_WAKE_UNREAD_BYTES = 4096;
     public const int MAX_EVENT_WAKE_PROMPT_BYTES = 600;
@@ -53,19 +54,75 @@ public sealed class ParentEscalationCoordinator
     private readonly TaskLedgerService? _ledgerService;
     private readonly IWorkflowRunRepository? _workflowRunRepository;
     private readonly TaskSteeringService? _steeringService;
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDispatches = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
+    private int _disposed;
+    private readonly Lock _recentDispatchesLock = new();
+    private readonly Dictionary<string, DateTimeOffset> _recentDispatches = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentOrchestratorEvents = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<long, SemaphoreSlim> _parentArbitrationLocks = new();
+    private readonly Lock _parentArbitrationLocksSync = new();
+    private readonly Dictionary<long, RefCountedAsyncLock> _parentArbitrationLocks = [];
     private readonly ConcurrentDictionary<(long ParentTaskId, long ChildTaskId), DateTimeOffset> _lastArbitrationWakeByPair = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> _lastWokenPendingRevisionAt = new();
-    private readonly ConcurrentDictionary<string, int> _arbitrationTurnsBySession = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<long, DeferredWakeRequest> _deferredWakeByParent = new();
-    private readonly ConcurrentDictionary<long, int> _deferredWakeWorkerActive = new();
+    private readonly Lock _arbitrationTurnsLock = new();
+    private readonly Dictionary<string, (int Turns, DateTimeOffset LastUpdatedUtc)> _arbitrationTurnsBySession = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _deferredWakeLock = new();
+    private readonly Dictionary<long, DeferredWakeParentQueue> _deferredWakeQueues = [];
+    private readonly AsyncLocal<(long LockKey, long ChildTaskId, string EventGroup, int NextAttempt)?> _currentDeferredRetryContext = new();
     private readonly Lock _sessionWakeDedupeLock = new();
     private readonly Dictionary<(long TaskId, string SessionId), RecentSessionWakeRecord> _recentSessionWakes = new(SessionWakeKeyComparer.Instance);
 
-    private sealed record DeferredWakeRequest(ParentEscalationEvent Escalation, TimeSpan Delay);
-    private sealed record RecentSessionWakeRecord(DateTimeOffset WokenAtUtc, long CoveredMaxMessageId, bool IsScopeApprovedWake, string? Reason);
+    private sealed class DeferredWakeParentQueue
+    {
+        public Dictionary<(long ChildTaskId, string EventGroup), DeferredWakeItem> Items { get; } = new(DeferredWakeItemKeyComparer.Instance);
+        public bool WorkerActive { get; set; }
+    }
+
+    private sealed record DeferredWakeItem(
+        ParentEscalationEvent Escalation,
+        DateTimeOffset DueAtUtc,
+        TimeSpan Delay,
+        int AttemptCount);
+
+    private sealed class DeferredWakeItemKeyComparer : IEqualityComparer<(long ChildTaskId, string EventGroup)>
+    {
+        public static readonly DeferredWakeItemKeyComparer Instance = new();
+        public bool Equals((long ChildTaskId, string EventGroup) x, (long ChildTaskId, string EventGroup) y) =>
+            x.ChildTaskId == y.ChildTaskId && string.Equals(x.EventGroup, y.EventGroup, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((long ChildTaskId, string EventGroup) obj) =>
+            HashCode.Combine(obj.ChildTaskId, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.EventGroup));
+    }
+
+    private sealed record RecentSessionWakeRecord(
+        Guid ReservationToken,
+        DateTimeOffset WokenAtUtc,
+        long CoveredMaxMessageId,
+        bool IsScopeApprovedWake,
+        string? Reason);
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public int ActiveArbitrationLockCount
+    {
+        get
+        {
+            lock (_parentArbitrationLocksSync)
+            {
+                return _parentArbitrationLocks.Count;
+            }
+        }
+    }
+
+    internal int ArbitrationTurnTrackingCount
+    {
+        get
+        {
+            lock (_arbitrationTurnsLock)
+            {
+                return _arbitrationTurnsBySession.Count;
+            }
+        }
+    }
 
     private sealed class SessionWakeKeyComparer : IEqualityComparer<(long TaskId, string SessionId)>
     {
@@ -118,11 +175,75 @@ public sealed class ParentEscalationCoordinator
         _ledgerService = ledgerService;
         _workflowRunRepository = workflowRunRepository;
         _steeringService = steeringService;
+        _disposeToken = _disposeCts.Token;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        // 严禁在锁内触发 CancellationTokenSource.Cancel()
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        lock (_deferredWakeLock)
+        {
+            _deferredWakeQueues.Clear();
+        }
+
+        List<RefCountedAsyncLock> locksToRetire;
+        lock (_parentArbitrationLocksSync)
+        {
+            locksToRetire = [.. _parentArbitrationLocks.Values];
+            _parentArbitrationLocks.Clear();
+        }
+
+        foreach (RefCountedAsyncLock gate in locksToRetire)
+        {
+            gate.RetireAndDisposeIfUnreferenced();
+        }
+
+        try
+        {
+            _disposeCts.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private CancellationTokenSource CreateLinkedDisposeCts(CancellationToken cancellationToken)
+    {
+        if (IsDisposed || _disposeToken.IsCancellationRequested)
+        {
+            CancellationTokenSource cancelled = new();
+            cancelled.Cancel();
+            return cancelled;
+        }
+
+        try
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            CancellationTokenSource cancelled = new();
+            cancelled.Cancel();
+            return cancelled;
+        }
     }
 
     public void OnParentEscalationRaised(ParentEscalationEvent escalation)
     {
-        if (escalation is null || !ShouldAutoWakeDesigner(escalation.EscalationKind))
+        if (escalation is null || IsDisposed || _boardService.Runtime.HibernateActive || !ShouldAutoWakeDesigner(escalation.EscalationKind))
         {
             return;
         }
@@ -134,25 +255,26 @@ public sealed class ParentEscalationCoordinator
             ? TimeSpan.FromSeconds(debounceSeconds)
             : TimeSpan.Zero;
         string dedupeKey = $"{escalation.ParentTaskId}:{escalation.ChildTaskId}:{eventGroup}:{correlationId}";
-        DateTimeOffset now = UtcNowProvider();
-        if (dedupeWindow > TimeSpan.Zero &&
-            _recentDispatches.TryGetValue(dedupeKey, out DateTimeOffset previous) &&
-            (now - previous) < dedupeWindow)
+        if (!TryAcquireRecentDispatchSlot(dedupeKey, dedupeWindow, out DateTimeOffset acquiredAt))
         {
             return;
         }
 
-        if (dedupeWindow > TimeSpan.Zero)
-        {
-            _recentDispatches[dedupeKey] = now;
-            PruneExpiredRecentDispatches(now, dedupeWindow);
-        }
-
         _ = Task.Run(async () =>
         {
+            bool succeeded = false;
             try
             {
-                await TryWakeParentDesignerAsync(escalation, CancellationToken.None).ConfigureAwait(false);
+                if (IsDisposed || _disposeToken.IsCancellationRequested || _boardService.Runtime.HibernateActive)
+                {
+                    return;
+                }
+
+                succeeded = await TryWakeParentDesignerAsync(escalation, _disposeToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
@@ -163,12 +285,19 @@ public sealed class ParentEscalationCoordinator
                     escalation.ParentTaskId,
                     escalation.EscalationKind);
             }
+            finally
+            {
+                if (!succeeded && dedupeWindow > TimeSpan.Zero)
+                {
+                    RollbackRecentDispatchSlot(dedupeKey, acquiredAt);
+                }
+            }
         });
     }
 
     public void OnTaskMessageSent(TaskMessage message, TaskItem targetTask)
     {
-        if (TaskStateMachine.IsTerminal(targetTask.Status))
+        if (IsDisposed || _boardService.Runtime.HibernateActive || TaskStateMachine.IsTerminal(targetTask.Status))
         {
             return;
         }
@@ -228,19 +357,26 @@ public sealed class ParentEscalationCoordinator
         }
 
         string dedupeKey = $"msg-wake:{targetTask.Id}:{(isOfflineWaitingWake ? "waiting" : "user")}";
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (_recentDispatches.TryGetValue(dedupeKey, out DateTimeOffset previous) && (now - previous) < DedupeWindow)
+        if (!TryAcquireRecentDispatchSlot(dedupeKey, DedupeWindow, out DateTimeOffset acquiredAt))
         {
             return;
         }
 
-        _recentDispatches[dedupeKey] = now;
-        PruneExpiredRecentDispatches(now);
         _ = Task.Run(async () =>
         {
+            bool succeeded = false;
             try
             {
-                await TryHandleOfflineMessageWakeAsync(message, targetTask, isOfflineWaitingWake, CancellationToken.None).ConfigureAwait(false);
+                if (IsDisposed || _disposeToken.IsCancellationRequested || _boardService.Runtime.HibernateActive)
+                {
+                    return;
+                }
+
+                succeeded = await TryHandleOfflineMessageWakeAsync(message, targetTask, isOfflineWaitingWake, _disposeToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
@@ -250,10 +386,52 @@ public sealed class ParentEscalationCoordinator
                     targetTask.Id,
                     message.Id);
             }
+            finally
+            {
+                if (!succeeded)
+                {
+                    RollbackRecentDispatchSlot(dedupeKey, acquiredAt);
+                }
+            }
         });
     }
 
-    private void PruneExpiredRecentDispatches(DateTimeOffset now, TimeSpan? window = null)
+    private bool TryAcquireRecentDispatchSlot(string dedupeKey, TimeSpan dedupeWindow, out DateTimeOffset acquiredAt)
+    {
+        DateTimeOffset now = UtcNowProvider();
+        acquiredAt = now;
+        if (dedupeWindow <= TimeSpan.Zero)
+        {
+            return true;
+        }
+
+        lock (_recentDispatchesLock)
+        {
+            if (_recentDispatches.TryGetValue(dedupeKey, out DateTimeOffset previous) &&
+                (now - previous) < dedupeWindow)
+            {
+                return false;
+            }
+
+            _recentDispatches[dedupeKey] = now;
+            PruneExpiredRecentDispatchesUnderLock(now, dedupeWindow);
+            return true;
+        }
+    }
+
+    private void RollbackRecentDispatchSlot(string dedupeKey, DateTimeOffset acquiredAt)
+    {
+        lock (_recentDispatchesLock)
+        {
+            if (_recentDispatches.TryGetValue(dedupeKey, out DateTimeOffset current) &&
+                current == acquiredAt)
+            {
+                _recentDispatches.Remove(dedupeKey);
+            }
+        }
+    }
+
+    private void PruneExpiredRecentDispatchesUnderLock(DateTimeOffset now, TimeSpan? window = null)
     {
         TimeSpan effectiveWindow = window ?? DedupeWindow;
         if (_recentDispatches.Count < 128)
@@ -261,12 +439,18 @@ public sealed class ParentEscalationCoordinator
             return;
         }
 
-        foreach ((string key, DateTimeOffset ts) in _recentDispatches)
+        List<string> expired = [];
+        foreach (KeyValuePair<string, DateTimeOffset> kv in _recentDispatches)
         {
-            if (now - ts >= effectiveWindow)
+            if (now - kv.Value >= effectiveWindow)
             {
-                _recentDispatches.TryRemove(key, out _);
+                expired.Add(kv.Key);
             }
+        }
+
+        foreach (string key in expired)
+        {
+            _recentDispatches.Remove(key);
         }
 
         if (_recentDispatches.Count >= 512)
@@ -303,6 +487,11 @@ public sealed class ParentEscalationCoordinator
         bool resumeFromWaiting,
         CancellationToken cancellationToken)
     {
+        if (IsDisposed || _boardService.Runtime.HibernateActive)
+        {
+            return false;
+        }
+
         if (_collaborationWaitHub.HasActiveWaiter(targetTask.Id))
         {
             return false;
@@ -348,6 +537,11 @@ public sealed class ParentEscalationCoordinator
         string? compactReasonWhenInlined,
         CancellationToken cancellationToken)
     {
+        if (IsDisposed || _boardService.Runtime.HibernateActive)
+        {
+            return false;
+        }
+
         TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
         if (task is null || TaskStateMachine.IsTerminal(task.Status))
         {
@@ -392,6 +586,47 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        AdapterSessionStatus? status = await TryGetSessionStatusSafeAsync(adapter, sessionId, linkedCts.Token).ConfigureAwait(false);
+        if (IsDisposed || _boardService.Runtime.HibernateActive || !IsSessionStillActiveForCurrentStep(task.Id, sessionId))
+        {
+            return false;
+        }
+
+        bool useLiveSteering = false;
+        if (status?.RunState == Enum_SessionRunState.NotFound)
+        {
+            _logger.LogDebug(
+                "工单 #{TaskId} 离线唤醒会话 {SessionId} 远端状态为 NotFound，跳过唤醒。",
+                task.Id,
+                sessionId);
+            return false;
+        }
+
+        if (status?.RunState == Enum_SessionRunState.Running)
+        {
+            if (!adapter.Capabilities.SupportsLiveSteering)
+            {
+                _logger.LogDebug(
+                    "工单 #{TaskId} 会话 {SessionId}（Adapter={Adapter}）处于 Running 且不支持 SupportsLiveSteering，跳过并发追发防双启。",
+                    task.Id,
+                    sessionId,
+                    adapter.Name);
+                return false;
+            }
+
+            useLiveSteering = true;
+        }
+        else if (!adapter.Capabilities.SupportsSessionResume)
+        {
+            _logger.LogDebug(
+                "工单 #{TaskId} 会话 {SessionId}（Adapter={Adapter}）不支持 SupportsSessionResume，跳过离线唤醒。",
+                task.Id,
+                sessionId,
+                adapter.Name);
+            return false;
+        }
+
         long currentMaxUnreadId = GetMaxUnreadMessageId(task.Id);
         if (!TryReserveSessionWakeSlot(
             task.Id,
@@ -399,7 +634,7 @@ public sealed class ParentEscalationCoordinator
             isScopeApprovedWake: false,
             coveredMaxMessageId: currentMaxUnreadId,
             wakeReason: reason,
-            out DateTimeOffset reservedAt))
+            out Guid reservationToken))
         {
             _logger.LogDebug(
                 "工单 #{TaskId} 会话 {SessionId} 命中 {Seconds:0.#}s 唤醒去重窗口，跳过重复离线唤醒。",
@@ -414,32 +649,30 @@ public sealed class ParentEscalationCoordinator
             reason,
             adapter.Capabilities.PromptProfile,
             out bool allUnreadInlined,
-            out long? maxInlinedMessageId,
+            out IReadOnlyList<long> inlinedMessageIds,
             compactReasonWhenInlined: compactReasonWhenInlined);
         bool sent = false;
         try
         {
-            sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
+            sent = useLiveSteering
+                ? await adapter.SendLiveSteeringPromptAsync(sessionId, prompt, linkedCts.Token).ConfigureAwait(false)
+                : await adapter.SendPromptToSessionAsync(sessionId, prompt, linkedCts.Token).ConfigureAwait(false);
         }
         finally
         {
             if (!sent)
             {
-                ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+                ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservationToken);
             }
         }
 
         if (sent)
         {
-            if (allUnreadInlined && _messageService is not null && maxInlinedMessageId.HasValue)
+            if (allUnreadInlined && _messageService is not null && inlinedMessageIds.Count > 0)
             {
                 try
                 {
-                    IReadOnlyList<TaskMessage> currentUnread = _messageService.GetMessages(task.Id, unreadOnly: true);
-                    if (currentUnread.Count > 0 && currentUnread.All(m => m.Id <= maxInlinedMessageId.Value))
-                    {
-                        _messageService.MarkAllMessagesRead(task.Id);
-                    }
+                    _messageService.MarkMessagesRead(task.Id, inlinedMessageIds);
                 }
                 catch (Exception ex)
                 {
@@ -447,12 +680,14 @@ public sealed class ParentEscalationCoordinator
                 }
             }
 
+            string channelLabel = useLiveSteering ? "实时插话" : "直接追发";
             _boardService.AppendTaskNotice(
                 task.Id,
-                $"无在线等待监听连接，已通过 {adapter.Name} 直接向原会话（{sessionId}）追发唤醒通知。");
+                $"无在线等待监听连接，已通过 {adapter.Name}（{channelLabel}）向原会话（{sessionId}）发送唤醒通知。");
             _logger.LogInformation(
-                "已通过 {Adapter} 向工单 #{TaskId} 离线会话 {SessionId} 追发唤醒通知",
+                "已通过 {Adapter}（{Channel}）向工单 #{TaskId} 离线会话 {SessionId} 发送唤醒通知",
                 adapter.Name,
+                channelLabel,
                 task.Id,
                 sessionId);
         }
@@ -811,6 +1046,11 @@ public sealed class ParentEscalationCoordinator
         long? notificationMessageId,
         CancellationToken cancellationToken = default)
     {
+        if (IsDisposed || _boardService.Runtime.HibernateActive)
+        {
+            return false;
+        }
+
         TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
         if (task is null || task.IsArchived || TaskStateMachine.IsTerminal(task.Status))
         {
@@ -944,7 +1184,7 @@ public sealed class ParentEscalationCoordinator
             {
                 if (adapter.Capabilities.SupportsLiveSteering)
                 {
-                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out DateTimeOffset reservedAt))
+                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out Guid reservationToken))
                     {
                         dedupedCount++;
                         continue;
@@ -961,7 +1201,7 @@ public sealed class ParentEscalationCoordinator
                     {
                         if (!steered)
                         {
-                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservationToken);
                         }
                     }
 
@@ -986,7 +1226,7 @@ public sealed class ParentEscalationCoordinator
             {
                 if (adapter.Capabilities.SupportsSessionResume)
                 {
-                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out DateTimeOffset reservedAt))
+                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out Guid reservationToken))
                     {
                         dedupedCount++;
                         continue;
@@ -1003,7 +1243,7 @@ public sealed class ParentEscalationCoordinator
                     {
                         if (!resumed)
                         {
-                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservationToken);
                         }
                     }
 
@@ -1197,8 +1437,8 @@ public sealed class ParentEscalationCoordinator
         string sessionId,
         bool isScopeApprovedWake,
         long coveredMaxMessageId,
-        out DateTimeOffset reservedAt)
-        => TryReserveSessionWakeSlot(taskId, sessionId, isScopeApprovedWake, coveredMaxMessageId, wakeReason: null, out reservedAt);
+        out Guid reservationToken)
+        => TryReserveSessionWakeSlot(taskId, sessionId, isScopeApprovedWake, coveredMaxMessageId, wakeReason: null, out reservationToken);
 
     private bool TryReserveSessionWakeSlot(
         long taskId,
@@ -1206,11 +1446,11 @@ public sealed class ParentEscalationCoordinator
         bool isScopeApprovedWake,
         long coveredMaxMessageId,
         string? wakeReason,
-        out DateTimeOffset reservedAt)
+        out Guid reservationToken)
     {
         TimeSpan window = SessionWakeDedupeWindowDuration;
         DateTimeOffset now = UtcNowProvider();
-        reservedAt = now;
+        reservationToken = Guid.NewGuid();
         if (window <= TimeSpan.Zero)
         {
             return true;
@@ -1240,7 +1480,7 @@ public sealed class ParentEscalationCoordinator
             }
 
             long nextCoveredId = Math.Max(coveredMaxMessageId, existing?.CoveredMaxMessageId ?? 0);
-            _recentSessionWakes[key] = new RecentSessionWakeRecord(now, nextCoveredId, isScopeApprovedWake, normalizedReason);
+            _recentSessionWakes[key] = new RecentSessionWakeRecord(reservationToken, now, nextCoveredId, isScopeApprovedWake, normalizedReason);
             if (_recentSessionWakes.Count >= 256)
             {
                 List<(long, string)> expired = _recentSessionWakes
@@ -1257,14 +1497,14 @@ public sealed class ParentEscalationCoordinator
         }
     }
 
-    private void ReleaseSessionWakeSlotOnFailure(long taskId, string sessionId, DateTimeOffset reservedAt)
+    private void ReleaseSessionWakeSlotOnFailure(long taskId, string sessionId, Guid reservationToken)
     {
         string normalizedSid = sessionId.Trim();
         (long, string) key = (taskId, normalizedSid);
         lock (_sessionWakeDedupeLock)
         {
             if (_recentSessionWakes.TryGetValue(key, out RecentSessionWakeRecord? current) &&
-                current.WokenAtUtc == reservedAt)
+                current.ReservationToken == reservationToken)
             {
                 _recentSessionWakes.Remove(key);
             }
@@ -1335,18 +1575,126 @@ public sealed class ParentEscalationCoordinator
     public async Task<bool> TryWakeParentDesignerAsync(ParentEscalationEvent escalation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(escalation);
+        if (IsDisposed || _boardService.Runtime.HibernateActive)
+        {
+            return false;
+        }
+
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
         long lockKey = ResolveEscalationLockKey(escalation);
-        SemaphoreSlim parentLock = _parentArbitrationLocks.GetOrAdd(
-            lockKey,
-            static _ => new SemaphoreSlim(1, 1));
-        await parentLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        RefCountedAsyncLock parentLock = AcquireParentArbitrationLock(lockKey);
+        bool entered = false;
         try
         {
-            return await TryWakeParentDesignerUnderLockAsync(escalation, lockKey, cancellationToken).ConfigureAwait(false);
+            await parentLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+            entered = true;
+            if (IsDisposed || _boardService.Runtime.HibernateActive)
+            {
+                return false;
+            }
+
+            return await TryWakeParentDesignerUnderLockAsync(escalation, lockKey, linkedCts.Token).ConfigureAwait(false);
         }
         finally
         {
-            parentLock.Release();
+            if (entered)
+            {
+                parentLock.ReleaseSemaphore();
+            }
+
+            ReleaseParentArbitrationLock(lockKey, parentLock);
+        }
+    }
+
+    private RefCountedAsyncLock AcquireParentArbitrationLock(long lockKey)
+    {
+        lock (_parentArbitrationLocksSync)
+        {
+            if (!_parentArbitrationLocks.TryGetValue(lockKey, out RefCountedAsyncLock? gate) || !gate.TryAddRef())
+            {
+                gate = new RefCountedAsyncLock();
+                gate.TryAddRef();
+                _parentArbitrationLocks[lockKey] = gate;
+            }
+
+            return gate;
+        }
+    }
+
+    private void ReleaseParentArbitrationLock(long lockKey, RefCountedAsyncLock gate)
+    {
+        bool shouldDispose = false;
+        lock (_parentArbitrationLocksSync)
+        {
+            gate.ReleaseRef();
+            if (gate.RefCount == 0)
+            {
+                if (_parentArbitrationLocks.TryGetValue(lockKey, out RefCountedAsyncLock? current) &&
+                    ReferenceEquals(current, gate))
+                {
+                    _parentArbitrationLocks.Remove(lockKey);
+                }
+
+                gate.MarkRetired();
+                shouldDispose = true;
+            }
+        }
+
+        if (shouldDispose)
+        {
+            gate.RetireAndDisposeIfUnreferenced();
+        }
+    }
+
+    private int GetArbitrationTurnsForSession(string sessionId)
+    {
+        lock (_arbitrationTurnsLock)
+        {
+            return _arbitrationTurnsBySession.TryGetValue(sessionId, out (int Turns, DateTimeOffset LastUpdatedUtc) entry)
+                ? entry.Turns
+                : 0;
+        }
+    }
+
+    private void IncrementArbitrationTurnsForSession(string sessionId)
+    {
+        DateTimeOffset now = UtcNowProvider();
+        lock (_arbitrationTurnsLock)
+        {
+            int nextTurns = _arbitrationTurnsBySession.TryGetValue(sessionId, out (int Turns, DateTimeOffset LastUpdatedUtc) existing)
+                ? existing.Turns + 1
+                : 1;
+            _arbitrationTurnsBySession[sessionId] = (nextTurns, now);
+            TrimArbitrationTurnsCacheUnderLock();
+        }
+    }
+
+    private void SetArbitrationTurnsForSession(string sessionId, int turns)
+    {
+        DateTimeOffset now = UtcNowProvider();
+        lock (_arbitrationTurnsLock)
+        {
+            _arbitrationTurnsBySession[sessionId] = (turns, now);
+            TrimArbitrationTurnsCacheUnderLock();
+        }
+    }
+
+    private void TrimArbitrationTurnsCacheUnderLock()
+    {
+        if (_arbitrationTurnsBySession.Count <= MAX_ARBITRATION_TURNS_CACHE_SIZE)
+        {
+            return;
+        }
+
+        int removeCount = _arbitrationTurnsBySession.Count - (MAX_ARBITRATION_TURNS_CACHE_SIZE / 2);
+        List<string> oldestKeys = _arbitrationTurnsBySession
+            .OrderBy(kv => kv.Value.LastUpdatedUtc)
+            .Take(removeCount)
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (string key in oldestKeys)
+        {
+            _arbitrationTurnsBySession.Remove(key);
         }
     }
 
@@ -1539,7 +1887,7 @@ public sealed class ParentEscalationCoordinator
                     {
                         if (string.Equals(resolved.SourceKind, "Arbitration", StringComparison.OrdinalIgnoreCase))
                         {
-                            _arbitrationTurnsBySession.AddOrUpdate(resolved.SessionId, 1, static (_, c) => c + 1);
+                            IncrementArbitrationTurnsForSession(resolved.SessionId);
                         }
 
                         RecordOrchestratorEventDispatched(eventDedupeKey, parent, pairKey, escalation.PendingScopeRevisionId, debounceSeconds, burstCooldownSeconds);
@@ -1566,9 +1914,7 @@ public sealed class ParentEscalationCoordinator
             bool isArbitrationSession = string.Equals(resolved.SourceKind, "Arbitration", StringComparison.OrdinalIgnoreCase);
             if (isArbitrationSession)
             {
-                previousTurnCount = _arbitrationTurnsBySession.TryGetValue(resolved.SessionId, out int recordedTurns)
-                    ? recordedTurns
-                    : 0;
+                previousTurnCount = GetArbitrationTurnsForSession(resolved.SessionId);
                 rotatedDueToTurnLimit = maxTurnsPerSession > 0 && previousTurnCount >= maxTurnsPerSession;
             }
 
@@ -1601,7 +1947,7 @@ public sealed class ParentEscalationCoordinator
                 {
                     if (isArbitrationSession)
                     {
-                        _arbitrationTurnsBySession.AddOrUpdate(resolved.SessionId, 1, static (_, c) => c + 1);
+                        IncrementArbitrationTurnsForSession(resolved.SessionId);
                     }
 
                     RecordOrchestratorEventDispatched(eventDedupeKey, parent, pairKey, escalation.PendingScopeRevisionId, debounceSeconds, burstCooldownSeconds);
@@ -1738,7 +2084,7 @@ public sealed class ParentEscalationCoordinator
             delayAsync: DispatchRetryDelayAsync,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        _arbitrationTurnsBySession[launched.SessionId] = 1;
+        SetArbitrationTurnsForSession(launched.SessionId, 1);
         RecordOrchestratorEventDispatched(eventDedupeKey, parent, pairKey, escalation.PendingScopeRevisionId, debounceSeconds, burstCooldownSeconds);
 
         string launchNotice = rotatedDueToTurnLimit
@@ -1848,9 +2194,9 @@ public sealed class ParentEscalationCoordinator
            string.Equals(escalationKind, "DispatchFailed", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(escalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase);
 
-    private void ScheduleDeferredWake(long parentTaskId, ParentEscalationEvent escalation, TimeSpan delay)
+    private void ScheduleDeferredWake(long parentLockKey, ParentEscalationEvent escalation, TimeSpan delay)
     {
-        if (MaxDeferredWakeAttempts <= 0)
+        if (IsDisposed || _boardService.Runtime.HibernateActive || MaxDeferredWakeAttempts <= 0)
         {
             return;
         }
@@ -1858,71 +2204,194 @@ public sealed class ParentEscalationCoordinator
         TimeSpan effectiveDelay = delay < TimeSpan.FromMilliseconds(20)
             ? TimeSpan.FromMilliseconds(20)
             : delay;
+        string eventGroup = ResolveEventGroup(escalation);
+        (long ChildTaskId, string EventGroup) itemKey = (escalation.ChildTaskId, eventGroup);
 
-        _deferredWakeByParent.AddOrUpdate(
-            parentTaskId,
-            new DeferredWakeRequest(escalation, effectiveDelay),
-            (_, existing) =>
+        int attemptCount = 0;
+        (long LockKey, long ChildTaskId, string EventGroup, int NextAttempt)? retryCtx = _currentDeferredRetryContext.Value;
+        if (retryCtx.HasValue &&
+            retryCtx.Value.LockKey == parentLockKey &&
+            retryCtx.Value.ChildTaskId == itemKey.ChildTaskId &&
+            string.Equals(retryCtx.Value.EventGroup, itemKey.EventGroup, StringComparison.OrdinalIgnoreCase))
+        {
+            attemptCount = retryCtx.Value.NextAttempt;
+            if (attemptCount >= MaxDeferredWakeAttempts)
             {
-                // 优先保留携带 PendingScopeRevisionId 的事件；同级保留最新事件。
+                return;
+            }
+        }
+
+        DateTimeOffset dueAt = UtcNowProvider() + effectiveDelay;
+        bool shouldStartWorker = false;
+        lock (_deferredWakeLock)
+        {
+            if (IsDisposed || _boardService.Runtime.HibernateActive)
+            {
+                return;
+            }
+
+            if (!_deferredWakeQueues.TryGetValue(parentLockKey, out DeferredWakeParentQueue? queue))
+            {
+                queue = new DeferredWakeParentQueue();
+                _deferredWakeQueues[parentLockKey] = queue;
+            }
+
+            if (queue.Items.TryGetValue(itemKey, out DeferredWakeItem? existing))
+            {
+                // 同 (ChildTaskId, EventGroup) 合并：优先保留携带 PendingScopeRevisionId 的事件及更早截止时间
                 ParentEscalationEvent chosen = escalation.PendingScopeRevisionId.HasValue || !existing.Escalation.PendingScopeRevisionId.HasValue
                     ? escalation
                     : existing.Escalation;
+                DateTimeOffset chosenDueAt = dueAt < existing.DueAtUtc ? dueAt : existing.DueAtUtc;
                 TimeSpan chosenDelay = effectiveDelay < existing.Delay ? effectiveDelay : existing.Delay;
-                return new DeferredWakeRequest(chosen, chosenDelay);
-            });
+                int chosenAttempt = Math.Min(attemptCount, existing.AttemptCount);
+                queue.Items[itemKey] = new DeferredWakeItem(chosen, chosenDueAt, chosenDelay, chosenAttempt);
+            }
+            else
+            {
+                queue.Items[itemKey] = new DeferredWakeItem(escalation, dueAt, effectiveDelay, attemptCount);
+            }
 
-        StartDeferredWakeWorkerIfNeeded(parentTaskId);
-    }
-
-    private void StartDeferredWakeWorkerIfNeeded(long parentTaskId)
-    {
-        if (!_deferredWakeWorkerActive.TryAdd(parentTaskId, 1))
-        {
-            return;
+            if (!queue.WorkerActive)
+            {
+                queue.WorkerActive = true;
+                shouldStartWorker = true;
+            }
         }
 
+        if (shouldStartWorker)
+        {
+            StartDeferredWakeWorkerTask(parentLockKey);
+        }
+    }
+
+    private void StartDeferredWakeWorkerTask(long parentLockKey)
+    {
         _ = Task.Run(async () =>
         {
-            bool exhausted = false;
             try
             {
-                int remainingAttempts = Math.Max(1, MaxDeferredWakeAttempts);
-                while (remainingAttempts-- > 0)
+                while (!IsDisposed && !_disposeToken.IsCancellationRequested)
                 {
-                    if (!_deferredWakeByParent.TryRemove(parentTaskId, out DeferredWakeRequest? request))
+                    (long ChildTaskId, string EventGroup) nextKey;
+                    DeferredWakeItem nextItem;
+                    TimeSpan waitDelay;
+                    lock (_deferredWakeLock)
+                    {
+                        if (IsDisposed ||
+                            _disposeToken.IsCancellationRequested ||
+                            !_deferredWakeQueues.TryGetValue(parentLockKey, out DeferredWakeParentQueue? queue))
+                        {
+                            return;
+                        }
+
+                        if (_boardService.Runtime.HibernateActive)
+                        {
+                            queue.Items.Clear();
+                            queue.WorkerActive = false;
+                            _deferredWakeQueues.Remove(parentLockKey);
+                            return;
+                        }
+
+                        if (queue.Items.Count == 0)
+                        {
+                            queue.WorkerActive = false;
+                            _deferredWakeQueues.Remove(parentLockKey);
+                            return;
+                        }
+
+                        KeyValuePair<(long ChildTaskId, string EventGroup), DeferredWakeItem> earliest = default;
+                        bool hasEarliest = false;
+                        foreach (KeyValuePair<(long ChildTaskId, string EventGroup), DeferredWakeItem> kv in queue.Items)
+                        {
+                            if (!hasEarliest || kv.Value.DueAtUtc < earliest.Value.DueAtUtc)
+                            {
+                                earliest = kv;
+                                hasEarliest = true;
+                            }
+                        }
+
+                        nextKey = earliest.Key;
+                        nextItem = earliest.Value;
+                        queue.Items.Remove(nextKey);
+                        TimeSpan remaining = nextItem.DueAtUtc - UtcNowProvider();
+                        waitDelay = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+                    }
+
+                    if (waitDelay > TimeSpan.Zero)
+                    {
+                        await DeferredWakeDelayAsync(waitDelay, _disposeToken).ConfigureAwait(false);
+                    }
+
+                    if (IsDisposed || _disposeToken.IsCancellationRequested || _boardService.Runtime.HibernateActive)
                     {
                         break;
                     }
 
-                    await DeferredWakeDelayAsync(request.Delay, CancellationToken.None).ConfigureAwait(false);
-                    bool handled = await TryWakeParentDesignerAsync(request.Escalation, CancellationToken.None)
-                        .ConfigureAwait(false);
-                    if (handled && !_deferredWakeByParent.ContainsKey(parentTaskId))
+                    _currentDeferredRetryContext.Value = (parentLockKey, nextKey.ChildTaskId, nextKey.EventGroup, nextItem.AttemptCount + 1);
+                    try
+                    {
+                        await TryWakeParentDesignerAsync(nextItem.Escalation, _disposeToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
                     {
                         break;
                     }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(
+                            ex,
+                            "父单锁键 {ParentLockKey} 延后补唤醒子单 #{ChildTaskId}（Group={Group}）单次执行异常（继续处理队列剩余项）",
+                            parentLockKey,
+                            nextKey.ChildTaskId,
+                            nextKey.EventGroup);
+                    }
+                    finally
+                    {
+                        _currentDeferredRetryContext.Value = null;
+                    }
                 }
-
-                if (remainingAttempts < 0)
-                {
-                    exhausted = true;
-                }
+            }
+            catch (OperationCanceledException) when (_disposeToken.IsCancellationRequested)
+            {
+                // 协调器释放期间正常取消退出
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "父单 #{ParentTaskId} 延后补唤醒调度退出（非致命）", parentTaskId);
+                _logger.LogDebug(ex, "父单锁键 {ParentLockKey} 延后补唤醒调度异常退出（非致命）", parentLockKey);
             }
             finally
             {
-                if (exhausted)
+                _currentDeferredRetryContext.Value = null;
+                bool shouldRestart = false;
+                lock (_deferredWakeLock)
                 {
-                    _deferredWakeByParent.TryRemove(parentTaskId, out _);
+                    if (_deferredWakeQueues.TryGetValue(parentLockKey, out DeferredWakeParentQueue? queue))
+                    {
+                        if (IsDisposed || _disposeToken.IsCancellationRequested || _boardService.Runtime.HibernateActive || queue.Items.Count == 0)
+                        {
+                            if (IsDisposed || _disposeToken.IsCancellationRequested || _boardService.Runtime.HibernateActive)
+                            {
+                                queue.Items.Clear();
+                            }
+
+                            queue.WorkerActive = false;
+                            if (queue.Items.Count == 0)
+                            {
+                                _deferredWakeQueues.Remove(parentLockKey);
+                            }
+                        }
+                        else
+                        {
+                            queue.WorkerActive = true;
+                            shouldRestart = true;
+                        }
+                    }
                 }
-                _deferredWakeWorkerActive.TryRemove(parentTaskId, out _);
-                if (!exhausted && _deferredWakeByParent.ContainsKey(parentTaskId))
+
+                if (shouldRestart)
                 {
-                    StartDeferredWakeWorkerIfNeeded(parentTaskId);
+                    StartDeferredWakeWorkerTask(parentLockKey);
                 }
             }
         });
@@ -3115,7 +3584,7 @@ public sealed class ParentEscalationCoordinator
         string reason,
         HarnessPromptProfile? promptProfile = null)
     {
-        return BuildOfflineSessionWakePrompt(task, reason, promptProfile, out _, out _);
+        return BuildOfflineSessionWakePrompt(task, reason, promptProfile, out _, out IReadOnlyList<long> _);
     }
 
     internal string BuildOfflineSessionWakePrompt(
@@ -3123,11 +3592,11 @@ public sealed class ParentEscalationCoordinator
         string reason,
         HarnessPromptProfile? promptProfile,
         out bool allUnreadInlined,
-        out long? maxInlinedMessageId,
+        out IReadOnlyList<long> inlinedMessageIds,
         string? compactReasonWhenInlined = null)
     {
         allUnreadInlined = false;
-        maxInlinedMessageId = null;
+        inlinedMessageIds = [];
 
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
@@ -3168,7 +3637,7 @@ public sealed class ParentEscalationCoordinator
                 {
                     unreadSectionText = fullUnreadText;
                     allUnreadInlined = true;
-                    maxInlinedMessageId = unread[^1].Id;
+                    inlinedMessageIds = unread.Select(m => m.Id).ToList();
                 }
                 else
                 {

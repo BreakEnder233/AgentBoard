@@ -13,7 +13,11 @@ internal sealed class TestQueueEntry
     private readonly List<TestRunStepResult> _stepResults = [];
     private readonly HashSet<int> _activeStepIndices = [];
     private readonly Lock _cancellationLock = new();
+    private bool _cancellationRequested;
+    private bool _cancelCallbacksScheduled;
+    private int _activeCancelCalls;
     private bool _cancellationDisposed;
+    private bool _ctsDisposed;
     private string? _cancelReason;
 
     public string RunId { get; }
@@ -271,6 +275,11 @@ internal sealed class TestQueueEntry
         {
             lock (_cancellationLock)
             {
+                if (_cancellationRequested)
+                {
+                    return true;
+                }
+
                 if (_cancellationDisposed)
                 {
                     return !string.IsNullOrWhiteSpace(_cancelReason);
@@ -285,11 +294,17 @@ internal sealed class TestQueueEntry
     {
         lock (_cancellationLock)
         {
-            return _cancellationDisposed ? new CancellationToken(canceled: true) : RunCancellation.Token;
+            return (_cancellationDisposed || _cancellationRequested)
+                ? new CancellationToken(canceled: true)
+                : RunCancellation.Token;
         }
     }
 
-    public void RequestCancellation(string? reason = null)
+    /// <summary>
+    /// 在锁内登记取消状态并预占回调执行权（不调用 <see cref="CancellationTokenSource.Cancel()"/>，严禁在持锁时触发外部取消回调）。
+    /// 返回 <c>true</c> 表示调用方须在释放外层锁后调用 <see cref="TriggerCancellationCallbacks"/>。
+    /// </summary>
+    internal bool ReserveCancellation(string? reason = null)
     {
         lock (_cancellationLock)
         {
@@ -298,26 +313,71 @@ internal sealed class TestQueueEntry
                 _cancelReason = reason.Trim();
             }
 
-            if (_cancellationDisposed)
+            _cancellationRequested = true;
+            if (_cancellationDisposed || _cancelCallbacksScheduled)
             {
-                return;
+                return false;
             }
 
-            try
+            _cancelCallbacksScheduled = true;
+            _activeCancelCalls++;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 在锁外触发 <see cref="CancellationTokenSource.Cancel()"/>（须与返回 <c>true</c> 的 <see cref="ReserveCancellation"/> 成对调用）。
+    /// </summary>
+    internal void TriggerCancellationCallbacks()
+    {
+        try
+        {
+            RunCancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            bool disposeNow = false;
+            lock (_cancellationLock)
             {
-                if (!RunCancellation.IsCancellationRequested)
+                if (_activeCancelCalls > 0)
                 {
-                    RunCancellation.Cancel();
+                    _activeCancelCalls--;
+                }
+
+                if (_cancellationDisposed && _activeCancelCalls == 0 && !_ctsDisposed)
+                {
+                    _ctsDisposed = true;
+                    disposeNow = true;
                 }
             }
-            catch (ObjectDisposedException)
+
+            if (disposeNow)
             {
+                try
+                {
+                    RunCancellation.Dispose();
+                }
+                catch
+                {
+                }
             }
+        }
+    }
+
+    public void RequestCancellation(string? reason = null)
+    {
+        if (ReserveCancellation(reason))
+        {
+            TriggerCancellationCallbacks();
         }
     }
 
     public void DisposeCancellation()
     {
+        bool disposeNow = false;
         lock (_cancellationLock)
         {
             if (_cancellationDisposed)
@@ -326,6 +386,15 @@ internal sealed class TestQueueEntry
             }
 
             _cancellationDisposed = true;
+            if (_activeCancelCalls == 0 && !_ctsDisposed)
+            {
+                _ctsDisposed = true;
+                disposeNow = true;
+            }
+        }
+
+        if (disposeNow)
+        {
             try
             {
                 RunCancellation.Dispose();

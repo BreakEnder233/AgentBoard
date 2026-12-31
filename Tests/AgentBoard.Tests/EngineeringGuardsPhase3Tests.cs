@@ -1062,6 +1062,7 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         public HarnessCapabilities Capabilities => new()
         {
             DisplayName = name,
+            SupportsSessionResume = true,
             PromptProfile = HarnessPromptProfile.Generic
         };
 

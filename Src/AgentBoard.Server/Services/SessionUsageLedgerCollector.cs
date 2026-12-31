@@ -33,7 +33,11 @@ public static class SessionUsageLedgerCollector
         string? fallbackModel,
         string phase,
         long durationMs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? asyncBackfillInitialDelayOverride = null,
+        TimeSpan? asyncBackfillTimeoutOverride = null,
+        string? repoId = null,
+        CancellationToken backfillShutdownToken = default)
     {
         if (ledgerService is null || taskId <= 0 || cancellationToken.IsCancellationRequested)
         {
@@ -87,7 +91,11 @@ public static class SessionUsageLedgerCollector
                 trimmedSessionId,
                 resolvedModel,
                 phase,
-                durationMs);
+                durationMs,
+                asyncBackfillInitialDelayOverride,
+                asyncBackfillTimeoutOverride,
+                repoId,
+                backfillShutdownToken);
         }
     }
 
@@ -100,7 +108,11 @@ public static class SessionUsageLedgerCollector
         string? fallbackModel,
         string phase,
         long durationMs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? asyncBackfillInitialDelayOverride = null,
+        TimeSpan? asyncBackfillTimeoutOverride = null,
+        string? repoId = null,
+        CancellationToken backfillShutdownToken = default)
     {
         if (ledgerService is null || taskId <= 0 || cancellationToken.IsCancellationRequested)
         {
@@ -150,7 +162,11 @@ public static class SessionUsageLedgerCollector
                 trimmedSessionId,
                 resolvedModel,
                 phase,
-                durationMs);
+                durationMs,
+                asyncBackfillInitialDelayOverride,
+                asyncBackfillTimeoutOverride,
+                repoId,
+                backfillShutdownToken);
         }
     }
 
@@ -188,15 +204,20 @@ public static class SessionUsageLedgerCollector
         string sessionId,
         string fallbackModel,
         string phase,
-        long durationMs)
+        long durationMs,
+        TimeSpan? asyncBackfillInitialDelayOverride,
+        TimeSpan? asyncBackfillTimeoutOverride,
+        string? repoId,
+        CancellationToken backfillShutdownToken)
     {
-        if (!SupportsAsyncExitUsageBackfill(adapter))
+        if (backfillShutdownToken.IsCancellationRequested || !SupportsAsyncExitUsageBackfill(adapter))
         {
             return;
         }
 
+        string normalizedRepoId = string.IsNullOrWhiteSpace(repoId) ? "_" : repoId.Trim();
         string normalizedPhase = string.IsNullOrWhiteSpace(phase) ? "execution" : phase.Trim();
-        string key = $"{taskId}:{sessionId}:{normalizedPhase}";
+        string key = $"{normalizedRepoId}:{taskId}:{sessionId}:{normalizedPhase}";
         if (!PendingBackfills.TryAdd(key, 0))
         {
             return;
@@ -206,20 +227,27 @@ public static class SessionUsageLedgerCollector
         {
             try
             {
-                TimeSpan initialDelay = AsyncBackfillInitialDelay;
+                TimeSpan initialDelay = asyncBackfillInitialDelayOverride ?? AsyncBackfillInitialDelay;
                 if (initialDelay > TimeSpan.Zero)
                 {
-                    await Task.Delay(initialDelay).ConfigureAwait(false);
+                    await Task.Delay(initialDelay, backfillShutdownToken).ConfigureAwait(false);
                 }
 
-                TimeSpan timeout = AsyncBackfillTimeout > TimeSpan.Zero
-                    ? AsyncBackfillTimeout
+                if (backfillShutdownToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                TimeSpan effectiveTimeout = asyncBackfillTimeoutOverride ?? AsyncBackfillTimeout;
+                TimeSpan timeout = effectiveTimeout > TimeSpan.Zero
+                    ? effectiveTimeout
                     : TimeSpan.FromSeconds(35);
-                using CancellationTokenSource timeoutCts = new(timeout);
+                using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(backfillShutdownToken);
+                timeoutCts.CancelAfter(timeout);
                 AdapterSessionUsage? backfilled = await adapter
                     .WaitForSessionExitAndUsageAsync(sessionId, timeoutCts.Token)
                     .ConfigureAwait(false);
-                if (HasMeaningfulUsage(backfilled))
+                if (!backfillShutdownToken.IsCancellationRequested && HasMeaningfulUsage(backfilled))
                 {
                     RecordCollectedEntry(
                         ledgerService,
@@ -234,13 +262,24 @@ public static class SessionUsageLedgerCollector
                         fallbackReason: null);
                 }
             }
+            catch (OperationCanceledException) when (backfillShutdownToken.IsCancellationRequested)
+            {
+                logger.LogDebug(
+                    "工单 #{TaskId} 会话 {SessionId}（Repo={RepoId}, Adapter={Adapter}, Phase={Phase}）后台补采台账用量因停机取消而退出",
+                    taskId,
+                    sessionId,
+                    normalizedRepoId,
+                    adapter.Name,
+                    normalizedPhase);
+            }
             catch (Exception ex)
             {
                 logger.LogDebug(
                     ex,
-                    "工单 #{TaskId} 会话 {SessionId}（Adapter={Adapter}, Phase={Phase}）后台补采台账用量失败（忽略不影响主流程）",
+                    "工单 #{TaskId} 会话 {SessionId}（Repo={RepoId}, Adapter={Adapter}, Phase={Phase}）后台补采台账用量失败（忽略不影响主流程）",
                     taskId,
                     sessionId,
+                    normalizedRepoId,
                     adapter.Name,
                     normalizedPhase);
             }

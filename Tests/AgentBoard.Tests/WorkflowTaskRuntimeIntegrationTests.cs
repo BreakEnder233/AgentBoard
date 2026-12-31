@@ -1233,6 +1233,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
             {
                 DisplayName = name,
                 SupportsSessionResume = true,
+                SupportsLiveSteering = true,
                 PromptProfile = new HarnessPromptProfile
                 {
                     WaitCommandGuidance = waitGuidance
@@ -1284,6 +1285,9 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
             SentFollowups.Add((sessionId, prompt));
             return Task.FromResult(true);
         }
+
+        public Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default)
+            => SendPromptToSessionAsync(sessionId, prompt, cancellationToken);
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
         {
