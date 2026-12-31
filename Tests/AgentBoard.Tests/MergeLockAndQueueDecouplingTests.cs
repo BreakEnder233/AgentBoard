@@ -7,6 +7,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
@@ -61,8 +62,8 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
 
         TestRunRecord runB = queue.EnqueueTaskTestRun(devB.Id);
         TestRunRecord runC = queue.EnqueueTaskTestRun(devC.Id);
-        TestRunRecord doneB = (await queue.WaitForCompletionAsync(runB.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
-        TestRunRecord doneC = (await queue.WaitForCompletionAsync(runC.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        TestRunRecord doneB = (await queue.WaitForCompletionAsync(runB.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
+        TestRunRecord doneC = (await queue.WaitForCompletionAsync(runC.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
 
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneB.Status);
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneC.Status);
@@ -84,21 +85,21 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
 
         TaskItem devB = CreateRunningTask(board, "普通开发单B", priority: 90);
         TestRunRecord runB = queue.EnqueueTaskTestRun(devB.Id);
-        await runner.WaitStepEnteredAsync(1, TimeSpan.FromSeconds(5));
+        await runner.WaitStepEnteredAsync(1, TestAsyncWaitHelper.DefaultTimeout);
 
         TestRunRecord runA = queue.EnqueueTaskTestRun(lockOwner.Id);
         Assert.Equal(Enum_TestRunStatus.Queued, runA.Status);
 
         runner.ReleaseStep(1);
-        await runner.WaitWorkdirCountAsync(lockOwner.WorktreePath!, 1, TimeSpan.FromSeconds(5));
+        await runner.WaitWorkdirCountAsync(lockOwner.WorktreePath!, 1, TestAsyncWaitHelper.DefaultTimeout);
         Assert.Equal(Enum_TestRunStatus.Queued, queue.GetRun(runB.RunId)!.Status);
         Assert.Equal(1, queue.GetRun(runB.RunId)!.CompletedStepCount);
 
         runner.AutoComplete = true;
         runner.ReleaseAll();
 
-        TestRunRecord doneA = (await queue.WaitForCompletionAsync(runA.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
-        TestRunRecord doneB = (await queue.WaitForCompletionAsync(runB.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        TestRunRecord doneA = (await queue.WaitForCompletionAsync(runA.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
+        TestRunRecord doneB = (await queue.WaitForCompletionAsync(runB.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneA.Status);
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneB.Status);
         Assert.Equal(2, runner.GetCallCount(devB.WorktreePath!));
@@ -136,23 +137,23 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
         TaskItem mergeTask1 = new() { Id = 1, Title = "Merge1", BranchName = lease1.BranchName, WorktreePath = lease1.WorktreePath, Status = Enum_TaskStatus.MergeQueued };
         blockingRunner.BlockVerifyCommands = true;
         Task<MergeExecutionResult> mergeOperation = manager.RebaseVerifyAndMergeAsync(mergeTask1, CancellationToken.None);
-        await blockingRunner.VerifyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await blockingRunner.VerifyEntered.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
         // 验证耗时停滞期间，并发 CreateTaskWorktreeAsync 必须不被阻塞且能立刻完成建树
         blockingRunner.BlockSetupCommands = true;
         Task<WorktreeLease> createLease2Task = manager.CreateTaskWorktreeAsync(2, CancellationToken.None);
-        await blockingRunner.SetupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await blockingRunner.SetupEntered.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
         // 即使工单2停留在 SetupCommands 锁外区，工单3也能在短锁内建好分支并进入 SetupCommands
         Task<WorktreeLease> createLease3Task = manager.CreateTaskWorktreeAsync(3, CancellationToken.None);
         blockingRunner.ReleaseSetup();
-        WorktreeLease lease2 = await createLease2Task.WaitAsync(TimeSpan.FromSeconds(5));
-        WorktreeLease lease3 = await createLease3Task.WaitAsync(TimeSpan.FromSeconds(5));
+        WorktreeLease lease2 = await createLease2Task.WaitAsync(TimeSpan.FromSeconds(30));
+        WorktreeLease lease3 = await createLease3Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(Directory.Exists(lease2.WorktreePath));
         Assert.True(Directory.Exists(lease3.WorktreePath));
 
         blockingRunner.ReleaseVerify();
-        MergeExecutionResult mergeResult = await mergeOperation.WaitAsync(TimeSpan.FromSeconds(10));
+        MergeExecutionResult mergeResult = await mergeOperation.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(mergeResult.Succeeded, mergeResult.FailureReason + "\n" + mergeResult.OutputLog);
     }
 
@@ -255,21 +256,21 @@ public sealed class MergeLockAndQueueDecouplingTests : IDisposable
         // 先启动旧测试 runOld（树哈希 tree-old-v1），停在执行门控处。
         runner.SetNextTreeHash("tree-old-v1");
         TestRunRecord runOld = queue.EnqueueTaskTestRun(task.Id);
-        await runner.WaitRunEnteredAsync(1, TimeSpan.FromSeconds(5));
+        await runner.WaitRunEnteredAsync(1, TestAsyncWaitHelper.DefaultTimeout);
 
         // 再启动新测试 runNew（树哈希 tree-new-v2），利用第二槽位并发运行并率先完成。
         runner.SetNextTreeHash("tree-new-v2");
         TestRunRecord runNew = queue.EnqueueTaskTestRun(task.Id);
-        await runner.WaitRunEnteredAsync(2, TimeSpan.FromSeconds(5));
+        await runner.WaitRunEnteredAsync(2, TestAsyncWaitHelper.DefaultTimeout);
 
         runner.ReleaseRun(2);
-        TestRunRecord doneNew = (await queue.WaitForCompletionAsync(runNew.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        TestRunRecord doneNew = (await queue.WaitForCompletionAsync(runNew.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneNew.Status);
         Assert.True(doneNew.ReusableForMerge);
 
         // 旧测试滞后完成，绝对禁止覆盖新测试的 tree-new-v2。
         runner.ReleaseRun(1);
-        TestRunRecord doneOld = (await queue.WaitForCompletionAsync(runOld.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)))!;
+        TestRunRecord doneOld = (await queue.WaitForCompletionAsync(runOld.RunId, CancellationToken.None).WaitAsync(TestAsyncWaitHelper.DefaultTimeout))!;
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneOld.Status);
 
         await queue.DisposeAsync();

@@ -399,38 +399,40 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             string triggerFile = Path.Combine(_tempRoot, $"daemon-started-{portAttempt}.trigger");
             string fakeDaemonScript = CreateFakeDaemonScript($"fake-daemon-{portAttempt}", launchLog, envDump, triggerFile);
 
-            WebApplication? spawnedServer = null;
+            // 预先完成 WebApplication 构建（不提前监听端口），待假守护脚本落地 triggerFile 后立即 StartAsync，
+            // 消除高并发全测下 WebApplication.CreateBuilder().Build() 数秒冷构建拖慢自动拉起就绪窗口的问题
+            WebApplicationBuilder b = WebApplication.CreateBuilder();
+            b.WebHost.UseUrls(targetBaseUrl);
+            b.Logging.ClearProviders();
+            WebApplication prebuiltSrv = b.Build();
+            prebuiltSrv.MapGet(ProtocolConsts.ROUTE_SYSTEM_STATUS, () => Results.Json(new
+            {
+                bootId = "boot-autostart-1",
+                pid = Environment.ProcessId,
+                serverUrl = targetBaseUrl,
+                version = "0.7.0-test"
+            }));
+
+            bool serverStarted = false;
             bool portBindCollision = false;
             using CancellationTokenSource watcherCts = new(TimeSpan.FromSeconds(30));
             Task serverBringupTask = Task.Run(async () =>
             {
                 while (!File.Exists(triggerFile) && !watcherCts.IsCancellationRequested)
                 {
-                    await Task.Delay(50, watcherCts.Token);
+                    await Task.Delay(15, watcherCts.Token);
                 }
 
                 if (File.Exists(triggerFile))
                 {
-                    WebApplicationBuilder b = WebApplication.CreateBuilder();
-                    b.WebHost.UseUrls(targetBaseUrl);
-                    b.Logging.ClearProviders();
-                    WebApplication srv = b.Build();
-                    srv.MapGet(ProtocolConsts.ROUTE_SYSTEM_STATUS, () => Results.Json(new
-                    {
-                        bootId = "boot-autostart-1",
-                        pid = Environment.ProcessId,
-                        serverUrl = targetBaseUrl,
-                        version = "0.7.0-test"
-                    }));
                     try
                     {
-                        await srv.StartAsync(watcherCts.Token);
-                        spawnedServer = srv;
+                        await prebuiltSrv.StartAsync(watcherCts.Token);
+                        serverStarted = true;
                     }
                     catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or Microsoft.AspNetCore.Connections.AddressInUseException)
                     {
                         portBindCollision = true;
-                        await srv.DisposeAsync();
                     }
                 }
             });
@@ -454,7 +456,15 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
                     .ToArray();
 
                 CliRunResult[] results = await Task.WhenAll(concurrentCalls);
-                await serverBringupTask;
+                watcherCts.Cancel();
+                try
+                {
+                    await serverBringupTask;
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常取消退出
+                }
 
                 if (portBindCollision && portAttempt < 2)
                 {
@@ -489,11 +499,21 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             finally
             {
                 watcherCts.Cancel();
-                if (spawnedServer is not null)
+                try
                 {
-                    await spawnedServer.StopAsync();
-                    await spawnedServer.DisposeAsync();
+                    await serverBringupTask;
                 }
+                catch (OperationCanceledException)
+                {
+                    // 忽略取消异常
+                }
+
+                if (serverStarted)
+                {
+                    await prebuiltSrv.StopAsync();
+                }
+
+                await prebuiltSrv.DisposeAsync();
             }
         }
     }
