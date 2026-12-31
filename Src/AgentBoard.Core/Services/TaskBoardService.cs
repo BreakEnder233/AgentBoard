@@ -2233,7 +2233,7 @@ public sealed class TaskBoardService
         Func<TaskItem, bool>? canDispatchTask = null,
         Action<TaskItem>? onClaimed = null)
     {
-        if (_runtimeController.DispatchPaused)
+        if (_runtimeController.HibernateActive || _runtimeController.DispatchPaused)
         {
             return null;
         }
@@ -2241,7 +2241,7 @@ public sealed class TaskBoardService
         TaskItem? claimed = null;
         lock (_mutationLock)
         {
-            if (_runtimeController.DispatchPaused)
+            if (_runtimeController.HibernateActive || _runtimeController.DispatchPaused)
             {
                 return null;
             }
@@ -2290,6 +2290,12 @@ public sealed class TaskBoardService
             }
 
             if (candidate is null)
+            {
+                return null;
+            }
+
+            // 事务提交前再次双检休眠与暂停状态，避免候选筛选期间并发切入休眠仍认领新工单。
+            if (_runtimeController.HibernateActive || _runtimeController.DispatchPaused)
             {
                 return null;
             }
@@ -2479,6 +2485,81 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    /// <summary>
+    /// 终态/休眠安全的隔离工作区落库绑定：在 <c>_mutationLock</c> 内拒绝已进入终态或 <c>UserPaused</c> 的工单，
+    /// 防止并发取消/休眠后覆盖写回导致隔离区泄漏。
+    /// </summary>
+    public bool TryBindWorktreeLocationIfActive(
+        long taskId,
+        string? branchName,
+        string? worktreePath,
+        string? baselineId = null)
+        => TryBindWorktreeLocationIfActive(taskId, branchName, worktreePath, baselineId, out _);
+
+    public bool TryBindWorktreeLocationIfActive(
+        long taskId,
+        string? branchName,
+        string? worktreePath,
+        string? baselineId,
+        out TaskItem? updatedTask)
+    {
+        bool changed = false;
+        TaskItem? task;
+        lock (_mutationLock)
+        {
+            task = _repository.GetTask(taskId);
+            if (task is null || IsTerminalOrUserPaused(task))
+            {
+                updatedTask = task;
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(branchName) &&
+                !string.Equals(task.BranchName, branchName, StringComparison.Ordinal))
+            {
+                task.BranchName = branchName;
+                changed = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(worktreePath) &&
+                !string.Equals(task.WorktreePath, worktreePath, StringComparison.Ordinal))
+            {
+                task.WorktreePath = worktreePath;
+                changed = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(baselineId) &&
+                !string.Equals(task.BaselineCommitHash, baselineId, StringComparison.Ordinal))
+            {
+                task.BaselineCommitHash = baselineId.Trim();
+                changed = true;
+            }
+
+            if (changed)
+            {
+                task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.SystemNotice,
+                        "已预创建专属 Worktree 并落库，正在拉起执行会话。",
+                        $"Branch={task.BranchName ?? "(未分配)"}; Worktree={task.WorktreePath ?? "(未分配)"}");
+                });
+            }
+
+            updatedTask = task;
+        }
+
+        if (changed && task is not null)
+        {
+            _notifier.NotifyChanged($"task_worktree_bound:{task.Id}");
+        }
+
+        return true;
+    }
+
     public TaskItem ClearWorktreeLocation(long taskId, string? note = null)
     {
         TaskItem updated;
@@ -2582,6 +2663,79 @@ public sealed class TaskBoardService
             $"工单 #{updated.Id} 会话已启动（{updated.Status}）",
             $"task_session_started:{updated.Id}");
         return updated;
+    }
+
+    /// <summary>
+    /// 终态/休眠/回队安全的执行会话落库绑定：在 <c>_mutationLock</c> 内拒绝已终结、<c>UserPaused</c> 或已退回 <c>Queued/Blocked</c> 的工单，
+    /// 调用方在返回 <c>false</c> 时应立即以 <see cref="CancellationToken.None"/> 取消刚拉起的孤儿会话并回收新建隔离区。
+    /// </summary>
+    public bool TryBindExecutionContextIfActive(
+        long taskId,
+        string sessionId,
+        string sessionTitle,
+        string? branchName,
+        string? worktreePath,
+        out TaskItem? updatedTask,
+        string? adapterName = null,
+        string? model = null,
+        string? stepId = null,
+        bool sessionLaunchedReadOnly = false)
+    {
+        TaskItem? updated;
+        lock (_mutationLock)
+        {
+            TaskItem? task = _repository.GetTask(taskId);
+            if (task is null
+                || IsTerminalOrUserPaused(task)
+                || task.Status is Enum_TaskStatus.Queued or Enum_TaskStatus.Blocked)
+            {
+                updatedTask = task;
+                return false;
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() =>
+            {
+                ApplyExecutionContextInTransaction(
+                    _repository,
+                    task,
+                    sessionId,
+                    sessionTitle,
+                    branchName,
+                    worktreePath,
+                    adapterName,
+                    model,
+                    stepId,
+                    now,
+                    sessionLaunchedReadOnly);
+            });
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                _taskSessionReadOnlyState[task.Id] = (sessionId, sessionLaunchedReadOnly);
+            }
+            else
+            {
+                _taskSessionReadOnlyState.TryRemove(task.Id, out _);
+            }
+            updated = task;
+            updatedTask = updated;
+        }
+
+        PublishTaskActivity(
+            updated,
+            BoardActivityActorKinds.AGENT,
+            "task_started",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 会话已启动（{updated.Status}）",
+            $"task_session_started:{updated.Id}");
+        return true;
+    }
+
+    private static bool IsTerminalOrUserPaused(TaskItem task)
+    {
+        return TaskStateMachine.IsTerminal(task.Status)
+            || (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused);
     }
 
     public static void ApplyExecutionContextInTransaction(

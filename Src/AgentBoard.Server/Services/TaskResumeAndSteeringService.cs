@@ -30,12 +30,56 @@ public sealed class TaskResumeAndSteeringService
     private readonly Func<string, bool> _isAdapterAvailable;
     private readonly Action _syncIsolationStateToRuntime;
     private readonly Func<long, bool> _isDispatchInFlight;
-    private readonly Action<long> _enterInFlightDispatch;
+    private readonly Func<long, CancellationToken> _enterInFlightDispatch;
     private readonly Action<long> _exitInFlightDispatch;
     private readonly Func<TaskItem, int, IHarnessAdapter, (bool IsPlanOnlyLeaf, bool LaunchReadOnly, Enum_ReadOnlyModeKind ReadOnlyModeKind)> _resolvePlanOnlyLaunchPolicy;
     private readonly Func<TaskItem, IHarnessAdapter, string?> _resolveEffectiveLaunchModel;
     private readonly Func<Func<TimeSpan, CancellationToken, Task>> _getDispatchRetryDelayAsync;
+    private readonly Func<TaskItem, CancellationToken, Task<StepWorkspaceEnsureResult>> _ensureIsolatedWorkspaceUnderGateAsync;
+    private readonly Func<bool, VcsWorkspaceLease?, long, Task> _releaseWorkspaceOnAbortAsync;
     private readonly ConcurrentDictionary<long, byte> _resumingUserPausedTaskIds = new();
+
+    public TaskResumeAndSteeringService(
+        TaskBoardService boardService,
+        IVcsWorkspaceProvider vcsProvider,
+        HarnessAdapterRegistry adapterRegistry,
+        AdapterPromptProfileResolver promptProfileResolver,
+        ILogger logger,
+        Func<WorkflowCoordinator?> getWorkflowCoordinator,
+        Func<string, bool> isAdapterAvailable,
+        Action syncIsolationStateToRuntime,
+        Func<long, bool> isDispatchInFlight,
+        Func<long, CancellationToken> enterInFlightDispatch,
+        Action<long> exitInFlightDispatch,
+        Func<TaskItem, int, IHarnessAdapter, (bool IsPlanOnlyLeaf, bool LaunchReadOnly, Enum_ReadOnlyModeKind ReadOnlyModeKind)> resolvePlanOnlyLaunchPolicy,
+        Func<TaskItem, IHarnessAdapter, string?> resolveEffectiveLaunchModel,
+        Func<Func<TimeSpan, CancellationToken, Task>> getDispatchRetryDelayAsync,
+        Func<TaskItem, CancellationToken, Task<StepWorkspaceEnsureResult>> ensureIsolatedWorkspaceUnderGateAsync,
+        Func<bool, VcsWorkspaceLease?, long, Task> releaseWorkspaceOnAbortAsync,
+        TaskGovernanceService? governanceService = null,
+        TaskSteeringService? steeringService = null,
+        TagService? tagService = null)
+    {
+        _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
+        _vcsProvider = vcsProvider ?? throw new ArgumentNullException(nameof(vcsProvider));
+        _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
+        _promptProfileResolver = promptProfileResolver ?? throw new ArgumentNullException(nameof(promptProfileResolver));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _getWorkflowCoordinator = getWorkflowCoordinator ?? throw new ArgumentNullException(nameof(getWorkflowCoordinator));
+        _isAdapterAvailable = isAdapterAvailable ?? throw new ArgumentNullException(nameof(isAdapterAvailable));
+        _syncIsolationStateToRuntime = syncIsolationStateToRuntime ?? throw new ArgumentNullException(nameof(syncIsolationStateToRuntime));
+        _isDispatchInFlight = isDispatchInFlight ?? throw new ArgumentNullException(nameof(isDispatchInFlight));
+        _enterInFlightDispatch = enterInFlightDispatch ?? throw new ArgumentNullException(nameof(enterInFlightDispatch));
+        _exitInFlightDispatch = exitInFlightDispatch ?? throw new ArgumentNullException(nameof(exitInFlightDispatch));
+        _resolvePlanOnlyLaunchPolicy = resolvePlanOnlyLaunchPolicy ?? throw new ArgumentNullException(nameof(resolvePlanOnlyLaunchPolicy));
+        _resolveEffectiveLaunchModel = resolveEffectiveLaunchModel ?? throw new ArgumentNullException(nameof(resolveEffectiveLaunchModel));
+        _getDispatchRetryDelayAsync = getDispatchRetryDelayAsync ?? throw new ArgumentNullException(nameof(getDispatchRetryDelayAsync));
+        _ensureIsolatedWorkspaceUnderGateAsync = ensureIsolatedWorkspaceUnderGateAsync ?? throw new ArgumentNullException(nameof(ensureIsolatedWorkspaceUnderGateAsync));
+        _releaseWorkspaceOnAbortAsync = releaseWorkspaceOnAbortAsync ?? throw new ArgumentNullException(nameof(releaseWorkspaceOnAbortAsync));
+        _governanceService = governanceService;
+        _steeringService = steeringService;
+        _tagService = tagService;
+    }
 
     public TaskResumeAndSteeringService(
         TaskBoardService boardService,
@@ -55,24 +99,90 @@ public sealed class TaskResumeAndSteeringService
         TaskGovernanceService? governanceService = null,
         TaskSteeringService? steeringService = null,
         TagService? tagService = null)
+        : this(
+            boardService,
+            vcsProvider,
+            adapterRegistry,
+            promptProfileResolver,
+            logger,
+            getWorkflowCoordinator,
+            isAdapterAvailable,
+            syncIsolationStateToRuntime,
+            isDispatchInFlight,
+            taskId =>
+            {
+                enterInFlightDispatch(taskId);
+                return CancellationToken.None;
+            },
+            exitInFlightDispatch,
+            resolvePlanOnlyLaunchPolicy,
+            resolveEffectiveLaunchModel,
+            getDispatchRetryDelayAsync,
+            async (task, ct) =>
+            {
+                if (!string.IsNullOrWhiteSpace(task.WorktreePath)
+                    && await vcsProvider.HasActiveWorkspaceAsync(task, ct).ConfigureAwait(false))
+                {
+                    return new StepWorkspaceEnsureResult(
+                        new VcsWorkspaceLease
+                        {
+                            WorkspacePath = task.WorktreePath,
+                            BranchName = task.BranchName,
+                            BaselineId = task.BaselineCommitHash ?? string.Empty,
+                            IsInPlace = vcsProvider.Capabilities.UsesInPlaceWorkspace
+                        },
+                        NewlyAcquired: false);
+                }
+
+                VcsWorkspaceLease lease = await vcsProvider.IsolateAsync(task, ct).ConfigureAwait(false);
+                syncIsolationStateToRuntime();
+                if (!boardService.TryBindWorktreeLocationIfActive(task.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId, out _))
+                {
+                    try
+                    {
+                        await vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 忽略回滚失败。
+                    }
+
+                    return new StepWorkspaceEnsureResult(null, NewlyAcquired: false, TaskNoLongerActive: true);
+                }
+
+                return new StepWorkspaceEnsureResult(lease, NewlyAcquired: true);
+            },
+            async (newlyAcquired, lease, taskId) =>
+            {
+                if (!newlyAcquired || lease is null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await vcsProvider.ReleaseIsolationAsync(
+                        new TaskItem
+                        {
+                            Id = taskId,
+                            BranchName = lease.BranchName,
+                            WorktreePath = lease.WorkspacePath,
+                            BaselineCommitHash = lease.BaselineId,
+                            Status = Enum_TaskStatus.Cancelled
+                        },
+                        deleteBranch: vcsProvider.Capabilities.SupportsLocalCommit,
+                        CancellationToken.None).ConfigureAwait(false);
+                    boardService.ClearWorktreeLocation(taskId);
+                }
+                catch
+                {
+                    // 忽略回滚失败。
+                }
+            },
+            governanceService,
+            steeringService,
+            tagService)
     {
-        _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
-        _vcsProvider = vcsProvider ?? throw new ArgumentNullException(nameof(vcsProvider));
-        _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
-        _promptProfileResolver = promptProfileResolver ?? throw new ArgumentNullException(nameof(promptProfileResolver));
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _getWorkflowCoordinator = getWorkflowCoordinator ?? throw new ArgumentNullException(nameof(getWorkflowCoordinator));
-        _isAdapterAvailable = isAdapterAvailable ?? throw new ArgumentNullException(nameof(isAdapterAvailable));
-        _syncIsolationStateToRuntime = syncIsolationStateToRuntime ?? throw new ArgumentNullException(nameof(syncIsolationStateToRuntime));
-        _isDispatchInFlight = isDispatchInFlight ?? throw new ArgumentNullException(nameof(isDispatchInFlight));
-        _enterInFlightDispatch = enterInFlightDispatch ?? throw new ArgumentNullException(nameof(enterInFlightDispatch));
-        _exitInFlightDispatch = exitInFlightDispatch ?? throw new ArgumentNullException(nameof(exitInFlightDispatch));
-        _resolvePlanOnlyLaunchPolicy = resolvePlanOnlyLaunchPolicy ?? throw new ArgumentNullException(nameof(resolvePlanOnlyLaunchPolicy));
-        _resolveEffectiveLaunchModel = resolveEffectiveLaunchModel ?? throw new ArgumentNullException(nameof(resolveEffectiveLaunchModel));
-        _getDispatchRetryDelayAsync = getDispatchRetryDelayAsync ?? throw new ArgumentNullException(nameof(getDispatchRetryDelayAsync));
-        _governanceService = governanceService;
-        _steeringService = steeringService;
-        _tagService = tagService;
     }
 
     /// <summary>
@@ -99,9 +209,11 @@ public sealed class TaskResumeAndSteeringService
 
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
             _boardService.RequiresInPlaceWorkspace(task) &&
-            _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+            _boardService.HasActiveInPlaceContention(task.Id, out long holderTaskId, out bool blockedByReadLease))
         {
-            deferReason = $"InPlaceBackup 主工作区正被工单 #{holderTaskId} 占用，待释放后自动恢复。";
+            deferReason = blockedByReadLease
+                ? "InPlaceBackup 主工作区正被活跃只读委派租约占用，待只读委派结束后自动恢复。"
+                : $"InPlaceBackup 主工作区正被工单 #{holderTaskId} 占用，待释放后自动恢复。";
             return false;
         }
 
@@ -226,8 +338,12 @@ public sealed class TaskResumeAndSteeringService
                 TaskId: taskId);
         }
 
-        _enterInFlightDispatch(taskId);
+        CancellationToken dispatchToken = _enterInFlightDispatch(taskId);
+        using CancellationTokenSource linkedResumeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken);
+        CancellationToken effectiveCt = linkedResumeCts.Token;
         bool restoredState = false;
+        bool newlyAcquiredWorkspace = false;
+        VcsWorkspaceLease? acquiredLease = null;
         try
         {
             TaskItem restored = _boardService.RestoreUserPausedTaskForResume(taskId, effectiveReason);
@@ -236,7 +352,7 @@ public sealed class TaskResumeAndSteeringService
             string checkpointSummary = await BuildVcsNeutralResumeCheckpointAsync(
                 restored,
                 effectiveReason,
-                cancellationToken).ConfigureAwait(false);
+                effectiveCt).ConfigureAwait(false);
 
             if (restored.ExecutionMode == Enum_ExecutionMode.Workflow)
             {
@@ -247,7 +363,7 @@ public sealed class TaskResumeAndSteeringService
                 }
 
                 (bool wfResumed, bool wfInPlace, string? wfSessionId, string? wfNote) = await workflowCoordinator
-                    .ResumeUserPausedWorkflowTaskAsync(restored, effectiveReason, checkpointSummary, cancellationToken)
+                    .ResumeUserPausedWorkflowTaskAsync(restored, effectiveReason, checkpointSummary, effectiveCt)
                     .ConfigureAwait(false);
 
                 return new TaskResumeAttemptResult(
@@ -292,7 +408,7 @@ public sealed class TaskResumeAndSteeringService
                 try
                 {
                     bool sent = await adapter
-                        .SendPromptToSessionAsync(restored.SessionId, inPlacePrompt, cancellationToken)
+                        .SendPromptToSessionAsync(restored.SessionId, inPlacePrompt, effectiveCt)
                         .ConfigureAwait(false);
                     if (sent)
                     {
@@ -336,16 +452,39 @@ public sealed class TaskResumeAndSteeringService
             // 2) 兜底：在保留的同一工作区内拉起续跑新会话并注入 VCS 中立断点摘要
             string? branchName = restored.BranchName;
             string? worktreePath = restored.WorktreePath;
-            bool hasActiveWorkspace = !string.IsNullOrWhiteSpace(worktreePath)
-                && await _vcsProvider.HasActiveWorkspaceAsync(restored, cancellationToken).ConfigureAwait(false);
 
-            if (restored.ExecutionMode == Enum_ExecutionMode.AutoImplement && !hasActiveWorkspace)
+            if (restored.ExecutionMode == Enum_ExecutionMode.AutoImplement)
             {
-                VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(restored, cancellationToken).ConfigureAwait(false);
-                _syncIsolationStateToRuntime();
-                branchName = lease.BranchName;
-                worktreePath = lease.WorkspacePath;
-                _boardService.BindWorktreeLocation(restored.Id, branchName, worktreePath, lease.BaselineId);
+                StepWorkspaceEnsureResult ensureResult = await _ensureIsolatedWorkspaceUnderGateAsync(restored, effectiveCt)
+                    .ConfigureAwait(false);
+                if (ensureResult.TaskNoLongerActive)
+                {
+                    return new TaskResumeAttemptResult(
+                        Resumed: false,
+                        InPlace: false,
+                        SessionId: restored.SessionId,
+                        AdapterName: adapter.Name,
+                        Mode: "aborted",
+                        Note: "工单在恢复准备工作区期间已进入终态或重新休眠，已放弃续跑",
+                        Error: null,
+                        TaskId: taskId);
+                }
+
+                if (ensureResult.BlockedByInPlaceHolder)
+                {
+                    string contentionReason = ensureResult.BlockedByInPlaceReadLease
+                        ? "InPlaceBackup 主工作区正被活跃只读委派租约占用，暂无法恢复。"
+                        : $"InPlaceBackup 主工作区正被工单 #{ensureResult.InPlaceHolderTaskId} 占用，暂无法恢复。";
+                    throw new InvalidOperationException(contentionReason);
+                }
+
+                acquiredLease = ensureResult.Lease;
+                newlyAcquiredWorkspace = ensureResult.NewlyAcquired;
+                if (ensureResult.Lease is not null)
+                {
+                    branchName = ensureResult.Lease.BranchName;
+                    worktreePath = ensureResult.Lease.WorkspacePath;
+                }
             }
 
             TaskDetailSnapshot latestDetail = _boardService.GetTaskDetail(restored.Id)
@@ -450,15 +589,46 @@ public sealed class TaskResumeAndSteeringService
                         $"休眠恢复拉起 {adapter.Name} 会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                 },
                 delayAsync: _getDispatchRetryDelayAsync(),
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: effectiveCt).ConfigureAwait(false);
 
-            _boardService.BindExecutionContext(
+            if (!_boardService.TryBindExecutionContextIfActive(
                 restored.Id,
                 launchResult.SessionId,
                 launchResult.SessionTitle,
                 branchName,
                 worktreePath,
-                sessionLaunchedReadOnly: launchReadOnly);
+                out _,
+                sessionLaunchedReadOnly: launchReadOnly))
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 休眠恢复拉起会话 {SessionId}（{Adapter}）期间已退出活跃态，立即取消孤儿会话并回滚新建隔离区。",
+                    restored.Id,
+                    launchResult.SessionId,
+                    adapter.Name);
+                try
+                {
+                    if (adapter.IsAvailable)
+                    {
+                        await adapter.CancelSessionAsync(launchResult.SessionId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception cancelEx)
+                {
+                    _logger.LogWarning(cancelEx, "取消休眠恢复孤儿会话 {SessionId} 失败", launchResult.SessionId);
+                }
+
+                await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, restored.Id).ConfigureAwait(false);
+                return new TaskResumeAttemptResult(
+                    Resumed: false,
+                    InPlace: false,
+                    SessionId: restored.SessionId,
+                    AdapterName: adapter.Name,
+                    Mode: "aborted",
+                    Note: "工单在恢复拉起会话期间已进入终态或重新休眠，已取消孤儿会话",
+                    Error: null,
+                    TaskId: taskId);
+            }
+
             _boardService.AppendTaskNotice(
                 restored.Id,
                 $"休眠恢复：已在保留工作区拉起续跑新会话 {launchResult.SessionId}（{adapter.Name}，已注入 VCS 中立断点摘要）。");
@@ -479,16 +649,49 @@ public sealed class TaskResumeAndSteeringService
                 Error: null,
                 TaskId: taskId);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
+            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId).ConfigureAwait(false);
             if (restoredState)
             {
                 try
                 {
-                    _boardService.MarkTaskUserPaused(
-                        taskId,
-                        $"休眠恢复失败，已回退保持休眠态等待重试：{ex.Message}",
-                        suspendedBy: "hibernate_resume_rollback");
+                    TaskItem? current = _boardService.GetTaskDetail(taskId)?.Task;
+                    if (current is not null
+                        && !TaskStateMachine.IsTerminal(current.Status)
+                        && !(current.Status == Enum_TaskStatus.Waiting && current.WaitKind == Enum_WaitKind.UserPaused))
+                    {
+                        _boardService.MarkTaskUserPaused(
+                            taskId,
+                            "休眠恢复过程被取消，已回退保持休眠态等待后续恢复。",
+                            suspendedBy: "hibernate_resume_cancelled");
+                    }
+                }
+                catch
+                {
+                    // 回退失败不掩盖原始取消异常。
+                }
+            }
+
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await _releaseWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, taskId).ConfigureAwait(false);
+            if (restoredState)
+            {
+                try
+                {
+                    TaskItem? current = _boardService.GetTaskDetail(taskId)?.Task;
+                    if (current is not null
+                        && !TaskStateMachine.IsTerminal(current.Status)
+                        && !(current.Status == Enum_TaskStatus.Waiting && current.WaitKind == Enum_WaitKind.UserPaused))
+                    {
+                        _boardService.MarkTaskUserPaused(
+                            taskId,
+                            $"休眠恢复失败，已回退保持休眠态等待重试：{ex.Message}",
+                            suspendedBy: "hibernate_resume_rollback");
+                    }
                 }
                 catch
                 {

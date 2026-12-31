@@ -236,6 +236,7 @@ public sealed class TaskMergeOrchestrator
 
             if (applyResult.Succeeded && !string.IsNullOrWhiteSpace(applyResult.DeliveredRef))
             {
+                // ApplyToBaselineAsync 成功后变更已落地远端/主基线：后续全量清理、落库与通知免疫外部取消令牌（CancellationToken.None）。
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "归还或清理任务工作区");
                 bool worktreeCleaned = true;
                 string? cleanupWarning = null;
@@ -244,14 +245,14 @@ public sealed class TaskMergeOrchestrator
                     if (_testQueueService is not null)
                     {
                         await _testQueueService
-                            .CancelRunsForTaskAsync(task.Id, "工单合入完成释放工作区前清理残留测试", cancellationToken: cancellationToken)
+                            .CancelRunsForTaskAsync(task.Id, "工单合入完成释放工作区前清理残留测试", cancellationToken: CancellationToken.None)
                             .ConfigureAwait(false);
                     }
 
                     await _vcsProvider.ReleaseIsolationAsync(
                         task,
                         deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
-                        cancellationToken).ConfigureAwait(false);
+                        CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -270,7 +271,7 @@ public sealed class TaskMergeOrchestrator
                 if (workflowMergeObserver?.HasActiveWorkflowRun(task.Id) == true)
                 {
                     handledByWorkflow = await workflowMergeObserver
-                        .OnMergeSucceededAsync(task, applyResult, worktreeCleaned, deliveredChangedPaths, cancellationToken)
+                        .OnMergeSucceededAsync(task, applyResult, worktreeCleaned, deliveredChangedPaths, CancellationToken.None)
                         .ConfigureAwait(false);
                 }
 
@@ -284,18 +285,44 @@ public sealed class TaskMergeOrchestrator
                         changedFiles: deliveredChangedPaths);
                 }
 
-                if (applyResult.PushedToRemote && !applyResult.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(applyResult.LocalBaseBranchSyncMessage))
+                try
                 {
-                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{applyResult.LocalBaseBranchSyncMessage}");
+                    if (applyResult.PushedToRemote && !applyResult.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(applyResult.LocalBaseBranchSyncMessage))
+                    {
+                        _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{applyResult.LocalBaseBranchSyncMessage}");
+                    }
+
+                    if (!worktreeCleaned && !string.IsNullOrWhiteSpace(cleanupWarning))
+                    {
+                        _boardService.AppendTaskNotice(task.Id, $"交付已完成，但清理隔离工作区失败，请稍后手动清理：{cleanupWarning}");
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        await NotifyOriginalSessionMergedAsync(
+                            task,
+                            applyResult.DeliveredRef,
+                            worktreeCleaned,
+                            targetBranchOverride,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "工单 #{TaskId} 合入成功后通知原会话时发生异常", task.Id);
+                    }
+
+                    try
+                    {
+                        await _tryRecordTaskLedgerAsync(task, TaskExecutionCoordinator.ResolveLedgerPhase(task), CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "工单 #{TaskId} 合入成功后记录账本用量时发生异常", task.Id);
+                    }
                 }
 
-                if (!worktreeCleaned && !string.IsNullOrWhiteSpace(cleanupWarning))
-                {
-                    _boardService.AppendTaskNotice(task.Id, $"交付已完成，但清理隔离工作区失败，请稍后手动清理：{cleanupWarning}");
-                }
-
-                await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, targetBranchOverride, cancellationToken).ConfigureAwait(false);
-                await _tryRecordTaskLedgerAsync(task, TaskExecutionCoordinator.ResolveLedgerPhase(task), cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation("工单 #{TaskId} 已成功交付，Ref={Commit}", task.Id, applyResult.DeliveredRef);
                 return;
             }
@@ -315,45 +342,63 @@ public sealed class TaskMergeOrchestrator
                 }
             }
 
-            MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
-                task.Id,
-                failureReason,
-                applyResult.OutputLog,
-                applyResult.FailureKind,
-                applyResult.BaseHeadHash);
-            TaskItem updated = retryOutcome.Task;
+            // 以 BeginRetryPreparation 屏障包裹 MarkMergeRetryNeededWithOutcome -> HandleRetryableFailureAsync，
+            // 防止准备期状态切回 Running 触发等待方误收 STATE_CHANGED 而丢 MERGE_RETRY，且退出时自动兜底防挂死。
+            using (_mergeWaitHub?.BeginRetryPreparation(task.Id))
+            {
+                MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
+                    task.Id,
+                    failureReason,
+                    applyResult.OutputLog,
+                    applyResult.FailureKind,
+                    applyResult.BaseHeadHash);
+                TaskItem updated = retryOutcome.Task;
 
-            if (updated.Status == Enum_TaskStatus.Running)
-            {
-                string? fullLogFilePath = TryPersistMergeFailureLog(updated, applyResult.OutputLog);
-                MergeFailureDiagnostics diagnostics = MergeFailureDiagnosticsExtractor.Extract(
-                    applyResult.FailureKind,
-                    failureReason,
-                    applyResult.OutputLog,
-                    applyResult.Conflicts,
-                    fullLogFilePath);
-                HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(updated));
-                string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
-                    updated,
-                    failureReason,
-                    applyResult.OutputLog,
-                    applyResult.FailureKind,
-                    retryProfile,
-                    _boardService.Config,
-                    _vcsProvider.Capabilities,
-                    diagnostics,
-                    fullLogFilePath);
-                await _mergeRetryCoordinator.HandleRetryableFailureAsync(
-                    retryOutcome,
-                    failureReason,
-                    retryPrompt,
-                    cancellationToken,
-                    diagnostics).ConfigureAwait(false);
-            }
-            else if (updated.Status == Enum_TaskStatus.Failed)
-            {
-                await _tryRecordTaskLedgerAsync(updated, TaskExecutionCoordinator.ResolveLedgerPhase(updated), cancellationToken).ConfigureAwait(false);
-                _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+                if (updated.Status == Enum_TaskStatus.Running)
+                {
+                    string? fullLogFilePath = TryPersistMergeFailureLog(updated, applyResult.OutputLog);
+                    MergeFailureDiagnostics diagnostics = MergeFailureDiagnosticsExtractor.Extract(
+                        applyResult.FailureKind,
+                        failureReason,
+                        applyResult.OutputLog,
+                        applyResult.Conflicts,
+                        fullLogFilePath);
+                    HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(updated));
+                    string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
+                        updated,
+                        failureReason,
+                        applyResult.OutputLog,
+                        applyResult.FailureKind,
+                        retryProfile,
+                        _boardService.Config,
+                        _vcsProvider.Capabilities,
+                        diagnostics,
+                        fullLogFilePath);
+                    await _mergeRetryCoordinator.HandleRetryableFailureAsync(
+                        retryOutcome,
+                        failureReason,
+                        retryPrompt,
+                        cancellationToken,
+                        diagnostics).ConfigureAwait(false);
+                }
+                else if (updated.Status == Enum_TaskStatus.Failed)
+                {
+                    try
+                    {
+                        _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            await _tryRecordTaskLedgerAsync(updated, TaskExecutionCoordinator.ResolveLedgerPhase(updated), CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "工单 #{TaskId} 合并失败终结后记录账本用量时发生异常", updated.Id);
+                        }
+                    }
+                }
             }
         }
         finally
@@ -775,47 +820,70 @@ public sealed class TaskMergeOrchestrator
                 changedFiles: branchChangedPaths,
                 allowWorkflowEngineCaller: allowWorkflowEngineCaller);
 
-            if (pushedBranchResult is { Succeeded: true })
+            // DB 已提交 Done 终态：后续释锁、工作区清理、只读基线清理与账本采集一律使用 CancellationToken.None 并置于 finally。
+            try
             {
-                _boardService.AppendTaskNotice(
-                    taskId,
-                    $"分支交付已完成并推送至远端分支 '{pushedBranchResult.RemoteBranch}'（提交：{deliveredRef[..Math.Min(12, deliveredRef.Length)]}）。");
-            }
-
-            if (applyCodeGates && _governanceService is not null && candidate is not null)
-            {
-                _governanceService.RecordDeliveredChangeSet(
-                    deliveredTask,
-                    _boardService.Config.VcsKind,
-                    new VcsApplyResult
-                    {
-                        Succeeded = true,
-                        DeliveredRef = deliveredRef,
-                        TreeOrManifestHash = candidate.Fingerprint,
-                        BaseHeadHash = candidate.BaselineId,
-                        DeliveredFiles = candidate.Files,
-                        PushedToRemote = pushedBranchResult?.PushedToRemote ?? false,
-                        OutputLog = pushedBranchResult is { Succeeded: true }
-                            ? $"已通过范围与审阅门禁并推送至远端分支 {pushedBranchResult.RemoteBranch}。"
-                            : "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
-                    },
-                    candidate);
-            }
-
-            if (_vcsProvider.Capabilities.UsesInPlaceWorkspace)
-            {
-                if (_testQueueService is not null)
+                if (pushedBranchResult is { Succeeded: true })
                 {
-                    await _testQueueService
-                        .CancelRunsForTaskAsync(taskId, "分支/隔离交付释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
-                        .ConfigureAwait(false);
+                    _boardService.AppendTaskNotice(
+                        taskId,
+                        $"分支交付已完成并推送至远端分支 '{pushedBranchResult.RemoteBranch}'（提交：{deliveredRef[..Math.Min(12, deliveredRef.Length)]}）。");
                 }
 
-                await _vcsProvider.ReleaseIsolationAsync(deliveredTask, deleteBranch: false, cancellationToken).ConfigureAwait(false);
-                _boardService.ClearWorktreeLocation(taskId);
+                if (applyCodeGates && _governanceService is not null && candidate is not null)
+                {
+                    _governanceService.RecordDeliveredChangeSet(
+                        deliveredTask,
+                        _boardService.Config.VcsKind,
+                        new VcsApplyResult
+                        {
+                            Succeeded = true,
+                            DeliveredRef = deliveredRef,
+                            TreeOrManifestHash = candidate.Fingerprint,
+                            BaseHeadHash = candidate.BaselineId,
+                            DeliveredFiles = candidate.Files,
+                            PushedToRemote = pushedBranchResult?.PushedToRemote ?? false,
+                            OutputLog = pushedBranchResult is { Succeeded: true }
+                                ? $"已通过范围与审阅门禁并推送至远端分支 {pushedBranchResult.RemoteBranch}。"
+                                : "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
+                        },
+                        candidate);
+                }
+            }
+            finally
+            {
+                _governanceService?.ClearTaskReadOnlyBaselines(taskId);
+
+                if (_vcsProvider.Capabilities.UsesInPlaceWorkspace)
+                {
+                    try
+                    {
+                        if (_testQueueService is not null)
+                        {
+                            await _testQueueService
+                                .CancelRunsForTaskAsync(taskId, "分支/隔离交付释放原地工作区前清理残留测试", cancellationToken: CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+
+                        await _vcsProvider.ReleaseIsolationAsync(deliveredTask, deleteBranch: false, CancellationToken.None).ConfigureAwait(false);
+                        _boardService.ClearWorktreeLocation(taskId);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "工单 #{TaskId} 分支/隔离交付终态落库后释放原地工作区失败", taskId);
+                    }
+                }
+
+                try
+                {
+                    await _tryRecordTaskLedgerAsync(deliveredTask, TaskExecutionCoordinator.ResolveLedgerPhase(deliveredTask), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "工单 #{TaskId} 分支/隔离交付终态落库后记录用量账本失败", taskId);
+                }
             }
 
-            await _tryRecordTaskLedgerAsync(deliveredTask, TaskExecutionCoordinator.ResolveLedgerPhase(deliveredTask), cancellationToken).ConfigureAwait(false);
             return new SubmitTaskDeliverableOutcome(deliveredTask, advisoryWarnings);
         }
 

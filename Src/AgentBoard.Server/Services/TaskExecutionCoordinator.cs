@@ -22,7 +22,8 @@ public sealed record StepWorkspaceEnsureResult(
     bool NewlyAcquired,
     bool BlockedByInPlaceHolder = false,
     long InPlaceHolderTaskId = 0,
-    bool BlockedByInPlaceReadLease = false);
+    bool BlockedByInPlaceReadLease = false,
+    bool TaskNoLongerActive = false);
 
 public sealed record ManualAssistSessionLaunchResult(
     TaskItem Task,
@@ -56,8 +57,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly ILogger<TaskExecutionCoordinator> _logger;
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
     private readonly Dictionary<long, int> _inFlightRefCounts = [];
+    private readonly Dictionary<long, CancellationTokenSource> _inFlightDispatchCts = [];
     private readonly Lock _inFlightDrainLock = new();
-    private readonly SemaphoreSlim _inPlaceAcquireGate = new(1, 1);
+    private readonly RefCountedAsyncLock _inPlaceAcquireGate = new();
+    private int _disposed;
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
     private WorkflowCoordinator? _workflowCoordinator;
     private IWorkflowMergeObserver? _workflowMergeObserver;
@@ -116,7 +119,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             mergeWaitHub,
             messageService,
             logger,
-            onEnterInFlight: EnterInFlightDispatch,
+            onEnterInFlight: id => _ = EnterInFlightDispatch(id),
             onExitInFlight: ExitInFlightDispatch);
         _liveStatusProbeCache = new LiveSessionStatusProbeCache(adapterRegistry);
         _mergeOrchestrator = new TaskMergeOrchestrator(
@@ -151,6 +154,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
             ResolvePlanOnlyLaunchPolicy,
             ResolveEffectiveLaunchModel,
             () => _dispatchRetryDelayAsync,
+            EnsureIsolatedWorkspaceUnderGateAsync,
+            ReleaseNewlyAcquiredWorkspaceOnAbortAsync,
             governanceService: governanceService,
             steeringService: steeringService,
             tagService: tagService);
@@ -289,25 +294,51 @@ public sealed class TaskExecutionCoordinator : IDisposable
         return IsAdapterAvailable(task.AdapterName);
     }
 
+    private bool ShouldUseInPlaceAcquireGate()
+    {
+        return _vcsProvider.Capabilities.UsesInPlaceWorkspace
+            || _boardService.Config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.Auto;
+    }
+
+    private async Task<T> ExecuteUnderInPlaceGateAsync<T>(
+        Func<CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || !_inPlaceAcquireGate.TryAddRef(), this);
+        bool entered = false;
+        try
+        {
+            await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
+            return await action(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (entered)
+            {
+                _inPlaceAcquireGate.ReleaseSemaphore();
+            }
+
+            _inPlaceAcquireGate.ReleaseRef();
+        }
+    }
+
     /// <summary>
     /// 严格遵循全局单向锁序 <c>_inPlaceAcquireGate → TaskBoardService._mutationLock → InPlaceReadLeaseRegistry._sync</c>
     /// 为只读委派原子申请原地读租约。
     /// </summary>
-    public async Task<(bool Acquired, long ActiveWriteHolderTaskId)> TryAcquireInPlaceReadLeaseAsync(
+    public Task<(bool Acquired, long ActiveWriteHolderTaskId)> TryAcquireInPlaceReadLeaseAsync(
         string runId,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
-        await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            bool acquired = _boardService.TryAcquireInPlaceReadLease(runId, out long holderTaskId);
-            return (acquired, holderTaskId);
-        }
-        finally
-        {
-            _inPlaceAcquireGate.Release();
-        }
+        return ExecuteUnderInPlaceGateAsync(
+            _ =>
+            {
+                bool acquired = _boardService.TryAcquireInPlaceReadLease(runId, out long holderTaskId);
+                return Task.FromResult((acquired, holderTaskId));
+            },
+            cancellationToken);
     }
 
     /// <summary>
@@ -316,35 +347,54 @@ public sealed class TaskExecutionCoordinator : IDisposable
     /// - 若处于 InPlaceBackup 模式且主工作区正被其他工单占用，返回 BlockedByInPlaceHolder=true 供调用方单事务退回 Queued 释槽；
     /// - 仅在首次创建并返回 NewlyAcquired=true 时，后续派发失败才允许回滚原地工作区。
     /// </summary>
-    public async Task<StepWorkspaceEnsureResult> EnsureTaskWorkspaceForStepAsync(
+    public Task<StepWorkspaceEnsureResult> EnsureTaskWorkspaceForStepAsync(
         TaskItem task,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(task);
         EnsureTaskScopeConfigNotCorrupted(task, "准备工作流步骤工作区");
+        return EnsureIsolatedWorkspaceUnderGateAsync(task, cancellationToken);
+    }
+
+    /// <summary>
+    /// 统一工作区隔离入口：覆盖 <see cref="Enum_WorkspaceIsolationMode.InPlaceBackup"/> 与 <see cref="Enum_WorkspaceIsolationMode.Auto"/> 升级，
+    /// 在 <c>_inPlaceAcquireGate</c> 内复核 <see cref="TaskBoardService.HasActiveInPlaceContention"/>（含只读委派租约），
+    /// 并在工单已终结或休眠挂起时原子回滚新建隔离区。
+    /// </summary>
+    internal async Task<StepWorkspaceEnsureResult> EnsureIsolatedWorkspaceUnderGateAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(task);
         SyncIsolationStateToRuntime();
 
-        if (!_vcsProvider.Capabilities.UsesInPlaceWorkspace)
+        if (!ShouldUseInPlaceAcquireGate())
         {
             return await EnsureTaskWorkspaceCoreAsync(task, cancellationToken).ConfigureAwait(false);
         }
 
-        await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            TaskItem latestTask = _boardService.GetTaskDetail(task.Id)?.Task ?? task;
-            return await EnsureTaskWorkspaceCoreAsync(latestTask, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _inPlaceAcquireGate.Release();
-        }
+        return await ExecuteUnderInPlaceGateAsync(
+            async ct =>
+            {
+                TaskItem latestTask = _boardService.GetTaskDetail(task.Id)?.Task ?? task;
+                return await EnsureTaskWorkspaceCoreAsync(latestTask, ct).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<StepWorkspaceEnsureResult> EnsureTaskWorkspaceCoreAsync(
         TaskItem task,
         CancellationToken cancellationToken)
     {
+        if (TaskStateMachine.IsTerminal(task.Status)
+            || (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused))
+        {
+            return new StepWorkspaceEnsureResult(
+                Lease: null,
+                NewlyAcquired: false,
+                TaskNoLongerActive: true);
+        }
+
         if (!string.IsNullOrWhiteSpace(task.WorktreePath)
             && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
         {
@@ -374,23 +424,38 @@ public sealed class TaskExecutionCoordinator : IDisposable
         {
             lease = await IsolateWithTimeoutAsync(task, cancellationToken).ConfigureAwait(false);
         }
-        catch (InvalidOperationException ex) when (_vcsProvider.Capabilities.UsesInPlaceWorkspace && IsInPlaceContentionException(ex))
+        catch (InvalidOperationException ex) when (ShouldUseInPlaceAcquireGate() && IsInPlaceContentionException(ex))
         {
-            _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long conflictHolderId);
+            _boardService.HasActiveInPlaceContention(task.Id, out long conflictHolderId, out bool conflictReadLease);
             _logger.LogInformation(
-                "工单 #{TaskId} 原地工作区抢占冲突，安全转为 BlockedByInPlaceHolder（holder=#{HolderTaskId}）：{Reason}",
+                "工单 #{TaskId} 原地工作区抢占冲突，安全转为 BlockedByInPlaceHolder（holder=#{HolderTaskId}, readLease={ReadLease}）：{Reason}",
                 task.Id,
                 conflictHolderId,
+                conflictReadLease,
                 ex.Message);
             return new StepWorkspaceEnsureResult(
                 Lease: null,
                 NewlyAcquired: false,
                 BlockedByInPlaceHolder: true,
-                InPlaceHolderTaskId: conflictHolderId);
+                InPlaceHolderTaskId: conflictHolderId,
+                BlockedByInPlaceReadLease: conflictReadLease);
         }
 
         SyncIsolationStateToRuntime();
-        _boardService.BindWorktreeLocation(task.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId);
+        if (!_boardService.TryBindWorktreeLocationIfActive(
+            task.Id,
+            lease.BranchName,
+            lease.WorkspacePath,
+            lease.BaselineId,
+            out _))
+        {
+            await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(true, lease, task.Id).ConfigureAwait(false);
+            return new StepWorkspaceEnsureResult(
+                Lease: null,
+                NewlyAcquired: false,
+                TaskNoLongerActive: true);
+        }
+
         return new StepWorkspaceEnsureResult(lease, NewlyAcquired: true);
     }
 
@@ -487,7 +552,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
         string? branchName = task.BranchName;
         string? worktreePath = task.WorktreePath;
         bool acquiredInPlaceLease = false;
-        EnterInFlightDispatch(task.Id);
+        bool newlyAcquiredWorkspace = false;
+        VcsWorkspaceLease? acquiredLease = null;
+        CancellationToken dispatchToken = EnterInFlightDispatch(task.Id);
+        using CancellationTokenSource linkedDispatchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken);
+        CancellationToken effectiveCt = linkedDispatchCts.Token;
 
         try
         {
@@ -506,7 +575,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     throw new InvalidOperationException($"工单 #{task.Id} 为 Workflow 模式，但当前上下文尚未装配 WorkflowCoordinator。");
                 }
 
-                await _workflowCoordinator.DispatchClaimedWorkflowTaskAsync(task, cancellationToken).ConfigureAwait(false);
+                await _workflowCoordinator.DispatchClaimedWorkflowTaskAsync(task, effectiveCt).ConfigureAwait(false);
                 return;
             }
 
@@ -514,43 +583,42 @@ public sealed class TaskExecutionCoordinator : IDisposable
             {
                 _governanceService?.ValidatePlanAndResolveStartScope(task);
 
-                bool hasExistingWorkspace = !string.IsNullOrWhiteSpace(worktreePath)
-                    && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
-                if (!hasExistingWorkspace)
+                // 当 DispatchWorktreeTimeoutSeconds==0、OrphanDispatchGraceSeconds==0 且外部令牌不可取消时，
+                // 保持透传原始不可取消令牌给 IsolateAsync（遵守默认不限时契约）；隔离前后仍显式检查 dispatchToken 并在取消时回滚新建隔离区。
+                CancellationToken isolateCt = (_boardService.Config.DispatchWorktreeTimeoutSeconds > 0
+                    || _boardService.Config.OrphanDispatchGraceSeconds > 0
+                    || cancellationToken.CanBeCanceled)
+                    ? effectiveCt
+                    : cancellationToken;
+                dispatchToken.ThrowIfCancellationRequested();
+
+                StepWorkspaceEnsureResult ensureResult = await EnsureIsolatedWorkspaceUnderGateAsync(task, isolateCt)
+                    .ConfigureAwait(false);
+                if (ensureResult.TaskNoLongerActive)
                 {
-                    int worktreeTimeoutSeconds = _boardService.Config.DispatchWorktreeTimeoutSeconds;
-                    if (worktreeTimeoutSeconds > 0)
-                    {
-                        using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
-                        try
-                        {
-                            VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
-                            SyncIsolationStateToRuntime();
-                            acquiredInPlaceLease = lease.IsInPlace;
-                            branchName = lease.BranchName;
-                            worktreePath = lease.WorkspacePath;
-                            _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
-                        }
-                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                        {
-                            throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
-                        }
-                    }
-                    else
-                    {
-                        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, cancellationToken).ConfigureAwait(false);
-                        SyncIsolationStateToRuntime();
-                        acquiredInPlaceLease = lease.IsInPlace;
-                        branchName = lease.BranchName;
-                        worktreePath = lease.WorkspacePath;
-                        _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
-                    }
+                    _logger.LogInformation("工单 #{TaskId} 在隔离工作区期间已进入终态或休眠挂起，安全中止派发。", task.Id);
+                    return;
                 }
-                else
+
+                if (ensureResult.BlockedByInPlaceHolder)
                 {
-                    SyncIsolationStateToRuntime();
+                    string contentionReason = ensureResult.BlockedByInPlaceReadLease
+                        ? "原地工作区存在活跃只读委派租约，已退回排队待只读委派释放后自动派发。"
+                        : $"原地工作区正被工单 #{ensureResult.InPlaceHolderTaskId} 占用，已退回排队待释放后自动派发。";
+                    _boardService.TryReturnOrphanedClaimedTaskToQueued(task.Id, contentionReason);
+                    return;
                 }
+
+                acquiredLease = ensureResult.Lease;
+                newlyAcquiredWorkspace = ensureResult.NewlyAcquired;
+                acquiredInPlaceLease = ensureResult.NewlyAcquired && (ensureResult.Lease?.IsInPlace == true || _vcsProvider.Capabilities.UsesInPlaceWorkspace);
+                if (ensureResult.Lease is not null)
+                {
+                    branchName = ensureResult.Lease.BranchName;
+                    worktreePath = ensureResult.Lease.WorkspacePath;
+                }
+
+                dispatchToken.ThrowIfCancellationRequested();
             }
 
             TaskDetailSnapshot detail = _boardService.GetTaskDetail(task.Id)
@@ -624,7 +692,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 bool delivered = _wakeHub.TryDeliverDispatch(task.Id, signal);
                 if (!delivered)
                 {
-                    _boardService.ReturnClaimedTaskToQueued(
+                    await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
+                    _boardService.TryReturnOrphanedClaimedTaskToQueued(
                         task.Id,
                         "绑定的等待会话在派发瞬间已断开连接，已回退为排队等待重连（或可切换为新开会话启动）。");
                     return;
@@ -632,7 +701,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
                 string boundSessionId = string.IsNullOrWhiteSpace(task.SessionId) ? $"bound-{task.Id}" : task.SessionId;
                 string boundTitle = string.IsNullOrWhiteSpace(task.SessionTitle) ? sessionTitle : task.SessionTitle;
-                _boardService.BindExecutionContext(task.Id, boundSessionId, boundTitle, branchName, worktreePath);
+                if (!_boardService.TryBindExecutionContextIfActive(task.Id, boundSessionId, boundTitle, branchName, worktreePath, out _))
+                {
+                    await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
+                    _logger.LogWarning("工单 #{TaskId} 在唤醒绑定会话期间已退出活跃态，已放弃写回并回收新建隔离区。", task.Id);
+                    return;
+                }
                 _logger.LogInformation("工单 #{TaskId} 已唤醒绑定的原会话 {SessionId}", task.Id, boundSessionId);
                 return;
             }
@@ -699,15 +773,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                 },
                 delayAsync: DispatchRetryDelayAsync,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: effectiveCt).ConfigureAwait(false);
 
-            _boardService.BindExecutionContext(
+            if (!_boardService.TryBindExecutionContextIfActive(
                 task.Id,
                 launchResult.SessionId,
                 launchResult.SessionTitle,
                 branchName,
                 worktreePath,
-                sessionLaunchedReadOnly: launchReadOnly);
+                out _,
+                sessionLaunchedReadOnly: launchReadOnly))
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 在拉起会话 {SessionId}（{Adapter}）期间已进入终态、休眠挂起或已回队，立即取消孤儿会话并回收新建隔离区。",
+                    task.Id,
+                    launchResult.SessionId,
+                    adapter.Name);
+                await CancelOrphanSessionSafeAsync(adapter, launchResult.SessionId, task.Id).ConfigureAwait(false);
+                await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
+                return;
+            }
+
             _logger.LogInformation(
                 "工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}（ReadOnly={ReadOnly}）",
                 task.Id,
@@ -721,11 +807,18 @@ public sealed class TaskExecutionCoordinator : IDisposable
             _logger.LogWarning("工单 #{TaskId} 派发被治理门禁拦截：{Reason}", task.Id, gex.Message);
             _boardService.MarkBlockedOrFailed(task.Id, gex.Message, isBlockedReport: true);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested)
         {
-            await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
-            _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
-            _boardService.ReturnClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
+            await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id).ConfigureAwait(false);
+            if (dispatchToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("工单 #{TaskId} 在途派发已被巡检或取消操作中断。", task.Id);
+            }
+            else
+            {
+                _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
+                _boardService.TryReturnOrphanedClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
+            }
         }
         catch (Exception ex)
         {
@@ -790,10 +883,83 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
     }
 
-    internal void MarkDispatchInFlight(long taskId) => EnterInFlightDispatch(taskId);
+    private async Task ReleaseNewlyAcquiredWorkspaceOnAbortAsync(
+        bool newlyAcquired,
+        VcsWorkspaceLease? lease,
+        long taskId)
+    {
+        if (!newlyAcquired || lease is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _vcsProvider.ReleaseIsolationAsync(
+                new TaskItem
+                {
+                    Id = taskId,
+                    BranchName = lease.BranchName,
+                    WorktreePath = lease.WorkspacePath,
+                    BaselineCommitHash = lease.BaselineId,
+                    Status = Enum_TaskStatus.Cancelled
+                },
+                deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
+                CancellationToken.None).ConfigureAwait(false);
+            _boardService.ClearWorktreeLocation(taskId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "工单 #{TaskId} 派发中止后释放新建隔离工作区失败", taskId);
+        }
+    }
+
+    private async Task CancelOrphanSessionSafeAsync(IHarnessAdapter adapter, string sessionId, long taskId)
+    {
+        try
+        {
+            if (adapter.IsAvailable)
+            {
+                await adapter.CancelSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "取消工单 #{TaskId} 孤儿会话 {SessionId}（{Adapter}）失败", taskId, sessionId, adapter.Name);
+        }
+    }
+
+    internal void MarkDispatchInFlight(long taskId) => _ = EnterInFlightDispatch(taskId);
     internal void UnmarkDispatchInFlight(long taskId) => ExitInFlightDispatch(taskId);
 
-    private void EnterInFlightDispatch(long taskId)
+    /// <summary>
+    /// 取消指定工单当前在途派发（在锁外触发 CTS.Cancel，供孤儿超时巡检回队前与工单取消路径调用）。
+    /// </summary>
+    public bool CancelInFlightDispatch(long taskId)
+    {
+        CancellationTokenSource? cts;
+        lock (_inFlightDrainLock)
+        {
+            _inFlightDispatchCts.TryGetValue(taskId, out cts);
+        }
+
+        if (cts is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            cts.Cancel();
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private CancellationToken EnterInFlightDispatch(long taskId)
     {
         lock (_inFlightDrainLock)
         {
@@ -802,12 +968,25 @@ public sealed class TaskExecutionCoordinator : IDisposable
             if (next == 1)
             {
                 _inFlightDispatches[taskId] = DateTimeOffset.UtcNow;
+                CancellationTokenSource cts = new();
+                _inFlightDispatchCts[taskId] = cts;
+                return cts.Token;
             }
+
+            if (_inFlightDispatchCts.TryGetValue(taskId, out CancellationTokenSource? existing))
+            {
+                return existing.Token;
+            }
+
+            CancellationTokenSource fallback = new();
+            _inFlightDispatchCts[taskId] = fallback;
+            return fallback.Token;
         }
     }
 
     private void ExitInFlightDispatch(long taskId)
     {
+        CancellationTokenSource? ctsToDispose = null;
         lock (_inFlightDrainLock)
         {
             if (_inFlightRefCounts.TryGetValue(taskId, out int cur) && cur > 1)
@@ -818,10 +997,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             _inFlightRefCounts.Remove(taskId);
             _inFlightDispatches.TryRemove(taskId, out _);
+            if (_inFlightDispatchCts.Remove(taskId, out CancellationTokenSource? removedCts))
+            {
+                ctsToDispose = removedCts;
+            }
+
             if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
             {
                 _inFlightDrainTcs.TrySetResult(true);
                 _inFlightDrainTcs = null;
+            }
+        }
+
+        if (ctsToDispose is not null)
+        {
+            try
+            {
+                ctsToDispose.Dispose();
+            }
+            catch
+            {
+                // 忽略释放异常。
             }
         }
     }
@@ -1107,7 +1303,40 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     public void Dispose()
     {
-        _inPlaceAcquireGate.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _inPlaceAcquireGate.RetireAndDisposeIfUnreferenced();
+
+        List<CancellationTokenSource> toCancel = [];
+        lock (_inFlightDrainLock)
+        {
+            toCancel.AddRange(_inFlightDispatchCts.Values);
+            _inFlightDispatchCts.Clear();
+        }
+
+        foreach (CancellationTokenSource cts in toCancel)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // 忽略取消异常。
+            }
+
+            try
+            {
+                cts.Dispose();
+            }
+            catch
+            {
+                // 忽略释放异常。
+            }
+        }
     }
 
     public Task<AdapterSubagentActivity?> TryGetSubagentActivityAsync(TaskItem task, CancellationToken cancellationToken)
@@ -1154,91 +1383,74 @@ public sealed class TaskExecutionCoordinator : IDisposable
         // 防只读沙箱死锁：若原 PlanOnly 会话以原生只读模式启动且无法原地切写，自动升级为新开可写 [Dev] 会话。
         bool effectiveLaunchNewSession = launchNewSession || detail.Task.SessionLaunchedReadOnly;
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
-        if (effectiveLaunchNewSession)
-        {
-            EnterInFlightDispatch(taskId);
-        }
+        CancellationToken dispatchToken = effectiveLaunchNewSession
+            ? EnterInFlightDispatch(taskId)
+            : CancellationToken.None;
+        using CancellationTokenSource? linkedStartCts = effectiveLaunchNewSession
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dispatchToken)
+            : null;
+        CancellationToken effectiveCt = linkedStartCts?.Token ?? cancellationToken;
 
         try
         {
-            VcsWorkspaceLease lease;
-            TaskItem updated;
-            bool usesInPlaceWorkspace = _vcsProvider.Capabilities.UsesInPlaceWorkspace;
-            if (usesInPlaceWorkspace)
+            async Task<(VcsWorkspaceLease Lease, TaskItem Updated)> IsolateAndMarkStartedAsync(CancellationToken ct)
             {
-                // 严格遵循全局单向锁序：_inPlaceAcquireGate → _mutationLock → InPlaceReadLeaseRegistry._sync，
-                // 避免 PlanOnly → Running 与只读委派租约在原地工作区发生 TOCTOU 并发抢占。
-                await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
+                SyncIsolationStateToRuntime();
+                if (_vcsProvider.Capabilities.UsesInPlaceWorkspace
+                    && _boardService.HasActiveInPlaceContention(taskId, out long holderTaskId, out bool blockedByReadLease))
                 {
-                    SyncIsolationStateToRuntime();
-                    if (_boardService.HasActiveInPlaceContention(taskId, out long holderTaskId, out bool blockedByReadLease))
+                    if (blockedByReadLease)
                     {
-                        if (blockedByReadLease)
-                        {
-                            throw new InvalidOperationException(
-                                $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约，请待只读委派结束后再启动工单 #{taskId}。");
-                        }
-
                         throw new InvalidOperationException(
-                            $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                            $"当前仓库处于原地受影响文件备份模式，存在活跃只读委派租约，请待只读委派结束后再启动工单 #{taskId}。");
                     }
 
-                    lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
-                    SyncIsolationStateToRuntime();
+                    throw new InvalidOperationException(
+                        $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+                }
+
+                VcsWorkspaceLease acquired = await _vcsProvider.IsolateAsync(isolationTask, ct).ConfigureAwait(false);
+                SyncIsolationStateToRuntime();
+                try
+                {
+                    TaskItem started = _boardService.MarkImplementationStarted(
+                        taskId,
+                        acquired.BranchName,
+                        acquired.WorkspacePath,
+                        acquired.BaselineId,
+                        planVersionId,
+                        resolvedScopes,
+                        approvalText,
+                        approvedBy,
+                        approvalSource);
+                    return (acquired, started);
+                }
+                catch
+                {
                     try
                     {
-                        updated = _boardService.MarkImplementationStarted(
-                            taskId,
-                            lease.BranchName,
-                            lease.WorkspacePath,
-                            lease.BaselineId,
-                            planVersionId,
-                            resolvedScopes,
-                            approvalText,
-                            approvedBy,
-                            approvalSource);
+                        TaskItem rollbackTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
+                        rollbackTask.WorktreePath = acquired.WorkspacePath;
+                        rollbackTask.BranchName = acquired.BranchName;
+                        rollbackTask.BaselineCommitHash = acquired.BaselineId;
+                        await _vcsProvider.ReleaseIsolationAsync(
+                                rollbackTask,
+                                deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
+                                CancellationToken.None)
+                            .ConfigureAwait(false);
                     }
                     catch
                     {
-                        try
-                        {
-                            TaskItem rollbackTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
-                            rollbackTask.WorktreePath = lease.WorkspacePath;
-                            rollbackTask.BranchName = lease.BranchName;
-                            rollbackTask.BaselineCommitHash = lease.BaselineId;
-                            await _vcsProvider.ReleaseIsolationAsync(rollbackTask, deleteBranch: false, CancellationToken.None)
-                                .ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            // 回滚失败不掩盖原始状态转换异常。
-                        }
-
-                        throw;
+                        // 回滚失败不掩盖原始状态转换异常。
                     }
-                }
-                finally
-                {
-                    _inPlaceAcquireGate.Release();
+
+                    throw;
                 }
             }
-            else
-            {
-                SyncIsolationStateToRuntime();
-                lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
-                SyncIsolationStateToRuntime();
-                updated = _boardService.MarkImplementationStarted(
-                    taskId,
-                    lease.BranchName,
-                    lease.WorkspacePath,
-                    lease.BaselineId,
-                    planVersionId,
-                    resolvedScopes,
-                    approvalText,
-                    approvedBy,
-                    approvalSource);
-            }
+
+            (VcsWorkspaceLease lease, TaskItem updated) = ShouldUseInPlaceAcquireGate()
+                ? await ExecuteUnderInPlaceGateAsync(IsolateAndMarkStartedAsync, effectiveCt).ConfigureAwait(false)
+                : await IsolateAndMarkStartedAsync(effectiveCt).ConfigureAwait(false);
 
             if (effectiveLaunchNewSession)
             {
@@ -1325,15 +1537,29 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             $"通过 {adapter.Name} 拉起会话遇瞬时异常（第 {retryAttempt}/{maxRetries} 次重试，{delay.TotalSeconds:0.#}s 后重试）：{ex.Message}");
                     },
                     delayAsync: DispatchRetryDelayAsync,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: effectiveCt).ConfigureAwait(false);
 
-                updated = _boardService.BindExecutionContext(
+                if (_boardService.TryBindExecutionContextIfActive(
                     updated.Id,
                     launch.SessionId,
                     launch.SessionTitle,
                     lease.BranchName,
                     lease.WorkspacePath,
-                    sessionLaunchedReadOnly: false);
+                    out TaskItem? boundTask,
+                    sessionLaunchedReadOnly: false))
+                {
+                    updated = boundTask ?? updated;
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "工单 #{TaskId} 方案开工拉起会话 {SessionId}（{Adapter}）期间已进入终态或休眠挂起，立即取消孤儿会话。",
+                        updated.Id,
+                        launch.SessionId,
+                        adapter.Name);
+                    await CancelOrphanSessionSafeAsync(adapter, launch.SessionId, updated.Id).ConfigureAwait(false);
+                    updated = boundTask ?? updated;
+                }
             }
 
             return updated;
@@ -1372,7 +1598,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _boardService.EnsureExpectedRevision(taskId, expectedRevision, revisionOperationName ?? "retry_task");
             }
             return await _workflowCoordinator
-                .RetryWorkflowTaskAsync(taskId, retryMode, cancellationToken, eventMessageOverride, eventDetail)
+                .RetryWorkflowTaskAsync(
+                    taskId,
+                    retryMode,
+                    cancellationToken,
+                    eventMessageOverride,
+                    eventDetail,
+                    expectedRevision,
+                    revisionOperationName ?? "retry_task")
                 .ConfigureAwait(false);
         }
 
@@ -1447,94 +1680,142 @@ public sealed class TaskExecutionCoordinator : IDisposable
         string? callerSessionId = null)
     {
         IReadOnlyList<TaskItem> cancelledTasks = _boardService.CancelTask(taskId, cascadePolicy, reason);
+        string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "工单已撤销" : reason.Trim();
 
+        // 终态落库后全量清理/释锁/通知免疫外部取消令牌（CancellationToken.None），且严格按
+        // CancelInFlight -> NotifyWaitHub -> ReleaseResources/Workspace -> CancelSessions 顺序置于 try/finally。
         foreach (TaskItem item in cancelledTasks)
         {
-            _governanceService?.ClearTaskReadOnlyBaselines(item.Id);
-            _workflowCoordinator?.CancelActiveRunForTask(item.Id, reason ?? "工单已撤销");
-            _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
-            if (!(item.Status == Enum_TaskStatus.Waiting && item.WaitKind == Enum_WaitKind.WorkflowApproval))
+            try
             {
-                try
-                {
-                    _collaborationWaitHub?.ForceWake(item.Id, reason ?? "工单已撤销");
-                }
-                catch (InvalidOperationException)
-                {
-                    // 忽略等待状态已变更导致的唤醒异常。
-                }
+                CancelInFlightDispatch(item.Id);
             }
-            _mergeWaitHub?.NotifyCancelled(item.Id, reason ?? "工单已撤销");
-
-            List<string> sessionIdsToCancel = CollectAssociatedSessionIdsForCancel(
-                item,
-                callerSessionId,
-                out List<string> protectedSessionIds);
-            if (protectedSessionIds.Count > 0)
+            catch (Exception ex)
             {
-                _boardService.AppendTaskNotice(
-                    item.Id,
-                    $"取消工单时已保护并跳过 {protectedSessionIds.Count} 个发起者/协调者会话（仅解除关联，未中止原会话）：{string.Join(", ", protectedSessionIds)}");
+                _logger.LogWarning(ex, "取消工单 #{TaskId} 在途派发时发生异常", item.Id);
             }
 
-            bool cancelledAnySession = false;
-            foreach (string sid in sessionIdsToCancel)
+            try
             {
-                try
+                _wakeHub.NotifyCancelled(item.Id, effectiveReason);
+                if (!(item.Status == Enum_TaskStatus.Waiting && item.WaitKind == Enum_WaitKind.WorkflowApproval))
                 {
-                    string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(item, sid);
-                    IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
-                    await adapter.CancelSessionAsync(sid, cancellationToken).ConfigureAwait(false);
-                    cancelledAnySession = true;
+                    try
+                    {
+                        _collaborationWaitHub?.ForceWake(item.Id, effectiveReason);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // 忽略等待状态已变更导致的唤醒异常。
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "中止工单 #{TaskId} 的会话 {SessionId} 时发生异常", item.Id, sid);
-                }
+                _mergeWaitHub?.NotifyCancelled(item.Id, effectiveReason);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "广播工单 #{TaskId} 取消唤醒信号时发生异常", item.Id);
             }
 
-            if (cancelledAnySession)
+            try
             {
-                try
+                _governanceService?.ClearTaskReadOnlyBaselines(item.Id);
+                _workflowCoordinator?.CancelActiveRunForTask(item.Id, effectiveReason);
+
+                if (_testQueueService is not null)
                 {
-                    await TryRecordTaskLedgerAsync(item, ResolveLedgerPhase(item), cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await _testQueueService
+                            .CancelRunsForTaskAsync(item.Id, effectiveReason, cancellationToken: CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "取消工单 #{TaskId} 残留托管测试队列时发生异常", item.Id);
+                    }
                 }
-                catch (Exception ex)
+
+                bool hasActiveWorkspace = false;
+                if (_vcsProvider.Capabilities.UsesInPlaceWorkspace && string.IsNullOrWhiteSpace(item.WorktreePath))
                 {
-                    _logger.LogWarning(ex, "记录已取消工单 #{TaskId} 的账本用量时发生异常", item.Id);
+                    try
+                    {
+                        hasActiveWorkspace = await _vcsProvider
+                            .HasActiveWorkspaceAsync(item, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "检查已取消工单 #{TaskId} 原地工作区状态时发生异常", item.Id);
+                    }
+                }
+
+                bool mustForceReleaseInPlace = _vcsProvider.Capabilities.UsesInPlaceWorkspace
+                    && (!string.IsNullOrWhiteSpace(item.WorktreePath) || hasActiveWorkspace);
+                bool shouldReleaseWorkspace = (cleanupWorktree && !string.IsNullOrWhiteSpace(item.WorktreePath))
+                    || mustForceReleaseInPlace;
+
+                if (shouldReleaseWorkspace)
+                {
+                    try
+                    {
+                        await _vcsProvider
+                            .ReleaseIsolationAsync(item, deleteBranch: false, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        _boardService.ClearWorktreeLocation(item.Id);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "清理工单 #{TaskId} 的工作区时发生异常", item.Id);
+                    }
                 }
             }
-
-            if (_testQueueService is not null)
+            finally
             {
-                try
+                List<string> sessionIdsToCancel = CollectAssociatedSessionIdsForCancel(
+                    item,
+                    callerSessionId,
+                    out List<string> protectedSessionIds);
+                if (protectedSessionIds.Count > 0)
                 {
-                    await _testQueueService
-                        .CancelRunsForTaskAsync(item.Id, reason ?? "工单已撤销", cancellationToken: cancellationToken)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        _boardService.AppendTaskNotice(
+                            item.Id,
+                            $"取消工单时已保护并跳过 {protectedSessionIds.Count} 个发起者/协调者会话（仅解除关联，未中止原会话）：{string.Join(", ", protectedSessionIds)}");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "写入已取消工单 #{TaskId} 保护会话提示失败", item.Id);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "取消工单 #{TaskId} 残留托管测试队列时发生异常", item.Id);
-                }
-            }
 
-            bool mustForceReleaseInPlace = _vcsProvider.Capabilities.UsesInPlaceWorkspace
-                && (!string.IsNullOrWhiteSpace(item.WorktreePath)
-                    || await _vcsProvider.HasActiveWorkspaceAsync(item, cancellationToken).ConfigureAwait(false));
-            bool shouldReleaseWorkspace = (cleanupWorktree && !string.IsNullOrWhiteSpace(item.WorktreePath))
-                || mustForceReleaseInPlace;
-
-            if (shouldReleaseWorkspace)
-            {
-                try
+                bool cancelledAnySession = false;
+                foreach (string sid in sessionIdsToCancel)
                 {
-                    await _vcsProvider.ReleaseIsolationAsync(item, deleteBranch: false, cancellationToken).ConfigureAwait(false);
-                    _boardService.ClearWorktreeLocation(item.Id);
+                    try
+                    {
+                        string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(item, sid);
+                        IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
+                        await adapter.CancelSessionAsync(sid, CancellationToken.None).ConfigureAwait(false);
+                        cancelledAnySession = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "中止工单 #{TaskId} 的会话 {SessionId} 时发生异常", item.Id, sid);
+                    }
                 }
-                catch (Exception ex)
+
+                if (cancelledAnySession)
                 {
-                    _logger.LogWarning(ex, "清理工单 #{TaskId} 的工作区时发生异常", item.Id);
+                    try
+                    {
+                        await TryRecordTaskLedgerAsync(item, ResolveLedgerPhase(item), CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "记录已取消工单 #{TaskId} 的账本用量时发生异常", item.Id);
+                    }
                 }
             }
         }
@@ -1720,29 +2001,62 @@ public sealed class TaskExecutionCoordinator : IDisposable
         return cleaned;
     }
 
-    public async Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+    public Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
         bool cleanUntracked,
         CancellationToken cancellationToken)
     {
         if (!_vcsProvider.Capabilities.SupportsLocalCommit)
         {
-            return new FastForwardMainResult
+            return Task.FromResult(new FastForwardMainResult
             {
                 Succeeded = true,
                 BaseBranch = _boardService.Config.BaseBranch,
                 Message = "当前仓库为非 Git 模式，无需快进本地主分支。"
-            };
+            });
         }
 
-        FastForwardMainResult result = await _vcsProvider
-            .ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken)
-            .ConfigureAwait(false);
-        if (result.Succeeded)
-        {
-            _governanceService?.RefreshSharedMainReadOnlyBaselines(_boardService.Config.RepositoryRoot);
-        }
+        // 严格遵循全局单向锁序：_inPlaceAcquireGate → TaskBoardService._mutationLock / _gitMutationLock，
+        // 锁内复核原地写占用与只读委派租约，彻底关闭与 TryAcquireInPlaceReadLeaseAsync 的竞态窗口。
+        return ExecuteUnderInPlaceGateAsync(
+            async ct =>
+            {
+                SyncIsolationStateToRuntime();
+                if (_vcsProvider.Capabilities.UsesInPlaceWorkspace
+                    && _boardService.HasActiveInPlaceContention(excludeTaskId: null, out long holderTaskId, out bool blockedByReadLease))
+                {
+                    string blockedMessage = blockedByReadLease
+                        ? "当前仓库处于原地备份模式且存在活跃只读委派租约，禁止强行快进本地主分支，请待只读委派结束后再试。"
+                        : $"当前仓库处于原地备份模式且工单 #{holderTaskId} 正在占用主工作区，禁止强行快进本地主分支，请待其释放后再试。";
+                    return new FastForwardMainResult
+                    {
+                        Succeeded = false,
+                        BaseBranch = _boardService.Config.BaseBranch,
+                        Message = blockedMessage
+                    };
+                }
 
-        return result;
+                if (!_vcsProvider.Capabilities.UsesInPlaceWorkspace
+                    && _boardService.InPlaceReadLeaseRegistry?.HasActiveReaders == true)
+                {
+                    return new FastForwardMainResult
+                    {
+                        Succeeded = false,
+                        BaseBranch = _boardService.Config.BaseBranch,
+                        Message = "当前主工作区存在活跃只读委派租约，禁止强行快进本地主分支，请待只读委派结束后再试。"
+                    };
+                }
+
+                FastForwardMainResult result = await _vcsProvider
+                    .ForceFastForwardLocalMainAsync(cleanUntracked, ct)
+                    .ConfigureAwait(false);
+                if (result.Succeeded)
+                {
+                    _governanceService?.RefreshSharedMainReadOnlyBaselines(_boardService.Config.RepositoryRoot);
+                }
+
+                return result;
+            },
+            cancellationToken);
     }
 
     private static TaskCommitInspection MapToTaskCommitInspection(VcsCommitInspection src) => new()

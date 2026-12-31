@@ -217,6 +217,32 @@ public sealed class BoardRuntimeController
         }
     }
 
+    /// <summary>
+    /// 原子申请启动单仓串行合并：仅在队列未暂停、未进入休眠且当前无活跃在途合并时置位 <see cref="ActiveMergeTaskId"/>。
+    /// 彻底关闭休眠冻结或并发队列排空与启动新合并之间的竞态窗口。
+    /// </summary>
+    public bool TryBeginActiveMerge(long taskId)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            if (_queuesPaused || _hibernateActive || _activeMergeTaskId.HasValue)
+            {
+                return false;
+            }
+
+            changed = _activeMergeTaskId != taskId;
+            _activeMergeTaskId = taskId;
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("active_merge_task_changed");
+        }
+
+        return true;
+    }
+
     public long? MergeLockTaskId
     {
         get

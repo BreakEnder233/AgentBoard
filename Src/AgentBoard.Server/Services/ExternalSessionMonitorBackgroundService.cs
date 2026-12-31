@@ -343,12 +343,14 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                         continue;
                     }
 
+                    // 回队前先取消在途派发 CTS，彻底防止旧派发继续拉起造成双会话派发。
+                    _coordinator.CancelInFlightDispatch(task.Id);
                     bool requeuedStuckDispatch = _boardService.TryReturnOrphanedClaimedTaskToQueued(
                         task.Id,
-                        $"运行期巡检发现工单派发超过 {orphanGraceSeconds} 秒仍未绑定会话，已自动退回排队等待重新派发。");
+                        $"运行期巡检发现工单派发超过 {orphanGraceSeconds} 秒仍未绑定会话，已取消在途派发并自动退回排队等待重新派发。");
                     if (requeuedStuckDispatch)
                     {
-                        _logger.LogWarning("工单 #{TaskId} 处于派发中超过 {GraceSeconds} 秒仍未绑定会话，自动退回排队", task.Id, orphanGraceSeconds);
+                        _logger.LogWarning("工单 #{TaskId} 处于派发中超过 {GraceSeconds} 秒仍未绑定会话，已取消在途派发并自动退回排队", task.Id, orphanGraceSeconds);
                     }
                     continue;
                 }

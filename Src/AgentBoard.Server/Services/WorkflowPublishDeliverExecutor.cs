@@ -754,57 +754,85 @@ public sealed class WorkflowPublishDeliverExecutor
             }
         }, $"task_done:{taskId}");
 
-        // V4 规则：deliver(complete) 非回滚释原地锁（Status == Done -> treatAsDelivered=true）！
-        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace && doneSnapshotForInPlaceRelease is not null)
-        {
-            if (_testQueueService is not null)
-            {
-                await _testQueueService
-                    .CancelRunsForTaskAsync(taskId, "工作流 deliver(complete) 释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            bool hasActive = !string.IsNullOrWhiteSpace(doneSnapshotForInPlaceRelease.WorktreePath)
-                || await _vcsProvider.HasActiveWorkspaceAsync(doneSnapshotForInPlaceRelease, cancellationToken).ConfigureAwait(false);
-            if (hasActive)
-            {
-                await _vcsProvider.ReleaseIsolationAsync(doneSnapshotForInPlaceRelease, deleteBranch: false, cancellationToken).ConfigureAwait(false);
-                _boardService.ClearWorktreeLocation(taskId, "工作流 deliver(complete) 已非回滚释放原地工作区锁。");
-            }
-        }
-
-        _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, taskId);
-        _resourceLockManager.ReleaseAllForRun(run.RunId);
-        _stateProbe.ClearTask(taskId);
-        _callbacks.OnTerminalRunCleanup(run.RunId);
-        _waitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
+        // DB 已提交 Done 终态：后续释放原地工作区、资源锁、探针、WaitHub 通知与用量采集一律使用 CancellationToken.None 并置于 finally，
+        // 严禁被外部 HTTP RequestAborted 或停机取消令牌截断。
         string deliverBaseBranch = !string.IsNullOrWhiteSpace(detail.Task.BaseBranchOverride)
             ? detail.Task.BaseBranchOverride.Trim()
             : _boardService.Config.BaseBranch;
-        _mergeWaitHub?.NotifyMerged(taskId, baselineRef, deliverBaseBranch, summary);
-
-        long completeDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - detail.Task.UpdatedAtUtc).TotalMilliseconds);
-        await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
-            _taskLedgerService,
-            _adapterRegistry,
-            _logger,
-            taskId,
-            TaskBoardService.ResolveCurrentSessionAdapter(detail.Task),
-            detail.Task.SessionId,
-            ResolveCurrentSessionModel(detail.Task),
-            phase: "workflow:deliver_complete",
-            durationMs: completeDurationMs,
-            cancellationToken).ConfigureAwait(false);
-
-        TaskItem? completedSnapshot = _boardService.GetTaskDetail(taskId)?.Task;
-        if (completedSnapshot is not null)
+        try
         {
-            _knowledgeService?.TryIndexTaskQuietly(completedSnapshot);
+            if (_vcsProvider.Capabilities.UsesInPlaceWorkspace && doneSnapshotForInPlaceRelease is not null)
+            {
+                try
+                {
+                    if (_testQueueService is not null)
+                    {
+                        await _testQueueService
+                            .CancelRunsForTaskAsync(taskId, "工作流 deliver(complete) 释放原地工作区前清理残留测试", cancellationToken: CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+
+                    bool hasActive = !string.IsNullOrWhiteSpace(doneSnapshotForInPlaceRelease.WorktreePath)
+                        || await _vcsProvider.HasActiveWorkspaceAsync(doneSnapshotForInPlaceRelease, CancellationToken.None).ConfigureAwait(false);
+                    if (hasActive)
+                    {
+                        await _vcsProvider.ReleaseIsolationAsync(doneSnapshotForInPlaceRelease, deleteBranch: false, CancellationToken.None).ConfigureAwait(false);
+                        _boardService.ClearWorktreeLocation(taskId, "工作流 deliver(complete) 已非回滚释放原地工作区锁。");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "工作流工单 #{TaskId} deliver(complete) 终态落库后释放原地工作区失败", taskId);
+                }
+            }
         }
-        WorkflowRunRecord? latestCompletedRun = _workflowRepository.GetRun(run.RunId);
-        if (latestCompletedRun is not null && latestCompletedRun.IsTerminal)
+        finally
         {
-            _promptBuilder.TryIndexTerminalWorkflowRunQuietly(latestCompletedRun);
+            _governanceService?.ClearTaskReadOnlyBaselines(taskId);
+            _resourceLockManager.ReleaseAllForTask(_boardService.Config.RepositoryId, taskId);
+            _resourceLockManager.ReleaseAllForRun(run.RunId);
+            _stateProbe.ClearTask(taskId);
+            _callbacks.OnTerminalRunCleanup(run.RunId);
+            _waitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
+            _mergeWaitHub?.NotifyMerged(taskId, baselineRef, deliverBaseBranch, summary);
+
+            try
+            {
+                long completeDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - detail.Task.UpdatedAtUtc).TotalMilliseconds);
+                await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+                    _taskLedgerService,
+                    _adapterRegistry,
+                    _logger,
+                    taskId,
+                    TaskBoardService.ResolveCurrentSessionAdapter(detail.Task),
+                    detail.Task.SessionId,
+                    ResolveCurrentSessionModel(detail.Task),
+                    phase: "workflow:deliver_complete",
+                    durationMs: completeDurationMs,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "工作流工单 #{TaskId} deliver(complete) 终态落库后采集用量账本失败", taskId);
+            }
+
+            try
+            {
+                TaskItem? completedSnapshot = _boardService.GetTaskDetail(taskId)?.Task;
+                if (completedSnapshot is not null)
+                {
+                    _knowledgeService?.TryIndexTaskQuietly(completedSnapshot);
+                }
+                WorkflowRunRecord? latestCompletedRun = _workflowRepository.GetRun(run.RunId);
+                if (latestCompletedRun is not null && latestCompletedRun.IsTerminal)
+                {
+                    _promptBuilder.TryIndexTerminalWorkflowRunQuietly(latestCompletedRun);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "工作流工单 #{TaskId} deliver(complete) 终态落库后索引知识/经验失败", taskId);
+            }
         }
     }
 

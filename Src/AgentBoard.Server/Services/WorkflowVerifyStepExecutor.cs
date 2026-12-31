@@ -103,6 +103,7 @@ public sealed class WorkflowVerifyStepExecutor
     private readonly TaskGovernanceService? _governanceService;
     private readonly WorkflowVerifyCoordinatorCallbacks _callbacks;
     private readonly ILogger _logger;
+    private readonly CancellationToken _shutdownToken;
     private readonly ConcurrentDictionary<string, byte> _attachedTestWatchers = new(StringComparer.OrdinalIgnoreCase);
 
     public WorkflowVerifyStepExecutor(
@@ -118,7 +119,8 @@ public sealed class WorkflowVerifyStepExecutor
         WorkflowVerifyCoordinatorCallbacks callbacks,
         ILogger logger,
         TestExecutionQueueService? testQueueService = null,
-        TaskGovernanceService? governanceService = null)
+        TaskGovernanceService? governanceService = null,
+        CancellationToken shutdownToken = default)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
@@ -133,6 +135,7 @@ public sealed class WorkflowVerifyStepExecutor
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _testQueueService = testQueueService;
         _governanceService = governanceService;
+        _shutdownToken = shutdownToken;
     }
 
     public int ActiveTestWatcherCount => _attachedTestWatchers.Count;
@@ -217,6 +220,11 @@ public sealed class WorkflowVerifyStepExecutor
     /// </summary>
     public void HandleManagedTestCancelled(long taskId, string testRunId, string reason)
     {
+        if (_shutdownToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         DateTimeOffset now = DateTimeOffset.UtcNow;
         bool isHibernateSuspend = _boardService.Runtime.HibernateActive;
         string effectiveReason = string.IsNullOrWhiteSpace(reason)
@@ -1273,17 +1281,27 @@ public sealed class WorkflowVerifyStepExecutor
         {
             try
             {
+                if (_shutdownToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 TestRunRecord? finished = await _testQueueService
-                    .WaitForCompletionAsync(testRunId, CancellationToken.None)
+                    .WaitForCompletionAsync(testRunId, _shutdownToken)
                     .ConfigureAwait(false);
 
-                if (finished is null)
+                if (finished is null || _shutdownToken.IsCancellationRequested)
                 {
                     return;
                 }
 
                 if (finished.Status == Enum_TestRunStatus.Cancelled)
                 {
+                    if (_shutdownToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
                     HandleManagedTestCancelled(
                         taskId,
                         testRunId,
@@ -1298,7 +1316,11 @@ public sealed class WorkflowVerifyStepExecutor
                     stepToken,
                     testRunId,
                     finished,
-                    CancellationToken.None).ConfigureAwait(false);
+                    _shutdownToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
+            {
+                // 服务停机释放期间干净退出，绝不误判步骤或工单 Failed。
             }
             catch (Exception ex)
             {

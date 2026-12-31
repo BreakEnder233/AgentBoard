@@ -77,13 +77,26 @@ public sealed class MergeQueueBackgroundService : BackgroundService
                 break;
             }
 
-            TaskItem? nextMergeTask = await SelectNextMergeTaskAsync(cancellationToken).ConfigureAwait(false);
+            TaskItem? nextMergeTask;
+            try
+            {
+                nextMergeTask = await SelectNextMergeTaskAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
             if (nextMergeTask is null)
             {
                 break;
             }
 
-            _boardService.Runtime.SetActiveMergeTaskId(nextMergeTask.Id);
+            if (!_boardService.Runtime.TryBeginActiveMerge(nextMergeTask.Id))
+            {
+                break;
+            }
+
             try
             {
                 await _coordinator.ProcessMergeAsync(nextMergeTask, cancellationToken).ConfigureAwait(false);
@@ -92,6 +105,11 @@ public sealed class MergeQueueBackgroundService : BackgroundService
                     _logger.LogInformation("检测到主分支仓库配置已变更，已自动热重载最新验证与 SmartTest 规则。");
                     _notifier.NotifyChanged("config_hot_reloaded");
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInformation("串行合并队列因服务停机取消优雅退出，工单 #{TaskId} 保持现状不标失败", nextMergeTask.Id);
+                break;
             }
             catch (Exception ex)
             {

@@ -84,30 +84,33 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
                 }
             }
 
-            // 2) 排空在途原子合并锁（绝不强杀正在写主分支/原子写回主目录的合并）
-            Dictionary<string, long> initialActiveMerges = new(StringComparer.OrdinalIgnoreCase);
-            foreach (BoardRepositoryContext ctx in targets)
+            // 2) 排空在途原子合并锁（实时监测 ActiveMergeTaskId，绝不强杀正在写主分支/原子写回主目录的合并）
+            HashSet<string> observedActiveMergeRepoIds = new(StringComparer.OrdinalIgnoreCase);
+            void CaptureLiveActiveMerges()
             {
-                if (ctx.RuntimeController.ActiveMergeTaskId is long mergeTaskId)
+                foreach (BoardRepositoryContext ctx in targets)
                 {
-                    initialActiveMerges[ctx.RepoId] = mergeTaskId;
+                    if (ctx.RuntimeController.ActiveMergeTaskId.HasValue)
+                    {
+                        observedActiveMergeRepoIds.Add(ctx.RepoId);
+                    }
                 }
             }
 
-            if (initialActiveMerges.Count > 0 && effectiveDrainSeconds > 0)
+            CaptureLiveActiveMerges();
+            if (effectiveDrainSeconds > 0)
             {
                 Stopwatch sw = Stopwatch.StartNew();
                 TimeSpan maxWait = TimeSpan.FromSeconds(effectiveDrainSeconds);
-                while (sw.Elapsed < maxWait && !cancellationToken.IsCancellationRequested)
+                while (targets.Any(ctx => ctx.RuntimeController.ActiveMergeTaskId.HasValue)
+                       && sw.Elapsed < maxWait
+                       && !cancellationToken.IsCancellationRequested)
                 {
-                    bool anyStillMerging = targets.Any(ctx => ctx.RuntimeController.ActiveMergeTaskId.HasValue);
-                    if (!anyStillMerging)
-                    {
-                        break;
-                    }
-
+                    CaptureLiveActiveMerges();
                     await Task.Delay(MERGE_DRAIN_POLL_MS, cancellationToken).ConfigureAwait(false);
                 }
+
+                CaptureLiveActiveMerges();
             }
 
             int drainedMergeCount = 0;
@@ -127,7 +130,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
                         Message = "在途原子合并/写回主目录尚未结束，为保护仓库完整性未强行中断，请待其完成后再关机。"
                     });
                 }
-                else if (initialActiveMerges.ContainsKey(ctx.RepoId))
+                else if (observedActiveMergeRepoIds.Contains(ctx.RepoId))
                 {
                     drainedMergeCount++;
                 }
