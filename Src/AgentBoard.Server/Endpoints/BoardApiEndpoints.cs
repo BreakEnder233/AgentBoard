@@ -286,10 +286,11 @@ public static class BoardApiEndpoints
                 return Results.Ok(ctx.BoardService.SwitchDispatchToNewSession(taskId));
             }));
 
-        app.MapPost("/api/tasks", (CreateTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+        app.MapPost("/api/tasks", (CreateTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager, HarnessAdapterRegistry adapterRegistry) =>
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                string? explicitAdapterName = request.AdapterName;
                 if (string.IsNullOrWhiteSpace(request.CreatorSessionId))
                 {
                     request.CreatorSessionId = ExtractOptionalHeaderOrQuery(
@@ -307,9 +308,14 @@ public static class BoardApiEndpoints
                 }
 
                 TaskItem created = ctx.BoardService.CreateTask(request, out string? issuedOrchestratorToken);
+                string? preflightWarning = BuildAdapterPreflightWarning(
+                    adapterRegistry,
+                    created,
+                    explicitAdapterName,
+                    request.CreatorAdapterName);
                 return Results.Created(
                     $"/api/tasks/{created.Id}",
-                    BuildTaskPayloadWithExtras(created, issuedOrchestratorToken, warning: null));
+                    BuildTaskPayloadWithExtras(created, issuedOrchestratorToken, warning: preflightWarning));
             }));
 
         app.MapPost("/api/tasks/attach-session", async (
@@ -324,7 +330,7 @@ public static class BoardApiEndpoints
                 return Results.Created($"/api/tasks/{created.Id}", created);
             }).ConfigureAwait(false));
 
-        app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+        app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager, HarnessAdapterRegistry adapterRegistry) =>
             ExecuteSafe(() =>
             {
                 request.ValidateTopLevelFields();
@@ -341,11 +347,17 @@ public static class BoardApiEndpoints
                     out string? issuedOrchestratorToken,
                     creatorSessionId,
                     creatorAdapterName);
+                string? batchWarning = BuildBatchAdapterPreflightWarning(
+                    adapterRegistry,
+                    created,
+                    request.Tasks.Select(s => s.AdapterName).ToList(),
+                    creatorAdapterName);
                 return Results.Ok(new
                 {
                     count = created.Count,
                     tasks = created,
-                    orchestratorToken = issuedOrchestratorToken
+                    orchestratorToken = issuedOrchestratorToken,
+                    warning = batchWarning
                 });
             }));
 
@@ -371,12 +383,18 @@ public static class BoardApiEndpoints
                 return Results.Ok(ctx.BoardService.BatchUpdateTasks(request));
             }));
 
-        app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+        app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager, HarnessAdapterRegistry adapterRegistry) =>
             ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 TaskItem published = ctx.BoardService.PublishTask(taskId, out string? warning);
-                return Results.Ok(BuildTaskPayloadWithExtras(published, orchestratorToken: null, warning));
+                string? preflightWarning = BuildAdapterPreflightWarning(
+                    adapterRegistry,
+                    published,
+                    explicitAdapterName: published.AdapterName,
+                    creatorAdapterName: published.CreatorAdapterName);
+                string? combined = CombinePreflightWarnings(warning, preflightWarning);
+                return Results.Ok(BuildTaskPayloadWithExtras(published, orchestratorToken: null, combined));
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/complete", async (
@@ -1473,6 +1491,105 @@ public static class BoardApiEndpoints
         }
 
         return node;
+    }
+
+    public static string? BuildAdapterPreflightWarning(
+        HarnessAdapterRegistry? adapterRegistry,
+        TaskItem task,
+        string? explicitAdapterName,
+        string? creatorAdapterName)
+    {
+        if (adapterRegistry is null
+            || task is null
+            || task.ExecutionMode is Enum_ExecutionMode.Manual or Enum_ExecutionMode.ExternalSession
+            || task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        {
+            return null;
+        }
+
+        string targetAdapterName = task.AdapterName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(targetAdapterName))
+        {
+            return null;
+        }
+
+        List<string> availableAdapters = adapterRegistry.GetAll()
+            .Where(a => a.IsAvailable)
+            .Select(a => a.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string availableHint = availableAdapters.Count > 0
+            ? string.Join(", ", availableAdapters)
+            : "无在线适配器";
+
+        if (!adapterRegistry.TryResolve(targetAdapterName, out IHarnessAdapter? adapter) || adapter is null)
+        {
+            return $"适配器预检提醒：工单 #{task.Id} 目标执行环境 '{targetAdapterName}' 未注册（当前在线：{availableHint}），发布后将无法自动拉起；请显式指定 --adapter 或更新仓库默认适配器。";
+        }
+
+        if (!adapter.IsAvailable)
+        {
+            return $"适配器预检提醒：工单 #{task.Id} 目标执行环境 '{adapter.Name}' 当前离线/不可用（当前在线：{availableHint}），发布后将无法自动拉起；请检查连接或显式指定 --adapter。";
+        }
+
+        if (string.IsNullOrWhiteSpace(explicitAdapterName)
+            && !string.IsNullOrWhiteSpace(creatorAdapterName)
+            && !string.Equals(adapter.Name, creatorAdapterName.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            string creatorTrimmed = creatorAdapterName.Trim();
+            return $"适配器预检提醒：当前创建会话来自 '{creatorTrimmed}'，但未显式传 --adapter，工单 #{task.Id} 已按仓库默认配置落到 '{adapter.Name}'；如需在当前环境执行请传 --adapter {creatorTrimmed} 或调整仓库默认适配器。";
+        }
+
+        return null;
+    }
+
+    internal static string? BuildBatchAdapterPreflightWarning(
+        HarnessAdapterRegistry? adapterRegistry,
+        IReadOnlyList<TaskItem> createdTasks,
+        IReadOnlyList<string?> explicitAdapterNames,
+        string? creatorAdapterName)
+    {
+        if (adapterRegistry is null || createdTasks.Count == 0)
+        {
+            return null;
+        }
+
+        List<string> warnings = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        for (int i = 0; i < createdTasks.Count; i++)
+        {
+            string? explicitAdapter = i < explicitAdapterNames.Count ? explicitAdapterNames[i] : null;
+            string? warning = BuildAdapterPreflightWarning(adapterRegistry, createdTasks[i], explicitAdapter, creatorAdapterName);
+            if (!string.IsNullOrWhiteSpace(warning) && seen.Add(warning))
+            {
+                warnings.Add(warning);
+                if (warnings.Count >= 3)
+                {
+                    break;
+                }
+            }
+        }
+
+        return warnings.Count > 0 ? string.Join("；", warnings) : null;
+    }
+
+    internal static string? CombinePreflightWarnings(params string?[] warnings)
+    {
+        List<string> parts = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        foreach (string? item in warnings)
+        {
+            if (!string.IsNullOrWhiteSpace(item))
+            {
+                string trimmed = item.Trim();
+                if (seen.Add(trimmed))
+                {
+                    parts.Add(trimmed);
+                }
+            }
+        }
+
+        return parts.Count > 0 ? string.Join("；", parts) : null;
     }
 
     public static SessionWakeSignal? TryBuildImmediateDispatchWaitSignal(TaskDetailSnapshot? detail, long taskId)

@@ -96,6 +96,28 @@ string? explicitConfigPath = ReadArgValue(args, "--config");
 string host = ReadArgValue(args, "--host") ?? initialUserConfig.ServerHost;
 int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : initialUserConfig.ServerPort;
 bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
+bool skipInstanceLock = args.Contains("--no-instance-lock", StringComparer.OrdinalIgnoreCase);
+
+// 单实例启动守卫：必须在打开任何 SQLite 仓库或执行启动恢复之前获取独占锁，
+// 防止重复拉起的进程在 Kestrel 绑定端口失败前污染活进程的测试队列与工作流状态。
+ServerInstanceLock? serverInstanceLock = null;
+if (!skipInstanceLock && port > 0)
+{
+    if (!ServerInstanceLock.TryAcquire(
+        userConfigStore.UserHomeDirectory,
+        port,
+        out serverInstanceLock,
+        out string? existingOwner,
+        out string lockPath))
+    {
+        string ownerSuffix = string.IsNullOrWhiteSpace(existingOwner) ? string.Empty : $"（持有者：{existingOwner}）";
+        string conflictMsg = $"端口 {port} 已有 AgentBoard 服务实例正在运行{ownerSuffix}，已中止重复启动以保护数据库状态（锁文件：{lockPath}）。";
+        Console.Error.WriteLine(conflictMsg);
+        Environment.Exit(1);
+        return;
+    }
+}
+using ServerInstanceLock? instanceLockScope = serverInstanceLock;
 
 // 将当前实际监听地址注入本进程环境变量，确保生成的等待命令与实际端口一致。
 if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SERVER_URL)))

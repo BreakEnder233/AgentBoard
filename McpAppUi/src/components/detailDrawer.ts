@@ -48,8 +48,10 @@ import {
   destroyDetailRuntimeCanvas,
   detailDrawerState,
   hasUnsavedDetailChanges,
+  isDetailFoldOpen,
   openDetailCheckpointsForTask,
   resetDetailDrawerState,
+  setDetailFoldOpen,
   type DetailDrawerCallbacks,
   type DetailDrawerContext
 } from './detailDrawer/state';
@@ -110,35 +112,10 @@ export function renderDetailDrawer(
     bodyEl.innerHTML = `
       <div id="detailSlotTop" class="stack-sm"></div>
       <div id="detailSlotHuman" class="stack-sm"></div>
-      <div id="detailSlotWorkflow" class="stack-sm"></div>
-      <div id="detailSteeringSection" class="section">
-        <div class="section-head">
-          <h3 id="detailSteeringHeading">补充指令（下一步生效）</h3>
-          <span id="detailSteeringMeta" class="text-muted"></span>
-        </div>
-        <div id="detailSteeringCapHint" class="text-muted" style="font-size:12px;margin-bottom:6px;"></div>
-        <div id="detailSteeringList" class="msg-list" style="margin-bottom:8px;"></div>
-        <form id="steerTaskForm" class="msg-form" style="flex-direction:column;align-items:stretch;gap:6px;">
-          <input id="steerContent" type="text" placeholder="运行中追加纠偏或补充指令（不中断当前会话，默认在下一步骤边界注入）..." />
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-              <input id="steerLiveCheck" type="checkbox" />
-              <span>尝试即时追发（若当前 Harness 支持，失败自动降级入队）</span>
-            </label>
-            <button type="submit" class="btn btn-primary btn-sm" id="steerSendBtn">发送补充指令</button>
-          </div>
-        </form>
-      </div>
-      <div id="detailSlotGovernance" class="stack-sm"></div>
-      <div id="detailSlotCheckpoints" class="stack-sm"></div>
+      <div id="detailSlotWorkflowApproval" class="stack-sm"></div>
+      <div id="detailSlotPendingGov" class="stack-sm"></div>
       <div id="detailSlotInfo" class="stack-sm"></div>
-      <div class="section">
-        <div class="section-head">
-          <h3>Git 提交与改动检查</h3>
-          <button type="button" class="btn btn-sm" id="actInspectCommits">🔍 检查提交情况</button>
-        </div>
-        <div id="commitInspectArea" class="text-muted">点击按钮读取分支提交记录、领先/落后主干数、未提交改动与文件统计。</div>
-      </div>
+      <div id="detailSlotSubtasks" class="stack-sm"></div>
       <div class="section">
         <div class="section-head">
           <h3 id="detailMsgHeading">工单信箱 / 紧急协调消息</h3>
@@ -163,9 +140,46 @@ export function renderDetailDrawer(
           </form>
         </div>
       </div>
+      <div class="detail-tech-divider">工程详情与诊断信息（按需展开）</div>
+      <div id="detailSlotWorkflow" class="stack-sm"></div>
+      <details id="detailSteeringSection" class="section detail-fold">
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title" id="detailSteeringHeading">🧭 补充指令（下一步生效）</span>
+          <span id="detailSteeringMeta" class="detail-fold-meta"></span>
+        </summary>
+        <div class="detail-fold-body">
+          <div id="detailSteeringCapHint" class="text-muted" style="font-size:12px;margin-bottom:6px;"></div>
+          <div id="detailSteeringList" class="msg-list" style="margin-bottom:8px;"></div>
+          <form id="steerTaskForm" class="msg-form" style="flex-direction:column;align-items:stretch;gap:6px;">
+            <input id="steerContent" type="text" placeholder="运行中追加纠偏或补充指令（不中断当前会话，默认在下一步骤边界注入）..." />
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                <input id="steerLiveCheck" type="checkbox" />
+                <span>尝试即时追发（若当前 Harness 支持，失败自动降级入队）</span>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" id="steerSendBtn">发送补充指令</button>
+            </div>
+          </form>
+        </div>
+      </details>
+      <div id="detailSlotGovernance" class="stack-sm"></div>
+      <div id="detailSlotTechMeta" class="stack-sm"></div>
+      <div id="detailSlotCheckpoints" class="stack-sm"></div>
+      <details id="detailCommitsFold" class="section detail-fold">
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title">🔍 Git 提交与改动检查</span>
+          <span class="detail-fold-meta">点击展开按需读取分支提交与 DiffStat</span>
+        </summary>
+        <div class="detail-fold-body">
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+            <button type="button" class="btn btn-sm" id="actInspectCommits">🔍 检查提交情况</button>
+          </div>
+          <div id="commitInspectArea" class="text-muted">点击按钮读取分支提交记录、领先/落后主干数、未提交改动与文件统计。</div>
+        </div>
+      </details>
       <div id="detailSlotRelations" class="stack-sm"></div>
-      <div id="detailSlotCancel"></div>
       <div id="detailSlotEvents"></div>
+      <div id="detailSlotCancel"></div>
     `;
 
     // 如果之前查过此工单的提交检查，立即恢复展示
@@ -179,6 +193,15 @@ export function renderDetailDrawer(
           detailDrawerState.commitInspectCache.delete(t.id);
         }
       }
+    }
+    const commitsFold = document.getElementById('detailCommitsFold') as HTMLDetailsElement | null;
+    if (commitsFold) {
+      commitsFold.open = isDetailFoldOpen(t.id, 'commits', Boolean(cachedCommit));
+      commitsFold.addEventListener('toggle', () => {
+        if (detailDrawerState.mountedTaskId !== null) {
+          setDetailFoldOpen(detailDrawerState.mountedTaskId, 'commits', commitsFold.open);
+        }
+      });
     }
 
     try {
@@ -362,6 +385,10 @@ function updateDynamicSlots(
   if (t.status === 'Failed' && failureInfo?.isTransientNetwork) {
     warnings.push(
       `<div class="banner banner-warn">🌐 <strong>${esc(failureInfo.label)}（区别于代码冲突/验证失败）</strong>：${esc(failureInfo.hint)}</div>`
+    );
+  } else if (t.lastError) {
+    warnings.push(
+      `<div class="banner banner-err">⚠ <strong>${failureInfo ? esc(failureInfo.label) : '最近异常'}</strong>：${esc(t.lastError)}</div>`
     );
   }
   if (pendingMergeRetry) {
@@ -610,43 +637,80 @@ function updateDynamicSlots(
   const changedFiles = t.changedFiles || [];
   const parentCtx = detail.parentContext;
   const hasContextSection = Boolean(parentCtx?.sharedContextDocRelativePath) || contextRefs.length > 0 || excludedScopes.length > 0;
+  const ctxFoldOpen = isDetailFoldOpen(t.id, 'context_pack', false);
+  const contextMetaParts: string[] = [];
+  if (parentCtx?.sharedContextDocRelativePath) contextMetaParts.push(`父单 #${parentCtx.parentTaskId} 底稿`);
+  if (contextRefs.length > 0) contextMetaParts.push(`锚点 ${contextRefs.length}`);
+  if (excludedScopes.length > 0) contextMetaParts.push(`排除 ${excludedScopes.length}`);
   const contextSectionHtml = hasContextSection
     ? `
-      <div class="section">
-        <div class="section-head">
-          <h3>上下文复用包</h3>
+      <details class="section detail-fold" id="detailContextFold" ${ctxFoldOpen ? 'open' : ''}>
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title">🧩 上下文复用包</span>
+          <span class="detail-fold-meta">${esc(contextMetaParts.join(' · '))}</span>
+        </summary>
+        <div class="detail-fold-body">
           ${parentCtx?.sharedContextDocRelativePath
-            ? `<button type="button" class="btn btn-xs" id="detailReadParentContextBtn">📖 父单底稿（#${parentCtx.parentTaskId}/${esc(parentCtx.sharedContextDocRelativePath)}）</button>`
+            ? `<div style="margin-bottom:6px;"><button type="button" class="btn btn-xs" id="detailReadParentContextBtn">📖 阅读父单底稿（#${parentCtx.parentTaskId}/${esc(parentCtx.sharedContextDocRelativePath)}）</button></div>`
             : ''}
+          <div class="kv">
+            ${parentCtx?.sharedContextDocRelativePath
+              ? `<div class="kv-k">继承父单底稿</div><div class="mono">#${parentCtx.parentTaskId} / ${esc(parentCtx.sharedContextDocRelativePath)}${parentCtx.sharedContextTotalBytes ? ` <span class="text-muted">（${(parentCtx.sharedContextTotalBytes / 1024).toFixed(1)} KB${parentCtx.sharedContextTruncated ? '，派发时截取前段' : ''}）</span>` : ''}</div>`
+              : ''}
+            ${contextRefs.length > 0
+              ? `<div class="kv-k">代码锚点（${contextRefs.length}）</div><div class="mono" style="white-space:pre-wrap;font-size:12px;">${contextRefs.map(r => esc(r)).join('\n')}</div>`
+              : ''}
+            ${excludedScopes.length > 0
+              ? `<div class="kv-k">已排除区域</div><div class="tag-row">${excludedScopes.map(s => `<span class="tag">${esc(s)}</span>`).join('')}</div>`
+              : ''}
+          </div>
         </div>
-        <div class="kv">
-          ${parentCtx?.sharedContextDocRelativePath
-            ? `<div class="kv-k">继承父单底稿</div><div class="mono">#${parentCtx.parentTaskId} / ${esc(parentCtx.sharedContextDocRelativePath)}${parentCtx.sharedContextTotalBytes ? ` <span class="text-muted">（${(parentCtx.sharedContextTotalBytes / 1024).toFixed(1)} KB${parentCtx.sharedContextTruncated ? '，派发时截取前段' : ''}）</span>` : ''}</div>`
-            : ''}
-          ${contextRefs.length > 0
-            ? `<div class="kv-k">代码锚点（${contextRefs.length}）</div><div class="mono" style="white-space:pre-wrap;font-size:12px;">${contextRefs.map(r => esc(r)).join('\n')}</div>`
-            : ''}
-          ${excludedScopes.length > 0
-            ? `<div class="kv-k">已排除区域</div><div class="tag-row">${excludedScopes.map(s => `<span class="tag">${esc(s)}</span>`).join('')}</div>`
-            : ''}
-        </div>
-      </div>
+      </details>
     `
     : '';
   const changedFilesRowHtml = changedFiles.length > 0
     ? `<div class="kv-k">实际改动文件（${changedFiles.length}）</div><div class="mono" style="white-space:pre-wrap;font-size:12px;max-height:140px;overflow:auto;">${changedFiles.map(f => esc(f)).join('\n')}</div>`
     : '';
 
+  // 人类优先摘要卡（交付摘要 / 方案摘要 / 所属父单与标签快速概览）
+  const quickMetaPills = [
+    detail.parentTask ? `<button type="button" class="link-chip" data-jump-task="${detail.parentTask.id}">↑ 父单 #${detail.parentTask.id} ${esc(detail.parentTask.title)}</button>` : '',
+    ...tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`),
+    t.mergedCommitHash ? `<span class="tag tag-hash mono">已合入 ${esc(shortHash(t.mergedCommitHash))}</span>` : (t.deliveredBranchHash ? `<span class="tag tag-branch mono">分支 ${esc(shortHash(t.deliveredBranchHash))}</span>` : ''),
+    `<span class="tag">P${t.priority}</span>`,
+    `<span class="tag">${esc(t.adapterName)} / ${esc(t.model)}</span>`
+  ].filter(Boolean).join(' ');
+
+  const summaryHighlightsHtml = (t.completionSummary || t.planSummary)
+    ? `
+      <div class="section">
+        ${t.completionSummary ? `
+          <div style="margin-bottom:${t.planSummary ? '8px' : '0'};">
+            <h3>✅ 交付摘要</h3>
+            <div class="desc-box">${esc(t.completionSummary)}</div>
+          </div>
+        ` : ''}
+        ${t.planSummary ? `
+          <div>
+            <h3>📝 方案摘要</h3>
+            <div class="desc-box">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>
+          </div>
+        ` : ''}
+      </div>
+    `
+    : '';
+
   document.getElementById('detailSlotInfo')!.innerHTML = `
+    <div class="detail-quick-meta-bar">${quickMetaPills}</div>
     ${walkthroughCardHtml}
     ${parentAuditCardHtml}
+    ${summaryHighlightsHtml}
     ${isManualTask ? '' : `
       <div class="section">
         <h3>需求描述</h3>
         <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
       </div>
     `}
-    ${contextSectionHtml}
     <div class="section" id="detailTaskAttSection">
       <div class="section-head">
         <h3>工单存储空间 · 文档与附件（${totalStorageCount}）</h3>
@@ -675,41 +739,68 @@ function updateDynamicSlots(
       ${extraWsImagesHtml}
       ${emptyStorageHint}
     </div>
-    <div class="section">
-      <div class="section-head">
-        <h3>执行与 Git 信息</h3>
-        <button type="button" class="btn btn-xs" id="detailOpenTaskLogsBtn">📋 查运行日志</button>
-      </div>
-      <div class="kv">
-        <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
-        <div class="kv-k">所属父单</div><div>${parentHtml}</div>
-        ${scheduleRowHtml}
-        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'Manual' ? '👤 人工参与（不自动调度 AI · 需人工确认完成）' : `${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : t.executionMode === 'Workflow' ? `工作流编排（${esc(formatShortWorkflowRef(t.workflowId) || t.workflowId || '默认')}）` : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'}`} · P${t.priority}${isManualTask ? '' : ` · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}`}</div>
-        <div class="kv-k">${isManualTask ? '协助环境' : '环境 / 模型'}</div><div>${isManualTask ? (t.sessionId ? `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>` : '<span class="text-muted">按需手动拉起 AI 协助会话</span>') : `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>${formatModelSourceTag(t.modelSource)} · 验证：${esc(t.verifyPreset)}`}</div>
-        <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
-        ${mergeWaitRow}
-        ${waitingInfoRow}
-        <div class="kv-k">关联会话</div>
-        <div class="mono">
-          ${esc(t.sessionTitle || '-')}${effectiveLiveSessionState ? ` [${esc(effectiveLiveSessionState)}]` : ''}${renderDetailActivityTag(effectiveSessionActivity)}<br/>
-          ${effectiveSessionActivity?.lastUpdateTimeUtc ? `<span class="text-muted">最近活跃：${esc(formatTime(effectiveSessionActivity.lastUpdateTimeUtc))}</span><br/>` : ''}
-          ${sessionOpenHint ? `${esc(sessionOpenHint)} <button type="button" class="btn btn-xs" id="copySessionBtn">复制</button>` : '-'}
-          ${extraSessionsHtml}
-        </div>
-        <div class="kv-k">分支 / 目录</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
-        <div class="kv-k">合入 / 交付</div>
-        <div class="mono">
-          ${t.mergedCommitHash ? `主干：${esc(t.mergedCommitHash)}` : t.deliveredBranchHash ? `分支：${esc(t.deliveredBranchHash)}` : '-'}
-        </div>
-        ${t.planSummary ? `<div class="kv-k">方案摘要</div><div class="desc-box">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>` : ''}
-        ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
-        ${t.completionSummary ? `<div class="kv-k">交付摘要</div><div class="desc-box">${esc(t.completionSummary)}</div>` : ''}
-        ${changedFilesRowHtml}
-        ${t.lastError ? `<div class="kv-k">${failureInfo?.isTransientNetwork ? '网络故障说明' : '最近异常'}</div><div style="color:${failureInfo?.isTransientNetwork ? 'var(--warn)' : 'var(--err)'};white-space:pre-wrap;">${failureInfo ? `<span class="tag ${failureInfo.isTransientNetwork ? 'tag-warn' : 'tag-err'}">${esc(failureInfo.label)}</span> ` : ''}${esc(t.lastError)}</div>` : ''}
-      </div>
-    </div>
-    ${spansHtml}
   `;
+
+  const techMetaFoldOpen = isDetailFoldOpen(t.id, 'exec_meta', false);
+  const techMetaSummary = [
+    `${t.adapterName}/${t.model}`,
+    t.branchName ? t.branchName : '',
+    changedFiles.length > 0 ? `${changedFiles.length} 文件改动` : '',
+    stageSpans.length > 0 ? `${stageSpans.length} 阶段` : ''
+  ].filter(Boolean).join(' · ');
+
+  const techMetaHost = document.getElementById('detailSlotTechMeta');
+  if (techMetaHost) {
+    techMetaHost.innerHTML = `
+      ${contextSectionHtml}
+      <details class="section detail-fold" id="detailExecMetaFold" ${techMetaFoldOpen ? 'open' : ''}>
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title">🛠 执行、会话与 Git 元数据</span>
+          <span class="detail-fold-meta mono">${esc(techMetaSummary)}</span>
+        </summary>
+        <div class="detail-fold-body">
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+            <button type="button" class="btn btn-xs" id="detailOpenTaskLogsBtn">📋 查运行日志</button>
+          </div>
+          <div class="kv">
+            <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
+            <div class="kv-k">所属父单</div><div>${parentHtml}</div>
+            ${scheduleRowHtml}
+            <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'Manual' ? '👤 人工参与（不自动调度 AI · 需人工确认完成）' : `${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : t.executionMode === 'Workflow' ? `工作流编排（${esc(formatShortWorkflowRef(t.workflowId) || t.workflowId || '默认')}）` : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'}`} · P${t.priority}${isManualTask ? '' : ` · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}`}</div>
+            <div class="kv-k">${isManualTask ? '协助环境' : '环境 / 模型'}</div><div>${isManualTask ? (t.sessionId ? `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>` : '<span class="text-muted">按需手动拉起 AI 协助会话</span>') : `${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>${formatModelSourceTag(t.modelSource)} · 验证：${esc(t.verifyPreset)}`}</div>
+            <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
+            ${mergeWaitRow}
+            ${waitingInfoRow}
+            <div class="kv-k">关联会话</div>
+            <div class="mono">
+              ${esc(t.sessionTitle || '-')}${effectiveLiveSessionState ? ` [${esc(effectiveLiveSessionState)}]` : ''}${renderDetailActivityTag(effectiveSessionActivity)}<br/>
+              ${effectiveSessionActivity?.lastUpdateTimeUtc ? `<span class="text-muted">最近活跃：${esc(formatTime(effectiveSessionActivity.lastUpdateTimeUtc))}</span><br/>` : ''}
+              ${sessionOpenHint ? `${esc(sessionOpenHint)} <button type="button" class="btn btn-xs" id="copySessionBtn">复制</button>` : '-'}
+              ${extraSessionsHtml}
+            </div>
+            <div class="kv-k">分支 / 目录</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
+            <div class="kv-k">合入 / 交付</div>
+            <div class="mono">
+              ${t.mergedCommitHash ? `主干：${esc(t.mergedCommitHash)}` : t.deliveredBranchHash ? `分支：${esc(t.deliveredBranchHash)}` : '-'}
+            </div>
+            ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
+            ${changedFilesRowHtml}
+            ${t.lastError ? `<div class="kv-k">${failureInfo?.isTransientNetwork ? '网络故障说明' : '最近异常'}</div><div style="color:${failureInfo?.isTransientNetwork ? 'var(--warn)' : 'var(--err)'};white-space:pre-wrap;">${failureInfo ? `<span class="tag ${failureInfo.isTransientNetwork ? 'tag-warn' : 'tag-err'}">${esc(failureInfo.label)}</span> ` : ''}${esc(t.lastError)}</div>` : ''}
+          </div>
+          ${spansHtml ? `<div style="margin-top:8px;">${spansHtml}</div>` : ''}
+        </div>
+      </details>
+    `;
+
+    const ctxFoldEl = document.getElementById('detailContextFold') as HTMLDetailsElement | null;
+    if (ctxFoldEl) {
+      ctxFoldEl.addEventListener('toggle', () => setDetailFoldOpen(t.id, 'context_pack', ctxFoldEl.open));
+    }
+    const execFoldEl = document.getElementById('detailExecMetaFold') as HTMLDetailsElement | null;
+    if (execFoldEl) {
+      execFoldEl.addEventListener('toggle', () => setDetailFoldOpen(t.id, 'exec_meta', execFoldEl.open));
+    }
+  }
 
   // 信箱动态槽（不碰底部表单输入框！）
   detailDrawerState.currentTaskRevisionById.set(t.id, t.revision ?? 1);
@@ -836,45 +927,49 @@ function updateDynamicSlots(
     ? dependents.map(d => `<button type="button" class="link-chip" data-jump-task="${d.id}">#${d.id} ${esc(d.title)}</button>`).join(' ')
     : '<span class="text-muted">无下游任务</span>';
 
-  document.getElementById('detailSlotRelations')!.innerHTML = `
-    <div class="section">
-      <div class="section-head">
-        <h3>子工单（活跃 ${activeSubtasks.length}${archivedSubtasks.length > 0 ? ` · 已归档 ${archivedSubtasks.length}` : ''}）</h3>
-        <span class="text-faint">按前置依赖拓扑排序</span>
-      </div>
-      ${subtaskProgressHtml}
-      <div class="stack-sm">${renderSubtaskList(activeSubtasks)}</div>
-      ${archivedSubHtml}
-      <h3 style="margin-top:11px;">前置依赖</h3>
-      <div class="stack-sm">${prereqHtml}</div>
-      <h3 style="margin-top:11px;">下游依赖</h3>
-      <div class="action-bar">${depHtml}</div>
-    </div>
-  `;
-
-  // 撤销区
-  const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
-  const cancelSlot = document.getElementById('detailSlotCancel')!;
-  if (canCancel && !cancelSlot.querySelector('#actCancel')) {
-    cancelSlot.innerHTML = `
-      <div class="section">
-        <h3>撤销任务</h3>
-        <div class="action-bar">
-          <select id="cancelPolicy" class="inline-select">
-            <option value="KeepDependentsBlocked">下游保持阻塞</option>
-            <option value="DetachDependents">解除下游依赖</option>
-            <option value="CancelDependents">连带取消下游</option>
-          </select>
-          <label class="checkbox-inline"><input type="checkbox" id="cancelCleanWt" /> 清理 Worktree</label>
-          <button type="button" class="btn btn-danger btn-sm" id="actCancel">确认撤销</button>
+  // 有子单时在上方人类关注区直接展示子工单进度；前置/下游依赖放入下方默认折叠区
+  const subtasksSlot = document.getElementById('detailSlotSubtasks');
+  if (subtasksSlot) {
+    subtasksSlot.innerHTML = subtasks.length > 0
+      ? `
+        <div class="section">
+          <div class="section-head">
+            <h3>子工单（活跃 ${activeSubtasks.length}${archivedSubtasks.length > 0 ? ` · 已归档 ${archivedSubtasks.length}` : ''}）</h3>
+            <span class="text-faint">按前置依赖拓扑排序</span>
+          </div>
+          ${subtaskProgressHtml}
+          <div class="stack-sm">${renderSubtaskList(activeSubtasks)}</div>
+          ${archivedSubHtml}
         </div>
-      </div>
-    `;
-  } else if (!canCancel) {
-    cancelSlot.innerHTML = '';
+      `
+      : '';
   }
 
-  // 事件日志槽
+  const hasDeps = prerequisites.length > 0 || dependents.length > 0;
+  const relFoldOpen = isDetailFoldOpen(t.id, 'relations', false);
+  document.getElementById('detailSlotRelations')!.innerHTML = hasDeps
+    ? `
+      <details class="section detail-fold" id="detailRelationsFold" ${relFoldOpen ? 'open' : ''}>
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title">🔗 前置与下游依赖</span>
+          <span class="detail-fold-meta">前置 ${prerequisites.length} · 下游 ${dependents.length}</span>
+        </summary>
+        <div class="detail-fold-body">
+          <h3>前置依赖</h3>
+          <div class="stack-sm">${prereqHtml}</div>
+          <h3 style="margin-top:11px;">下游依赖</h3>
+          <div class="action-bar">${depHtml}</div>
+        </div>
+      </details>
+    `
+    : '';
+  const relFoldEl = document.getElementById('detailRelationsFold') as HTMLDetailsElement | null;
+  if (relFoldEl) {
+    relFoldEl.addEventListener('toggle', () => setDetailFoldOpen(t.id, 'relations', relFoldEl.open));
+  }
+
+  // 事件日志槽（默认折叠）
+  const eventsFoldOpen = isDetailFoldOpen(t.id, 'events', false);
   const eventsHtml = events.slice().reverse().map(ev => `
     <div class="event-item">
       <div class="event-time">${formatTime(ev.createdAtUtc)} · ${esc(ev.kind)}</div>
@@ -884,11 +979,52 @@ function updateDynamicSlots(
   `).join('');
 
   document.getElementById('detailSlotEvents')!.innerHTML = `
-    <div class="section">
-      <h3>事件记录（最近 ${events.length} 条）</h3>
-      <div>${eventsHtml}</div>
-    </div>
+    <details class="section detail-fold" id="detailEventsFold" ${eventsFoldOpen ? 'open' : ''}>
+      <summary class="detail-fold-summary">
+        <span class="detail-fold-title">📜 事件记录</span>
+        <span class="detail-fold-meta">共 ${events.length} 条</span>
+      </summary>
+      <div class="detail-fold-body">
+        <div>${eventsHtml || '<div class="text-muted">暂无事件记录</div>'}</div>
+      </div>
+    </details>
   `;
+  const eventsFoldEl = document.getElementById('detailEventsFold') as HTMLDetailsElement | null;
+  if (eventsFoldEl) {
+    eventsFoldEl.addEventListener('toggle', () => setDetailFoldOpen(t.id, 'events', eventsFoldEl.open));
+  }
+
+  // 撤销区（默认折叠防误触）
+  const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
+  const cancelSlot = document.getElementById('detailSlotCancel')!;
+  if (canCancel && !cancelSlot.querySelector('#actCancel')) {
+    const cancelFoldOpen = isDetailFoldOpen(t.id, 'cancel', false);
+    cancelSlot.innerHTML = `
+      <details class="section detail-fold detail-fold-danger" id="detailCancelFold" ${cancelFoldOpen ? 'open' : ''}>
+        <summary class="detail-fold-summary">
+          <span class="detail-fold-title">⚠️ 撤销任务</span>
+          <span class="detail-fold-meta">危险操作 · 展开确认</span>
+        </summary>
+        <div class="detail-fold-body">
+          <div class="action-bar">
+            <select id="cancelPolicy" class="inline-select">
+              <option value="KeepDependentsBlocked">下游保持阻塞</option>
+              <option value="DetachDependents">解除下游依赖</option>
+              <option value="CancelDependents">连带取消下游</option>
+            </select>
+            <label class="checkbox-inline"><input type="checkbox" id="cancelCleanWt" /> 清理 Worktree</label>
+            <button type="button" class="btn btn-danger btn-sm" id="actCancel">确认撤销</button>
+          </div>
+        </div>
+      </details>
+    `;
+    const cancelFoldEl = document.getElementById('detailCancelFold') as HTMLDetailsElement | null;
+    if (cancelFoldEl) {
+      cancelFoldEl.addEventListener('toggle', () => setDetailFoldOpen(t.id, 'cancel', cancelFoldEl.open));
+    }
+  } else if (!canCancel) {
+    cancelSlot.innerHTML = '';
+  }
 
   bindDynamicSlotEvents(t, sessionOpenHint, transport, callbacks, payload, ctx);
   void hydrateWorkflowData(payload, transport, (runUpdated) => {

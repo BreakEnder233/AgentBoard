@@ -107,15 +107,83 @@ public sealed class SessionWakeHub
             _notifier.NotifyChanged($"waiter_connected:{taskId}");
             connectedNotified = true;
 
-            using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+            using CancellationTokenSource observerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task? observerTask = null;
+            if (probeImmediateState is not null)
             {
-                if (TryClaimWaiter(taskId, waiterId, out WaiterRegistration? claimed))
+                (Guid subId, System.Threading.Channels.ChannelReader<string> reader) = _notifier.Subscribe();
+                observerTask = Task.Run(async () =>
                 {
-                    claimed!.CompletionSource.TrySetCanceled(cancellationToken);
-                }
-            });
+                    try
+                    {
+                        while (await reader.WaitToReadAsync(observerCts.Token).ConfigureAwait(false))
+                        {
+                            while (reader.TryRead(out _))
+                            {
+                            }
 
-            return await tcs.Task.ConfigureAwait(false);
+                            SessionWakeSignal? probed;
+                            try
+                            {
+                                probed = probeImmediateState();
+                            }
+                            catch (Exception ex)
+                            {
+                                if (TryClaimWaiter(taskId, waiterId, out WaiterRegistration? errClaimed))
+                                {
+                                    errClaimed!.CompletionSource.TrySetException(ex);
+                                }
+                                return;
+                            }
+
+                            if (probed is not null)
+                            {
+                                if (TryClaimWaiter(taskId, waiterId, out WaiterRegistration? claimed))
+                                {
+                                    claimed!.CompletionSource.TrySetResult(probed);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // 正常等待结束或调用方取消。
+                    }
+                    finally
+                    {
+                        _notifier.Unsubscribe(subId);
+                    }
+                }, CancellationToken.None);
+            }
+
+            try
+            {
+                using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+                {
+                    if (TryClaimWaiter(taskId, waiterId, out WaiterRegistration? claimed))
+                    {
+                        claimed!.CompletionSource.TrySetCanceled(cancellationToken);
+                    }
+                });
+
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                observerCts.Cancel();
+                if (observerTask is not null)
+                {
+                    try
+                    {
+                        await observerTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // ignore observer shutdown errors
+                    }
+                }
+            }
         }
         finally
         {

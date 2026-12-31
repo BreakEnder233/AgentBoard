@@ -63,6 +63,13 @@ internal static class AntigravityEnvSync
             return;
         }
 
+        // antigravity-cli 的 default-cli-project 本地服务不支持 CreateConversation（会报 HTTP 404），
+        // 顺带同步必须跳过，防止覆盖桌面版或制造“假活”连接。
+        if (string.Equals(projectId, "default-cli-project", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         string envHash = ComputeEnvHash(lsAddress, csrfToken, projectId);
         string normalizedServer = context.ServerBaseUrl.TrimEnd('/');
         AgEnvSyncCacheDto? cached = TryReadCache(context.UserHomeDirectory);
@@ -151,6 +158,19 @@ internal static class AntigravityEnvSync
                 Skipped = true,
                 Status = "skipped_no_env",
                 Reason = "当前环境未同时存在 ANTIGRAVITY_LS_ADDRESS 与 ANTIGRAVITY_CSRF_TOKEN。",
+                ServerUrl = normalizedServer
+            });
+        }
+
+        if (!force && string.Equals(projectId, "default-cli-project", StringComparison.OrdinalIgnoreCase))
+        {
+            return (CliExitCodes.Success, new SyncEnvResultDto
+            {
+                Ok = true,
+                Synced = false,
+                Skipped = true,
+                Status = "skipped_cli_project",
+                Reason = "检测到 antigravity-cli 的 default-cli-project（缺少 CreateConversation 接口），已跳过自动同步以防污染 Antigravity 桌面版连接（如需强制同步请传 --force）。",
                 ServerUrl = normalizedServer
             });
         }

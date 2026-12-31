@@ -540,6 +540,114 @@ public sealed partial class TaskSessionArchiveService
         return ordered;
     }
 
+    private static readonly HashSet<string> ExternalSessionPurposes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SourceDesign",
+        "OrchestratorBindWait",
+        "ExternalSession",
+        "Attached",
+        "External",
+        "Creator"
+    };
+
+    /// <summary>
+    /// 识别并非由 AgentBoard 经 LaunchSessionAsync 主动拉起的外部/人工/协调者会话：
+    /// 严禁在工单归档、取消或清理时将其归档（含 SourceDesign / OrchestratorBindWait / ExternalSession / WakeBoundSession / CreatorSessionId）。
+    /// </summary>
+    internal static HashSet<string> CollectProtectedExternalSessionIds(TaskDetailSnapshot detail)
+    {
+        HashSet<string> protectedIds = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> explicitlyLaunchedIds = new(StringComparer.OrdinalIgnoreCase);
+        TaskItem task = detail.Task;
+
+        foreach (TaskEvent ev in detail.Events)
+        {
+            if (ev.Kind == Enum_EventKind.SessionStarted && !string.IsNullOrWhiteSpace(ev.Detail))
+            {
+                foreach (Match match in SessionIdDetailRegex().Matches(ev.Detail))
+                {
+                    string sid = match.Groups["id"].Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(sid))
+                    {
+                        explicitlyLaunchedIds.Add(sid);
+                    }
+                }
+            }
+            else if (ev.Kind == Enum_EventKind.SystemNotice &&
+                     (!string.IsNullOrWhiteSpace(ev.Detail) || !string.IsNullOrWhiteSpace(ev.Message)))
+            {
+                bool isExternalBindEvent =
+                    (!string.IsNullOrWhiteSpace(ev.Detail) &&
+                     (ev.Detail.Contains("Purpose=SourceDesign", StringComparison.OrdinalIgnoreCase) ||
+                      ev.Detail.Contains("Purpose=OrchestratorBindWait", StringComparison.OrdinalIgnoreCase) ||
+                      ev.Detail.Contains("Purpose=ExternalSession", StringComparison.OrdinalIgnoreCase))) ||
+                    (!string.IsNullOrWhiteSpace(ev.Message) &&
+                     (ev.Message.Contains("已登记原设计会话", StringComparison.Ordinal) ||
+                      ev.Message.Contains("已绑定现有会话", StringComparison.Ordinal) ||
+                      ev.Message.Contains("已绑定外部会话", StringComparison.Ordinal) ||
+                      ev.Message.Contains("工单已绑定原会话唤醒模式", StringComparison.Ordinal)));
+
+                if (isExternalBindEvent)
+                {
+                    if (!string.IsNullOrWhiteSpace(ev.Detail))
+                    {
+                        foreach (Match match in SessionIdDetailRegex().Matches(ev.Detail))
+                        {
+                            string sid = match.Groups["id"].Value.Trim();
+                            if (!string.IsNullOrWhiteSpace(sid))
+                            {
+                                protectedIds.Add(sid);
+                            }
+                        }
+                    }
+                    if (!string.IsNullOrWhiteSpace(ev.Message))
+                    {
+                        foreach (Match match in SessionIdMessageRegex().Matches(ev.Message))
+                        {
+                            string sid = match.Groups["id"].Value.Trim();
+                            if (!string.IsNullOrWhiteSpace(sid))
+                            {
+                                protectedIds.Add(sid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (TaskSessionRecord rec in task.SessionRecords)
+        {
+            if (string.IsNullOrWhiteSpace(rec.SessionId))
+            {
+                continue;
+            }
+
+            string sid = rec.SessionId.Trim();
+            if (!string.IsNullOrWhiteSpace(rec.Purpose) && ExternalSessionPurposes.Contains(rec.Purpose.Trim()))
+            {
+                protectedIds.Add(sid);
+            }
+        }
+
+        if ((task.ExecutionMode == Enum_ExecutionMode.ExternalSession ||
+             task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession) &&
+            !string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            protectedIds.Add(task.SessionId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.CreatorSessionId))
+        {
+            string creatorSid = task.CreatorSessionId.Trim();
+            if (!explicitlyLaunchedIds.Contains(creatorSid))
+            {
+                protectedIds.Add(creatorSid);
+            }
+        }
+
+        return protectedIds;
+    }
+
     private async Task<List<(string AdapterName, string SessionId)>> CollectTaskSessionsWithAdaptersAsync(
         TaskDetailSnapshot detail,
         CancellationToken cancellationToken)
@@ -547,6 +655,7 @@ public sealed partial class TaskSessionArchiveService
         List<(string AdapterName, string SessionId)> sessions = [];
         HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> adaptersToQuery = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> protectedExternalIds = CollectProtectedExternalSessionIds(detail);
 
         void AddSession(string? rawSessionId, string? explicitAdapterName = null)
         {
@@ -557,6 +666,11 @@ public sealed partial class TaskSessionArchiveService
 
             string trimmed = rawSessionId.Trim();
             if (trimmed.StartsWith(SYNTHETIC_BOUND_PREFIX, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (protectedExternalIds.Contains(trimmed))
             {
                 return;
             }

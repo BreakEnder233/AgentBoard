@@ -78,8 +78,21 @@ export const detailDrawerState = {
   currentTaskRevisionById: new Map<number, number>(),
   lastRenderedHumanSlotKey: '',
   detailRuntimeCanvas: null as WorkflowDagCanvasController | null,
-  detailWfViewMode: 'graph' as 'graph' | 'strip'
+  detailWfViewMode: 'graph' as 'graph' | 'strip',
+  foldOpenByKey: new Map<string, boolean>()
 };
+
+export function isDetailFoldOpen(taskId: number, foldKey: string, defaultOpen = false): boolean {
+  const key = `${taskId}:${foldKey}`;
+  if (detailDrawerState.foldOpenByKey.has(key)) {
+    return Boolean(detailDrawerState.foldOpenByKey.get(key));
+  }
+  return defaultOpen;
+}
+
+export function setDetailFoldOpen(taskId: number, foldKey: string, open: boolean): void {
+  detailDrawerState.foldOpenByKey.set(`${taskId}:${foldKey}`, open);
+}
 
 export function openDetailCheckpointsForTask(taskId: number): void {
   detailDrawerState.checkpointsOpenByTask.add(taskId);
@@ -151,6 +164,7 @@ export function clearDetailDrawerCaches(): void {
   detailDrawerState.checkpointsOpenByTask.clear();
   detailDrawerState.currentTaskRevisionById.clear();
   detailDrawerState.lastRenderedHumanSlotKey = '';
+  detailDrawerState.foldOpenByKey.clear();
 }
 
 export function hasUnsavedDetailChanges(): boolean {

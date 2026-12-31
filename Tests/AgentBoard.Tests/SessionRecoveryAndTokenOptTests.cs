@@ -241,9 +241,9 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         Assert.Contains(("conv-fix-1", true), _adapter.ArchiveCalls);
     }
 
-    // 行为: AgentBoard/统筹父单默认登记原设计会话无需长挂等待，子单全完成后自动拉起新收尾会话并统一归档全部会话
+    // 行为: AgentBoard/统筹父单默认登记原设计会话无需长挂等待，子单全完成后自动拉起新收尾会话；归档时仅归档 AgentBoard 拉起的会话，严禁归档外部原设计会话
     [Fact]
-    public async Task CoordinatorParent_RegistersDesignSession_AutoLaunchesWrapUpSession_AndArchivesBoth()
+    public async Task CoordinatorParent_RegistersDesignSession_AutoLaunchesWrapUpSession_AndArchivesOnlyAgentBoardLaunchedSessions()
     {
         TaskItem parent = _boardService.CreateTask(new CreateTaskRequest
         {
@@ -280,8 +280,8 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         Assert.Contains(afterWrapUp.SessionId!, afterWrapUp.SessionIds);
 
         JsonDocument archiveResp = await CallMcpToolAsync("board_archive_task", new { taskId = parent.Id, archived = true, includeSubtasks = true });
-        Assert.Equal(3, archiveResp.RootElement.GetProperty("archivedSessionCount").GetInt32());
-        Assert.Contains(("conv-designer-orig", true), _adapter.ArchiveCalls);
+        Assert.Equal(2, archiveResp.RootElement.GetProperty("archivedSessionCount").GetInt32());
+        Assert.DoesNotContain(("conv-designer-orig", true), _adapter.ArchiveCalls);
         Assert.Contains((afterWrapUp.SessionId!, true), _adapter.ArchiveCalls);
         Assert.Contains(("conv-child-1", true), _adapter.ArchiveCalls);
     }

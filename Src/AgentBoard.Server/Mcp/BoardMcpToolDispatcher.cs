@@ -1178,6 +1178,11 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         };
 
         TaskItem created = _boardService.CreateTask(request, out string? issuedOrchestratorToken);
+        string? preflightWarning = BoardApiEndpoints.BuildAdapterPreflightWarning(
+            _adapterRegistry,
+            created,
+            request.AdapterName,
+            request.CreatorAdapterName);
         return new
         {
             created.Id,
@@ -1204,7 +1209,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             created.ExcludedScopes,
             created.AllowedScopes,
             created.CurrentScopeRevision,
-            orchestratorToken = issuedOrchestratorToken
+            orchestratorToken = issuedOrchestratorToken,
+            warning = preflightWarning
         };
     }
 
@@ -1282,10 +1288,16 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             out string? issuedOrchestratorToken,
             creatorSessionId,
             creatorAdapterName);
+        string? batchWarning = BoardApiEndpoints.BuildBatchAdapterPreflightWarning(
+            _adapterRegistry,
+            created,
+            specs.Select(s => s.AdapterName).ToList(),
+            creatorAdapterName);
         return new
         {
             count = created.Count,
             orchestratorToken = issuedOrchestratorToken,
+            warning = batchWarning,
             tasks = created.Select(item => new
             {
                 item.Id,
@@ -1320,7 +1332,13 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         _boardService.EnsureExpectedRevision(taskId, ResolveExpectedRevision(args), "publish_task");
         TaskItem published = _boardService.PublishTask(taskId, out string? warning);
-        return new { published.Id, published.Revision, status = published.Status.ToString(), warning };
+        string? preflightWarning = BoardApiEndpoints.BuildAdapterPreflightWarning(
+            _adapterRegistry,
+            published,
+            explicitAdapterName: published.AdapterName,
+            creatorAdapterName: published.CreatorAdapterName);
+        string? combined = BoardApiEndpoints.CombinePreflightWarnings(warning, preflightWarning);
+        return new { published.Id, published.Revision, status = published.Status.ToString(), warning = combined };
     }
 
     private async Task<object> HandleCancelTaskAsync(JsonElement args, McpToolCallContext context, CancellationToken cancellationToken)

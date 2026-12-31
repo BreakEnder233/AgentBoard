@@ -960,6 +960,13 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         (System.Net.HttpStatusCode statusCode, string body) = await PostConnectRawAsync(info, path, payload, cancellationToken).ConfigureAwait(false);
         if ((int)statusCode < 200 || (int)statusCode >= 300)
         {
+            if (statusCode == System.Net.HttpStatusCode.NotFound &&
+                string.Equals(path, AdapterConsts.PATH_CREATE_CONVERSATION, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"调用 Antigravity CreateConversation 接口失败（HTTP 404，地址：{info.LsAddress}，项目：{info.ProjectId ?? "未指定"}）：当前连接的端点不支持创建新会话（疑似误连到 antigravity-cli 的 default-cli-project 本地服务而非 Antigravity 桌面版）。请通过 `agentboard adapter list` 自检并切换至在线适配器（如 paseo）或重新连接桌面版。原始响应：{body}");
+            }
+
             throw new InvalidOperationException($"调用 Antigravity 接口失败（HTTP {(int)statusCode}）：{body}");
         }
 

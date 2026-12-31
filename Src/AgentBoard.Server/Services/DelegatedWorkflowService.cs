@@ -168,7 +168,7 @@ public sealed class DelegatedWorkflowService : IDisposable
     private readonly BoardChangeNotifier? _notifier;
     private readonly ILogger<DelegatedWorkflowService>? _logger;
     private readonly Lock _syncRoot = new();
-    private readonly SemaphoreSlim _roWorktreeGate = new(1, 1);
+    private readonly RefCountedAsyncLock _roWorktreeGate = new();
     private int _disposed;
 
     private readonly Dictionary<string, int> _inFlightSlotDepths = new(StringComparer.Ordinal);
@@ -1482,17 +1482,12 @@ public sealed class DelegatedWorkflowService : IDisposable
                 string wsPath = hasRo ? roPath : (ctx?.Config.RepositoryRoot ?? string.Empty);
                 if (hasRo && ctx is not null)
                 {
-                    await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try
+                    using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
                     {
                         SharedRoWorktreeEntry entry = _sharedRoWorktrees.GetOrAdd(
                             rootId,
                             _ => new SharedRoWorktreeEntry(rootId, ctx.Config.RepositoryRoot, roPath));
                         entry.AddRef(latest.RunId);
-                    }
-                    finally
-                    {
-                        _roWorktreeGate.Release();
                     }
                 }
 
@@ -1712,8 +1707,7 @@ public sealed class DelegatedWorkflowService : IDisposable
         }
 
         // 情况 B：InPlaceBackup 模式 — 若同 RootRunId 已创建共享 ro-worktree，则子运行直接复用
-        await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
         {
             if (_sharedRoWorktrees.TryGetValue(rootRunId, out SharedRoWorktreeEntry? existingRo)
                 && Directory.Exists(existingRo.WorktreePath))
@@ -1728,10 +1722,6 @@ public sealed class DelegatedWorkflowService : IDisposable
                     UsesSharedRoWorktree: true,
                     ReadOnlyGuard: guard);
             }
-        }
-        finally
-        {
-            _roWorktreeGate.Release();
         }
 
         // 情况 B1：无活跃写工单 -> 严格单向锁序申请 InPlaceReadLease，零拷贝直读主仓
@@ -1912,8 +1902,7 @@ public sealed class DelegatedWorkflowService : IDisposable
         CancellationToken cancellationToken)
     {
         string roPath = ResolveSharedRoWorktreePath(rootRunId);
-        await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
         {
             if (_sharedRoWorktrees.TryGetValue(rootRunId, out SharedRoWorktreeEntry? existing)
                 && Directory.Exists(existing.WorktreePath))
@@ -1950,10 +1939,6 @@ public sealed class DelegatedWorkflowService : IDisposable
             _sharedRoWorktrees[rootRunId] = entry;
             return roPath;
         }
-        finally
-        {
-            _roWorktreeGate.Release();
-        }
     }
 
     private async Task ReleaseSharedRoWorktreeRefAsync(
@@ -1963,8 +1948,7 @@ public sealed class DelegatedWorkflowService : IDisposable
         BoardProjectConfig? config,
         CancellationToken cancellationToken)
     {
-        await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
         {
             if (_sharedRoWorktrees.TryGetValue(rootRunId, out SharedRoWorktreeEntry? entry)
                 && entry.RemoveRef(runId)
@@ -1975,10 +1959,6 @@ public sealed class DelegatedWorkflowService : IDisposable
                 await ForceRemoveAndPruneGitWorktreeAsync(effectiveRepoRoot, entry.WorktreePath, config, cancellationToken)
                     .ConfigureAwait(false);
             }
-        }
-        finally
-        {
-            _roWorktreeGate.Release();
         }
     }
 
@@ -2052,8 +2032,7 @@ public sealed class DelegatedWorkflowService : IDisposable
                 continue;
             }
 
-            await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (!Directory.Exists(roPath) || _sharedRoWorktrees.ContainsKey(folderName))
                 {
@@ -2087,10 +2066,6 @@ public sealed class DelegatedWorkflowService : IDisposable
                 await ForceRemoveAndPruneGitWorktreeAsync(repoRoot ?? string.Empty, roPath, ctx?.Config, cancellationToken)
                     .ConfigureAwait(false);
                 cleaned++;
-            }
-            finally
-            {
-                _roWorktreeGate.Release();
             }
         }
 
@@ -3289,7 +3264,53 @@ public sealed class DelegatedWorkflowService : IDisposable
             return;
         }
 
-        _roWorktreeGate.Dispose();
+        _roWorktreeGate.RetireAndDisposeIfUnreferenced();
+    }
+
+    private async Task<RoWorktreeGateLease> EnterRoWorktreeGateAsync(CancellationToken cancellationToken)
+    {
+        if (!_roWorktreeGate.TryAddRef())
+        {
+            throw new ObjectDisposedException(nameof(DelegatedWorkflowService));
+        }
+
+        bool entered = false;
+        try
+        {
+            await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
+            return new RoWorktreeGateLease(_roWorktreeGate);
+        }
+        finally
+        {
+            if (!entered)
+            {
+                _roWorktreeGate.ReleaseRef();
+            }
+        }
+    }
+
+    private sealed class RoWorktreeGateLease(RefCountedAsyncLock gate) : IDisposable
+    {
+        private RefCountedAsyncLock? _gate = gate;
+
+        public void Dispose()
+        {
+            RefCountedAsyncLock? gate = Interlocked.Exchange(ref _gate, null);
+            if (gate is null)
+            {
+                return;
+            }
+
+            try
+            {
+                gate.ReleaseSemaphore();
+            }
+            finally
+            {
+                gate.ReleaseRef();
+            }
+        }
     }
 
     private async Task CleanupPrunedDelegationDirectoriesAsync(
@@ -3309,8 +3330,7 @@ public sealed class DelegatedWorkflowService : IDisposable
                 string roPath = Path.Combine(dir, "ro-worktree");
                 if (Directory.Exists(roPath))
                 {
-                    await _roWorktreeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try
+                    using (await EnterRoWorktreeGateAsync(cancellationToken).ConfigureAwait(false))
                     {
                         if (!_sharedRoWorktrees.ContainsKey(runId) && Directory.Exists(roPath))
                         {
@@ -3318,10 +3338,6 @@ public sealed class DelegatedWorkflowService : IDisposable
                             await ForceRemoveAndPruneGitWorktreeAsync(repoRoot ?? string.Empty, roPath, config: null, cancellationToken)
                                 .ConfigureAwait(false);
                         }
-                    }
-                    finally
-                    {
-                        _roWorktreeGate.Release();
                     }
                 }
 

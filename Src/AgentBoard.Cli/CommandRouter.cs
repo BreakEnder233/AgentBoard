@@ -330,7 +330,8 @@ internal static class CommandRouter
             case "task":
             {
                 long taskId = args.RequireTaskId(2, context);
-                return await WaitClient.RunTaskDispatchWaitAsync(context, taskId, ct).ConfigureAwait(false);
+                int? timeoutSeconds = args.GetInt("timeout", "timeout-seconds");
+                return await WaitClient.RunTaskDispatchWaitAsync(context, taskId, ct, timeoutSeconds: timeoutSeconds).ConfigureAwait(false);
             }
 
             case "wf-step":

@@ -2,7 +2,7 @@ import type { BoardTransport } from '../../transport';
 import type { TaskItem, TaskSteeringNote } from '../../types';
 import { esc, formatTime, showToast } from '../../utils';
 import { handleStaleRevisionConflict } from '../../utils/conflictGuard';
-import { detailDrawerState, type DetailDrawerCallbacks } from './state';
+import { detailDrawerState, isDetailFoldOpen, setDetailFoldOpen, type DetailDrawerCallbacks } from './state';
 
 function renderSteeringStatusBadge(note: TaskSteeringNote): string {
   if (note.consumedAtUtc) {
@@ -102,12 +102,27 @@ export function renderSteeringSlot(task: TaskItem, transport: BoardTransport): v
   const notes = cached?.notes ?? [];
   const pendingCount = cached?.pendingCount ?? notes.filter(n => !n.consumedAtUtc).length;
 
-  // 终态且无历史补充指令时隐藏；运行中/排队/等待/规划态或已有记录时始终展示。
+  // 终态且无历史补充指令时隐藏；其余默认折叠（有待消费指令时自动展开，用户手动切换后保留状态）。
   if (isTerminal && notes.length === 0) {
     section.classList.add('hidden');
     return;
   }
   section.classList.remove('hidden');
+
+  if (section instanceof HTMLDetailsElement) {
+    const shouldOpen = isDetailFoldOpen(task.id, 'steering', pendingCount > 0);
+    if (section.open !== shouldOpen) {
+      section.open = shouldOpen;
+    }
+    if (!section.dataset.foldBound) {
+      section.dataset.foldBound = '1';
+      section.addEventListener('toggle', () => {
+        if (detailDrawerState.mountedTaskId !== null) {
+          setDetailFoldOpen(detailDrawerState.mountedTaskId, 'steering', section.open);
+        }
+      });
+    }
+  }
 
   heading.textContent = pendingCount > 0
     ? `补充指令（下一步生效 · 待消费 ${pendingCount}）`

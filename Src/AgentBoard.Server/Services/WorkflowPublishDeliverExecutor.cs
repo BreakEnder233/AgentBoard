@@ -809,7 +809,8 @@ public sealed class WorkflowPublishDeliverExecutor
                     ResolveCurrentSessionModel(detail.Task),
                     phase: "workflow:deliver_complete",
                     durationMs: completeDurationMs,
-                    CancellationToken.None).ConfigureAwait(false);
+                    CancellationToken.None,
+                    repoId: _boardService.Config.RepositoryId).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

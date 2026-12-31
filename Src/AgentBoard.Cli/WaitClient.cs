@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgentBoard.Protocol;
 
@@ -94,38 +95,80 @@ internal static class WaitClient
             cancellationToken);
     }
 
-    public static Task<int> RunTaskDispatchWaitAsync(
+    public static async Task<int> RunTaskDispatchWaitAsync(
         ResolvedCliContext context,
         long taskId,
         CancellationToken cancellationToken,
-        string? repoOverride = null)
+        string? repoOverride = null,
+        int? timeoutSeconds = null)
     {
+        if (timeoutSeconds is <= 0)
+        {
+            throw new CliUsageException($"--timeout 需要正整数秒数，实际收到：{timeoutSeconds}");
+        }
+
         string route = $"/api/tasks/{taskId.ToString(CultureInfo.InvariantCulture)}/wait-dispatch";
-        return RunLongPollAsync(
-            context,
-            route,
-            repoOverride,
-            notFoundLabel: $"工单 #{taskId}",
-            onSuccess: root =>
-            {
-                string outcome = GetString(root, "outcome") ?? string.Empty;
-                if (!string.Equals(outcome, "DISPATCHED", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(outcome, "CANCELLED", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(outcome, "REPLACED", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
+        using CancellationTokenSource? timeoutCts = timeoutSeconds is > 0
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds!.Value));
+        }
 
-                if (!context.TextOutput)
+        CancellationToken effectiveCt = timeoutCts?.Token ?? cancellationToken;
+        try
+        {
+            return await RunLongPollAsync(
+                context,
+                route,
+                repoOverride,
+                notFoundLabel: $"工单 #{taskId}",
+                onSuccess: root =>
                 {
-                    Console.WriteLine(CliJson.SerializeElement(root, context.Pretty));
+                    string outcome = GetString(root, "outcome") ?? string.Empty;
+                    if (!string.Equals(outcome, "DISPATCHED", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(outcome, "CANCELLED", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(outcome, "REPLACED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+
+                    if (!context.TextOutput)
+                    {
+                        Console.WriteLine(CliJson.SerializeElement(root, context.Pretty));
+                        return true;
+                    }
+
+                    PrintDispatchWaitText(root, taskId, outcome);
                     return true;
+                },
+                effectiveCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutSeconds is > 0)
+        {
+            string reason = $"等待工单 #{taskId} 派发或终态超时（>{timeoutSeconds.Value}s）。";
+            if (!context.TextOutput)
+            {
+                using MemoryStream ms = new();
+                using (Utf8JsonWriter writer = new(ms, new JsonWriterOptions { Indented = context.Pretty }))
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("outcome", "TIMEOUT");
+                    writer.WriteNumber("taskId", taskId);
+                    writer.WriteString("reason", reason);
+                    writer.WriteEndObject();
                 }
 
-                PrintDispatchWaitText(root, taskId, outcome);
-                return true;
-            },
-            cancellationToken);
+                Console.WriteLine(Encoding.UTF8.GetString(ms.ToArray()));
+            }
+            else
+            {
+                Console.WriteLine($"[TIMEOUT] {reason}");
+            }
+
+            return CliExitCodes.Success;
+        }
     }
 
     public static Task<int> RunWorkflowStepWaitAsync(

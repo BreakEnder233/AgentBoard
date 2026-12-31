@@ -425,7 +425,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
         {
-            return _wakeHub.HasActiveWaiter(task.Id);
+            return _wakeHub.HasActiveWaiter(task.Id) || CanDirectWakeBoundSession(task);
         }
 
         if (task.ExecutionMode == Enum_ExecutionMode.Workflow && _workflowCoordinator is not null)
@@ -459,6 +459,107 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         return IsAdapterAvailable(task.AdapterName);
+    }
+
+    private bool CanDirectWakeBoundSession(TaskItem task)
+    {
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return false;
+        }
+
+        string sid = task.SessionId.Trim();
+        if (sid.StartsWith("bound-", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
+        if (!_adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) || adapter is null || !adapter.IsAvailable)
+        {
+            return false;
+        }
+
+        return adapter.Capabilities.SupportsSessionResume || adapter.Capabilities.SupportsLiveSteering;
+    }
+
+    private async Task<(bool Delivered, string Channel)> TryDirectWakeBoundSessionAsync(
+        TaskItem task,
+        string prompt,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return (false, "None");
+        }
+
+        string sid = task.SessionId.Trim();
+        string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
+        if (!_adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) || adapter is null || !adapter.IsAvailable)
+        {
+            return (false, "Unavailable");
+        }
+
+        try
+        {
+            AdapterSessionStatus? liveStatus = null;
+            if (adapter.Capabilities.SupportsLiveProbe)
+            {
+                try
+                {
+                    using CancellationTokenSource probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    probeCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    liveStatus = await adapter.GetSessionStatusAsync(sid, probeCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 探测异常时按空闲/可续跑尝试投递
+                }
+            }
+
+            if (liveStatus?.RunState == Enum_SessionRunState.NotFound)
+            {
+                _logger.LogWarning("工单 #{TaskId} 绑定会话 {SessionId}（{Adapter}）远端已不存在，无法原地直唤。", task.Id, sid, adapter.Name);
+                return (false, $"{adapter.Name}:NotFound");
+            }
+
+            if (liveStatus?.RunState == Enum_SessionRunState.Running && adapter.Capabilities.SupportsLiveSteering)
+            {
+                bool steered = await adapter.SendLiveSteeringPromptAsync(sid, prompt, cancellationToken).ConfigureAwait(false);
+                if (steered)
+                {
+                    return (true, $"{adapter.Name}:LiveSteering");
+                }
+            }
+
+            if (adapter.Capabilities.SupportsSessionResume)
+            {
+                bool resumed = await adapter.SendPromptToSessionAsync(sid, prompt, cancellationToken).ConfigureAwait(false);
+                if (resumed)
+                {
+                    return (true, $"{adapter.Name}:SessionResume");
+                }
+            }
+
+            if (adapter.Capabilities.SupportsLiveSteering)
+            {
+                bool fallbackSteered = await adapter.SendLiveSteeringPromptAsync(sid, prompt, cancellationToken).ConfigureAwait(false);
+                if (fallbackSteered)
+                {
+                    return (true, $"{adapter.Name}:LiveSteeringFallback");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "工单 #{TaskId} 通过适配器 {Adapter} 原地直唤绑定会话 {SessionId} 失败", task.Id, adapter.Name, sid);
+        }
+
+        return (false, $"{adapter.Name}:Failed");
     }
 
     private bool ShouldUseInPlaceAcquireGate()
@@ -864,12 +965,24 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 };
 
                 bool delivered = _wakeHub.TryDeliverDispatch(task.Id, signal);
+                string wakeChannel = "WaitHub";
+                if (!delivered && CanDirectWakeBoundSession(task))
+                {
+                    (bool directOk, string directChannel) = await TryDirectWakeBoundSessionAsync(task, prompt, effectiveCt)
+                        .ConfigureAwait(false);
+                    if (directOk)
+                    {
+                        delivered = true;
+                        wakeChannel = directChannel;
+                    }
+                }
+
                 if (!delivered)
                 {
                     await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
                     _boardService.TryReturnOrphanedClaimedTaskToQueued(
                         task.Id,
-                        "绑定的等待会话在派发瞬间已断开连接，已回退为排队等待重连（或可切换为新开会话启动）。");
+                        "绑定的等待会话当前离线且无法通过适配器原地直唤，已回退为排队等待重连（或可切换为新开会话启动）。");
                     return;
                 }
 
@@ -882,7 +995,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     _logger.LogWarning("工单 #{TaskId} 在唤醒绑定会话期间已退出活跃态或派发已取消，已放弃写回并按安全条件回收隔离区。", task.Id);
                     return;
                 }
-                _logger.LogInformation("工单 #{TaskId} 已唤醒绑定的原会话 {SessionId}", task.Id, boundSessionId);
+                _logger.LogInformation("工单 #{TaskId} 已通过 {Channel} 唤醒绑定的原会话 {SessionId}", task.Id, wakeChannel, boundSessionId);
                 return;
             }
 
@@ -2504,13 +2617,18 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
 
             if (string.Equals(rec.Purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(rec.Purpose, "OrchestratorBindWait", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(rec.Purpose, "OrchestratorBindWait", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rec.Purpose, "ExternalSession", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rec.Purpose, "Attached", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rec.Purpose, "External", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rec.Purpose, "Creator", StringComparison.OrdinalIgnoreCase))
             {
                 excludedSessionIds.Add(rec.SessionId.Trim());
             }
         }
 
-        if (item.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
+        if ((item.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
+             || item.ExecutionMode == Enum_ExecutionMode.ExternalSession)
             && !string.IsNullOrWhiteSpace(item.SessionId))
         {
             excludedSessionIds.Add(item.SessionId.Trim());
@@ -2715,7 +2833,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
             effectiveModel,
             phase,
             durationMs,
-            cancellationToken);
+            cancellationToken,
+            repoId: _boardService.Config.RepositoryId);
     }
 
     public static string? ResolveLaunchToolProfile(Enum_ExecutionMode executionMode, bool hasSubtasks, bool isSubtask)

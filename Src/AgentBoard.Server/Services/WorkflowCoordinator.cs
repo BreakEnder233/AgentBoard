@@ -1673,7 +1673,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return BuildOperationSuccess(updatedRun, latestGraph, taskId);
             }
 
-            return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
+            // 事务已提交：驱动后续服务端步骤必须脱离调用方 HTTP RequestAborted，仅响应宿主停机令牌。
+            return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, _disposeCts.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -2549,7 +2550,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (shouldDriveNext && !updatedRun.IsTerminal)
             {
-                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
+                // 审批决议已提交落库：驱动后续服务端步骤（如 confirm_tests_after_approval -> deliver）必须脱离 HTTP RequestAborted，
+                // 仅响应宿主停机令牌，彻底杜绝代理超时中断导致工作流永久停在 WaitingMerge 却未入合并队列。
+                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, _disposeCts.Token).ConfigureAwait(false);
             }
 
             return BuildOperationSuccess(updatedRun, latestGraph, taskId);
@@ -2683,14 +2686,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
 
-        // 1) 状态白名单仅限 { Failed, Escalated, WaitingApproval }
-        if (initialRun.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval))
+        // 1) 状态白名单：{ Failed, Escalated, WaitingApproval }，以及工单未进合并队列的孤立 WaitingMerge 逃生口
+        bool isOrphanedWaitingMerge = initialRun.Status == WorkflowRunStatus.WaitingMerge
+            && targetTask.Status != Enum_TaskStatus.MergeQueued
+            && !TaskStateMachine.IsTerminal(targetTask.Status);
+        if (initialRun.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval)
+            && !isOrphanedWaitingMerge)
         {
             return BuildOperationFailure(
                 initialRun,
                 graph,
                 "RETRY_STEP_INVALID_STATUS",
-                $"wf retry-step 仅允许在 Failed / Escalated / WaitingApproval 状态下执行，当前运行 '{runId}' 状态为 {initialRun.Status}。");
+                $"wf retry-step 仅允许在 Failed / Escalated / WaitingApproval（或工单未入合并队列的孤立 WaitingMerge）状态下执行，当前运行 '{runId}' 状态为 {initialRun.Status}。");
         }
 
         string? anchorCurrentStepId = !string.IsNullOrWhiteSpace(initialRun.CurrentStepId)
@@ -2734,8 +2741,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 targetStepId);
         }
 
-        // 3) 禁止重放 deliver / publish 节点
-        if (targetStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
+        // 3) 禁止重放 deliver / publish 节点（孤立 WaitingMerge 的当前 deliver 步除外：仅允许恢复未真正入队的同一步骤）
+        bool allowOrphanedDeliverRecovery = isOrphanedWaitingMerge
+            && targetStep.Kind == WorkflowStepKind.Deliver
+            && string.Equals(targetStepId, anchorCurrentStepId, StringComparison.OrdinalIgnoreCase);
+        if ((targetStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Publish) && !allowOrphanedDeliverRecovery)
         {
             return BuildOperationFailure(
                 initialRun,
@@ -2818,7 +2828,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                     ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
                 CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
-                if (run.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval))
+                bool txOrphanedWaitingMerge = run.Status == WorkflowRunStatus.WaitingMerge
+                    && txTask.Status != Enum_TaskStatus.MergeQueued
+                    && !TaskStateMachine.IsTerminal(txTask.Status);
+                if (run.Status is not (WorkflowRunStatus.Failed or WorkflowRunStatus.Escalated or WorkflowRunStatus.WaitingApproval)
+                    && !txOrphanedWaitingMerge)
                 {
                     return (
                         false,
@@ -2993,7 +3007,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     || targetStep.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Decision));
             if (canDriveNow)
             {
-                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, cancellationToken).ConfigureAwait(false);
+                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, _disposeCts.Token).ConfigureAwait(false);
             }
 
             return BuildOperationSuccess(updatedRun, latestGraph, taskId);
@@ -5179,7 +5193,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     retiredSlotForUsage.Model,
                     phase: $"workflow:{step.LocalStepId}:slot_rotate",
                     durationMs: retiredDurationMs,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    repoId: _boardService.Config.RepositoryId,
+                    backfillShutdownToken: _disposeCts.Token).ConfigureAwait(false);
             }
             else if (!string.IsNullOrWhiteSpace(task.SessionId))
             {
@@ -5194,7 +5210,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     ResolveCurrentSessionModel(task),
                     phase: $"workflow:{step.LocalStepId}:handoff",
                     durationMs: handoffDurationMs,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    repoId: _boardService.Config.RepositoryId,
+                    backfillShutdownToken: _disposeCts.Token).ConfigureAwait(false);
             }
 
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);

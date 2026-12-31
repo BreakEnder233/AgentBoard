@@ -1,28 +1,292 @@
 import type { BoardTransport } from '../../transport';
 import type {
+  TaskAttachment,
   TaskDetailPayload,
   TaskItem,
+  TaskStorageFileInfo,
   WorkflowGraphPreview,
+  WorkflowPendingApprovalPayload,
   WorkflowRunDetailPayload,
   WorkflowSpliceHistoryEntry,
   WorkflowStepExecutionSummary
 } from '../../types';
-import { esc, formatDuration, formatTime, showToast } from '../../utils';
+import { copyTextWithToast, esc, formatDuration, formatTime, showToast } from '../../utils';
 import { handleStaleRevisionConflict } from '../../utils/conflictGuard';
 import { buildDagFromPreview } from '../../utils/dagLayout';
 import {
   getWorkflowStepStatusMeta,
   renderWorkflowRoundAnalyticsHtml
 } from '../../utils/workflowUi';
+import { openImageLightbox } from '../attachmentWidgets';
 import { createWorkflowDagCanvas } from '../workflowDagCanvas';
 import {
   clearWorkflowApprovalCacheForRun,
   destroyDetailRuntimeCanvas,
   detailDrawerState,
   getWorkflowApprovalCacheKey,
+  isDetailFoldOpen,
+  setDetailFoldOpen,
   type DetailDrawerCallbacks,
   type DetailDrawerContext
 } from './state';
+
+interface ApprovalMaterialItem {
+  key: string;
+  label: string;
+  relativePath?: string;
+  rawPath?: string;
+  isImage: boolean;
+  isText: boolean;
+  sizeBytes?: number;
+  mimeType?: string;
+  sourceTag?: string;
+  fileInfo?: TaskStorageFileInfo;
+  attachment?: TaskAttachment;
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)$/i;
+const TEXT_EXT_RE = /\.(md|markdown|txt|json|ya?ml|log|csv|xml|html?|cs|ts|tsx|js|py|sh|ps1)$/i;
+
+function normalizeSlashes(p: string): string {
+  return p.trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+}
+
+function getBaseName(p: string): string {
+  const norm = normalizeSlashes(p);
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+function matchWorkspaceFile(
+  candidatePath: string,
+  workspaceFiles: TaskStorageFileInfo[]
+): TaskStorageFileInfo | undefined {
+  const norm = normalizeSlashes(candidatePath).toLowerCase();
+  if (!norm) return undefined;
+  const exact = workspaceFiles.find(f =>
+    normalizeSlashes(f.relativePath).toLowerCase() === norm ||
+    normalizeSlashes(f.storagePath).toLowerCase() === norm
+  );
+  if (exact) return exact;
+  const suffix = workspaceFiles.find(f =>
+    norm.endsWith(`/${normalizeSlashes(f.relativePath).toLowerCase()}`) ||
+    normalizeSlashes(f.storagePath).toLowerCase().endsWith(`/${norm}`)
+  );
+  if (suffix) return suffix;
+  const base = getBaseName(norm);
+  if (base) {
+    return workspaceFiles.find(f => f.fileName.toLowerCase() === base);
+  }
+  return undefined;
+}
+
+function extractMentionedMaterialPaths(text: string): string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const pattern = /(?:[A-Za-z]:[\\/][^\s"'`<>()[\]]+|(?:[\w.-]+[\\/])*[\w.-]+\.(?:png|jpe?g|webp|gif|md|markdown|txt|json|ya?ml|log|pdf|html?))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const raw = match[0].replace(/[.,;:!?)\]]+$/, '');
+    if (raw.length < 4) continue;
+    const key = normalizeSlashes(raw).toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push(raw);
+    }
+  }
+  return found;
+}
+
+function collectApprovalMaterials(
+  payload: TaskDetailPayload,
+  pendingApproval: WorkflowPendingApprovalPayload | null,
+  wfExecutions: WorkflowStepExecutionSummary[]
+): ApprovalMaterialItem[] {
+  const workspaceFiles = Array.isArray(payload.detail.workspaceFiles) ? payload.detail.workspaceFiles : [];
+  const attachments = Array.isArray(payload.detail.attachments) ? payload.detail.attachments : [];
+  const items: ApprovalMaterialItem[] = [];
+  const seen = new Set<string>();
+
+  const addFileInfo = (f: TaskStorageFileInfo, sourceTag?: string) => {
+    const key = `ws:${normalizeSlashes(f.relativePath).toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push({
+      key,
+      label: f.relativePath,
+      relativePath: f.relativePath,
+      rawPath: f.storagePath,
+      isImage: f.isImage || IMAGE_EXT_RE.test(f.fileName),
+      isText: f.isText || f.isMarkdown || TEXT_EXT_RE.test(f.fileName),
+      sizeBytes: f.sizeBytes,
+      mimeType: f.mimeType,
+      sourceTag,
+      fileInfo: f
+    });
+  };
+
+  const addCandidatePath = (rawPath: string, sourceTag: string) => {
+    const trimmed = rawPath?.trim();
+    if (!trimmed) return;
+    const matched = matchWorkspaceFile(trimmed, workspaceFiles);
+    if (matched) {
+      addFileInfo(matched, sourceTag);
+      return;
+    }
+    const norm = normalizeSlashes(trimmed);
+    const key = `raw:${norm.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const base = getBaseName(norm) || trimmed;
+    const isAbs = /^[A-Za-z]:\//.test(norm) || norm.startsWith('/');
+    items.push({
+      key,
+      label: isAbs ? base : norm,
+      relativePath: isAbs ? undefined : norm,
+      rawPath: trimmed,
+      isImage: IMAGE_EXT_RE.test(base),
+      isText: TEXT_EXT_RE.test(base),
+      sourceTag
+    });
+  };
+
+  // 1. 审批元数据显式声明的 artifactPaths
+  if (Array.isArray(pendingApproval?.artifactPaths)) {
+    for (const p of pendingApproval.artifactPaths) {
+      addCandidatePath(p, '送审产物');
+    }
+  }
+
+  // 2. 工作流近期步骤产出的 artifactPath（倒序最新优先）
+  for (let i = wfExecutions.length - 1; i >= 0; i--) {
+    const ap = wfExecutions[i]?.artifactPath;
+    if (ap) addCandidatePath(ap, wfExecutions[i].stepId || '步骤产物');
+  }
+
+  // 3. 审批说明或等待原因中提到的路径/文件名
+  const promptText = `${pendingApproval?.prompt || ''}\n${payload.detail.task.waitReason || ''}`;
+  for (const mentioned of extractMentionedMaterialPaths(promptText)) {
+    const matched = matchWorkspaceFile(mentioned, workspaceFiles);
+    if (matched) {
+      addFileInfo(matched, '审批提及');
+    } else if (/^[A-Za-z]:[\\/]/.test(mentioned) || mentioned.startsWith('/')) {
+      addCandidatePath(mentioned, '外部路径');
+    }
+  }
+
+  // 4. 其余工单存储空间文件（对比图/图片优先，其次 Markdown/报告文档）
+  const prioritizedWs = [...workspaceFiles].sort((a, b) => {
+    const score = (f: TaskStorageFileInfo) => {
+      const lower = f.relativePath.toLowerCase();
+      if (f.isImage && (lower.includes('compare') || lower.includes('board'))) return 0;
+      if (f.isImage) return 1;
+      if (lower.includes('report') || lower.includes('brief') || f.role === 'walkthrough' || f.role === 'plan') return 2;
+      if (f.isMarkdown || f.isText) return 3;
+      return 4;
+    };
+    const diff = score(a) - score(b);
+    if (diff !== 0) return diff;
+    return b.updatedAtUtc.localeCompare(a.updatedAtUtc);
+  });
+  for (const f of prioritizedWs) {
+    addFileInfo(f, f.role === 'walkthrough' ? 'Walkthrough' : f.role === 'plan' ? '方案' : undefined);
+  }
+
+  // 5. 未映射到 workspaceFiles 的工单附件
+  for (const att of attachments) {
+    if (att.relativePath && seen.has(`ws:${normalizeSlashes(att.relativePath).toLowerCase()}`)) {
+      continue;
+    }
+    const key = `att:${att.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({
+      key,
+      label: att.fileName,
+      relativePath: att.relativePath || undefined,
+      rawPath: att.storagePath,
+      isImage: att.isImage,
+      isText: TEXT_EXT_RE.test(att.fileName),
+      sizeBytes: att.sizeBytes,
+      mimeType: att.mimeType,
+      sourceTag: '附件',
+      attachment: att
+    });
+  }
+
+  return items;
+}
+
+function renderApprovalMaterialsHtml(materials: ApprovalMaterialItem[], storageDirPath?: string | null): string {
+  const images = materials.filter(m => m.isImage && (m.fileInfo || m.attachment));
+  const docsAndOthers = materials.filter(m => !(m.isImage && (m.fileInfo || m.attachment)));
+
+  const imgCardsHtml = images.length > 0
+    ? `
+      <div class="wf-approval-img-grid">
+        ${images.slice(0, 6).map((item, idx) => `
+          <div class="wf-approval-img-card" data-approval-mat-idx="${materials.indexOf(item)}">
+            <button type="button" class="wf-approval-thumb-btn" data-approval-open-img="${materials.indexOf(item)}" title="点击放大查看：${esc(item.label)}">
+              <img class="wf-approval-thumb" data-approval-lazy-img="${materials.indexOf(item)}" alt="${esc(item.label)}" />
+              <span class="wf-approval-thumb-zoom">🔍 放大</span>
+            </button>
+            <div class="wf-approval-img-meta">
+              <a href="javascript:void(0)" class="wf-material-link mono" data-approval-open-img="${materials.indexOf(item)}" title="${esc(item.rawPath || item.label)}">${esc(item.label)}</a>
+              ${item.sourceTag && idx < 3 ? `<span class="tag">${esc(item.sourceTag)}</span>` : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `
+    : '';
+
+  const docRowsHtml = docsAndOthers.length > 0
+    ? `
+      <div class="wf-approval-file-list">
+        ${docsAndOthers.slice(0, 12).map(item => {
+          const matIdx = materials.indexOf(item);
+          const sizeStr = typeof item.sizeBytes === 'number'
+            ? (item.sizeBytes < 1024 ? `${item.sizeBytes} B` : `${(item.sizeBytes / 1024).toFixed(1)} KB`)
+            : '';
+          const canPreviewDoc = Boolean(item.relativePath && item.isText);
+          const canDownload = Boolean(item.fileInfo || item.attachment);
+          const icon = item.isImage ? '🖼' : canPreviewDoc ? '📄' : '📎';
+          return `
+            <div class="wf-approval-file-row">
+              <a href="javascript:void(0)" class="wf-material-link mono" data-approval-open-mat="${matIdx}" title="${esc(item.rawPath || item.label)}">
+                <span>${icon}</span>
+                <span class="wf-material-link-text">${esc(item.label)}</span>
+              </a>
+              <span class="wf-approval-file-actions">
+                ${item.sourceTag ? `<span class="tag">${esc(item.sourceTag)}</span>` : ''}
+                ${sizeStr ? `<span class="text-faint mono" style="font-size:10.5px;">${esc(sizeStr)}</span>` : ''}
+                ${canPreviewDoc ? `<button type="button" class="btn btn-xs" data-approval-open-mat="${matIdx}">📖 预览</button>` : ''}
+                ${canDownload ? `<button type="button" class="btn btn-xs" data-approval-dl-mat="${matIdx}" title="下载">⬇</button>` : ''}
+                ${item.rawPath ? `<button type="button" class="btn btn-xs" data-approval-copy-mat="${matIdx}" title="复制路径">📋</button>` : ''}
+              </span>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="wf-approval-materials">
+      <div class="wf-approval-materials-head">
+        <span>📎 送审材料（${materials.length} 项）</span>
+        <div class="action-bar" style="gap:4px;">
+          ${storageDirPath ? '<button type="button" class="btn btn-xs" id="actWfApprovalOpenFolder" title="在系统文件管理器中打开工单文件空间">📂 打开文件空间</button>' : ''}
+          ${storageDirPath ? '<button type="button" class="btn btn-xs" id="actWfApprovalCopyFolder" title="复制文件空间路径">📋 复制目录</button>' : ''}
+        </div>
+      </div>
+      ${materials.length > 0
+        ? `${imgCardsHtml}${docRowsHtml}`
+        : '<div class="text-muted" style="font-size:11.5px;">当前工单存储空间暂无关联文件，可点击右侧「打开文件空间」或查看下方需求与信箱。</div>'}
+    </div>
+  `;
+}
 
 function buildSplicedStepSet(wfRun: WorkflowRunDetailPayload | undefined): Map<string, WorkflowSpliceHistoryEntry> {
   const map = new Map<string, WorkflowSpliceHistoryEntry>();
@@ -284,12 +548,14 @@ export function renderWorkflowDetailSlot(
   _ctx: DetailDrawerContext,
   _sessionOpenHint: string
 ): void {
+  const approvalHost = document.getElementById('detailSlotWorkflowApproval');
   const host = document.getElementById('detailSlotWorkflow');
   if (!host) return;
   const task = payload.detail.task;
   const isWorkflowTask = task.executionMode === 'Workflow' || Boolean(task.workflowId || task.workflowRunId);
   if (!isWorkflowTask) {
     destroyDetailRuntimeCanvas();
+    if (approvalHost) approvalHost.innerHTML = '';
     host.innerHTML = '';
     delete host.dataset.wfSig;
     return;
@@ -310,6 +576,9 @@ export function renderWorkflowDetailSlot(
   const maxSteps = wfRun?.maxTotalSteps || effectivePreview?.maxTotalSteps || 50;
   const graphVersion = Math.max(1, wfRun?.run?.graphVersion ?? 1);
   const spliceCount = wfRun?.run?.spliceCount ?? (wfRun?.run?.spliceHistory?.length ?? 0);
+  const workspaceFiles = Array.isArray(payload.detail.workspaceFiles) ? payload.detail.workspaceFiles : [];
+  const attachments = Array.isArray(payload.detail.attachments) ? payload.detail.attachments : [];
+  const wfFoldOpen = isDetailFoldOpen(task.id, 'workflow', false);
 
   const sig = JSON.stringify({
     taskId: task.id,
@@ -335,12 +604,16 @@ export function renderWorkflowDetailSlot(
     hasLivePreview: Boolean(wfRun?.graphPreview?.nodes?.length),
     approvalStep: pendingApproval?.stepId,
     approvalNonce: pendingApproval?.approvalNonce || '',
+    approvalArtifacts: pendingApproval?.artifactPaths || [],
     requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
     approvalErr,
+    wsFileSig: workspaceFiles.map(f => `${f.relativePath}:${f.updatedAtUtc}`).join('|'),
+    attCount: attachments.length,
     analyticsRounds: wfAnalytics?.rounds?.length ?? -1,
     analyticsTokens: wfAnalytics ? `${wfAnalytics.totalInputTokens}:${wfAnalytics.totalOutputTokens}:${wfAnalytics.totalCachedTokens}:${wfAnalytics.totalEstimatedCostUsd}` : '',
     analyticsErr: wfAnalyticsErr || '',
-    viewMode: detailDrawerState.detailWfViewMode
+    viewMode: detailDrawerState.detailWfViewMode,
+    wfFoldOpen
   });
 
   if (host.dataset.wfSig === sig) {
@@ -356,10 +629,14 @@ export function renderWorkflowDetailSlot(
   host.dataset.wfSig = sig;
 
   let approvalCardHtml = '';
+  let approvalMaterials: ApprovalMaterialItem[] = [];
+  const approvalStorageDir = pendingApproval?.storageDirPath || payload.detail.storageDirPath || null;
   if (isApprovalWait && runId) {
     const nonce = pendingApproval?.approvalNonce || '';
     const promptText = pendingApproval?.prompt || task.waitReason || '工作流执行至人工审批关卡，请审阅当前产物的质量与范围后决定批准继续或驳回修改。';
     const draftVal = detailDrawerState.workflowApprovalDraftByRun.get(runId) || '';
+    approvalMaterials = collectApprovalMaterials(payload, pendingApproval, wfExecutions);
+    const materialsHtml = renderApprovalMaterialsHtml(approvalMaterials, approvalStorageDir);
     approvalCardHtml = `
       <div class="wf-approval-card">
         <div class="wf-approval-head">
@@ -370,6 +647,7 @@ export function renderWorkflowDetailSlot(
           </span>
         </div>
         <div class="wf-approval-prompt">${esc(promptText)}</div>
+        ${materialsHtml}
         <textarea id="wfApprovalNote" rows="2" placeholder="${pendingApproval?.requireNoteOnReject ? '填写审批意见（驳回时必须填写原因说明）...' : '填写审批意见或驳回修改指导（驳回时建议填写原因）...'}">${esc(draftVal)}</textarea>
         <div class="action-bar" style="justify-content:space-between;align-items:center;">
           <span class="text-faint" style="font-size:11px;">
@@ -408,30 +686,76 @@ export function renderWorkflowDetailSlot(
       })
     : '';
 
+  if (approvalHost) {
+    approvalHost.innerHTML = approvalCardHtml;
+  }
+
   host.innerHTML = `
-    ${approvalCardHtml}
-    <div class="section wf-panel-section">
-      <div class="section-head">
-        <h3>工作流执行进度</h3>
-        <div class="action-bar" style="gap:6px;">
-          <span class="text-muted" style="font-size:11.5px;">
-            <code>${esc(task.workflowId || 'Workflow')}</code>
-            ${graphVersionBadgeHtml}
-            · 状态 <strong>${esc(runStatusText)}</strong>
-            · 步数 ${totalExecuted}/${maxSteps}
-            ${currentRound > 0 ? ` · 轮次 <strong>R${currentRound}</strong>` : ''}
-            ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
-          </span>
-          ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
-        </div>
+    ${approvalHost ? '' : approvalCardHtml}
+    <details class="section detail-fold wf-panel-section" id="detailWfFold" ${wfFoldOpen ? 'open' : ''}>
+      <summary class="detail-fold-summary">
+        <span class="detail-fold-title">⚙️ 工作流执行进度与拓扑</span>
+        <span class="detail-fold-meta">
+          <code>${esc(task.workflowId || 'Workflow')}</code>
+          ${graphVersionBadgeHtml}
+          · 状态 <strong>${esc(runStatusText)}</strong>
+          · 步数 ${totalExecuted}/${maxSteps}
+          ${currentRound > 0 ? ` · R${currentRound}` : ''}
+          ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
+        </span>
+      </summary>
+      <div class="detail-fold-body">
+        ${canRenderGraph ? `<div class="action-bar" style="justify-content:flex-end;margin-bottom:6px;"><button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '切换精简条' : '切换图视图'}</button></div>` : ''}
+        ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, effectivePreview)}
+        ${renderActiveParallelBranchesHtml(wfRun)}
+        ${renderWorkflowSpliceHistoryHtml(wfRun)}
+        ${renderWorkflowLoopRecordsHtml(wfRun, effectivePreview)}
+        ${analyticsHtml}
       </div>
-      ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, effectivePreview)}
-      ${renderActiveParallelBranchesHtml(wfRun)}
-      ${renderWorkflowSpliceHistoryHtml(wfRun)}
-      ${renderWorkflowLoopRecordsHtml(wfRun, effectivePreview)}
-      ${analyticsHtml}
-    </div>
+    </details>
   `;
+
+  const mountGraphIfVisible = () => {
+    if (!useGraphView || !effectivePreview) return;
+    const foldEl = document.getElementById('detailWfFold') as HTMLDetailsElement | null;
+    if (foldEl && !foldEl.open) return;
+    const graphHost = document.getElementById('detailWfGraphHost');
+    if (!graphHost || detailDrawerState.detailRuntimeCanvas) return;
+    detailDrawerState.detailRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
+      mode: 'runtime',
+      direction: 'LR',
+      readOnly: true
+    });
+    detailDrawerState.detailRuntimeCanvas.render(buildDagFromPreview(effectivePreview), {
+      direction: 'LR',
+      readOnly: true,
+      fitIfFirst: true,
+      runtimeOverlay: {
+        run: wfRun?.run,
+        executions: wfExecutions,
+        currentPrompt: wfRun?.currentPrompt,
+        isApprovalWait,
+        onOpenArtifact: (artifactPath) => {
+          callbacks.onOpenDocument({
+            taskId: task.id,
+            taskTitle: task.title,
+            relativePath: artifactPath,
+            mode: 'preview'
+          });
+        }
+      }
+    });
+  };
+
+  const wfFoldEl = document.getElementById('detailWfFold') as HTMLDetailsElement | null;
+  if (wfFoldEl) {
+    wfFoldEl.addEventListener('toggle', () => {
+      setDetailFoldOpen(task.id, 'workflow', wfFoldEl.open);
+      if (wfFoldEl.open) {
+        mountGraphIfVisible();
+      }
+    });
+  }
 
   document.getElementById('actWfToggleViewMode')?.addEventListener('click', () => {
     detailDrawerState.detailWfViewMode = detailDrawerState.detailWfViewMode === 'graph' ? 'strip' : 'graph';
@@ -461,50 +785,157 @@ export function renderWorkflowDetailSlot(
       });
   });
 
-  if (useGraphView && effectivePreview) {
-    const graphHost = document.getElementById('detailWfGraphHost');
-    if (graphHost) {
-      detailDrawerState.detailRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
-        mode: 'runtime',
-        direction: 'LR',
-        readOnly: true
-      });
-      detailDrawerState.detailRuntimeCanvas.render(buildDagFromPreview(effectivePreview), {
-        direction: 'LR',
-        readOnly: true,
-        fitIfFirst: true,
-        runtimeOverlay: {
-          run: wfRun?.run,
-          executions: wfExecutions,
-          currentPrompt: wfRun?.currentPrompt,
-          isApprovalWait,
-          onOpenArtifact: (artifactPath) => {
-            callbacks.onOpenDocument({
-              taskId: task.id,
-              taskTitle: task.title,
-              relativePath: artifactPath,
-              mode: 'preview'
-            });
-          }
-        }
-      });
-    }
-  }
+  mountGraphIfVisible();
 
   host.querySelectorAll<HTMLButtonElement>('[data-focus-splice-step]').forEach(btn => {
     btn.onclick = () => {
       const sid = btn.dataset.focusSpliceStep;
       if (!sid) return;
+      if (wfFoldEl && !wfFoldEl.open) {
+        wfFoldEl.open = true;
+        setDetailFoldOpen(task.id, 'workflow', true);
+      }
       if (detailDrawerState.detailWfViewMode !== 'graph' && canRenderGraph) {
         detailDrawerState.detailWfViewMode = 'graph';
         delete host.dataset.wfSig;
         renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
       }
+      mountGraphIfVisible();
       detailDrawerState.detailRuntimeCanvas?.centerOnNodes([sid]);
     };
   });
 
   if (isApprovalWait && runId) {
+    const approvalScope = approvalHost || host;
+    const openMaterialImage = (item: ApprovalMaterialItem) => {
+      if (item.attachment) {
+        void openImageLightbox(item.attachment, transport);
+        return;
+      }
+      if (item.fileInfo) {
+        const f = item.fileInfo;
+        void transport.getTaskFileUrl(task.id, f.relativePath, f.mimeType).then(url => {
+          const fakeAtt: TaskAttachment = {
+            id: f.attachmentId || `file:${task.id}:${f.relativePath}`,
+            taskId: task.id,
+            ownerKind: 'Task',
+            fileName: f.fileName,
+            mimeType: f.mimeType,
+            sizeBytes: f.sizeBytes,
+            isImage: true,
+            storagePath: f.storagePath,
+            relativePath: f.relativePath,
+            createdAtUtc: f.updatedAtUtc,
+            downloadUrl: url
+          };
+          void openImageLightbox(fakeAtt, transport, url);
+        }).catch(err => showToast(`打开图片预览失败：${(err as Error).message}`));
+      }
+    };
+
+    // 异步加载送审图片缩略图
+    approvalScope.querySelectorAll<HTMLImageElement>('img[data-approval-lazy-img]').forEach(img => {
+      const idx = Number(img.dataset.approvalLazyImg);
+      const item = approvalMaterials[idx];
+      if (!item) return;
+      if (item.attachment) {
+        const cachedUrl = transport.getCachedAttachmentPreviewUrl(item.attachment);
+        if (cachedUrl) {
+          img.src = cachedUrl;
+        } else {
+          void transport.getAttachmentPreviewUrl(item.attachment).then(url => {
+            img.src = url;
+          }).catch(() => {});
+        }
+      } else if (item.fileInfo) {
+        void transport.getTaskFileUrl(task.id, item.fileInfo.relativePath, item.fileInfo.mimeType).then(url => {
+          img.src = url;
+        }).catch(() => {});
+      }
+    });
+
+    approvalScope.querySelectorAll<HTMLElement>('[data-approval-open-img]').forEach(el => {
+      el.onclick = (ev) => {
+        ev.preventDefault();
+        const idx = Number(el.dataset.approvalOpenImg);
+        const item = approvalMaterials[idx];
+        if (item) openMaterialImage(item);
+      };
+    });
+
+    approvalScope.querySelectorAll<HTMLElement>('[data-approval-open-mat]').forEach(el => {
+      el.onclick = (ev) => {
+        ev.preventDefault();
+        const idx = Number(el.dataset.approvalOpenMat);
+        const item = approvalMaterials[idx];
+        if (!item) return;
+        if (item.isImage && (item.fileInfo || item.attachment)) {
+          openMaterialImage(item);
+          return;
+        }
+        if (item.relativePath && item.isText) {
+          callbacks.onOpenDocument({
+            taskId: task.id,
+            taskTitle: task.title,
+            relativePath: item.relativePath,
+            mode: 'preview',
+            readOnly: true
+          });
+          return;
+        }
+        if (item.fileInfo) {
+          void transport.downloadTaskFile(task.id, item.fileInfo.relativePath, item.fileInfo.fileName)
+            .catch(err => showToast(`下载失败：${(err as Error).message}`));
+          return;
+        }
+        if (item.attachment) {
+          void transport.downloadAttachment(item.attachment)
+            .catch(err => showToast(`下载失败：${(err as Error).message}`));
+          return;
+        }
+        if (item.rawPath) {
+          copyTextWithToast(item.rawPath, '已复制材料路径');
+        }
+      };
+    });
+
+    approvalScope.querySelectorAll<HTMLButtonElement>('[data-approval-dl-mat]').forEach(btn => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.approvalDlMat);
+        const item = approvalMaterials[idx];
+        if (!item) return;
+        if (item.fileInfo) {
+          void transport.downloadTaskFile(task.id, item.fileInfo.relativePath, item.fileInfo.fileName)
+            .catch(err => showToast(`下载失败：${(err as Error).message}`));
+        } else if (item.attachment) {
+          void transport.downloadAttachment(item.attachment)
+            .catch(err => showToast(`下载失败：${(err as Error).message}`));
+        }
+      };
+    });
+
+    approvalScope.querySelectorAll<HTMLButtonElement>('[data-approval-copy-mat]').forEach(btn => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.approvalCopyMat);
+        const item = approvalMaterials[idx];
+        if (item?.rawPath) copyTextWithToast(item.rawPath, '已复制送审材料路径');
+      };
+    });
+
+    const openFolderBtn = approvalScope.querySelector<HTMLButtonElement>('#actWfApprovalOpenFolder');
+    if (openFolderBtn) {
+      openFolderBtn.onclick = () => {
+        void transport.openTaskStorageFolder(task.id)
+          .then(res => showToast(res.message || `已打开工单 #${task.id} 文件空间`))
+          .catch(err => showToast(`打开文件空间失败：${(err as Error).message}`));
+      };
+    }
+
+    const copyFolderBtn = approvalScope.querySelector<HTMLButtonElement>('#actWfApprovalCopyFolder');
+    if (copyFolderBtn && approvalStorageDir) {
+      copyFolderBtn.onclick = () => copyTextWithToast(approvalStorageDir, '已复制文件空间路径');
+    }
+
     const noteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
     if (noteEl) {
       noteEl.oninput = () => {

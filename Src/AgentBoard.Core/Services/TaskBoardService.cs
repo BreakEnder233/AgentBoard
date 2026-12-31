@@ -3516,6 +3516,7 @@ public sealed class TaskBoardService
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
         DispatchHumanActionReadyNotifications(readyManualTasks);
+        NotifyRootTaskCompletedToCreator(updated, merged: true);
         PublishTaskActivity(
             updated,
             BoardActivityActorKinds.WORKFLOW,
@@ -3934,6 +3935,7 @@ public sealed class TaskBoardService
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _knowledgeService?.TryIndexTaskQuietly(updated);
         DispatchHumanActionReadyNotifications(readyManualTasks);
+        NotifyRootTaskCompletedToCreator(updated, merged: false);
         PublishTaskActivity(
             updated,
             autoDetected ? BoardActivityActorKinds.AGENT : BoardActivityActorKinds.HUMAN,
@@ -3943,6 +3945,40 @@ public sealed class TaskBoardService
             $"工单 #{updated.Id} 已标记完成",
             $"task_done:{updated.Id}");
         return updated;
+    }
+
+    private void NotifyRootTaskCompletedToCreator(TaskItem task, bool merged)
+    {
+        if (_governanceService is null
+            || task.ParentTaskId.HasValue
+            || string.IsNullOrWhiteSpace(task.CreatorSessionId))
+        {
+            return;
+        }
+
+        string creatorSid = task.CreatorSessionId.Trim();
+        if (!string.IsNullOrWhiteSpace(task.SessionId)
+            && string.Equals(creatorSid, task.SessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string hashPreview = string.IsNullOrWhiteSpace(task.MergedCommitHash)
+            ? "无"
+            : task.MergedCommitHash.Trim()[..Math.Min(12, task.MergedCommitHash.Trim().Length)];
+        string actionDesc = merged ? $"已验证并合入主分支（提交：{hashPreview}）" : $"已完成（提交：{hashPreview}）";
+        string summary = $"工单 #{task.Id}《{task.Title}》{actionDesc}。";
+        string? reason = !string.IsNullOrWhiteSpace(task.CompletionSummary)
+            ? task.CompletionSummary
+            : (string.IsNullOrWhiteSpace(task.MergedCommitHash) ? null : $"MergedCommit={task.MergedCommitHash}");
+
+        _governanceService.NotifyParentEscalation(
+            task,
+            summary,
+            escalationKind: "ROOT_TASK_COMPLETED",
+            reason: reason,
+            eventGroup: "root_terminal",
+            correlationId: $"done:{task.Id}:{hashPreview}");
     }
 
     public IReadOnlyList<TaskItem> GetActiveExternalSessionTasks()

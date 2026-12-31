@@ -715,6 +715,7 @@ public sealed class ParentEscalationCoordinator : IDisposable
         degradedReason = null;
 
         HashSet<string> forbiddenChildSessions = CollectActiveChildWorkerSessionIds(task);
+        long? resolvedParentId = null;
 
         if (task.ParentTaskId.HasValue)
         {
@@ -726,6 +727,8 @@ public sealed class ParentEscalationCoordinator : IDisposable
                 degradedReason = "ParentTerminalOrMissing";
                 return null;
             }
+
+            resolvedParentId = parent.Id;
 
             // 1a. 父单常驻主管会话（OrchestratorBindWait / SourceDesign）：严格按记录自身 AdapterName 解析并校验追发/插话能力
             for (int i = parent.SessionRecords.Count - 1; i >= 0; i--)
@@ -870,16 +873,16 @@ public sealed class ParentEscalationCoordinator : IDisposable
                 }
             }
 
-            return null;
+            // 父单未绑定或绑定适配器不可用时，回退至子单自身发起会话（task.CreatorSessionId）以防派发/执行失败静默失联
         }
 
-        // 2. 无父单（孤儿工单）：回退 task.CreatorSessionId / task.CreatorAdapterName
+        // 2. 无父单（孤儿工单）或父单无可用会话：回退 task.CreatorSessionId / task.CreatorAdapterName
         if (!string.IsNullOrWhiteSpace(task.CreatorSessionId))
         {
             string creatorSid = task.CreatorSessionId.Trim();
             if (forbiddenChildSessions.Contains(creatorSid))
             {
-                degradedReason = "SelfSessionGuard";
+                degradedReason ??= "SelfSessionGuard";
                 return null;
             }
 
@@ -893,11 +896,11 @@ public sealed class ParentEscalationCoordinator : IDisposable
                     AdapterName: creatorAdapter!.Name,
                     Adapter: creatorAdapter,
                     SourceKind: "TaskCreator",
-                    ParentTaskId: null,
+                    ParentTaskId: resolvedParentId,
                     IsPersistentOrchestrator: true);
             }
 
-            degradedReason = skipReason;
+            degradedReason ??= skipReason;
         }
 
         return null;
@@ -2631,7 +2634,9 @@ public sealed class ParentEscalationCoordinator : IDisposable
                     string.IsNullOrWhiteSpace(arbiterModel) ? parent.Model : arbiterModel,
                     "fast_scope_arbiter",
                     arbiterStopwatch.ElapsedMilliseconds,
-                    CancellationToken.None).ConfigureAwait(false);
+                    CancellationToken.None,
+                    repoId: _boardService.Config.RepositoryId,
+                    backfillShutdownToken: _disposeToken).ConfigureAwait(false);
 
                 try
                 {
@@ -2879,7 +2884,11 @@ public sealed class ParentEscalationCoordinator : IDisposable
         string.Equals(escalationKind, "ChildSessionIdleStall", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(escalationKind, "CHILD_SESSION_IDLE_STALL", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(escalationKind, "AllChildrenTerminal", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(escalationKind, "ALL_CHILDREN_TERMINAL", StringComparison.OrdinalIgnoreCase);
+        string.Equals(escalationKind, "ALL_CHILDREN_TERMINAL", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "RootTaskCompleted", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "ROOT_TASK_COMPLETED", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "RootTaskFailed", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "ROOT_TASK_FAILED", StringComparison.OrdinalIgnoreCase);
 
     internal static string ResolveEventGroup(ParentEscalationEvent escalation)
     {
@@ -2897,6 +2906,7 @@ public sealed class ParentEscalationCoordinator : IDisposable
             "childtoolfaulthandoff" or "child_tool_fault_handoff" => "tool_fault",
             "childsessionidlestall" or "child_session_idle_stall" => "idle_stall",
             "allchildrenterminal" or "all_children_terminal" => "all_children_terminal",
+            "roottaskcompleted" or "root_task_completed" or "roottaskfailed" or "root_task_failed" => "root_terminal",
             "childblocked" => "child_blocked",
             "childquestion" => "child_question",
             _ => string.IsNullOrWhiteSpace(escalation.EscalationKind)
@@ -3039,6 +3049,8 @@ public sealed class ParentEscalationCoordinator : IDisposable
                 parentTaskId.HasValue
                     ? $"agentboard task get {parentTaskId.Value}{repoFlag}"
                     : $"agentboard task get {childTaskId}{repoFlag}",
+            "ROOT_TASK_COMPLETED" or "ROOTTASKCOMPLETED" or "ROOT_TASK_FAILED" or "ROOTTASKFAILED" =>
+                $"agentboard task get {childTaskId}{repoFlag}",
             _ => $"agentboard wf retry-step {runIdOrTask} --reason \"...\"{repoFlag} 或 agentboard task retry {childTaskId}{fromFlag} --reason \"...\"{repoFlag}"
         };
     }
@@ -3818,6 +3830,8 @@ public sealed class ParentEscalationCoordinator : IDisposable
             "CHILD_TOOL_FAULT_HANDOFF" or "CHILDTOOLFAULTHANDOFF" => "工具故障转交",
             "CHILD_SESSION_IDLE_STALL" or "CHILDSESSIONIDLESTALL" => "会话空闲停滞",
             "ALL_CHILDREN_TERMINAL" or "ALLCHILDRENTERMINAL" => "全子单终态收尾",
+            "ROOT_TASK_COMPLETED" or "ROOTTASKCOMPLETED" => "顶层工单完成",
+            "ROOT_TASK_FAILED" or "ROOTTASKFAILED" => "顶层工单失败",
             _ => "治理升级事件"
         };
 }
