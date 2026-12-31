@@ -14,6 +14,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -726,12 +727,12 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         string? lookupWarning = null;
         if (existingTask is not null)
         {
-            string targetAdapterName = ResolveBindWaitTargetAdapterName(
+            string targetAdapterName = BoardApiEndpoints.ResolveBindWaitTargetAdapterName(
                 existingTask,
                 adapterName,
                 sessionId,
                 _boardService.Config.DefaultAdapter);
-            lookupWarning = await ValidateBindWaitSessionExistenceAsync(
+            lookupWarning = await BoardApiEndpoints.ValidateBindWaitSessionExistenceAsync(
                 _adapterRegistry,
                 targetAdapterName,
                 sessionId,
@@ -750,7 +751,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 out string? issuedToken,
                 out string? warning,
                 out bool preservedWakeExisting);
-            string? combinedWarning = CombineBindWaitWarnings(warning, lookupWarning);
+            string? combinedWarning = BoardApiEndpoints.CombineBindWaitWarnings(warning, lookupWarning);
             if (preservedWakeExisting)
             {
                 string preservedAdapterName = ResolveEffectiveBindAdapterName(registered, adapterName, sessionId);
@@ -800,7 +801,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             adapterName,
             out string? issuedWaitToken,
             out string? waitWarning);
-        string? combinedWaitWarning = CombineBindWaitWarnings(waitWarning, lookupWarning);
+        string? combinedWaitWarning = BoardApiEndpoints.CombineBindWaitWarnings(waitWarning, lookupWarning);
 
         string effectiveAdapterName = ResolveEffectiveBindAdapterName(updated, adapterName, sessionId);
         if (SupportsEventDrivenSessionResume(effectiveAdapterName))
@@ -844,150 +845,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         };
     }
 
-    internal static string ResolveBindWaitTargetAdapterName(
-        TaskItem task,
-        string? explicitAdapterName,
-        string sessionId,
-        string? defaultAdapter)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitAdapterName))
-        {
-            return explicitAdapterName.Trim();
-        }
-
-        string resolved = TaskBoardService.ResolveCurrentSessionAdapter(task, sessionId);
-        if (!string.IsNullOrWhiteSpace(resolved))
-        {
-            return resolved.Trim();
-        }
-
-        return string.IsNullOrWhiteSpace(defaultAdapter) ? string.Empty : defaultAdapter.Trim();
-    }
-
-    internal static string? CombineBindWaitWarnings(string? primaryWarning, string? secondaryWarning)
-    {
-        bool hasPrimary = !string.IsNullOrWhiteSpace(primaryWarning);
-        bool hasSecondary = !string.IsNullOrWhiteSpace(secondaryWarning);
-        if (hasPrimary && hasSecondary)
-        {
-            return $"{primaryWarning!.Trim()}\n{secondaryWarning!.Trim()}";
-        }
-
-        return hasPrimary
-            ? primaryWarning!.Trim()
-            : (hasSecondary ? secondaryWarning!.Trim() : null);
-    }
-
-    /// <summary>
-    /// 在目标适配器满足 <c>IsAvailable &amp;&amp; Capabilities.SupportsAuthoritativeSessionLookup</c> 时，
-    /// 执行有界 5s 的 <see cref="IHarnessAdapter.GetSessionStatusAsync"/> 会话存在性核验：
-    /// <list type="bullet">
-    ///   <item><see cref="Enum_SessionRunState.NotFound"/>：硬拒抛出 <see cref="ArgumentException"/>（400 INVALID_ARGUMENTS）；</item>
-    ///   <item><see cref="Enum_SessionRunState.Unknown"/>、查询超时/异常、适配器离线或不支持权威会话查询（如 ClaudeCode/Codex）：安全降级放行并返回结构化告警。</item>
-    /// </list>
-    /// </summary>
-    internal static async Task<string?> ValidateBindWaitSessionExistenceAsync(
-        HarnessAdapterRegistry? adapterRegistry,
-        string? targetAdapterName,
-        string sessionId,
-        ILogger? logger,
-        CancellationToken cancellationToken,
-        TimeSpan? lookupTimeoutOverride = null)
-    {
-        if (adapterRegistry is null || string.IsNullOrWhiteSpace(targetAdapterName) || string.IsNullOrWhiteSpace(sessionId))
-        {
-            return null;
-        }
-
-        string trimmedAdapter = targetAdapterName.Trim();
-        if (!adapterRegistry.TryResolve(trimmedAdapter, out IHarnessAdapter? adapter) || adapter is null)
-        {
-            return null;
-        }
-
-        string trimmedSessionId = sessionId.Trim();
-        if (!adapter.Capabilities.SupportsAuthoritativeSessionLookup)
-        {
-            string warning = $"目标适配器 '{adapter.Name}' 不支持权威会话存在性查询（SupportsAuthoritativeSessionLookup=false），已跳过存在性核验并安全降级放行会话 '{trimmedSessionId}'。";
-            logger?.LogInformation(
-                "session bind-wait 跳过会话存在性核验（Adapter={Adapter}, SessionId={SessionId}, SupportsAuthoritativeSessionLookup=false）",
-                adapter.Name,
-                trimmedSessionId);
-            return warning;
-        }
-
-        if (!adapter.IsAvailable)
-        {
-            string warning = $"目标适配器 '{adapter.Name}' 当前不可用（{adapter.StatusSummary}），无法核验会话 '{trimmedSessionId}' 是否存在，已安全降级放行。";
-            logger?.LogWarning(
-                "session bind-wait 跳过会话存在性核验（Adapter={Adapter}, SessionId={SessionId}, IsAvailable=false, Status={Status}）",
-                adapter.Name,
-                trimmedSessionId,
-                adapter.StatusSummary);
-            return warning;
-        }
-
-        TimeSpan timeout = lookupTimeoutOverride is { Ticks: > 0 } customTimeout
-            ? customTimeout
-            : TimeSpan.FromSeconds(5);
-
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeout);
-
-        AdapterSessionStatus status;
-        try
-        {
-            status = await adapter.GetSessionStatusAsync(trimmedSessionId, timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            string warning = $"向适配器 '{adapter.Name}' 核验会话 '{trimmedSessionId}' 存在性超时（>{timeout.TotalSeconds:0.#}s），已安全降级放行。";
-            logger?.LogWarning(
-                "session bind-wait 会话存在性核验超时（Adapter={Adapter}, SessionId={SessionId}, TimeoutMs={TimeoutMs}）",
-                adapter.Name,
-                trimmedSessionId,
-                (int)timeout.TotalMilliseconds);
-            return warning;
-        }
-        catch (Exception ex)
-        {
-            string warning = $"向适配器 '{adapter.Name}' 核验会话 '{trimmedSessionId}' 存在性发生异常（{ex.GetType().Name}: {ex.Message}），已安全降级放行。";
-            logger?.LogWarning(
-                ex,
-                "session bind-wait 会话存在性核验异常（Adapter={Adapter}, SessionId={SessionId}），安全降级放行",
-                adapter.Name,
-                trimmedSessionId);
-            return warning;
-        }
-
-        if (status.RunState == Enum_SessionRunState.NotFound)
-        {
-            string detail = string.IsNullOrWhiteSpace(status.Summary) ? string.Empty : $"（{status.Summary.Trim()}）";
-            throw new ArgumentException(
-                $"目标适配器 '{adapter.Name}' 中不存在会话 '{trimmedSessionId}'（RunState=NotFound）{detail}。请确认会话 ID 正确，或省略 sessionId 自动检测当前宿主会话。",
-                "sessionId");
-        }
-
-        if (status.RunState == Enum_SessionRunState.Unknown)
-        {
-            string detail = string.IsNullOrWhiteSpace(status.Summary) ? string.Empty : $"（{status.Summary.Trim()}）";
-            string warning = $"适配器 '{adapter.Name}' 对会话 '{trimmedSessionId}' 返回 Unknown{detail}，无法确认会话存在性，已安全降级放行。";
-            logger?.LogWarning(
-                "session bind-wait 会话存在性核验返回 Unknown（Adapter={Adapter}, SessionId={SessionId}），安全降级放行",
-                adapter.Name,
-                trimmedSessionId);
-            return warning;
-        }
-
-        return null;
-    }
-
     private string ResolveEffectiveBindAdapterName(TaskItem task, string? explicitAdapterName, string sessionId)
-        => ResolveBindWaitTargetAdapterName(task, explicitAdapterName, sessionId, _boardService.Config.DefaultAdapter);
+        => BoardApiEndpoints.ResolveBindWaitTargetAdapterName(task, explicitAdapterName, sessionId, _boardService.Config.DefaultAdapter);
 
     private bool SupportsEventDrivenSessionResume(string adapterName)
     {
