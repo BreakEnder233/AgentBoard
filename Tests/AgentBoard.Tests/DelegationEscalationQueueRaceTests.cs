@@ -646,15 +646,24 @@ public sealed class DelegationEscalationQueueRaceTests : IDisposable
             Summary = "回滚后重试成功"
         };
         coordinator.OnParentEscalationRaised(retryEvt);
-        // 等待第一次火发失败并回滚槽位（注意先记一次系统提示或直接等待状态稳定）
+        // 等待第一次火发失败记录 AdapterUnavailable 事件
         await WaitUntilAsync(
             () => board.GetTaskDetail(parent.Id)!.Events.Any(e => e.Detail?.Contains("AdapterUnavailable", StringComparison.Ordinal) == true),
-            TimeSpan.FromSeconds(5));
+            TimeSpan.FromSeconds(10));
 
-        // 适配器恢复可用，在相同冻结时间戳下再次触发相同事件应不被旧失败槽位吞掉
+        // 适配器恢复可用，在相同冻结时间戳下等待后台任务完成 _recentDispatches 槽位回滚后触发成功
+        // （若回滚逻辑回归，因 fakeNow 冻结且 debounce=30s，所有重试均会被旧槽位去重并必超时失败）
         codex.IsAvailable = true;
-        coordinator.OnParentEscalationRaised(retryEvt);
-        await retryDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(() =>
+        {
+            if (!retryDelivered.Task.IsCompleted)
+            {
+                coordinator.OnParentEscalationRaised(retryEvt);
+            }
+
+            return retryDelivered.Task.IsCompleted;
+        }, TimeSpan.FromSeconds(10));
+        Assert.True(await retryDelivered.Task);
 
         // 4) Dispose 取消挂起中的 DeferredWakeDelayAsync
         TaskCompletionSource<CancellationToken> delayObservedCt = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -750,15 +759,17 @@ public sealed class DelegationEscalationQueueRaceTests : IDisposable
         TestExecutionQueueService? queueBRef = null;
         ScriptedProcessRunner runnerB = new(async (_, _, ct) =>
         {
+            TaskCompletionSource<bool> cancelledTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
             using CancellationTokenRegistration reg = ct.Register(() =>
             {
                 // 若 Cancel() 在 _syncRoot 内同步执行，另起线程同步等待 ActiveCount 将死锁
                 int active = Task.Run(() => queueBRef!.ActiveCount).GetAwaiter().GetResult();
                 Assert.True(active >= 0);
                 cancelCallbackCompleted.TrySetResult(true);
+                cancelledTcs.TrySetCanceled(ct);
             });
             stepStartedB.TrySetResult(true);
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+            await cancelledTcs.Task.ConfigureAwait(false);
             return new CommandExecutionResult { ExitCode = 0 };
         });
 

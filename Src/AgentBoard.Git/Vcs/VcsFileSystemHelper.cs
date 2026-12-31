@@ -14,7 +14,7 @@ namespace AgentBoard.Git.Vcs;
 internal static class VcsFileSystemHelper
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-    private const int DEFAULT_IO_RETRY_ATTEMPTS = 6;
+    private const int DEFAULT_IO_RETRY_ATTEMPTS = 16;
 
     public static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -113,7 +113,12 @@ internal static class VcsFileSystemHelper
         }
     }
 
-    private static int ComputeRetryDelayMs(int attempt) => Math.Min(150, 15 * (1 << Math.Min(attempt, 4)));
+    private static int ComputeRetryDelayMs(int attempt)
+    {
+        int baseDelay = Math.Min(200, 15 * (1 << Math.Min(attempt, 4)));
+        int jitter = Random.Shared.Next(0, Math.Max(8, baseDelay / 3));
+        return baseDelay + jitter;
+    }
 
     private static void TryDeleteFileQuietly(string filePath)
     {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using AgentBoard.Tests.TestHelpers;
@@ -47,7 +48,93 @@ public sealed class CiTestHygieneGuardTests
         @"(?:\bnew\s+(?:System\.IO\.)?StreamReader\s*\(|\bStreamReader\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*new\s*\()",
         RegexOptions.Compiled);
 
-    // 行为: 静态守卫拦截缺分支git-init、缺UTF-8的RedirectStandardInput（含带参ProcessStartInfo）、冷启powershell.exe、非隔离SetEnvironmentVariable、非原子多行.cmd追加以及轮询循环内裸文件读取
+    // Guard #6: 禁止进程全局 SqliteConnection.ClearAllPools()（跨并行测试破坏他人连接池）
+    private static readonly Regex ClearAllPoolsRegex = new(
+        @"\bSqliteConnection\.ClearAllPools\s*\(",
+        RegexOptions.Compiled);
+
+    // Guard #7: 禁止无 CancellationToken 且未链式 .WaitAsync(...) 的裸 .WaitForExitAsync()
+    private static readonly Regex BareWaitForExitAsyncRegex = new(
+        @"\.WaitForExitAsync\s*\(\s*\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ChainedWaitForExitAsyncWithWaitAsyncRegex = new(
+        @"\.WaitForExitAsync\s*\(\s*\)\s*\.WaitAsync\s*\(",
+        RegexOptions.Compiled);
+
+    // Guard #8: 禁止丢弃返回值、无超时或 < 10000ms 的 Process.WaitForExit(...)
+    private static readonly Regex ProcessWaitForExitCallRegex = new(
+        @"\.WaitForExit\s*\((?<args>(?:[^()]|\([^()]*\))*)\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex DiscardedWaitForExitStatementRegex = new(
+        @"^(?:_\s*=\s*)?[A-Za-z_][A-Za-z0-9_.\[\]?]*\.WaitForExit\s*\(",
+        RegexOptions.Compiled);
+
+    private static readonly Regex IntegerLiteralRegex = new(
+        @"^[0-9][0-9_]*$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TimeSpanFromMsRegex = new(
+        @"TimeSpan\.FromMilliseconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TimeSpanFromSecondsRegex = new(
+        @"TimeSpan\.FromSeconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)",
+        RegexOptions.Compiled);
+
+    // Guard #9: 禁止 < 1500ms 的紧 Stopwatch 上限断言
+    private static readonly Regex TightStopwatchMsRegex = new(
+        @"\.ElapsedMilliseconds\s*<=?\s*(?<val>[0-9][0-9_]*)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchMsReversedRegex = new(
+        @"\b(?<val>[0-9][0-9_]*)\s*>=?\s*[A-Za-z_][A-Za-z0-9_.]*\.ElapsedMilliseconds\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchTotalMsRegex = new(
+        @"\.Elapsed\.TotalMilliseconds\s*<=?\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchTotalMsReversedRegex = new(
+        @"\b(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*>=?\s*[A-Za-z_][A-Za-z0-9_.]*\.Elapsed\.TotalMilliseconds\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchTimeSpanMsRegex = new(
+        @"\.Elapsed\s*<=?\s*TimeSpan\.FromMilliseconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchTimeSpanSecRegex = new(
+        @"\.Elapsed\s*<=?\s*TimeSpan\.FromSeconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TightStopwatchInRangeRegex = new(
+        @"Assert\.InRange\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\.Elapsed(?:Milliseconds|\.TotalMilliseconds)\s*,[^,]+,\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*[,)]",
+        RegexOptions.Compiled);
+
+    // Guard #10: 禁止总时长 <= 2000ms 的固定小次数 for + Task.Delay 轮询
+    private static readonly Regex FixedCountForLoopHeaderRegex = new(
+        @"\bfor\s*\(\s*(?:int|var)\s+(?<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?<start>[0-9][0-9_]*)\s*;\s*\k<var>\s*(?<op><=|<)\s*(?<limit>[0-9][0-9_]*)\s*;",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TaskDelayIntMsRegex = new(
+        @"\bTask\.Delay\s*\(\s*(?<val>[0-9][0-9_]*)\s*[,)]",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TaskDelayTimeSpanMsRegex = new(
+        @"\bTask\.Delay\s*\(\s*TimeSpan\.FromMilliseconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)\s*[,)]",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TaskDelayTimeSpanSecRegex = new(
+        @"\bTask\.Delay\s*\(\s*TimeSpan\.FromSeconds\s*\(\s*(?<val>[0-9][0-9_]*(?:\.[0-9]+)?)\s*\)\s*[,)]",
+        RegexOptions.Compiled);
+
+    // Guard #11: 禁止轮询 .CurrentStepId 却未校验 Running/SessionId 的半就绪循环
+    private static readonly Regex WaitUntilCallStartRegex = new(
+        @"\bWaitUntil(?:Value)?Async\s*\(",
+        RegexOptions.Compiled);
+
+    // 行为: 静态守卫拦截全部 11 类 CI 脆弱测试写法（Guard #1-#11）
     [Fact]
     public void TestSuite_CompliesWithCiDeterminismHygieneGuards()
     {
@@ -195,6 +282,211 @@ public sealed class CiTestHygieneGuardTests
         List<string> setEnvViolations = ScanSourceForViolations("SampleUnsafeSetEnv.cs", unsafeSetEnvSource);
         Assert.Contains(setEnvViolations, v => v.Contains("Environment.SetEnvironmentVariable", StringComparison.Ordinal));
         Assert.Empty(ScanSourceForViolations("TestHelpers/CiTestEnvironmentIsolation.cs", unsafeSetEnvSource));
+    }
+
+    // 行为: Guard #6-#11 能准确识别 ClearAllPools、裸 WaitForExitAsync、不安全 WaitForExit、紧 Stopwatch、短 for+Task.Delay 与半就绪 CurrentStepId 轮询，并对合法写法与 escape-hatch 零误报
+    [Fact]
+    public void HygieneScanner_Guards6To11_ValidatePositiveNegativeAndEscapeHatches()
+    {
+        // --- Guard #6: SqliteConnection.ClearAllPools ---
+        Assert.Contains(
+            ScanSourceForViolations("G6Unsafe.cs", "SqliteConnection.ClearAllPools();"),
+            v => v.Contains("SqliteConnection.ClearAllPools", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G6UnsafeFqn.cs", "Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();"),
+            v => v.Contains("SqliteConnection.ClearAllPools", StringComparison.Ordinal));
+        Assert.Empty(ScanSourceForViolations("G6Safe.cs", """
+            // 严禁调用 SqliteConnection.ClearAllPools()
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
+            """));
+        Assert.Empty(ScanSourceForViolations("G6Escape.cs", "SqliteConnection.ClearAllPools(); // ci-guard: allow-clear-all-pools"));
+
+        // --- Guard #7: 裸 WaitForExitAsync() ---
+        Assert.Contains(
+            ScanSourceForViolations("G7UnsafeBare.cs", "await proc.WaitForExitAsync();"),
+            v => v.Contains("WaitForExitAsync", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G7UnsafeConfigureAwait.cs", "await proc.WaitForExitAsync().ConfigureAwait(false);"),
+            v => v.Contains("WaitForExitAsync", StringComparison.Ordinal));
+        Assert.Empty(ScanSourceForViolations("G7SafeCt.cs", "await proc.WaitForExitAsync(cts.Token);"));
+        Assert.Empty(ScanSourceForViolations("G7SafeChained.cs", "await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));"));
+        Assert.Empty(ScanSourceForViolations("G7SafeChainedMultiline.cs", """
+            await proc.WaitForExitAsync()
+                .WaitAsync(TimeSpan.FromSeconds(25));
+            """));
+        Assert.Empty(ScanSourceForViolations("G7Escape.cs", "await proc.WaitForExitAsync(); // ci-guard: allow-unbounded-wait-for-exit"));
+
+        // --- Guard #8: 丢弃返回值或 <10s 的 Process.WaitForExit ---
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeDiscarded.cs", "proc.WaitForExit(15_000);"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeExplicitDiscard.cs", "_ = proc.WaitForExit(20000);"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeShortInt.cs", "Assert.True(proc.WaitForExit(5000));"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeShortBoundary.cs", "Assert.True(proc.WaitForExit(9_999));"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeShortTimeSpan.cs", "Assert.True(proc.WaitForExit(TimeSpan.FromSeconds(5)));"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G8UnsafeUnbounded.cs", "proc.WaitForExit();"),
+            v => v.Contains("WaitForExit", StringComparison.Ordinal));
+        Assert.Empty(ScanSourceForViolations("G8SafeAssert.cs", """Assert.True(proc.WaitForExit(20_000), "timeout");"""));
+        Assert.Empty(ScanSourceForViolations("G8SafeIf.cs", "if (!proc.WaitForExit(10_000)) throw new TimeoutException();"));
+        Assert.Empty(ScanSourceForViolations("G8SafeTimeSpan.cs", "bool exited = proc.WaitForExit(TimeSpan.FromSeconds(15));"));
+        Assert.Empty(ScanSourceForViolations("G8Escape.cs", "proc.WaitForExit(5000); // ci-guard: allow-short-wait-for-exit"));
+
+        // --- Guard #9: <1500ms 紧 Stopwatch 上限断言 ---
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeMs.cs", "Assert.True(sw.ElapsedMilliseconds < 800);"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeLeq.cs", "Assert.True(sw.ElapsedMilliseconds <= 1_499);"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeReversed.cs", "Assert.True(1000 > sw.ElapsedMilliseconds);"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeTotalMs.cs", "Assert.True(sw.Elapsed.TotalMilliseconds < 1200);"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeTimeSpanSec.cs", "Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1));"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Contains(
+            ScanSourceForViolations("G9UnsafeInRange.cs", "Assert.InRange(sw.ElapsedMilliseconds, 0, 1200);"),
+            v => v.Contains("Stopwatch", StringComparison.Ordinal));
+        Assert.Empty(ScanSourceForViolations("G9SafeBoundary.cs", "Assert.True(sw.ElapsedMilliseconds < 1500);"));
+        Assert.Empty(ScanSourceForViolations("G9SafeWide.cs", "Assert.True(sw.ElapsedMilliseconds < 2500);"));
+        Assert.Empty(ScanSourceForViolations("G9SafeLowerBound.cs", "Assert.True(sw.ElapsedMilliseconds >= 200);"));
+        Assert.Empty(ScanSourceForViolations("G9SafeTimeSpan.cs", "Assert.True(sw.Elapsed < TimeSpan.FromSeconds(12));"));
+        Assert.Empty(ScanSourceForViolations("G9Escape.cs", "Assert.True(sw.ElapsedMilliseconds < 500); // ci-guard: allow-tight-stopwatch"));
+
+        // --- Guard #10: <=2000ms 固定小次数 for + Task.Delay 轮询 ---
+        const string g10UnsafeBoundary = """
+            for (int i = 0; i < 40; i++)
+            {
+                if (ready) break;
+                await Task.Delay(50);
+            }
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("G10UnsafeBoundary.cs", g10UnsafeBoundary),
+            v => v.Contains("for + Task.Delay", StringComparison.Ordinal));
+
+        const string g10UnsafeTimeSpan = """
+            for (int attempt = 1; attempt <= 20; attempt++)
+            {
+                if (ready) break;
+                await Task.Delay(TimeSpan.FromMilliseconds(25), ct);
+            }
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("G10UnsafeTimeSpan.cs", g10UnsafeTimeSpan),
+            v => v.Contains("for + Task.Delay", StringComparison.Ordinal));
+
+        const string g10SafeLong = """
+            for (int i = 0; i < 400; i++)
+            {
+                if (ready) break;
+                await Task.Delay(50);
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G10SafeLong.cs", g10SafeLong));
+
+        const string g10SafeSeconds = """
+            for (int i = 0; i < 10; i++)
+            {
+                if (ready) break;
+                await Task.Delay(TimeSpan.FromSeconds(1));
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G10SafeSeconds.cs", g10SafeSeconds));
+
+        const string g10EscapeHeader = """
+            for (int i = 0; i < 10; i++) // ci-guard: allow-short-poll-loop
+            {
+                if (ready) break;
+                await Task.Delay(50);
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G10EscapeHeader.cs", g10EscapeHeader));
+
+        const string g10EscapeBody = """
+            for (int i = 0; i < 10; i++)
+            {
+                await Task.Delay(50); // ci-guard: allow-short-poll-loop
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G10EscapeBody.cs", g10EscapeBody));
+
+        // --- Guard #11: 缺少 Running/SessionId 校验的 CurrentStepId 轮询 ---
+        const string g11UnsafeWhile = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                var run = repo.GetRun(runId);
+                if (run?.CurrentStepId == "review") break;
+                await Task.Delay(30);
+            }
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("G11UnsafeWhile.cs", g11UnsafeWhile),
+            v => v.Contains("CurrentStepId", StringComparison.Ordinal));
+
+        const string g11UnsafeFor = """
+            for (int i = 0; i < 400; i++)
+            {
+                if (string.Equals(repo.GetRun(runId)?.CurrentStepId, "review", StringComparison.Ordinal)) break;
+                await Task.Delay(50);
+            }
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("G11UnsafeFor.cs", g11UnsafeFor),
+            v => v.Contains("CurrentStepId", StringComparison.Ordinal));
+
+        const string g11UnsafeWaitUntil = """
+            await TestAsyncWaitHelper.WaitUntilAsync(() =>
+                string.Equals(repo.GetRun(runId)?.CurrentStepId, "review", StringComparison.Ordinal));
+            """;
+        Assert.Contains(
+            ScanSourceForViolations("G11UnsafeWaitUntil.cs", g11UnsafeWaitUntil),
+            v => v.Contains("CurrentStepId", StringComparison.Ordinal));
+
+        const string g11SafeRunningAndSession = """
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                var run = repo.GetRun(runId);
+                if (run?.CurrentStepId == "review")
+                {
+                    var exec = repo.GetStepExecution(run.CurrentExecutionId!);
+                    if (exec is not null && exec.Status == WorkflowStepExecutionStatus.Running && !string.IsNullOrWhiteSpace(exec.SessionId))
+                    {
+                        break;
+                    }
+                }
+                await Task.Delay(30);
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G11SafeRunningAndSession.cs", g11SafeRunningAndSession));
+
+        const string g11SafeDiagnosticsOnly = """
+            await TestAsyncWaitHelper.WaitUntilAsync(
+                () => repo.GetRun(runId)?.Status == WorkflowRunStatus.Completed,
+                diagnosticsProvider: () => $"CurrentStepId={repo.GetRun(runId)?.CurrentStepId}");
+            """;
+        Assert.Empty(ScanSourceForViolations("G11SafeDiagnosticsOnly.cs", g11SafeDiagnosticsOnly));
+
+        const string g11Escape = """
+            while (DateTimeOffset.UtcNow < deadline) // ci-guard: allow-step-id-only-poll
+            {
+                if (repo.GetRun(runId)?.CurrentStepId == "review") break;
+                await Task.Delay(30);
+            }
+            """;
+        Assert.Empty(ScanSourceForViolations("G11Escape.cs", g11Escape));
     }
 
     // 行为: TestCliStubHelper原子临时文件重命名与共享读模式在高并发争抢下零共享锁违例
@@ -546,7 +838,674 @@ public sealed class CiTestHygieneGuardTests
             }
         }
 
+        // 6)-9) 单行静态防线（ClearAllPools、裸 WaitForExitAsync、不安全 WaitForExit、紧 Stopwatch 上限）
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string rawLine = lines[i];
+            string codeLine = StripTrailingLineComment(rawLine);
+            string trimmedCode = codeLine.Trim();
+            if (trimmedCode.Length == 0)
+            {
+                continue;
+            }
+
+            // 6) 禁止 SqliteConnection.ClearAllPools()
+            if (ClearAllPoolsRegex.IsMatch(codeLine) &&
+                !rawLine.Contains("ci-guard: allow-clear-all-pools", StringComparison.OrdinalIgnoreCase))
+            {
+                violations.Add(
+                    $"{relPath}:{i + 1} 禁止在测试中调用进程全局 SqliteConnection.ClearAllPools()（会并发破坏其他测试的 SQLite 连接池）；请改用 TempDirectoryScope.ClearSqlitePoolsUnderDirectory。");
+            }
+
+            // 7) 禁止无 CancellationToken 且未链式调用 .WaitAsync(...) 的裸 .WaitForExitAsync()
+            if (BareWaitForExitAsyncRegex.IsMatch(codeLine) &&
+                !rawLine.Contains("ci-guard: allow-unbounded-wait-for-exit", StringComparison.OrdinalIgnoreCase))
+            {
+                string lookahead = codeLine;
+                for (int next = i + 1; next < Math.Min(lines.Length, i + 3); next++)
+                {
+                    string nextCode = StripTrailingLineComment(lines[next]).Trim();
+                    if (nextCode.Length > 0)
+                    {
+                        lookahead = codeLine + " " + nextCode;
+                        break;
+                    }
+                }
+
+                if (!ChainedWaitForExitAsyncWithWaitAsyncRegex.IsMatch(lookahead))
+                {
+                    violations.Add(
+                        $"{relPath}:{i + 1} 禁止无超时边界的裸 WaitForExitAsync()；请传入超时 CancellationToken、链式调用 .WaitAsync(timeout) 或改用 TestAsyncWaitHelper.RunProcessWithTimeoutAsync。");
+                }
+            }
+
+            // 8) 禁止丢弃 bool 返回值、无超时或 < 10000ms 的 Process.WaitForExit(...)
+            if (ProcessWaitForExitCallRegex.IsMatch(codeLine) &&
+                !rawLine.Contains("ci-guard: allow-short-wait-for-exit", StringComparison.OrdinalIgnoreCase))
+            {
+                Match waitMatch = ProcessWaitForExitCallRegex.Match(codeLine);
+                string args = waitMatch.Groups["args"].Value.Trim();
+                bool isUnbounded = args.Length == 0;
+                bool isDiscarded = !isUnbounded && DiscardedWaitForExitStatementRegex.IsMatch(trimmedCode);
+                bool isShort = !isUnbounded && TryParseWaitForExitTimeoutMs(args, out double waitMs) && waitMs < 10_000d;
+
+                if (isUnbounded || isDiscarded || isShort)
+                {
+                    string reason = isUnbounded
+                        ? "无超时参数的同步 WaitForExit()"
+                        : isDiscarded && isShort
+                            ? "丢弃返回值且超时 < 10000ms 的 WaitForExit"
+                            : isDiscarded
+                                ? "丢弃 bool 返回值的 WaitForExit"
+                                : "超时 < 10000ms 的 WaitForExit";
+                    violations.Add(
+                        $"{relPath}:{i + 1} 禁止{reason}（2 核 CI 下易静默未退出或提前误判）；请检查返回值且超时 >= 10000ms，或改用 TestAsyncWaitHelper.RunProcessWithTimeoutAsync。");
+                }
+            }
+
+            // 9) 禁止 < 1500ms 的紧 Stopwatch 上限断言
+            if (codeLine.Contains("Elapsed", StringComparison.Ordinal) &&
+                !rawLine.Contains("ci-guard: allow-tight-stopwatch", StringComparison.OrdinalIgnoreCase) &&
+                HasTightStopwatchUpperBound(codeLine))
+            {
+                violations.Add(
+                    $"{relPath}:{i + 1} 禁止 < 1500ms 的紧 Stopwatch 上限断言（2 核 CI 线程调度抖动下极易误报）；请放宽至 >= 1500ms 或改用确定性屏障。");
+            }
+        }
+
+        // 10) 禁止总时长 <= 2000ms 的固定小次数 for + Task.Delay 轮询
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string headerRaw = lines[i];
+            string headerCode = StripTrailingLineComment(headerRaw);
+            Match forMatch = FixedCountForLoopHeaderRegex.Match(headerCode);
+            if (!forMatch.Success)
+            {
+                continue;
+            }
+
+            if (!TryParseIntLiteral(forMatch.Groups["start"].Value, out long startVal) ||
+                !TryParseIntLiteral(forMatch.Groups["limit"].Value, out long limitVal))
+            {
+                continue;
+            }
+
+            string op = forMatch.Groups["op"].Value;
+            long iterations = string.Equals(op, "<=", StringComparison.Ordinal)
+                ? limitVal - startVal + 1
+                : limitVal - startVal;
+            if (iterations <= 0)
+            {
+                continue;
+            }
+
+            if (headerRaw.Contains("ci-guard: allow-short-poll-loop", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int loopWindowEnd = Math.Min(lines.Length, i + 45);
+            int braceDepth = 0;
+            bool enteredLoopBody = false;
+            bool escaped = false;
+            double delayPerIterMs = 0d;
+
+            for (int j = i; j < loopWindowEnd; j++)
+            {
+                string wRaw = lines[j];
+                if (wRaw.Contains("ci-guard: allow-short-poll-loop", StringComparison.OrdinalIgnoreCase))
+                {
+                    escaped = true;
+                    break;
+                }
+
+                string wCode = StripTrailingLineComment(wRaw);
+                if (wCode.Trim().Length == 0)
+                {
+                    continue;
+                }
+
+                UpdateBraceDepth(wCode, ref braceDepth, ref enteredLoopBody);
+
+                if (j >= i)
+                {
+                    delayPerIterMs += SumLiteralTaskDelayMs(wCode);
+                }
+
+                if (enteredLoopBody && braceDepth <= 0)
+                {
+                    break;
+                }
+            }
+
+            if (!escaped && delayPerIterMs > 0d && iterations * delayPerIterMs <= 2000d)
+            {
+                violations.Add(
+                    $"{relPath}:{i + 1} 禁止总预算 <= 2000ms 的固定小次数 for + Task.Delay 轮询（当前 {iterations} × {delayPerIterMs:0.##}ms = {iterations * delayPerIterMs:0.##}ms）；请改用 TestAsyncWaitHelper.WaitUntilAsync（默认 15s 超时 + 诊断）。");
+            }
+        }
+
+        // 11) 禁止轮询 .CurrentStepId 却未校验 Running/SessionId 的半就绪循环（覆盖 while/for 与 WaitUntilAsync/WaitUntilValueAsync）
+        HashSet<int> reportedStepPollLines = [];
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string rawLine = lines[i];
+            string codeLine = StripTrailingLineComment(rawLine);
+            string trimmedCode = codeLine.Trim();
+            if (trimmedCode.Length == 0)
+            {
+                continue;
+            }
+
+            bool isLoopStart = trimmedCode.StartsWith("while", StringComparison.Ordinal) ||
+                               trimmedCode.StartsWith("for (", StringComparison.Ordinal) ||
+                               trimmedCode.StartsWith("for(", StringComparison.Ordinal);
+            if (isLoopStart)
+            {
+                int loopWindowEnd = Math.Min(lines.Length, i + 50);
+                int braceDepth = 0;
+                bool enteredLoopBody = false;
+                bool escaped = rawLine.Contains("ci-guard: allow-step-id-only-poll", StringComparison.OrdinalIgnoreCase);
+                bool hasDelay = false;
+                bool hasStepIdCheck = false;
+                bool hasReadinessCheck = false;
+
+                for (int j = i; j < loopWindowEnd && !escaped; j++)
+                {
+                    string wRaw = lines[j];
+                    if (wRaw.Contains("ci-guard: allow-step-id-only-poll", StringComparison.OrdinalIgnoreCase))
+                    {
+                        escaped = true;
+                        break;
+                    }
+
+                    string wCode = StripTrailingLineComment(wRaw);
+                    if (wCode.Trim().Length == 0)
+                    {
+                        continue;
+                    }
+
+                    UpdateBraceDepth(wCode, ref braceDepth, ref enteredLoopBody);
+
+                    if (wCode.Contains("Task.Delay(", StringComparison.Ordinal) ||
+                        wCode.Contains("Thread.Sleep(", StringComparison.Ordinal))
+                    {
+                        hasDelay = true;
+                    }
+
+                    if (ContainsCodeCurrentStepId(wCode))
+                    {
+                        hasStepIdCheck = true;
+                    }
+
+                    if (HasStepReadinessCheck(wCode))
+                    {
+                        hasReadinessCheck = true;
+                    }
+
+                    if (enteredLoopBody && braceDepth <= 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (!escaped && hasDelay && hasStepIdCheck && !hasReadinessCheck && reportedStepPollLines.Add(i + 1))
+                {
+                    violations.Add(
+                        $"{relPath}:{i + 1} 禁止仅轮询 .CurrentStepId 却未校验 WorkflowStepExecutionStatus.Running / SessionId / GetStepExecution 的半就绪循环（2 核 CI 下易抢在会话落库前推进）；请改用 TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync。");
+                }
+            }
+
+            if (WaitUntilCallStartRegex.IsMatch(codeLine))
+            {
+                string firstArg = ExtractFirstCallArgument(lines, i, out bool escaped);
+                if (!escaped &&
+                    ContainsCodeCurrentStepId(firstArg) &&
+                    !HasStepReadinessCheck(firstArg) &&
+                    reportedStepPollLines.Add(i + 1))
+                {
+                    violations.Add(
+                        $"{relPath}:{i + 1} 禁止在 WaitUntilAsync/WaitUntilValueAsync 中仅轮询 .CurrentStepId 而未校验 WorkflowStepExecutionStatus.Running / SessionId / GetStepExecution；请改用 TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync。");
+                }
+            }
+        }
+
         return violations;
+    }
+
+    private static string StripTrailingLineComment(string line)
+    {
+        bool inString = false;
+        bool inChar = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (inString)
+            {
+                if (c == '\\' && i + 1 < line.Length)
+                {
+                    i++;
+                }
+                else if (c == '"')
+                {
+                    inString = false;
+                }
+            }
+            else if (inChar)
+            {
+                if (c == '\\' && i + 1 < line.Length)
+                {
+                    i++;
+                }
+                else if (c == '\'')
+                {
+                    inChar = false;
+                }
+            }
+            else
+            {
+                if (c == '"')
+                {
+                    inString = true;
+                }
+                else if (c == '\'')
+                {
+                    inChar = true;
+                }
+                else if (c == '/' && i + 1 < line.Length && line[i + 1] == '/')
+                {
+                    return line[..i];
+                }
+            }
+        }
+
+        return line;
+    }
+
+    private static bool TryParseIntLiteral(string text, out long value)
+    {
+        return long.TryParse(
+            text.Replace("_", string.Empty, StringComparison.Ordinal),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out value);
+    }
+
+    private static bool TryParseDoubleLiteral(string text, out double value)
+    {
+        return double.TryParse(
+            text.Replace("_", string.Empty, StringComparison.Ordinal),
+            NumberStyles.Float,
+            CultureInfo.InvariantCulture,
+            out value);
+    }
+
+    private static bool TryParseWaitForExitTimeoutMs(string args, out double milliseconds)
+    {
+        milliseconds = 0d;
+        if (IntegerLiteralRegex.IsMatch(args) && TryParseIntLiteral(args, out long intMs))
+        {
+            milliseconds = intMs;
+            return true;
+        }
+
+        Match msMatch = TimeSpanFromMsRegex.Match(args);
+        if (msMatch.Success && TryParseDoubleLiteral(msMatch.Groups["val"].Value, out double tsMs))
+        {
+            milliseconds = tsMs;
+            return true;
+        }
+
+        Match secMatch = TimeSpanFromSecondsRegex.Match(args);
+        if (secMatch.Success && TryParseDoubleLiteral(secMatch.Groups["val"].Value, out double tsSec))
+        {
+            milliseconds = tsSec * 1000d;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasTightStopwatchUpperBound(string codeLine)
+    {
+        foreach (Match m in TightStopwatchMsRegex.Matches(codeLine))
+        {
+            if (TryParseIntLiteral(m.Groups["val"].Value, out long ms) && ms < 1500)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchMsReversedRegex.Matches(codeLine))
+        {
+            if (TryParseIntLiteral(m.Groups["val"].Value, out long ms) && ms < 1500)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchTotalMsRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double ms) && ms < 1500d)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchTotalMsReversedRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double ms) && ms < 1500d)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchTimeSpanMsRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double ms) && ms < 1500d)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchTimeSpanSecRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double sec) && sec < 1.5d)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TightStopwatchInRangeRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double ms) && ms < 1500d)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static double SumLiteralTaskDelayMs(string codeLine)
+    {
+        double sum = 0d;
+        foreach (Match m in TaskDelayIntMsRegex.Matches(codeLine))
+        {
+            if (TryParseIntLiteral(m.Groups["val"].Value, out long ms) && ms > 0)
+            {
+                sum += ms;
+            }
+        }
+
+        foreach (Match m in TaskDelayTimeSpanMsRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double ms) && ms > 0d)
+            {
+                sum += ms;
+            }
+        }
+
+        foreach (Match m in TaskDelayTimeSpanSecRegex.Matches(codeLine))
+        {
+            if (TryParseDoubleLiteral(m.Groups["val"].Value, out double sec) && sec > 0d)
+            {
+                sum += sec * 1000d;
+            }
+        }
+
+        return sum;
+    }
+
+    private static void UpdateBraceDepth(string codeLine, ref int braceDepth, ref bool enteredBody)
+    {
+        bool inString = false;
+        bool inChar = false;
+        for (int i = 0; i < codeLine.Length; i++)
+        {
+            char c = codeLine[i];
+            if (inString)
+            {
+                if (c == '\\' && i + 1 < codeLine.Length)
+                {
+                    i++;
+                }
+                else if (c == '"')
+                {
+                    inString = false;
+                }
+            }
+            else if (inChar)
+            {
+                if (c == '\\' && i + 1 < codeLine.Length)
+                {
+                    i++;
+                }
+                else if (c == '\'')
+                {
+                    inChar = false;
+                }
+            }
+            else if (c == '"')
+            {
+                inString = true;
+            }
+            else if (c == '\'')
+            {
+                inChar = true;
+            }
+            else if (c == '{')
+            {
+                braceDepth++;
+                enteredBody = true;
+            }
+            else if (c == '}')
+            {
+                braceDepth--;
+            }
+        }
+    }
+
+    private static bool ContainsCodeCurrentStepId(string code)
+    {
+        if (!code.Contains(".CurrentStepId", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // 跳过纯粹的异常消息或双引号字符串字面量内的诊断插值（例如 $"CurrentStepId={run.CurrentStepId}"）
+        string withoutStrings = StripQuotedLiterals(code);
+        return withoutStrings.Contains(".CurrentStepId", StringComparison.Ordinal);
+    }
+
+    private static string StripQuotedLiterals(string code)
+    {
+        StringBuilder sb = new(code.Length);
+        bool inString = false;
+        bool inChar = false;
+        for (int i = 0; i < code.Length; i++)
+        {
+            char c = code[i];
+            if (inString)
+            {
+                if (c == '\\' && i + 1 < code.Length)
+                {
+                    i++;
+                }
+                else if (c == '"')
+                {
+                    inString = false;
+                }
+            }
+            else if (inChar)
+            {
+                if (c == '\\' && i + 1 < code.Length)
+                {
+                    i++;
+                }
+                else if (c == '\'')
+                {
+                    inChar = false;
+                }
+            }
+            else if (c == '"')
+            {
+                inString = true;
+            }
+            else if (c == '\'')
+            {
+                inChar = true;
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool HasStepReadinessCheck(string code)
+    {
+        return code.Contains("SessionId", StringComparison.Ordinal) ||
+               code.Contains("GetStepExecution", StringComparison.Ordinal) ||
+               code.Contains("WorkflowStepExecutionStatus.Running", StringComparison.Ordinal);
+    }
+
+    private static string ExtractFirstCallArgument(string[] lines, int startLineIndex, out bool escaped)
+    {
+        escaped = false;
+        StringBuilder sb = new();
+        int parenDepth = 0;
+        bool started = false;
+        int windowEnd = Math.Min(lines.Length, startLineIndex + 25);
+
+        for (int lineIdx = startLineIndex; lineIdx < windowEnd; lineIdx++)
+        {
+            string raw = lines[lineIdx];
+            if (raw.Contains("ci-guard: allow-step-id-only-poll", StringComparison.OrdinalIgnoreCase))
+            {
+                escaped = true;
+                return string.Empty;
+            }
+
+            string code = StripTrailingLineComment(raw);
+            int startCol = 0;
+            if (!started)
+            {
+                Match m = WaitUntilCallStartRegex.Match(code);
+                if (!m.Success)
+                {
+                    return string.Empty;
+                }
+
+                startCol = m.Index + m.Length - 1; // 指向 '('
+            }
+
+            bool inString = false;
+            bool inChar = false;
+            for (int cIdx = startCol; cIdx < code.Length; cIdx++)
+            {
+                char c = code[cIdx];
+                if (inString)
+                {
+                    if (started)
+                    {
+                        sb.Append(c);
+                    }
+
+                    if (c == '\\' && cIdx + 1 < code.Length)
+                    {
+                        cIdx++;
+                        if (started)
+                        {
+                            sb.Append(code[cIdx]);
+                        }
+                    }
+                    else if (c == '"')
+                    {
+                        inString = false;
+                    }
+
+                    continue;
+                }
+
+                if (inChar)
+                {
+                    if (started)
+                    {
+                        sb.Append(c);
+                    }
+
+                    if (c == '\\' && cIdx + 1 < code.Length)
+                    {
+                        cIdx++;
+                        if (started)
+                        {
+                            sb.Append(code[cIdx]);
+                        }
+                    }
+                    else if (c == '\'')
+                    {
+                        inChar = false;
+                    }
+
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inString = true;
+                    if (started)
+                    {
+                        sb.Append(c);
+                    }
+                }
+                else if (c == '\'')
+                {
+                    inChar = true;
+                    if (started)
+                    {
+                        sb.Append(c);
+                    }
+                }
+                else if (c == '(')
+                {
+                    if (started)
+                    {
+                        sb.Append(c);
+                    }
+
+                    parenDepth++;
+                    started = true;
+                }
+                else if (c == ')')
+                {
+                    parenDepth--;
+                    if (parenDepth <= 0)
+                    {
+                        return sb.ToString();
+                    }
+
+                    sb.Append(c);
+                }
+                else if (c == ',' && parenDepth == 1)
+                {
+                    return sb.ToString();
+                }
+                else if (started)
+                {
+                    sb.Append(c);
+                }
+            }
+
+            if (started)
+            {
+                sb.Append('\n');
+            }
+        }
+
+        return sb.ToString();
     }
 
     private static string ResolveTestsProjectDirectory()

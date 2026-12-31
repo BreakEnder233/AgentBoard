@@ -2109,12 +2109,33 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             psi.ArgumentList.Add(a);
         }
 
-        psi.Environment.Remove(ProtocolConsts.ENV_ROLE);
-        psi.Environment.Remove(ProtocolConsts.ENV_TOOL_PROFILE);
-        psi.Environment.Remove(ProtocolConsts.ENV_TASK_ID);
-        psi.Environment.Remove(ProtocolConsts.ENV_REPO_ID);
-        psi.Environment.Remove(ProtocolConsts.ENV_SESSION_ID);
-        psi.Environment.Remove(ProtocolConsts.ENV_ORCHESTRATOR_TOKEN);
+        // 显式清理宿主 Agent/Harness 会话环境变量，防止外层 Paseo/Antigravity/CLI 会话劫持显式注入的 sessionId
+        string[] cleanKeys =
+        [
+            ProtocolConsts.ENV_ROLE,
+            ProtocolConsts.ENV_TOOL_PROFILE,
+            ProtocolConsts.ENV_TASK_ID,
+            ProtocolConsts.ENV_REPO_ID,
+            ProtocolConsts.ENV_SESSION_ID,
+            ProtocolConsts.ENV_ORCHESTRATOR_TOKEN,
+            ProtocolConsts.ENV_PASEO_AGENT_ID,
+            ProtocolConsts.ENV_PASEO_WORKSPACE_ID,
+            ProtocolConsts.ENV_PASEO_AGENT_CWD,
+            ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID,
+            ProtocolConsts.ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID,
+            ProtocolConsts.ENV_ANTIGRAVITY_LS_ADDRESS,
+            ProtocolConsts.ENV_ANTIGRAVITY_CSRF_TOKEN,
+            ProtocolConsts.ENV_ANTIGRAVITY_PROJECT_ID,
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "DSH_SESSION_ID",
+            "DEEPSEEK_HARNESS_SESSION_ID"
+        ];
+        foreach (string key in cleanKeys)
+        {
+            psi.Environment.Remove(key);
+        }
+
         if (!string.IsNullOrWhiteSpace(sessionId))
         {
             psi.Environment[ProtocolConsts.ENV_SESSION_ID] = sessionId;
