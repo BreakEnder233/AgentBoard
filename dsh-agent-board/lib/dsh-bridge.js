@@ -583,6 +583,25 @@ export function createDshBridge(ctx, options = {}) {
     return controller;
   }
 
+  function removeSessionMetadata(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return;
+    sessionMeta.delete(sid);
+    for (const [taskKey, bucket] of Array.from(taskSessions.entries())) {
+      bucket.delete(sid);
+      if (bucket.size === 0) {
+        taskSessions.delete(taskKey);
+      }
+    }
+    for (const [runKey, bucket] of Array.from(delegationSessions.entries())) {
+      bucket.delete(sid);
+      if (bucket.size === 0) {
+        delegationSessions.delete(runKey);
+      }
+    }
+    persistState();
+  }
+
   function recordTaskSession(taskId, sessionId, title, extraMeta = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return;
@@ -777,25 +796,45 @@ export function createDshBridge(ctx, options = {}) {
       });
     }
 
-    await trySelectSessionModel(controller, sessionId, model);
+    try {
+      await trySelectSessionModel(controller, sessionId, model);
 
-    if (finalTitle && typeof controller.rename === 'function') {
-      try {
-        await controller.rename({ sessionId, title: finalTitle });
-      } catch (err) {
-        logMessage(ctx, 'warn', `[dsh-agent-board] 重命名会话 ${sessionId} 失败：${err?.message || err}`);
+      if (finalTitle && typeof controller.rename === 'function') {
+        try {
+          await controller.rename({ sessionId, title: finalTitle });
+        } catch (err) {
+          logMessage(ctx, 'warn', `[dsh-agent-board] 重命名会话 ${sessionId} 失败：${err?.message || err}`);
+        }
       }
-    }
 
-    if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
-      // Safe downgrade: DSH controller.create 仅接收 { cwd } 而无 OS 只读沙箱开关，只读模式附加显式只读约束并在服务端校验工作区指纹。
-      const effectivePrompt = applyReadOnlyPromptGuard(prompt, isReadOnly, normalizedReadOnlyKind);
-      await controller.prompt({
-        requestId: crypto.randomUUID(),
-        sessionId,
-        mode: 'queue',
-        content: [{ type: 'text', text: effectivePrompt }],
-      }, createBridgeSignal());
+      if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
+        // Safe downgrade: DSH controller.create 仅接收 { cwd } 而无 OS 只读沙箱开关，只读模式附加显式只读约束并在服务端校验工作区指纹。
+        const effectivePrompt = applyReadOnlyPromptGuard(prompt, isReadOnly, normalizedReadOnlyKind);
+        await controller.prompt({
+          requestId: crypto.randomUUID(),
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: effectivePrompt }],
+        }, createBridgeSignal());
+      }
+    } catch (err) {
+      // 首轮启动（含 controller.prompt）失败时尽最大努力归档/取消孤儿会话并清理本地元数据，防止孤儿会话与脏索引泄漏。
+      const registry = getService(ctx, 'workspaceRegistry');
+      if (registry && typeof registry.archiveSession === 'function') {
+        try {
+          await registry.archiveSession(sessionId, { stopActivity: true });
+        } catch (cleanupErr) {
+          logMessage(ctx, 'warn', `[dsh-agent-board] 清理失败会话 ${sessionId} 归档异常：${cleanupErr?.message || cleanupErr}`);
+        }
+      } else if (typeof controller.cancel === 'function') {
+        try {
+          await controller.cancel({ sessionId });
+        } catch (cleanupErr) {
+          logMessage(ctx, 'warn', `[dsh-agent-board] 清理失败会话 ${sessionId} 取消异常：${cleanupErr?.message || cleanupErr}`);
+        }
+      }
+      removeSessionMetadata(sessionId);
+      throw err;
     }
 
     const response = {
@@ -891,7 +930,10 @@ export function createDshBridge(ctx, options = {}) {
       await controller.cancel({ sessionId: id });
     } catch (err) {
       if (id) {
-        recordTaskSession(prev?.taskId, id, prev?.title, { cancelling: prevCancelling });
+        const latest = sessionMeta.get(id);
+        if (!latest?.archived) {
+          recordTaskSession(latest?.taskId ?? prev?.taskId, id, latest?.title ?? prev?.title, { cancelling: prevCancelling });
+        }
       }
       throw err;
     }
@@ -1119,10 +1161,22 @@ export function createDshBridge(ctx, options = {}) {
       throw err;
     }
 
-    recordTaskSession(sessionMeta.get(id)?.taskId, id, sessionMeta.get(id)?.title, {
-      archived: false,
-      cancelling: false,
-    });
+    const latestMeta = sessionMeta.get(id);
+    // 保留并发期间可能已置位的 archived / cancelling 状态，严禁覆盖清空。
+    recordTaskSession(
+      latestMeta?.taskId,
+      id,
+      latestMeta?.title,
+      latestMeta
+        ? {
+            archived: Boolean(latestMeta.archived),
+            cancelling: Boolean(latestMeta.cancelling),
+          }
+        : {
+            archived: false,
+            cancelling: false,
+          },
+    );
     return {
       accepted: true,
       delivered: true,

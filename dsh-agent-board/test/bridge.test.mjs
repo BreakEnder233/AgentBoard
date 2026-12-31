@@ -1700,5 +1700,130 @@ test('dsh-bridge & bridge-routes: Delegation 会话使用独立 delegationRunId 
   }
 });
 
+test('dsh-bridge: sendPromptToSession 并发期间保留 archived 与 cancelling 状态不被覆盖', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-race-'));
+  try {
+    const { ctx } = createMockDshContext();
+    const controller = ctx.get('sessionController');
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+
+    const created1 = await bridge.createSession({
+      taskId: 101,
+      sessionTitle: '[#101] 并发归档保护',
+      prompt: '首轮提示词',
+    });
+    const created2 = await bridge.createSession({
+      taskId: 102,
+      sessionTitle: '[#102] 并发取消保护',
+      prompt: '首轮提示词',
+    });
+
+    // 1) 在 sendPromptToSession 的 controller.prompt 挂起期间并发执行 archiveSession(true)
+    let releasePrompt1;
+    let prompt1Entered;
+    const prompt1EnteredPromise = new Promise((resolve) => { prompt1Entered = resolve; });
+    const origPrompt = controller.prompt;
+    controller.prompt = async (req) => {
+      if (req.sessionId === created1.sessionId) {
+        prompt1Entered();
+        await new Promise((resolve) => { releasePrompt1 = resolve; });
+        return;
+      }
+      return origPrompt(req);
+    };
+
+    const send1Promise = bridge.sendPromptToSession(created1.sessionId, '追发消息1', { liveSteering: true });
+    await prompt1EnteredPromise;
+    await bridge.archiveSession(created1.sessionId, true);
+    releasePrompt1();
+    const send1Res = await send1Promise;
+    assert.equal(send1Res.delivered, true);
+
+    const stateAfterArchive = JSON.parse(fs.readFileSync(path.join(tempDir, 'session-state.json'), 'utf8'));
+    assert.equal(stateAfterArchive.sessionMeta[created1.sessionId].archived, true, '并发归档标志不得被 sendPromptToSession 抹平');
+
+    // 2) 在 sendPromptToSession 的 controller.prompt 挂起期间并发执行 cancelSession
+    let releasePrompt2;
+    let prompt2Entered;
+    const prompt2EnteredPromise = new Promise((resolve) => { prompt2Entered = resolve; });
+    controller.prompt = async (req) => {
+      if (req.sessionId === created2.sessionId) {
+        prompt2Entered();
+        await new Promise((resolve) => { releasePrompt2 = resolve; });
+        return;
+      }
+      return origPrompt(req);
+    };
+
+    const send2Promise = bridge.sendPromptToSession(created2.sessionId, '追发消息2', { liveSteering: true });
+    await prompt2EnteredPromise;
+    await bridge.cancelSession(created2.sessionId);
+    releasePrompt2();
+    const send2Res = await send2Promise;
+    assert.equal(send2Res.delivered, true);
+
+    const stateAfterCancel = JSON.parse(fs.readFileSync(path.join(tempDir, 'session-state.json'), 'utf8'));
+    assert.equal(stateAfterCancel.sessionMeta[created2.sessionId].cancelling, true, '并发取消标志不得被 sendPromptToSession 抹平');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('dsh-bridge: createSession 首轮 prompt 失败时自动归档孤儿会话并清理内存与磁盘元数据', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-orphan-'));
+  try {
+    const { ctx, calls } = createMockDshContext();
+    const controller = ctx.get('sessionController');
+    controller.prompt = async () => {
+      throw new Error('simulated initial prompt failure');
+    };
+
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+    await assert.rejects(
+      () => bridge.createSession({
+        taskId: 88,
+        sessionTitle: '[#88] 首轮失败孤儿清理',
+        prompt: '触发首轮异常',
+      }),
+      /simulated initial prompt failure/,
+    );
+
+    assert.equal(calls.archive.length, 1, '首轮 prompt 失败应尝试归档孤儿会话');
+    assert.deepEqual(calls.archive[0], { sessionId: 'sess-1', opts: { stopActivity: true } });
+
+    const listed = await bridge.listTaskSessions(88);
+    // mock list() 仍包含未删除的远端条目，这里重点验证桥接自身元数据与持久化文件已清零
+    const stateFile = path.join(tempDir, 'session-state.json');
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal('sess-1' in persisted.sessionMeta, false, '孤儿会话元数据应被清理');
+    assert.equal('88' in persisted.taskSessions, false, '孤儿工单会话索引桶应被清理');
+    assert.ok(Array.isArray(listed.sessionIds));
+
+    // 当 workspaceRegistry 不可用时降级调用 controller.cancel
+    const noRegistryCtx = {
+      get: (k) => (k === 'sessionController' ? controller : null),
+      logger: { info() {}, warn() {}, error() {} },
+    };
+    const fallbackBridge = createDshBridge(noRegistryCtx, { stateDir: tempDir });
+    await assert.rejects(
+      () => fallbackBridge.createSession({
+        ownerKind: 'Delegation',
+        delegationRunId: 'wfd_orphan_1',
+        sessionTitle: '[WFD:wfd_orphan_1] 孤儿委派',
+        prompt: '触发首轮异常',
+      }),
+      /simulated initial prompt failure/,
+    );
+
+    assert.ok(calls.cancel.includes('sess-2'), '无 workspaceRegistry 时应降级调用 controller.cancel 清理孤儿会话');
+    const persistedAfterDelegation = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal('sess-2' in persistedAfterDelegation.sessionMeta, false);
+    assert.equal('wfd_orphan_1' in persistedAfterDelegation.delegationSessions, false);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+
 
 

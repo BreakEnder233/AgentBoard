@@ -22,6 +22,7 @@ public sealed class AdapterManagementService
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly RemoteBridgeConnectionStore? _connectionStore;
     private readonly BoardChangeNotifier? _notifier;
+    private readonly Lock _dynamicAdapterSync = new();
 
     public AdapterManagementService(
         HarnessAdapterRegistry adapterRegistry,
@@ -41,9 +42,77 @@ public sealed class AdapterManagementService
             .ToList();
     }
 
+    public (RemoteBridgeHarnessAdapter Adapter, RemoteBridgeRegistration Snapshot) RegisterOrUpdateRemoteBridge(
+        RemoteBridgeRegistration registration,
+        IHttpClientFactory httpClientFactory,
+        ILogger<RemoteBridgeHarnessAdapter>? bridgeLogger = null)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        ArgumentNullException.ThrowIfNull(httpClientFactory);
+
+        string normalizedName = HarnessAdapterRegistry.ValidateDynamicAdapterName(registration.AdapterName);
+        if (_adapterRegistry.IsBuiltIn(normalizedName))
+        {
+            throw new InvalidOperationException($"适配器名称 \"{normalizedName}\" 为内置保留名称，禁止通过动态注册覆盖。");
+        }
+
+        RemoteBridgeHarnessAdapter bridgeAdapter;
+        RemoteBridgeRegistration snapshot;
+        lock (_dynamicAdapterSync)
+        {
+            if (_adapterRegistry.TryResolve(normalizedName, out IHarnessAdapter? existing) &&
+                existing is RemoteBridgeHarnessAdapter existingBridge)
+            {
+                existingBridge.UpdateRegistration(registration, markAvailable: true);
+                bridgeAdapter = existingBridge;
+            }
+            else
+            {
+                bridgeAdapter = new RemoteBridgeHarnessAdapter(registration, httpClientFactory, initiallyAvailable: true, logger: bridgeLogger);
+                _adapterRegistry.RegisterOrUpdateDynamic(bridgeAdapter);
+            }
+
+            snapshot = bridgeAdapter.GetRegistrationSnapshot();
+            _connectionStore?.Upsert(snapshot);
+        }
+
+        _notifier?.NotifyChanged($"adapter_registered:{normalizedName}");
+        return (bridgeAdapter, snapshot);
+    }
+
+    public bool UnregisterRemoteBridge(string adapterName)
+    {
+        if (string.IsNullOrWhiteSpace(adapterName))
+        {
+            return false;
+        }
+
+        string normalizedName = adapterName.Trim();
+        if (_adapterRegistry.IsBuiltIn(normalizedName))
+        {
+            throw new InvalidOperationException($"适配器 \"{normalizedName}\" 为内置适配器，禁止注销。");
+        }
+
+        bool removed;
+        lock (_dynamicAdapterSync)
+        {
+            bool removedFromRegistry = _adapterRegistry.RemoveDynamic(normalizedName);
+            bool removedFromStore = _connectionStore?.Remove(normalizedName) ?? false;
+            removed = removedFromRegistry || removedFromStore;
+        }
+
+        if (removed)
+        {
+            _notifier?.NotifyChanged($"adapter_unregistered:{normalizedName}");
+        }
+
+        return removed;
+    }
+
     public async Task<HarnessProbeResult> ProbeAsync(string adapterName, CancellationToken cancellationToken)
     {
         IHarnessAdapter adapter = ResolveRequiredAdapter(adapterName);
+        long bridgeGenBefore = adapter is RemoteBridgeHarnessAdapter bridgeBefore ? bridgeBefore.CurrentGeneration : 0;
 
         HarnessProbeResult result;
         if (adapter is IProbeableHarnessAdapter probeable)
@@ -64,7 +133,7 @@ public sealed class AdapterManagementService
 
         if (result.Connected && adapter is RemoteBridgeHarnessAdapter bridgeAdapter)
         {
-            _connectionStore?.Upsert(bridgeAdapter.GetRegistrationSnapshot());
+            TryPersistRemoteBridgeIfStillCurrent(bridgeAdapter, bridgeGenBefore);
         }
 
         _notifier?.NotifyChanged($"adapter_probe:{adapter.Name}");
@@ -99,13 +168,14 @@ public sealed class AdapterManagementService
         CancellationToken cancellationToken)
     {
         IHarnessAdapter adapter = ResolveRequiredAdapter(adapterName);
+        long bridgeGenBefore = adapter is RemoteBridgeHarnessAdapter bridgeBefore ? bridgeBefore.CurrentGeneration : 0;
 
         if (adapter is IModelRefreshableHarnessAdapter refreshable)
         {
             await refreshable.RefreshModelsAsync(cancellationToken).ConfigureAwait(false);
             if (adapter is RemoteBridgeHarnessAdapter bridgeAdapter && bridgeAdapter.IsAvailable)
             {
-                _connectionStore?.Upsert(bridgeAdapter.GetRegistrationSnapshot());
+                TryPersistRemoteBridgeIfStillCurrent(bridgeAdapter, bridgeGenBefore);
             }
 
             _notifier?.NotifyChanged($"adapter_models_refreshed:{adapter.Name}");
@@ -115,6 +185,32 @@ public sealed class AdapterManagementService
             ? modelCatalog.GetModelsForAdapter(adapter.Name)
             : adapter.GetBuiltInModels();
         return new AdapterModelsRefreshResult(adapter.Name, models);
+    }
+
+    private void TryPersistRemoteBridgeIfStillCurrent(RemoteBridgeHarnessAdapter bridgeAdapter, long expectedGeneration)
+    {
+        if (_connectionStore is null)
+        {
+            return;
+        }
+
+        lock (_dynamicAdapterSync)
+        {
+            if (!_adapterRegistry.TryResolve(bridgeAdapter.Name, out IHarnessAdapter? current) ||
+                !ReferenceEquals(current, bridgeAdapter))
+            {
+                // 适配器已在探活/刷新期间被注销或替换，禁止将其复活回写到持久化存储。
+                return;
+            }
+
+            (RemoteBridgeRegistration snapshot, long currentGeneration) = bridgeAdapter.GetRegistrationSnapshotWithGeneration();
+            if (currentGeneration != expectedGeneration || !bridgeAdapter.IsAvailable)
+            {
+                return;
+            }
+
+            _connectionStore.Upsert(snapshot);
+        }
     }
 
     private IHarnessAdapter ResolveRequiredAdapter(string adapterName)

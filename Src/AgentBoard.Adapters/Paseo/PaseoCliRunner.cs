@@ -36,6 +36,10 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
 
     public string? ResolvedCliPath => _resolvedCliPath;
 
+    internal TimeSpan CommandTimeout { get; init; } = TimeSpan.FromSeconds(AdapterConsts.PASEO_COMMAND_TIMEOUT_SECONDS);
+
+    internal TimeSpan PostKillDrainTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
     public async Task<PaseoCliResult> RunAsync(
         IReadOnlyList<string> arguments,
         string? workingDirectory,
@@ -48,47 +52,74 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
 
         ProcessStartInfo startInfo = BuildStartInfo(arguments, workingDirectory);
         using Process process = new() { StartInfo = startInfo };
-        StringBuilder stdOut = new();
-        StringBuilder stdErr = new();
-
-        process.OutputDataReceived += (_, args) =>
-        {
-            if (args.Data is not null)
-            {
-                stdOut.AppendLine(args.Data);
-            }
-        };
-        process.ErrorDataReceived += (_, args) =>
-        {
-            if (args.Data is not null)
-            {
-                stdErr.AppendLine(args.Data);
-            }
-        };
 
         process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+
+        // 使用全异步 ReadToEndAsync 替代事件回调 + 非线程安全 StringBuilder，彻底消除并发写损坏与提前退出截断 JSON。
+        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stdErrTask = process.StandardError.ReadToEndAsync();
+
+        TimeSpan effectiveTimeout = CommandTimeout > TimeSpan.Zero
+            ? CommandTimeout
+            : TimeSpan.FromSeconds(AdapterConsts.PASEO_COMMAND_TIMEOUT_SECONDS);
+        TimeSpan drainTimeout = PostKillDrainTimeout > TimeSpan.Zero
+            ? PostKillDrainTimeout
+            : TimeSpan.FromSeconds(2);
 
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(AdapterConsts.PASEO_COMMAND_TIMEOUT_SECONDS));
+        timeoutCts.CancelAfter(effectiveTimeout);
 
         try
         {
             await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            await Task.WhenAll(stdOutTask, stdErrTask).WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             TryKillProcess(process);
-            return new PaseoCliResult(-1, stdOut.ToString().Trim(), $"执行 paseo 命令超时（超过 {AdapterConsts.PASEO_COMMAND_TIMEOUT_SECONDS} 秒）。");
+            (string partialOut, _) = await DrainStreamsBoundedAsync(stdOutTask, stdErrTask, drainTimeout).ConfigureAwait(false);
+            int timeoutSeconds = Math.Max(1, (int)Math.Ceiling(effectiveTimeout.TotalSeconds));
+            return new PaseoCliResult(-1, partialOut.Trim(), $"执行 paseo 命令超时（超过 {timeoutSeconds} 秒）。");
         }
         catch
         {
             TryKillProcess(process);
+            _ = await DrainStreamsBoundedAsync(stdOutTask, stdErrTask, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
             throw;
         }
 
-        return new PaseoCliResult(process.ExitCode, stdOut.ToString().Trim(), stdErr.ToString().Trim());
+        string stdOut = stdOutTask.IsCompletedSuccessfully ? stdOutTask.Result : string.Empty;
+        string stdErr = stdErrTask.IsCompletedSuccessfully ? stdErrTask.Result : string.Empty;
+        return new PaseoCliResult(process.ExitCode, stdOut.Trim(), stdErr.Trim());
+    }
+
+    private static async Task<(string StdOut, string StdErr)> DrainStreamsBoundedAsync(
+        Task<string> stdOutTask,
+        Task<string> stdErrTask,
+        TimeSpan timeout)
+    {
+        try
+        {
+            await Task.WhenAll(stdOutTask, stdErrTask).WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 超时或流关闭时观察并吞并后台异常，避免退出 using Process 后触发 UnobservedTaskException。
+            _ = stdOutTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            _ = stdErrTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        string stdOut = stdOutTask.IsCompletedSuccessfully ? stdOutTask.Result : string.Empty;
+        string stdErr = stdErrTask.IsCompletedSuccessfully ? stdErrTask.Result : string.Empty;
+        return (stdOut, stdErr);
     }
 
     internal ProcessStartInfo BuildStartInfo(

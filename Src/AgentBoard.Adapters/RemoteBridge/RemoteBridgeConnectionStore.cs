@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using AgentBoard.Core.Configuration;
 using Microsoft.Extensions.Logging;
@@ -9,6 +10,7 @@ namespace AgentBoard.Adapters.RemoteBridge;
 /// </summary>
 public sealed class RemoteBridgeConnectionStore
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -93,7 +95,12 @@ public sealed class RemoteBridgeConnectionStore
 
             try
             {
-                string json = File.ReadAllText(_filePath);
+                string? json = ReadAllTextSharedWithRetry(_filePath);
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    return;
+                }
+
                 List<RemoteBridgeRegistration>? loaded = JsonSerializer.Deserialize<List<RemoteBridgeRegistration>>(json, JsonOptions);
                 if (loaded is null)
                 {
@@ -152,13 +159,77 @@ public sealed class RemoteBridgeConnectionStore
                 .OrderBy(item => item.AdapterName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             string json = JsonSerializer.Serialize(ordered, JsonOptions);
-            File.WriteAllText(_filePath, json);
+            string tempPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tempPath, json, Utf8NoBom);
+                MoveFileOverwriteWithRetry(tempPath, _filePath);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // 忽略临时文件清理异常。
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
             // 持久化失败不崩溃内存状态。
             _logger?.LogWarning(ex, "保存远程桥接注册表失败（{FilePath}），已保留内存状态。", _filePath);
         }
+    }
+
+    private static string? ReadAllTextSharedWithRetry(string path)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using StreamReader reader = new(stream, Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+            catch (UnauthorizedAccessException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+        }
+
+        return null;
+    }
+
+    private static void MoveFileOverwriteWithRetry(string sourceTempPath, string destinationPath)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                File.Move(sourceTempPath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+            catch (UnauthorizedAccessException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+        }
+
+        File.Move(sourceTempPath, destinationPath, overwrite: true);
     }
 
     private static Dictionary<string, string> NormalizeTierModels(IReadOnlyDictionary<string, string>? tierModels)

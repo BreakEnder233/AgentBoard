@@ -152,6 +152,33 @@ internal sealed class CliNativeSessionStore
         return removedMemory || removedPersisted;
     }
 
+    public IReadOnlyList<string> ListTaskSessionIds(long taskId)
+    {
+        if (taskId <= 0)
+        {
+            return [];
+        }
+
+        HashSet<string> ids = new(StringComparer.Ordinal);
+        foreach ((string key, PersistedNativeSessionEntry entry) in _nativeSessionEntries)
+        {
+            if (!entry.IsDelegation && entry.TaskId == taskId)
+            {
+                ids.Add(key);
+            }
+        }
+
+        foreach ((string key, (SessionMcpBinding binding, _)) in _sessionMcpBindings)
+        {
+            if (binding.Delegation is null && binding.TaskId == taskId)
+            {
+                ids.Add(key);
+            }
+        }
+
+        return ids.ToList();
+    }
+
     public IReadOnlyList<string> ListDelegationSessionIds(string delegationRunId)
     {
         if (string.IsNullOrWhiteSpace(delegationRunId))

@@ -5,6 +5,178 @@ using AgentBoard.Adapters.Models;
 namespace AgentBoard.Adapters.Cli;
 
 /// <summary>
+/// 引用计数 <see cref="Process"/> 生命周期句柄：仅当追踪表与 stdout/stderr 排空任务全部释放引用后才真正 <see cref="Process.Dispose"/>，
+/// 彻底消除 <c>CancelSessionAsync</c> / <c>Dispose()</c> 与流排空之间的 <see cref="ObjectDisposedException"/> 竞态，
+/// 以及子进程提前关闭管道但尚未退出时的句柄泄漏。
+/// </summary>
+internal sealed class RefCountedProcessHandle
+{
+    private int _refCount = 1;
+    private int _disposed;
+
+    public RefCountedProcessHandle(
+        Process process,
+        long launchGeneration,
+        int? pid,
+        DateTimeOffset? startTimeUtc)
+    {
+        Process = process;
+        LaunchGeneration = launchGeneration;
+        Pid = pid;
+        StartTimeUtc = startTimeUtc;
+    }
+
+    public Process Process { get; }
+    public long LaunchGeneration { get; }
+    public int? Pid { get; }
+    public DateTimeOffset? StartTimeUtc { get; }
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    public int CurrentRefCount => Volatile.Read(ref _refCount);
+
+    public bool TryAddRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    public void ReleaseRef()
+    {
+        int remaining = Interlocked.Decrement(ref _refCount);
+        if (remaining == 0 && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            try
+            {
+                Process.Dispose();
+            }
+            catch
+            {
+                // 忽略进程句柄回收阶段异常。
+            }
+        }
+    }
+
+    public bool TryKill()
+    {
+        if (!TryAddRef())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!Process.HasExited)
+            {
+                Process.Kill(entireProcessTree: true);
+                return true;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+
+    public bool IsExitedSafe()
+    {
+        if (!TryAddRef())
+        {
+            return true;
+        }
+
+        try
+        {
+            return Process.HasExited;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            return true;
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+
+    public async Task<bool> WaitForExitBoundedAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (!TryAddRef())
+        {
+            return true;
+        }
+
+        try
+        {
+            if (Process.HasExited)
+            {
+                return true;
+            }
+
+            using CancellationTokenSource waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            waitCts.CancelAfter(timeout);
+            await Process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return IsExitedSafe();
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            return true;
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+
+    public async Task WaitForExitAsync(CancellationToken cancellationToken)
+    {
+        if (!TryAddRef())
+        {
+            return;
+        }
+
+        try
+        {
+            if (!Process.HasExited)
+            {
+                await Process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // 进程句柄已回收，视作已退出。
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+}
+
+/// <summary>
 /// 托管 CLI 子进程生命周期追踪器。
 /// <para>
 /// 严格维持无锁 <see cref="ConcurrentDictionary{TKey, TValue}"/> 设计（不引入额外锁，
@@ -18,22 +190,30 @@ internal sealed class CliProcessTracker
     private static readonly TimeSpan ResumeRunningProcessGraceWindow = TimeSpan.FromMilliseconds(400);
     private static readonly TimeSpan PersistedPidStartTolerance = TimeSpan.FromSeconds(2);
 
-    private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, RefCountedProcessHandle> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _resumingSessions = new(StringComparer.Ordinal);
+    private long _launchGenerationSeq;
+
+    public long NextLaunchGeneration() => Interlocked.Increment(ref _launchGenerationSeq);
 
     /// <summary>
     /// 无锁查询指定会话当前是否持有运行中进程登记，用于单向注入 <see cref="CliNativeSessionStore"/>。
     /// </summary>
     public bool IsRunningKey(string sessionId) => _runningProcesses.ContainsKey(sessionId);
 
-    public void RegisterLaunchedProcess(string sessionId, Process process)
+    public void RegisterLaunchedProcess(string sessionId, RefCountedProcessHandle handle)
     {
-        _runningProcesses[sessionId] = process;
+        if (_runningProcesses.TryRemove(sessionId, out RefCountedProcessHandle? previous))
+        {
+            previous.ReleaseRef();
+        }
+
+        _runningProcesses[sessionId] = handle;
     }
 
-    public bool TryRegisterResumedProcess(string sessionId, Process process)
+    public bool TryRegisterResumedProcess(string sessionId, RefCountedProcessHandle handle)
     {
-        return _runningProcesses.TryAdd(sessionId, process);
+        return _runningProcesses.TryAdd(sessionId, handle);
     }
 
     public bool TryBeginResume(string sessionId)
@@ -47,35 +227,44 @@ internal sealed class CliProcessTracker
     }
 
     /// <summary>
-    /// 值匹配 CAS 移除，防止旧进程延迟退出回调误删已被续跑新进程接管的活跃句柄。
+    /// 值匹配 CAS 移除并释放追踪表持有的引用，防止旧进程延迟退出回调误删已被续跑新进程接管的活跃句柄。
     /// </summary>
-    public bool TryRemoveExact(string sessionId, Process process)
+    public bool TryRemoveExact(string sessionId, RefCountedProcessHandle handle)
     {
-        return _runningProcesses.TryRemove(new KeyValuePair<string, Process>(sessionId, process));
+        if (_runningProcesses.TryRemove(new KeyValuePair<string, RefCountedProcessHandle>(sessionId, handle)))
+        {
+            handle.ReleaseRef();
+            return true;
+        }
+
+        return false;
     }
 
-    public bool TryRemoveByKey(string sessionId, out Process? process)
+    /// <summary>
+    /// 按键摘除并把追踪表引用所有权移交给调用方（调用方必须在 finally 中调用 <see cref="RefCountedProcessHandle.ReleaseRef"/>）。
+    /// </summary>
+    public bool TryRemoveByKey(string sessionId, out RefCountedProcessHandle? handle)
     {
-        return _runningProcesses.TryRemove(sessionId, out process);
-    }
-
-    public bool TryGetRunningProcess(string sessionId, out Process? process)
-    {
-        return _runningProcesses.TryGetValue(sessionId, out process);
+        return _runningProcesses.TryRemove(sessionId, out handle);
     }
 
     /// <summary>
     /// 在进程已启动并注册进 <c>_runningProcesses</c> 后绑定 <see cref="Process.Exited"/> 事件，
     /// 随后开启 <see cref="Process.EnableRaisingEvents"/> 并复查 <see cref="Process.HasExited"/> 以消除瞬时退出漏回调窗口。
-    /// 注意：回调内严禁调用 <see cref="Process.Dispose"/>，释放统一延后至 stdout/stderr EOF 与 <c>SessionProcessExited</c> 完成后执行。
     /// </summary>
-    public static void AttachExitHandler(Process process, Action onExited)
+    public static void AttachExitHandler(RefCountedProcessHandle handle, Action onExited)
     {
-        process.Exited += (_, _) => onExited();
+        if (!handle.TryAddRef())
+        {
+            onExited();
+            return;
+        }
+
         try
         {
-            process.EnableRaisingEvents = true;
-            if (process.HasExited)
+            handle.Process.Exited += (_, _) => onExited();
+            handle.Process.EnableRaisingEvents = true;
+            if (handle.Process.HasExited)
             {
                 onExited();
             }
@@ -84,18 +273,22 @@ internal sealed class CliProcessTracker
         {
             onExited();
         }
+        finally
+        {
+            handle.ReleaseRef();
+        }
     }
 
     public bool IsTrackedSessionRunning(string key)
     {
-        if (_runningProcesses.TryGetValue(key, out Process? existing))
+        if (_runningProcesses.TryGetValue(key, out RefCountedProcessHandle? existing))
         {
-            if (!IsProcessExitedSafe(existing))
+            if (!existing.IsExitedSafe())
             {
                 return true;
             }
 
-            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            TryRemoveExact(key, existing);
         }
 
         return false;
@@ -103,28 +296,20 @@ internal sealed class CliProcessTracker
 
     public bool TryInspectTrackedStatus(string key, out Enum_SessionRunState state)
     {
-        if (!_runningProcesses.TryGetValue(key, out Process? process))
+        if (!_runningProcesses.TryGetValue(key, out RefCountedProcessHandle? handle))
         {
             state = Enum_SessionRunState.NotFound;
             return false;
         }
 
-        try
-        {
-            if (process.HasExited)
-            {
-                state = Enum_SessionRunState.Exited;
-                _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, process));
-            }
-            else
-            {
-                state = Enum_SessionRunState.Running;
-            }
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        if (handle.IsExitedSafe())
         {
             state = Enum_SessionRunState.Exited;
-            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, process));
+            TryRemoveExact(key, handle);
+        }
+        else
+        {
+            state = Enum_SessionRunState.Running;
         }
 
         return true;
@@ -132,38 +317,25 @@ internal sealed class CliProcessTracker
 
     public async Task<bool> IsTrackedSessionStillRunningAfterGraceAsync(string key, CancellationToken cancellationToken)
     {
-        if (!_runningProcesses.TryGetValue(key, out Process? existing))
+        if (!_runningProcesses.TryGetValue(key, out RefCountedProcessHandle? existing))
         {
             return false;
         }
 
-        if (IsProcessExitedSafe(existing))
+        if (existing.IsExitedSafe())
         {
-            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            TryRemoveExact(key, existing);
             return false;
         }
 
-        using CancellationTokenSource graceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        graceCts.CancelAfter(ResumeRunningProcessGraceWindow);
-        try
+        bool exited = await existing.WaitForExitBoundedAsync(ResumeRunningProcessGraceWindow, cancellationToken).ConfigureAwait(false);
+        if (exited)
         {
-            await existing.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
-            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
+            TryRemoveExact(key, existing);
             return false;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return !IsProcessExitedSafe(existing);
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-        {
-            _runningProcesses.TryRemove(new KeyValuePair<string, Process>(key, existing));
-            return false;
-        }
+
+        return !existing.IsExitedSafe();
     }
 
     public static async Task<bool> IsPersistedProcessStillAliveAfterGraceAsync(
@@ -211,52 +383,28 @@ internal sealed class CliProcessTracker
 
     public async Task WaitForProcessExitAsync(string key, CancellationToken cancellationToken)
     {
-        if (_runningProcesses.TryGetValue(key, out Process? process))
+        if (_runningProcesses.TryGetValue(key, out RefCountedProcessHandle? handle))
         {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-            {
-                // 进程句柄已被回收，视作已退出。
-            }
+            await handle.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
     public void DisposeAllProcesses(Action<string, int?> onProcessKilled)
     {
-        foreach (KeyValuePair<string, Process> pair in _runningProcesses.ToArray())
+        foreach (KeyValuePair<string, RefCountedProcessHandle> pair in _runningProcesses.ToArray())
         {
-            if (_runningProcesses.TryRemove(pair.Key, out Process? process))
+            if (_runningProcesses.TryRemove(pair.Key, out RefCountedProcessHandle? handle))
             {
-                int? pid = TryReadPidSafe(process);
-                TryKillProcess(process);
-                onProcessKilled(pair.Key, pid);
                 try
                 {
-                    process.Dispose();
+                    handle.TryKill();
+                    onProcessKilled(pair.Key, handle.Pid);
                 }
-                catch
+                finally
                 {
-                    // 忽略已释放进程句柄异常。
+                    handle.ReleaseRef();
                 }
             }
-        }
-    }
-
-    public static int? TryReadPidSafe(Process process)
-    {
-        try
-        {
-            return process.Id;
-        }
-        catch
-        {
-            return null;
         }
     }
 
@@ -325,33 +473,6 @@ internal sealed class CliProcessTracker
         catch
         {
             return false;
-        }
-    }
-
-    public static bool IsProcessExitedSafe(Process process)
-    {
-        try
-        {
-            return process.HasExited;
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-        {
-            return true;
-        }
-    }
-
-    public static void TryKillProcess(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // 忽略进程已退出时的竞态异常。
         }
     }
 }

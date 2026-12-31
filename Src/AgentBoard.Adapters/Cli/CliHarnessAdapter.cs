@@ -97,6 +97,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         SupportsInterruptWithoutArchive = _profile.PromptProfile?.SupportsInterruptWithoutArchive ?? true,
         SupportsSessionResume = _profile.SupportsSessionResume,
         SupportsLiveSteering = _profile.SupportsLiveSteering,
+        SupportsAuthoritativeSessionLookup = false,
         SteeringDegradationReason = _profile.SteeringDegradationReason
             ?? (_profile.SupportsLiveSteering ? null : $"{_profile.Name} CLI 为一次性无交互子进程，运行中无法安全中插输入；补充指令将在下一步骤边界注入。"),
         PromptProfile = _profile.PromptProfile ?? HarnessPromptProfile.Generic
@@ -277,7 +278,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = false };
         process.Start();
         (int? startedPid, DateTimeOffset? processStartTimeUtc) = CliProcessTracker.TryCaptureProcessIdentity(process);
-        _processTracker.RegisterLaunchedProcess(sessionId, process);
+        long launchGeneration = _processTracker.NextLaunchGeneration();
+        RefCountedProcessHandle handle = new(process, launchGeneration, startedPid, processStartTimeUtc);
+        _processTracker.RegisterLaunchedProcess(sessionId, handle);
         _sessionStore.SetTrackedWorkingDirectory(sessionId, workingDir);
         string? effectiveRepoId = request.EffectiveRepositoryId;
         _sessionStore.SetTrackedMcpBinding(
@@ -315,20 +318,22 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 workingDir);
         }
 
-        CliProcessTracker.AttachExitHandler(process, () => HandleTrackedProcessExited(sessionId, process, startedPid));
-        TrackStdoutDrain(sessionId, process, startedPid);
+        // 必须先启动 TrackStdoutDrain 持有排空引用，再绑定 Exited 事件；
+        // 避免极速退出的子进程在 AttachExitHandler 内同步触发 TryRemoveExact 提前把 refCount 归零导致漏读 stdout。
+        TrackStdoutDrain(sessionId, handle, sessionId);
+        CliProcessTracker.AttachExitHandler(handle, () => HandleTrackedProcessExited(sessionId, handle, sessionId));
 
         if (useStdin)
         {
             try
             {
-                await WriteUtf8PromptToStdinAsync(process, effectivePrompt, cancellationToken).ConfigureAwait(false);
+                await WriteUtf8PromptToStdinAsync(handle, effectivePrompt, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
-                _processTracker.TryRemoveExact(sessionId, process);
+                handle.TryKill();
+                _processTracker.TryRemoveExact(sessionId, handle);
                 _sessionStore.RemoveTrackedInMemoryState(sessionId);
-                CliProcessTracker.TryKillProcess(process);
                 _sessionStore.ClearPersistedProcessInfo(sessionId, startedPid);
                 throw;
             }
@@ -368,7 +373,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             return false;
         }
 
-        Process? process = null;
+        RefCountedProcessHandle? handle = null;
         int? startedPid = null;
         string entryKey = trimmedId;
         try
@@ -381,6 +386,14 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     trimmedId);
                 return false;
             }
+
+            // 多轮恢复前有界等待上轮 stdout/stderr 排空完毕，确保 thread_id、上轮用量基线与尾行输出先落稳，
+            // 同时配合 launchGeneration 彻底隔离可能超时的旧代次排空任务。
+            await _stdoutDrain.WaitForDrainBoundedAsync(
+                trimmedId,
+                TimeSpan.FromSeconds(2),
+                cancellationToken,
+                "CLI 会话 {SessionId} 多轮恢复前等待上轮 stdout 排空超时，已按新代次隔离继续恢复。").ConfigureAwait(false);
 
             string effectiveResumeSessionId = trimmedId;
             if (_profile.CaptureNativeSessionIdFromOutput && !_profile.UseGuidSessionId)
@@ -534,46 +547,49 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 return false;
             }
 
-            process = new Process { StartInfo = startInfo, EnableRaisingEvents = false };
+            Process process = new() { StartInfo = startInfo, EnableRaisingEvents = false };
             if (!process.Start())
             {
                 process.Dispose();
-                process = null;
-                return false;
-            }
-
-            if (!_processTracker.TryRegisterResumedProcess(trimmedId, process))
-            {
-                _logger.LogWarning(
-                    "CLI 适配器 {Adapter} 会话 {SessionId} 在拉起续跑子进程时检测到并发活跃句柄，已中止重复子进程。",
-                    _profile.Name,
-                    trimmedId);
-                CliProcessTracker.TryKillProcess(process);
-                process.Dispose();
-                process = null;
                 return false;
             }
 
             DateTimeOffset? processStartTimeUtc;
             (startedPid, processStartTimeUtc) = CliProcessTracker.TryCaptureProcessIdentity(process);
+            long launchGeneration = _processTracker.NextLaunchGeneration();
+            handle = new RefCountedProcessHandle(process, launchGeneration, startedPid, processStartTimeUtc);
+
+            if (!_processTracker.TryRegisterResumedProcess(trimmedId, handle))
+            {
+                _logger.LogWarning(
+                    "CLI 适配器 {Adapter} 会话 {SessionId} 在拉起续跑子进程时检测到并发活跃句柄，已中止重复子进程。",
+                    _profile.Name,
+                    trimmedId);
+                handle.TryKill();
+                handle.ReleaseRef();
+                handle = null;
+                return false;
+            }
+
             _sessionStore.RecordSessionProcessIdentity(entryKey, effectiveResumeSessionId, workingDir, startedPid, processStartTimeUtc);
 
-            CliProcessTracker.AttachExitHandler(process, () => HandleTrackedProcessExited(trimmedId, process, startedPid, entryKey));
-            TrackStdoutDrain(trimmedId, process, startedPid, entryKey);
+            // 先启动 TrackStdoutDrain 持有排空引用，再绑定 Exited 事件，防止瞬时退出提前归零 refCount。
+            TrackStdoutDrain(trimmedId, handle, entryKey);
+            CliProcessTracker.AttachExitHandler(handle, () => HandleTrackedProcessExited(trimmedId, handle, entryKey));
 
             if (useStdin)
             {
-                await WriteUtf8PromptToStdinAsync(process, prompt, cancellationToken).ConfigureAwait(false);
+                await WriteUtf8PromptToStdinAsync(handle, prompt, cancellationToken).ConfigureAwait(false);
             }
 
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (process is not null)
+            if (handle is not null)
             {
-                _processTracker.TryRemoveExact(trimmedId, process);
-                CliProcessTracker.TryKillProcess(process);
+                handle.TryKill();
+                _processTracker.TryRemoveExact(trimmedId, handle);
                 _sessionStore.ClearPersistedProcessInfo(entryKey, startedPid);
             }
             throw;
@@ -581,10 +597,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "CLI 适配器 {Adapter} 续跑会话 {SessionId} 失败。", _profile.Name, trimmedId);
-            if (process is not null)
+            if (handle is not null)
             {
-                _processTracker.TryRemoveExact(trimmedId, process);
-                CliProcessTracker.TryKillProcess(process);
+                handle.TryKill();
+                _processTracker.TryRemoveExact(trimmedId, handle);
                 _sessionStore.ClearPersistedProcessInfo(entryKey, startedPid);
             }
             return false;
@@ -680,19 +696,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             return Task.FromResult(false);
         }
 
-        if (_processTracker.TryRemoveByKey(key, out Process? process) && process is not null)
+        if (_processTracker.TryRemoveByKey(key, out RefCountedProcessHandle? handle) && handle is not null)
         {
-            int? pid = CliProcessTracker.TryReadPidSafe(process);
+            int? pid = handle.Pid;
             bool foundEntry = _sessionStore.TryFindSessionEntry(key, null, out string resolvedEntryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? entry);
             string persistedEntryKey = foundEntry ? resolvedEntryKey : key;
             bool isDelegationSession = IsDelegationSessionKey(key, entry);
 
             try
             {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
+                handle.TryKill();
 
                 if (isDelegationSession)
                 {
@@ -724,6 +737,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     _sessionStore.ClearPersistedProcessInfo(persistedEntryKey, pid);
                 }
                 return Task.FromResult(false);
+            }
+            finally
+            {
+                handle.ReleaseRef();
             }
         }
 
@@ -772,27 +789,49 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         string key = sessionId.Trim();
-        _sessionStore.TryFindSessionEntry(key, null, out string entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? entry);
-        if (!IsDelegationSessionKey(key, entry))
+        bool foundEntry = _sessionStore.TryFindSessionEntry(key, null, out string entryKey, out CliNativeSessionStore.PersistedNativeSessionEntry? entry);
+        string effectiveEntryKey = foundEntry && !string.IsNullOrWhiteSpace(entryKey) ? entryKey : key;
+        bool isDelegation = IsDelegationSessionKey(key, entry);
+
+        // 先推进代次并清理 stdout/usage 缓存，防止正在退出的旧子进程把缓存重新写回。
+        long invalidationGeneration = _processTracker.NextLaunchGeneration();
+        bool removedCache = _stdoutDrain.RemoveSessionCache(key, invalidationGeneration);
+        if (!string.Equals(effectiveEntryKey, key, StringComparison.Ordinal))
         {
-            return false;
+            removedCache |= _stdoutDrain.RemoveSessionCache(effectiveEntryKey, invalidationGeneration);
         }
 
+        bool cancelledRunning = false;
         if (_processTracker.IsTrackedSessionRunning(key)
             || (entry?.Pid is > 0 && entry.ProcessStartTimeUtc.HasValue))
         {
-            await CancelSessionAsync(key, cancellationToken).ConfigureAwait(false);
-            return true;
+            cancelledRunning = await CancelSessionAsync(key, cancellationToken).ConfigureAwait(false);
         }
 
-        bool removed = _sessionStore.RemoveSessionState(string.IsNullOrWhiteSpace(entryKey) ? key : entryKey);
+        bool removedStore = _sessionStore.RemoveSessionState(effectiveEntryKey);
+        bool hadTrackedMemory = _sessionStore.HasTrackedSessionState(key);
         _sessionStore.RemoveTrackedInMemoryState(key);
-        if (removed)
+        if (!string.Equals(effectiveEntryKey, key, StringComparison.Ordinal))
         {
-            _logger.LogInformation("CLI 适配器 {Adapter} 已归档并清理委派会话状态 {SessionId}。", _profile.Name, key);
+            _sessionStore.RemoveTrackedInMemoryState(effectiveEntryKey);
         }
 
-        return removed;
+        bool cleaned = cancelledRunning || removedStore || hadTrackedMemory || removedCache;
+        if (cleaned)
+        {
+            _logger.LogInformation(
+                "CLI 适配器 {Adapter} 已归档并清理{Kind}会话状态 {SessionId}。",
+                _profile.Name,
+                isDelegation ? "委派" : "工单",
+                key);
+        }
+
+        return cleaned;
+    }
+
+    public Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(_sessionStore.ListTaskSessionIds(taskId));
     }
 
     public Task<IReadOnlyList<string>> ListDelegationSessionIdsAsync(string delegationRunId, CancellationToken cancellationToken)
@@ -814,9 +853,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         string key = sessionId.Trim();
-        bool processStillRunning = _processTracker.TryGetRunningProcess(key, out Process? proc) &&
-            proc is not null &&
-            !CliProcessTracker.IsProcessExitedSafe(proc);
+        bool processStillRunning = _processTracker.IsTrackedSessionRunning(key);
         await _stdoutDrain.WaitForDrainForUsageAsync(key, processStillRunning, cancellationToken).ConfigureAwait(false);
         return _stdoutDrain.TryGetUsage(key, out AdapterSessionUsage? usage) ? usage : null;
     }
@@ -927,26 +964,25 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         IReadOnlyDictionary<string, string?>? sourceEnv = null) =>
         HarnessEnvironmentHelper.PrependAgentBoardBinToPath(startInfo, userHomeOverride, sourceEnv);
 
-    private void HandleTrackedProcessExited(string sessionId, Process process, int? startedPid, string? entryKey = null)
+    private void HandleTrackedProcessExited(string sessionId, RefCountedProcessHandle handle, string? entryKey = null)
     {
-        bool removed = _processTracker.TryRemoveExact(sessionId, process);
-        _sessionStore.ClearPersistedProcessInfo(entryKey ?? sessionId, startedPid);
+        bool removed = _processTracker.TryRemoveExact(sessionId, handle);
+        _sessionStore.ClearPersistedProcessInfo(entryKey ?? sessionId, handle.Pid);
         if (removed && sessionId.StartsWith("wfd-", StringComparison.OrdinalIgnoreCase))
         {
             _logger.LogInformation(
                 "CLI 适配器 {Adapter} 只读委派会话 {SessionId} 子进程已退出（pid={Pid}）。",
                 _profile.Name,
                 sessionId,
-                startedPid);
+                handle.Pid);
         }
     }
 
-    private void TrackStdoutDrain(string sessionId, Process process, int? startedPid, string? entryKey = null)
+    private void TrackStdoutDrain(string sessionId, RefCountedProcessHandle handle, string? entryKey = null)
     {
         _stdoutDrain.TrackStdoutDrain(
             sessionId,
-            process,
-            startedPid,
+            handle,
             entryKey ?? sessionId,
             _sessionStore.RecordNativeSessionId,
             HandleTrackedProcessExited,
@@ -1158,23 +1194,35 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             .Replace("{sessionId}", sessionId, StringComparison.Ordinal);
     }
 
-    private static async Task WriteUtf8PromptToStdinAsync(Process process, string prompt, CancellationToken cancellationToken)
+    private static async Task WriteUtf8PromptToStdinAsync(
+        RefCountedProcessHandle handle,
+        string prompt,
+        CancellationToken cancellationToken)
     {
+        if (!handle.TryAddRef())
+        {
+            return;
+        }
+
         try
         {
             byte[] payload = Utf8NoBom.GetBytes(prompt);
-            await process.StandardInput.BaseStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            await process.StandardInput.BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await handle.Process.StandardInput.BaseStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            await handle.Process.StandardInput.BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             try
             {
-                process.StandardInput.Close();
+                handle.Process.StandardInput.Close();
             }
             catch
             {
                 // 忽略子进程提前退出导致的标准输入关闭异常。
+            }
+            finally
+            {
+                handle.ReleaseRef();
             }
         }
     }

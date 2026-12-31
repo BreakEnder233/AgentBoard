@@ -34,6 +34,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     private string _statusSummary;
     private bool _supportsLiveSteering = true;
     private string? _steeringDegradationReason;
+    private long _generation;
 
     public RemoteBridgeHarnessAdapter(
         RemoteBridgeRegistration registration,
@@ -121,9 +122,21 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 SupportsInterruptWithoutArchive = true,
                 SupportsSessionResume = true,
                 SupportsLiveSteering = supportsLiveSteering,
+                SupportsAuthoritativeSessionLookup = true,
                 SteeringDegradationReason = steeringDegradationReason,
                 PromptProfile = HarnessPromptProfile.RemoteBridge
             };
+        }
+    }
+
+    public long CurrentGeneration
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _generation;
+            }
         }
     }
 
@@ -131,23 +144,36 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     {
         lock (_stateLock)
         {
-            return new RemoteBridgeRegistration
-            {
-                AdapterName = _registration.AdapterName,
-                DisplayName = _registration.DisplayName,
-                BaseUrl = _registration.BaseUrl,
-                AuthToken = _registration.AuthToken,
-                OpenHintTemplate = _registration.OpenHintTemplate,
-                Models = _cachedModels.ToList(),
-                TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
-                PluginVersion = _registration.PluginVersion,
-                PluginCodeHash = _registration.PluginCodeHash,
-                PluginLoadedAt = _registration.PluginLoadedAt,
-                PluginBuildTime = _registration.PluginBuildTime,
-                RegisteredAtUtc = _registration.RegisteredAtUtc,
-                LastSeenAtUtc = _registration.LastSeenAtUtc
-            };
+            return BuildRegistrationSnapshotLocked();
         }
+    }
+
+    public (RemoteBridgeRegistration Snapshot, long Generation) GetRegistrationSnapshotWithGeneration()
+    {
+        lock (_stateLock)
+        {
+            return (BuildRegistrationSnapshotLocked(), _generation);
+        }
+    }
+
+    private RemoteBridgeRegistration BuildRegistrationSnapshotLocked()
+    {
+        return new RemoteBridgeRegistration
+        {
+            AdapterName = _registration.AdapterName,
+            DisplayName = _registration.DisplayName,
+            BaseUrl = _registration.BaseUrl,
+            AuthToken = _registration.AuthToken,
+            OpenHintTemplate = _registration.OpenHintTemplate,
+            Models = _cachedModels.ToList(),
+            TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
+            PluginVersion = _registration.PluginVersion,
+            PluginCodeHash = _registration.PluginCodeHash,
+            PluginLoadedAt = _registration.PluginLoadedAt,
+            PluginBuildTime = _registration.PluginBuildTime,
+            RegisteredAtUtc = _registration.RegisteredAtUtc,
+            LastSeenAtUtc = _registration.LastSeenAtUtc
+        };
     }
 
     public void UpdateRegistration(RemoteBridgeRegistration registration, bool markAvailable = true)
@@ -191,6 +217,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             _statusSummary = markAvailable
                 ? FormatConnectedStatusSummary(_registration)
                 : $"待检测远程插件连通性（{_registration.BaseUrl}）";
+            _generation++;
         }
     }
 
@@ -222,7 +249,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
 
     public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
     {
-        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        (RemoteBridgeRegistration snapshot, long snapshotGeneration) = GetRegistrationSnapshotWithGeneration();
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(AdapterConsts.REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS));
 
@@ -236,12 +263,12 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             {
                 string failSummary = $"远程插件探活失败（HTTP {(int)response.StatusCode}，{snapshot.BaseUrl}）";
                 _logger?.LogWarning("远程插件 {AdapterName} 探活失败（HTTP {StatusCode}，{BaseUrl}）。", Name, (int)response.StatusCode, snapshot.BaseUrl);
-                MarkOffline(failSummary);
+                MarkOfflineIfGeneration(snapshotGeneration, failSummary);
                 return new HarnessProbeResult
                 {
                     AdapterName = Name,
                     Connected = false,
-                    StatusSummary = failSummary,
+                    StatusSummary = StatusSummary,
                     Message = string.IsNullOrWhiteSpace(body) ? failSummary : $"{failSummary}：{body}",
                     SyncedModelCount = GetBuiltInModels().Count,
                     Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
@@ -262,54 +289,64 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             RemoteBridgeRegistration updatedSnapshot;
             lock (_stateLock)
             {
-                if (parsedModels is not null)
+                // 代次 CAS 保护：若探活期间发生新注册/重连（_generation 推进），禁止过期探活回写覆盖新连接状态与模型表。
+                if (_generation != snapshotGeneration)
                 {
-                    _cachedModels = parsedModels;
+                    okSummary = _statusSummary;
+                    modelCount = _cachedModels.Count;
+                    updatedSnapshot = BuildRegistrationSnapshotLocked();
                 }
+                else
+                {
+                    if (parsedModels is not null)
+                    {
+                        _cachedModels = parsedModels;
+                    }
 
-                if (parsedTierModels is not null)
-                {
-                    _cachedTierModels = parsedTierModels;
-                }
+                    if (parsedTierModels is not null)
+                    {
+                        _cachedTierModels = parsedTierModels;
+                    }
 
-                if (remoteSupportsLiveSteering.HasValue)
-                {
-                    _supportsLiveSteering = remoteSupportsLiveSteering.Value;
-                    _steeringDegradationReason = remoteSupportsLiveSteering.Value
-                        ? null
-                        : (remoteSteeringDegradationReason ?? "远程桥接插件当前未声明支持运行中原地追发，补充指令已降级至下一步骤边界队列。");
-                }
-                else if (remoteSteeringDegradationReason is not null)
-                {
-                    _steeringDegradationReason = remoteSteeringDegradationReason;
-                }
+                    if (remoteSupportsLiveSteering.HasValue)
+                    {
+                        _supportsLiveSteering = remoteSupportsLiveSteering.Value;
+                        _steeringDegradationReason = remoteSupportsLiveSteering.Value
+                            ? null
+                            : (remoteSteeringDegradationReason ?? "远程桥接插件当前未声明支持运行中原地追发，补充指令已降级至下一步骤边界队列。");
+                    }
+                    else if (remoteSteeringDegradationReason is not null)
+                    {
+                        _steeringDegradationReason = remoteSteeringDegradationReason;
+                    }
 
-                _isAvailable = true;
-                _registration = new RemoteBridgeRegistration
-                {
-                    AdapterName = _registration.AdapterName,
-                    DisplayName = _registration.DisplayName,
-                    BaseUrl = _registration.BaseUrl,
-                    AuthToken = _registration.AuthToken,
-                    OpenHintTemplate = _registration.OpenHintTemplate,
-                    Models = _cachedModels.ToList(),
-                    TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
-                    PluginVersion = remoteVersion ?? _registration.PluginVersion,
-                    PluginCodeHash = remoteCodeHash ?? _registration.PluginCodeHash,
-                    PluginLoadedAt = remoteLoadedAt ?? _registration.PluginLoadedAt,
-                    PluginBuildTime = remoteBuildTime ?? _registration.PluginBuildTime,
-                    RegisteredAtUtc = _registration.RegisteredAtUtc,
-                    LastSeenAtUtc = DateTimeOffset.UtcNow
-                };
-                okSummary = !string.IsNullOrWhiteSpace(remoteStatus)
-                    ? remoteStatus
-                    : FormatConnectedStatusSummary(_registration);
-                _statusSummary = okSummary;
-                modelCount = _cachedModels.Count;
-                updatedSnapshot = _registration;
+                    _isAvailable = true;
+                    _registration = new RemoteBridgeRegistration
+                    {
+                        AdapterName = _registration.AdapterName,
+                        DisplayName = _registration.DisplayName,
+                        BaseUrl = _registration.BaseUrl,
+                        AuthToken = _registration.AuthToken,
+                        OpenHintTemplate = _registration.OpenHintTemplate,
+                        Models = _cachedModels.ToList(),
+                        TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
+                        PluginVersion = remoteVersion ?? _registration.PluginVersion,
+                        PluginCodeHash = remoteCodeHash ?? _registration.PluginCodeHash,
+                        PluginLoadedAt = remoteLoadedAt ?? _registration.PluginLoadedAt,
+                        PluginBuildTime = remoteBuildTime ?? _registration.PluginBuildTime,
+                        RegisteredAtUtc = _registration.RegisteredAtUtc,
+                        LastSeenAtUtc = DateTimeOffset.UtcNow
+                    };
+                    okSummary = !string.IsNullOrWhiteSpace(remoteStatus)
+                        ? remoteStatus
+                        : FormatConnectedStatusSummary(_registration);
+                    _statusSummary = okSummary;
+                    modelCount = _cachedModels.Count;
+                    updatedSnapshot = _registration;
+                }
             }
 
-            Dictionary<string, string> details = new() { ["baseUrl"] = snapshot.BaseUrl };
+            Dictionary<string, string> details = new() { ["baseUrl"] = updatedSnapshot.BaseUrl };
             if (!string.IsNullOrWhiteSpace(updatedSnapshot.PluginVersion))
             {
                 details["pluginVersion"] = updatedSnapshot.PluginVersion;
@@ -337,12 +374,12 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             string timeoutMsg = $"连接远程插件 {snapshot.BaseUrl} 超时（{AdapterConsts.REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS} 秒内未响应）。";
             _logger?.LogWarning("远程插件 {AdapterName} 探活超时（{BaseUrl}）。", Name, snapshot.BaseUrl);
-            MarkOffline(timeoutMsg);
+            MarkOfflineIfGeneration(snapshotGeneration, timeoutMsg);
             return new HarnessProbeResult
             {
                 AdapterName = Name,
                 Connected = false,
-                StatusSummary = timeoutMsg,
+                StatusSummary = StatusSummary,
                 Message = timeoutMsg,
                 SyncedModelCount = GetBuiltInModels().Count,
                 Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
@@ -352,12 +389,12 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             string errMsg = $"无法连接到远程插件 {snapshot.BaseUrl}：{ex.Message}";
             _logger?.LogWarning(ex, "远程插件 {AdapterName} 探活异常（{BaseUrl}）。", Name, snapshot.BaseUrl);
-            MarkOffline(errMsg);
+            MarkOfflineIfGeneration(snapshotGeneration, errMsg);
             return new HarnessProbeResult
             {
                 AdapterName = Name,
                 Connected = false,
-                StatusSummary = errMsg,
+                StatusSummary = StatusSummary,
                 Message = errMsg,
                 SyncedModelCount = GetBuiltInModels().Count,
                 Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
@@ -827,10 +864,15 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         return request;
     }
 
-    private void MarkOffline(string summary)
+    private void MarkOfflineIfGeneration(long expectedGeneration, string summary)
     {
         lock (_stateLock)
         {
+            if (_generation != expectedGeneration)
+            {
+                return;
+            }
+
             _isAvailable = false;
             _statusSummary = summary;
         }

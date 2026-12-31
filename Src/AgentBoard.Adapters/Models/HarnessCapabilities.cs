@@ -32,6 +32,12 @@ public sealed class HarnessCapabilities
     public bool SupportsLiveSteering { get; init; }
 
     /// <summary>
+    /// 标识当前运行环境是否支持权威会话存在性查询（如 Antigravity / Paseo / RemoteBridge 服务端会话表）。
+    /// 一次性进程 CLI 适配器（Claude Code / Codex）仅追踪本进程内托管会话，设为 <c>false</c>。
+    /// </summary>
+    public bool SupportsAuthoritativeSessionLookup { get; init; }
+
+    /// <summary>
     /// 当不支持原地追发（SupportsLiveSteering = false）时向用户与审计事件展示的显式降级原因。
     /// </summary>
     public string? SteeringDegradationReason { get; init; }
@@ -53,6 +59,7 @@ public sealed class HarnessCapabilities
             SupportsInterruptWithoutArchive = false,
             SupportsSessionResume = false,
             SupportsLiveSteering = false,
+            SupportsAuthoritativeSessionLookup = false,
             SteeringDegradationReason = "当前运行环境未声明支持运行中原地追发，补充指令将在下一安全步骤边界注入。",
             PromptProfile = HarnessPromptProfile.Generic
         };

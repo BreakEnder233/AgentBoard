@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Core.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -7,13 +10,165 @@ namespace AgentBoard.Adapters.Paseo;
 
 internal sealed class PaseoWorkspaceCoordinator
 {
+    private const int MAX_OWNERSHIP_CACHE_ENTRIES = 2048;
+
     private readonly IPaseoCliRunner _cliRunner;
     private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _workspaceShardLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _shardMapLock = new();
+    private readonly ConcurrentDictionary<string, string> _workspaceOwnerKeyCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string WorkspaceId, string OwnerKey)> _sessionOwnerCache = new(StringComparer.OrdinalIgnoreCase);
+    private long _workspaceLifecycleEpoch;
+    private int _activeLifecycleOps;
 
     public PaseoWorkspaceCoordinator(IPaseoCliRunner cliRunner, ILogger? logger = null)
     {
         _cliRunner = cliRunner;
         _logger = logger ?? NullLogger.Instance;
+    }
+
+    internal int ActiveShardLockCount => _workspaceShardLocks.Count;
+    internal long CurrentLifecycleEpoch => Volatile.Read(ref _workspaceLifecycleEpoch);
+    internal int ActiveLifecycleOpCount => Volatile.Read(ref _activeLifecycleOps);
+
+    public IDisposable EnterLifecycleOperationScope()
+    {
+        Interlocked.Increment(ref _activeLifecycleOps);
+        Interlocked.Increment(ref _workspaceLifecycleEpoch);
+        return new LifecycleOperationScope(this);
+    }
+
+    public async Task<T> ExecuteUnderWorkspaceLockAsync<T>(
+        string ownerKey,
+        Func<CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        string normalizedKey = NormalizeOwnerKey(ownerKey);
+        RefCountedAsyncLock gate = AcquireShardGate(normalizedKey);
+        bool entered = false;
+        try
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
+            return await action(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (entered)
+            {
+                Interlocked.Increment(ref _workspaceLifecycleEpoch);
+            }
+
+            ReleaseShardGate(normalizedKey, gate, entered);
+        }
+    }
+
+    public async Task ExecuteUnderWorkspaceLockAsync(
+        string ownerKey,
+        Func<CancellationToken, Task> action,
+        CancellationToken cancellationToken)
+    {
+        _ = await ExecuteUnderWorkspaceLockAsync(
+            ownerKey,
+            async ct =>
+            {
+                await action(ct).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public void RecordSessionWorkspaceOwnership(string? sessionId, string? workspaceId, string? ownerKey)
+    {
+        string? trimmedWs = string.IsNullOrWhiteSpace(workspaceId) ? null : workspaceId.Trim();
+        string? trimmedOwner = string.IsNullOrWhiteSpace(ownerKey) ? null : ownerKey.Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedWs) && !string.IsNullOrWhiteSpace(trimmedOwner))
+        {
+            CacheWorkspaceOwnerKey(trimmedWs, trimmedOwner);
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionId) &&
+            !string.IsNullOrWhiteSpace(trimmedWs) &&
+            !string.IsNullOrWhiteSpace(trimmedOwner))
+        {
+            if (_sessionOwnerCache.Count >= MAX_OWNERSHIP_CACHE_ENTRIES && !_sessionOwnerCache.ContainsKey(sessionId.Trim()))
+            {
+                foreach (string staleKey in _sessionOwnerCache.Keys.Take(MAX_OWNERSHIP_CACHE_ENTRIES / 2))
+                {
+                    _sessionOwnerCache.TryRemove(staleKey, out _);
+                }
+            }
+
+            _sessionOwnerCache[sessionId.Trim()] = (trimmedWs, trimmedOwner);
+        }
+    }
+
+    public bool TryGetCachedOwnerKeyForSession(string? sessionId, out string? ownerKey)
+    {
+        ownerKey = null;
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        if (_sessionOwnerCache.TryGetValue(sessionId.Trim(), out (string WorkspaceId, string OwnerKey) entry) &&
+            !string.IsNullOrWhiteSpace(entry.OwnerKey))
+        {
+            ownerKey = entry.OwnerKey;
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool TryGetCachedOwnerKeyForWorkspace(string? workspaceId, out string? ownerKey)
+    {
+        ownerKey = null;
+        if (string.IsNullOrWhiteSpace(workspaceId))
+        {
+            return false;
+        }
+
+        return _workspaceOwnerKeyCache.TryGetValue(workspaceId.Trim(), out ownerKey) &&
+               !string.IsNullOrWhiteSpace(ownerKey);
+    }
+
+    public async Task<(string OwnerKey, bool? KnownManagedFromListing)> ResolveWorkspaceOwnerKeyAsync(
+        string workspaceId,
+        CancellationToken cancellationToken)
+    {
+        string trimmedWsId = workspaceId.Trim();
+        if (_workspaceOwnerKeyCache.TryGetValue(trimmedWsId, out string? cachedOwnerKey) &&
+            !string.IsNullOrWhiteSpace(cachedOwnerKey))
+        {
+            return (cachedOwnerKey, null);
+        }
+
+        try
+        {
+            PaseoCliResult list = await _cliRunner
+                .RunAsync(["workspace", "ls", "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (list.IsSuccess && !string.IsNullOrWhiteSpace(list.StdOut))
+            {
+                string? workspaceName = TryFindWorkspaceName(list.StdOut, trimmedWsId);
+                string? parsedOwnerKey = TryParseOwnerKeyFromWorkspaceTitle(workspaceName);
+                bool isManaged = IsManagedWorkspaceTitle(workspaceName);
+                if (!string.IsNullOrWhiteSpace(parsedOwnerKey))
+                {
+                    CacheWorkspaceOwnerKey(trimmedWsId, parsedOwnerKey);
+                    return (parsedOwnerKey, isManaged);
+                }
+
+                return (BuildFallbackWorkspaceOwnerKey(trimmedWsId), isManaged);
+            }
+        }
+        catch
+        {
+            // 查询失败时回退至 ws:{workspaceId} 分片键。
+        }
+
+        return (BuildFallbackWorkspaceOwnerKey(trimmedWsId), null);
     }
 
     public async Task<(string? WorkspaceId, bool NewlyCreated)> FindOrCreateTaskWorkspaceAsync(
@@ -27,12 +182,14 @@ internal sealed class PaseoWorkspaceCoordinator
             return (null, false);
         }
 
+        string? ownerKey = taskId > 0 ? BuildTaskOwnerKey(taskId) : null;
         if (taskId > 0)
         {
             string? existingWorkspaceId = await TryFindExistingTaskWorkspaceAsync(taskId, repoWorkingDir, cancellationToken)
                 .ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(existingWorkspaceId))
             {
+                CacheWorkspaceOwnerKey(existingWorkspaceId, ownerKey);
                 return (existingWorkspaceId, false);
             }
         }
@@ -43,9 +200,13 @@ internal sealed class PaseoWorkspaceCoordinator
 
         string? createdWorkspaceId = await CreateTaskWorkspaceAsync(repoWorkingDir, effectiveWorkspaceTitle, cancellationToken)
             .ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(createdWorkspaceId)
-            ? (null, false)
-            : (createdWorkspaceId, true);
+        if (string.IsNullOrWhiteSpace(createdWorkspaceId))
+        {
+            return (null, false);
+        }
+
+        CacheWorkspaceOwnerKey(createdWorkspaceId, ownerKey);
+        return (createdWorkspaceId, true);
     }
 
     public async Task<(string? WorkspaceId, bool NewlyCreated)> FindOrCreateDelegationWorkspaceAsync(
@@ -60,10 +221,12 @@ internal sealed class PaseoWorkspaceCoordinator
         }
 
         string trimmedRootRunId = rootRunId.Trim();
+        string ownerKey = BuildDelegationOwnerKey(trimmedRootRunId);
         string? existingWorkspaceId = await TryFindExistingDelegationWorkspaceAsync(trimmedRootRunId, workingDir, cancellationToken)
             .ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(existingWorkspaceId))
         {
+            CacheWorkspaceOwnerKey(existingWorkspaceId, ownerKey);
             return (existingWorkspaceId, false);
         }
 
@@ -75,9 +238,13 @@ internal sealed class PaseoWorkspaceCoordinator
 
         string? createdWorkspaceId = await CreateTaskWorkspaceAsync(workingDir, effectiveWorkspaceTitle, cancellationToken)
             .ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(createdWorkspaceId)
-            ? (null, false)
-            : (createdWorkspaceId, true);
+        if (string.IsNullOrWhiteSpace(createdWorkspaceId))
+        {
+            return (null, false);
+        }
+
+        CacheWorkspaceOwnerKey(createdWorkspaceId, ownerKey);
+        return (createdWorkspaceId, true);
     }
 
     public async Task<string?> CreateTaskWorkspaceAsync(
@@ -166,6 +333,18 @@ internal sealed class PaseoWorkspaceCoordinator
             _logger.LogDebug(
                 "跳过归档 Paseo 工作区 {WorkspaceId}：未识别为 AgentBoard 专用工单工作区或查询工作区列表失败。",
                 workspaceId);
+            return;
+        }
+
+        await TryArchiveKnownManagedWorkspaceAsync(workspaceId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task TryArchiveKnownManagedWorkspaceAsync(
+        string? workspaceId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId))
+        {
             return;
         }
 
@@ -612,7 +791,7 @@ internal sealed class PaseoWorkspaceCoordinator
 
             foreach (JsonElement item in arrayEl.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.Object)
+                if (item.ValueKind != JsonValueKind.Object || IsItemArchived(item))
                 {
                     continue;
                 }
@@ -631,6 +810,135 @@ internal sealed class PaseoWorkspaceCoordinator
         }
 
         return null;
+    }
+
+    internal static string BuildTaskOwnerKey(long taskId) => $"task:{taskId.ToString(CultureInfo.InvariantCulture)}";
+
+    internal static string BuildDelegationOwnerKey(string rootRunId) => $"wfd:{rootRunId.Trim()}";
+
+    internal static string BuildFallbackWorkspaceOwnerKey(string workspaceId) => $"ws:{workspaceId.Trim()}";
+
+    internal static string? TryParseOwnerKeyFromWorkspaceTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return null;
+        }
+
+        int wfdStart = title.IndexOf(AdapterConsts.PASEO_DELEGATION_WORKSPACE_MARKER_PREFIX, StringComparison.Ordinal);
+        if (wfdStart >= 0)
+        {
+            int valueStart = wfdStart + AdapterConsts.PASEO_DELEGATION_WORKSPACE_MARKER_PREFIX.Length;
+            int wfdEnd = title.IndexOf(']', valueStart);
+            if (wfdEnd > valueStart)
+            {
+                string rootRunId = title[valueStart..wfdEnd].Trim();
+                if (!string.IsNullOrWhiteSpace(rootRunId))
+                {
+                    return BuildDelegationOwnerKey(rootRunId);
+                }
+            }
+        }
+
+        int searchFrom = 0;
+        while (searchFrom < title.Length)
+        {
+            int taskStart = title.IndexOf("[#", searchFrom, StringComparison.Ordinal);
+            if (taskStart < 0)
+            {
+                break;
+            }
+
+            int idStart = taskStart + 2;
+            int taskEnd = title.IndexOf(']', idStart);
+            if (taskEnd < 0)
+            {
+                break;
+            }
+
+            string candidate = title[idStart..taskEnd].Trim();
+            if (long.TryParse(candidate, NumberStyles.None, CultureInfo.InvariantCulture, out long taskId) && taskId > 0)
+            {
+                return BuildTaskOwnerKey(taskId);
+            }
+
+            searchFrom = taskEnd + 1;
+        }
+
+        return null;
+    }
+
+    private void CacheWorkspaceOwnerKey(string? workspaceId, string? ownerKey)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId) || string.IsNullOrWhiteSpace(ownerKey))
+        {
+            return;
+        }
+
+        string trimmedWs = workspaceId.Trim();
+        if (_workspaceOwnerKeyCache.Count >= MAX_OWNERSHIP_CACHE_ENTRIES && !_workspaceOwnerKeyCache.ContainsKey(trimmedWs))
+        {
+            foreach (string staleKey in _workspaceOwnerKeyCache.Keys.Take(MAX_OWNERSHIP_CACHE_ENTRIES / 2))
+            {
+                _workspaceOwnerKeyCache.TryRemove(staleKey, out _);
+            }
+        }
+
+        _workspaceOwnerKeyCache[trimmedWs] = ownerKey.Trim();
+    }
+
+    private RefCountedAsyncLock AcquireShardGate(string ownerKey)
+    {
+        lock (_shardMapLock)
+        {
+            while (true)
+            {
+                RefCountedAsyncLock gate = _workspaceShardLocks.GetOrAdd(ownerKey, static _ => new RefCountedAsyncLock());
+                if (gate.TryAddRef())
+                {
+                    return gate;
+                }
+
+                _workspaceShardLocks.TryRemove(new KeyValuePair<string, RefCountedAsyncLock>(ownerKey, gate));
+            }
+        }
+    }
+
+    private void ReleaseShardGate(string ownerKey, RefCountedAsyncLock gate, bool enteredSemaphore)
+    {
+        if (enteredSemaphore)
+        {
+            gate.ReleaseSemaphore();
+        }
+
+        lock (_shardMapLock)
+        {
+            // 仅当当前调用方是最后一个引用时才退役移除，彻底避免正在等待同一分片的并发调用方分裂成两把锁。
+            if (gate.RefCount == 1)
+            {
+                gate.MarkRetired();
+                _workspaceShardLocks.TryRemove(new KeyValuePair<string, RefCountedAsyncLock>(ownerKey, gate));
+            }
+
+            gate.ReleaseRef();
+        }
+    }
+
+    private static string NormalizeOwnerKey(string ownerKey) =>
+        string.IsNullOrWhiteSpace(ownerKey) ? "ws:default" : ownerKey.Trim();
+
+    private sealed class LifecycleOperationScope(PaseoWorkspaceCoordinator coordinator) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                Interlocked.Increment(ref coordinator._workspaceLifecycleEpoch);
+                Interlocked.Decrement(ref coordinator._activeLifecycleOps);
+            }
+        }
     }
 
     internal static string BuildDelegationWorkspaceMarker(string rootRunId) =>

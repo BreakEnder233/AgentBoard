@@ -20,6 +20,10 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
     private readonly ILogger _logger;
     private readonly Lock _modelsLock = new();
     private IReadOnlyList<AdapterModelOption> _cachedCliModels = [];
+    private long _modelRefreshSeq;
+    private long _latestAppliedModelRefreshSeq;
+    private long _connectRequestSeq;
+    private long _latestAppliedConnectSeq;
 
     public AntigravityHarnessAdapter(
         AntigravityConnectionStore connectionStore,
@@ -45,6 +49,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         SupportsInterruptWithoutArchive = false,
         SupportsSessionResume = false,
         SupportsLiveSteering = true,
+        SupportsAuthoritativeSessionLookup = true,
         SteeringDegradationReason = null,
         PromptProfile = HarnessPromptProfile.Antigravity
     };
@@ -146,20 +151,27 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
     {
         if (_modelDiscoverer is not null)
         {
+            long refreshSeq = Interlocked.Increment(ref _modelRefreshSeq);
+            long storeGenerationBefore = _connectionStore.CurrentGeneration;
             try
             {
                 IReadOnlyList<AdapterModelOption> discovered = await _modelDiscoverer(cancellationToken).ConfigureAwait(false);
                 if (discovered.Count > 0)
                 {
+                    bool appliedCache = false;
                     lock (_modelsLock)
                     {
-                        _cachedCliModels = discovered.ToList();
+                        if (refreshSeq >= _latestAppliedModelRefreshSeq)
+                        {
+                            _latestAppliedModelRefreshSeq = refreshSeq;
+                            _cachedCliModels = discovered.ToList();
+                            appliedCache = true;
+                        }
                     }
 
-                    AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
-                    if (info.IsConfigured)
+                    if (appliedCache)
                     {
-                        _connectionStore.Update(info.LsAddress, info.CsrfToken, info.ProjectId, info.EnvironmentId, discovered);
+                        _connectionStore.TryUpdateSyncedModelsIfGeneration(storeGenerationBefore, discovered);
                     }
                 }
             }
@@ -737,11 +749,11 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         bool clearOnFailure = true,
         CancellationToken cancellationToken = default)
     {
-        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        (AntigravityConnectionInfo info, long snapshotGeneration) = _connectionStore.GetSnapshotWithGeneration();
         if (!info.IsConfigured)
         {
             _connectionStore.ReloadFromEnvironmentOrStorage();
-            info = _connectionStore.GetSnapshot();
+            (info, snapshotGeneration) = _connectionStore.GetSnapshotWithGeneration();
         }
 
         if (!info.IsConfigured)
@@ -767,16 +779,19 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             };
         }
 
+        bool cleared = false;
         if (clearOnFailure)
         {
-            _connectionStore.Clear(deletePersistedFile: true);
+            // 代次 CAS 保护：仅当期间无新连接写入时才清理失效连接，杜绝过期探活抹掉并发新连接。
+            cleared = _connectionStore.TryClearIfGeneration(snapshotGeneration, deletePersistedFile: true);
         }
 
+        AntigravityConnectionInfo latest = _connectionStore.GetSnapshot();
         return new AntigravityProbeResult
         {
             Connected = false,
-            LsAddress = clearOnFailure ? string.Empty : info.LsAddress,
-            ProjectId = clearOnFailure ? string.Empty : info.ProjectId,
+            LsAddress = cleared ? string.Empty : latest.LsAddress,
+            ProjectId = cleared ? string.Empty : latest.ProjectId,
             StatusSummary = StatusSummary,
             Message = detail
         };
@@ -799,6 +814,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             };
         }
 
+        long connectSeq = Interlocked.Increment(ref _connectRequestSeq);
         AntigravityConnectionInfo candidate = new()
         {
             LsAddress = lsAddress.Trim()
@@ -822,14 +838,33 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             };
         }
 
-        _connectionStore.Update(candidate.LsAddress, candidate.CsrfToken, candidate.ProjectId, candidate.EnvironmentId);
+        bool shouldApply;
+        lock (_modelsLock)
+        {
+            if (connectSeq >= _latestAppliedConnectSeq)
+            {
+                _latestAppliedConnectSeq = connectSeq;
+                shouldApply = true;
+            }
+            else
+            {
+                shouldApply = false;
+            }
+        }
+
+        if (shouldApply)
+        {
+            _connectionStore.Update(candidate.LsAddress, candidate.CsrfToken, candidate.ProjectId, candidate.EnvironmentId);
+        }
+
+        AntigravityConnectionInfo effective = shouldApply ? candidate : _connectionStore.GetSnapshot();
         return new AntigravityProbeResult
         {
             Connected = true,
-            LsAddress = candidate.LsAddress,
-            ProjectId = candidate.ProjectId,
+            LsAddress = effective.LsAddress,
+            ProjectId = effective.ProjectId,
             StatusSummary = StatusSummary,
-            Message = $"已成功连接 Antigravity（{candidate.LsAddress}）"
+            Message = $"已成功连接 Antigravity（{effective.LsAddress}）"
         };
     }
 

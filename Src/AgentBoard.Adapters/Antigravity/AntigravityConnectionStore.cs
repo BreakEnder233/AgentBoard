@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
@@ -9,6 +10,7 @@ namespace AgentBoard.Adapters.Antigravity;
 
 public sealed class AntigravityConnectionStore
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -22,6 +24,7 @@ public sealed class AntigravityConnectionStore
     private List<AdapterModelOption> _syncedModels = [];
     private string _lastKnownProjectId = string.Empty;
     private string _lastKnownEnvironmentId = string.Empty;
+    private long _generation;
 
     public AntigravityConnectionStore()
         : this(null, null)
@@ -62,20 +65,41 @@ public sealed class AntigravityConnectionStore
         }
     }
 
+    public long CurrentGeneration
+    {
+        get
+        {
+            lock (_syncRoot)
+            {
+                return _generation;
+            }
+        }
+    }
+
     public AntigravityConnectionInfo GetSnapshot()
     {
         lock (_syncRoot)
         {
-            return new AntigravityConnectionInfo
-            {
-                LsAddress = _current.LsAddress,
-                CsrfToken = _current.CsrfToken,
-                ProjectId = _current.ProjectId,
-                EnvironmentId = _current.EnvironmentId,
-                UpdatedAtUtc = _current.UpdatedAtUtc
-            };
+            return CloneCurrentLocked();
         }
     }
+
+    public (AntigravityConnectionInfo Snapshot, long Generation) GetSnapshotWithGeneration()
+    {
+        lock (_syncRoot)
+        {
+            return (CloneCurrentLocked(), _generation);
+        }
+    }
+
+    private AntigravityConnectionInfo CloneCurrentLocked() => new()
+    {
+        LsAddress = _current.LsAddress,
+        CsrfToken = _current.CsrfToken,
+        ProjectId = _current.ProjectId,
+        EnvironmentId = _current.EnvironmentId,
+        UpdatedAtUtc = _current.UpdatedAtUtc
+    };
 
     public IReadOnlyList<AdapterModelOption> GetSyncedModels()
     {
@@ -148,6 +172,7 @@ public sealed class AntigravityConnectionStore
                 EnvironmentId = nextEnvironmentId,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
+            _generation++;
             RecordLastKnownLocked(nextProjectId, nextEnvironmentId);
 
             if (nextModels is not null)
@@ -155,6 +180,53 @@ public sealed class AntigravityConnectionStore
                 _syncedModels = nextModels;
             }
 
+            SavePersistedLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 代次 CAS 更新已同步模型列表：仅当连接代次未变更且仍处于已连接状态时生效，
+    /// 防止过期模型刷新回写覆盖新建立的连接或已清理状态。
+    /// </summary>
+    public bool TryUpdateSyncedModelsIfGeneration(long expectedGeneration, IReadOnlyList<AdapterModelOption> syncedModels)
+    {
+        if (syncedModels is null || syncedModels.Count == 0)
+        {
+            return false;
+        }
+
+        List<AdapterModelOption> nextModels = syncedModels
+            .Where(m => !string.IsNullOrWhiteSpace(m.ModelId))
+            .Select((m, idx) => new AdapterModelOption
+            {
+                AdapterName = AdapterConsts.ADAPTER_ANTIGRAVITY,
+                ModelId = m.ModelId.Trim(),
+                DisplayName = string.IsNullOrWhiteSpace(m.DisplayName) ? m.ModelId.Trim() : m.DisplayName.Trim(),
+                Description = m.Description?.Trim() ?? string.Empty,
+                Source = "antigravity-sync",
+                IsCustom = false,
+                SortOrder = idx
+            })
+            .ToList();
+        if (nextModels.Count == 0)
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            if (_generation != expectedGeneration || !_current.IsConfigured)
+            {
+                return false;
+            }
+
+            if (AreModelsEqual(_syncedModels, nextModels))
+            {
+                return true;
+            }
+
+            _syncedModels = nextModels;
             SavePersistedLocked();
             return true;
         }
@@ -168,6 +240,7 @@ public sealed class AntigravityConnectionStore
             if (envInfo.IsConfigured)
             {
                 _current = envInfo;
+                _generation++;
                 RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
                 SavePersistedLocked();
                 return true;
@@ -177,40 +250,64 @@ public sealed class AntigravityConnectionStore
         }
     }
 
+    /// <summary>
+    /// 代次 CAS 清理连接：仅当当前代次仍等于探活发起时观测到的代次才执行清理，
+    /// 防止过期探活失败误清并发新建立的连接。
+    /// </summary>
+    public bool TryClearIfGeneration(long expectedGeneration, bool deletePersistedFile = true, bool preserveLastKnownProject = true)
+    {
+        lock (_syncRoot)
+        {
+            if (_generation != expectedGeneration)
+            {
+                return false;
+            }
+
+            ClearCoreLocked(deletePersistedFile, preserveLastKnownProject);
+            return true;
+        }
+    }
+
     public void Clear(bool deletePersistedFile = true, bool preserveLastKnownProject = true)
     {
         lock (_syncRoot)
         {
-            if (preserveLastKnownProject)
-            {
-                RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
-            }
-            else
-            {
-                _lastKnownProjectId = string.Empty;
-                _lastKnownEnvironmentId = string.Empty;
-            }
+            ClearCoreLocked(deletePersistedFile, preserveLastKnownProject);
+        }
+    }
 
-            _current = new AntigravityConnectionInfo
-            {
-                LsAddress = string.Empty,
-                CsrfToken = string.Empty,
-                ProjectId = string.Empty,
-                EnvironmentId = string.Empty,
-                UpdatedAtUtc = DateTimeOffset.UtcNow
-            };
-            _syncedModels = [];
+    private void ClearCoreLocked(bool deletePersistedFile, bool preserveLastKnownProject)
+    {
+        if (preserveLastKnownProject)
+        {
+            RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
+        }
+        else
+        {
+            _lastKnownProjectId = string.Empty;
+            _lastKnownEnvironmentId = string.Empty;
+        }
 
-            if (deletePersistedFile && !string.IsNullOrWhiteSpace(_persistenceFilePath) && File.Exists(_persistenceFilePath))
+        _current = new AntigravityConnectionInfo
+        {
+            LsAddress = string.Empty,
+            CsrfToken = string.Empty,
+            ProjectId = string.Empty,
+            EnvironmentId = string.Empty,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+        _syncedModels = [];
+        _generation++;
+
+        if (deletePersistedFile && !string.IsNullOrWhiteSpace(_persistenceFilePath) && File.Exists(_persistenceFilePath))
+        {
+            try
             {
-                try
-                {
-                    File.Delete(_persistenceFilePath);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "删除 Antigravity 持久化连接文件失败：{Path}", _persistenceFilePath);
-                }
+                File.Delete(_persistenceFilePath);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "删除 Antigravity 持久化连接文件失败：{Path}", _persistenceFilePath);
             }
         }
     }
@@ -306,7 +403,12 @@ public sealed class AntigravityConnectionStore
 
         try
         {
-            string json = File.ReadAllText(_persistenceFilePath);
+            string? json = ReadAllTextSharedWithRetry(_persistenceFilePath);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return false;
+            }
+
             PersistedAntigravityConnection? persisted = JsonSerializer.Deserialize<PersistedAntigravityConnection>(json, JsonOptions);
             if (persisted is null || string.IsNullOrWhiteSpace(persisted.LsAddress) || string.IsNullOrWhiteSpace(persisted.CsrfToken))
             {
@@ -321,6 +423,7 @@ public sealed class AntigravityConnectionStore
                 EnvironmentId = persisted.EnvironmentId?.Trim() ?? string.Empty,
                 UpdatedAtUtc = persisted.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : persisted.UpdatedAtUtc
             };
+            _generation++;
             RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
 
             if (persisted.SyncedModels is { Count: > 0 })
@@ -376,13 +479,75 @@ public sealed class AntigravityConnectionStore
 
             string json = JsonSerializer.Serialize(payload, JsonOptions);
             string tempPath = $"{_persistenceFilePath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tempPath, json);
-            File.Move(tempPath, _persistenceFilePath, overwrite: true);
+            try
+            {
+                File.WriteAllText(tempPath, json, Utf8NoBom);
+                MoveFileOverwriteWithRetry(tempPath, _persistenceFilePath);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // 忽略临时文件清理失败。
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "持久化 Antigravity 连接配置失败：{Path}", _persistenceFilePath);
         }
+    }
+
+    private static string? ReadAllTextSharedWithRetry(string path)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using StreamReader reader = new(stream, Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+            catch (UnauthorizedAccessException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+        }
+
+        return null;
+    }
+
+    private static void MoveFileOverwriteWithRetry(string sourceTempPath, string destinationPath)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                File.Move(sourceTempPath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+            catch (UnauthorizedAccessException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+        }
+
+        File.Move(sourceTempPath, destinationPath, overwrite: true);
     }
 
     private sealed class PersistedAntigravityConnection

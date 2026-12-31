@@ -33,7 +33,8 @@ internal sealed class CliStdoutDrainAndParser
 
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionLastOutput = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long Generation, Task DrainTask)> _stdoutDrainTasks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _sessionDrainGenerations = new(StringComparer.Ordinal);
 
     public CliStdoutDrainAndParser(
         string adapterName,
@@ -68,17 +69,33 @@ internal sealed class CliStdoutDrainAndParser
             (_, existing) => AdapterUsageParser.CombineSessionUsage(sessionId, existing, usage));
     }
 
+    public bool RemoveSessionCache(string sessionId, long invalidationGeneration)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        string key = sessionId.Trim();
+        AdvanceGeneration(key, invalidationGeneration);
+
+        bool removed = _sessionUsage.TryRemove(key, out _);
+        removed |= _sessionLastOutput.TryRemove(key, out _);
+        removed |= _stdoutDrainTasks.TryRemove(key, out _);
+        return removed;
+    }
+
     public async Task WaitForDrainBoundedAsync(
         string sessionId,
         TimeSpan timeout,
         CancellationToken cancellationToken,
         string timeoutLogTemplate)
     {
-        if (_stdoutDrainTasks.TryGetValue(sessionId, out Task? drainTask) && !drainTask.IsCompleted)
+        if (_stdoutDrainTasks.TryGetValue(sessionId, out (long Generation, Task DrainTask) entry) && !entry.DrainTask.IsCompleted)
         {
             try
             {
-                await drainTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                await entry.DrainTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -96,7 +113,7 @@ internal sealed class CliStdoutDrainAndParser
         bool processStillRunning,
         CancellationToken cancellationToken)
     {
-        if (_stdoutDrainTasks.TryGetValue(sessionId, out Task? drainTask) && !drainTask.IsCompleted)
+        if (_stdoutDrainTasks.TryGetValue(sessionId, out (long Generation, Task DrainTask) entry) && !entry.DrainTask.IsCompleted)
         {
             // 若子进程仍在运行（例如卡在 wf advance 等待服务端返回）且流式回调已实时捕获用量，
             // 仅做极短等待即刻返回实时快照，避免 500ms 阻塞；进程已退出或尚无实时快照时等待至多 500ms 排空尾行。
@@ -105,7 +122,7 @@ internal sealed class CliStdoutDrainAndParser
                 : TimeSpan.FromMilliseconds(500);
             try
             {
-                await drainTask.WaitAsync(waitBudget, cancellationToken).ConfigureAwait(false);
+                await entry.DrainTask.WaitAsync(waitBudget, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -120,35 +137,46 @@ internal sealed class CliStdoutDrainAndParser
 
     public async Task WaitForDrainToCompletionAsync(string sessionId, CancellationToken cancellationToken)
     {
-        if (_stdoutDrainTasks.TryGetValue(sessionId, out Task? drainTask) && !drainTask.IsCompleted)
+        if (_stdoutDrainTasks.TryGetValue(sessionId, out (long Generation, Task DrainTask) entry) && !entry.DrainTask.IsCompleted)
         {
-            await drainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await entry.DrainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
     public void TrackStdoutDrain(
         string sessionId,
-        Process process,
-        int? startedPid,
+        RefCountedProcessHandle handle,
         string entryKey,
         Action<string, string> onNativeSessionIdCaptured,
-        Action<string, Process, int?, string> onProcessExited,
+        Action<string, RefCountedProcessHandle, string> onProcessExited,
         Action<string, AdapterSessionUsage?> onSessionProcessExited)
     {
+        long launchGeneration = handle.LaunchGeneration;
+        AdvanceGeneration(sessionId, launchGeneration);
+
+        if (!handle.TryAddRef())
+        {
+            return;
+        }
+
         AdapterSessionUsage? baselineUsage = _sessionUsage.TryGetValue(sessionId, out AdapterSessionUsage? existing)
             ? existing
             : null;
         Task drainTask = DrainStdoutForUsageAsync(
-            process,
+            handle,
             _adapterName,
             sessionId,
-            startedPid,
             entryKey,
             baselineUsage,
             onNativeSessionIdCaptured,
             onProcessExited,
             onSessionProcessExited);
-        _stdoutDrainTasks[sessionId] = drainTask;
+        _stdoutDrainTasks.AddOrUpdate(
+            sessionId,
+            (launchGeneration, drainTask),
+            (_, existingEntry) => existingEntry.Generation > launchGeneration
+                ? existingEntry
+                : (launchGeneration, drainTask));
     }
 
     public static AdapterSessionUsage? TryParseCliUsageOutput(string adapterName, string sessionId, string? outputText)
@@ -219,21 +247,26 @@ internal sealed class CliStdoutDrainAndParser
     }
 
     private async Task DrainStdoutForUsageAsync(
-        Process process,
+        RefCountedProcessHandle handle,
         string adapterName,
         string sessionId,
-        int? startedPid,
         string entryKey,
         AdapterSessionUsage? baselineUsage,
         Action<string, string> onNativeSessionIdCaptured,
-        Action<string, Process, int?, string> onProcessExited,
+        Action<string, RefCountedProcessHandle, string> onProcessExited,
         Action<string, AdapterSessionUsage?> onSessionProcessExited)
     {
+        long launchGeneration = handle.LaunchGeneration;
         AdapterUsageParser.CliUsageStreamAccumulator streamAccumulator = new(adapterName, sessionId);
         try
         {
             void OnOutputLine(string line)
             {
+                if (!IsCurrentGeneration(sessionId, launchGeneration))
+                {
+                    return;
+                }
+
                 if (_captureNativeSessionIdFromOutput &&
                     TryExtractNativeSessionIdFromLine(line, out string nativeId))
                 {
@@ -242,6 +275,11 @@ internal sealed class CliStdoutDrainAndParser
 
                 if (streamAccumulator.TryProcessLine(line, out AdapterSessionUsage? processUsage, out string? unpackedResult))
                 {
+                    if (!IsCurrentGeneration(sessionId, launchGeneration))
+                    {
+                        return;
+                    }
+
                     if (processUsage is not null)
                     {
                         AdapterSessionUsage combined = AdapterUsageParser.CombineSessionUsage(sessionId, baselineUsage, processUsage);
@@ -255,28 +293,31 @@ internal sealed class CliStdoutDrainAndParser
                 }
             }
 
-            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream, OnOutputLine);
-            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream, OnOutputLine);
+            Task<string?> stdoutTask = ReadTailTextAsync(handle.Process.StandardOutput.BaseStream, OnOutputLine);
+            Task<string?> stderrTask = ReadTailTextAsync(handle.Process.StandardError.BaseStream, OnOutputLine);
             string?[] texts = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
 
-            string? unpackedFinalText = streamAccumulator.UnpackedResultText;
-            string? primaryText = !string.IsNullOrWhiteSpace(unpackedFinalText)
-                ? unpackedFinalText
-                : (!string.IsNullOrWhiteSpace(texts[0]) ? texts[0] : texts[1]);
-            if (!string.IsNullOrWhiteSpace(primaryText))
+            if (IsCurrentGeneration(sessionId, launchGeneration))
             {
-                TryRecordSessionLastOutput(sessionId, primaryText);
-            }
-
-            // EOF 若流式已采集到结构化用量，严禁再用 tail 二次解析叠加
-            if (!streamAccumulator.HasStructuredUsage)
-            {
-                AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
-                    ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);
-                if (parsed is not null)
+                string? unpackedFinalText = streamAccumulator.UnpackedResultText;
+                string? primaryText = !string.IsNullOrWhiteSpace(unpackedFinalText)
+                    ? unpackedFinalText
+                    : (!string.IsNullOrWhiteSpace(texts[0]) ? texts[0] : texts[1]);
+                if (!string.IsNullOrWhiteSpace(primaryText))
                 {
-                    AdapterSessionUsage combined = AdapterUsageParser.CombineSessionUsage(sessionId, baselineUsage, parsed);
-                    SetSessionUsageSnapshot(sessionId, combined);
+                    TryRecordSessionLastOutput(sessionId, primaryText);
+                }
+
+                // EOF 若流式已采集到结构化用量，严禁再用 tail 二次解析叠加
+                if (!streamAccumulator.HasStructuredUsage)
+                {
+                    AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
+                        ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);
+                    if (parsed is not null)
+                    {
+                        AdapterSessionUsage combined = AdapterUsageParser.CombineSessionUsage(sessionId, baselineUsage, parsed);
+                        SetSessionUsageSnapshot(sessionId, combined);
+                    }
                 }
             }
         }
@@ -286,19 +327,12 @@ internal sealed class CliStdoutDrainAndParser
         }
         finally
         {
-            bool shouldDisposeProcess = false;
             try
             {
-                if (!process.HasExited)
+                bool exited = await handle.WaitForExitBoundedAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+                if (exited)
                 {
-                    using CancellationTokenSource exitCts = new(TimeSpan.FromSeconds(1));
-                    await process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
-                }
-
-                if (process.HasExited)
-                {
-                    onProcessExited(sessionId, process, startedPid, entryKey);
-                    shouldDisposeProcess = true;
+                    onProcessExited(sessionId, handle, entryKey);
                 }
             }
             catch (Exception ex)
@@ -308,10 +342,13 @@ internal sealed class CliStdoutDrainAndParser
 
             try
             {
-                AdapterSessionUsage? finalUsage = _sessionUsage.TryGetValue(sessionId, out AdapterSessionUsage? latest)
-                    ? latest
-                    : null;
-                onSessionProcessExited(sessionId, finalUsage);
+                if (IsCurrentGeneration(sessionId, launchGeneration))
+                {
+                    AdapterSessionUsage? finalUsage = _sessionUsage.TryGetValue(sessionId, out AdapterSessionUsage? latest)
+                        ? latest
+                        : null;
+                    onSessionProcessExited(sessionId, finalUsage);
+                }
             }
             catch (Exception ex)
             {
@@ -319,20 +356,23 @@ internal sealed class CliStdoutDrainAndParser
             }
             finally
             {
-                // 严禁在 EOF、用量/thread_id 解析与 SessionProcessExited 回调完成前提前 Dispose 进程句柄。
-                if (shouldDisposeProcess)
-                {
-                    try
-                    {
-                        process.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "回收 CLI 会话 {SessionId} 进程句柄时发生异常。", sessionId);
-                    }
-                }
+                // 仅释放排空任务持有的引用；若子进程提前关管道但尚未退出，追踪表仍持有 1 个引用，待 Exited 后自动回收，零泄漏且零提前 Dispose。
+                handle.ReleaseRef();
             }
         }
+    }
+
+    private void AdvanceGeneration(string sessionId, long generation)
+    {
+        _sessionDrainGenerations.AddOrUpdate(
+            sessionId,
+            generation,
+            (_, current) => generation > current ? generation : current);
+    }
+
+    private bool IsCurrentGeneration(string sessionId, long launchGeneration)
+    {
+        return !_sessionDrainGenerations.TryGetValue(sessionId, out long current) || current <= launchGeneration;
     }
 
     private void SetSessionUsageSnapshot(string sessionId, AdapterSessionUsage usage)

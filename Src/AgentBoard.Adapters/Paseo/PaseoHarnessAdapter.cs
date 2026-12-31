@@ -19,12 +19,12 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private readonly PaseoPromptFileStore _promptFileStore;
     private readonly string _fallbackWorkingDir;
     private readonly object _probeLock = new();
-    private readonly SemaphoreSlim _workspaceArchiveGate = new(1, 1);
     private DaemonProbeSnapshot? _cachedProbe;
     private bool _probeInFlight;
 
     internal TimeSpan UsageBackfillMaxWait { get; init; } = TimeSpan.FromSeconds(30);
     internal TimeSpan UsageBackfillPollInterval { get; init; } = TimeSpan.FromSeconds(1);
+    internal int ActiveWorkspaceShardLockCount => _workspaceCoordinator.ActiveShardLockCount;
 
     public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "", ILogger? logger = null)
     {
@@ -47,6 +47,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
         SupportsLiveSteering = true,
+        SupportsAuthoritativeSessionLookup = true,
         SteeringDegradationReason = null,
         PromptProfile = HarnessPromptProfile.Paseo
     };
@@ -157,7 +158,51 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         string? effectiveRootRunId = isDelegation
             ? (!string.IsNullOrWhiteSpace(delegation!.RootRunId) ? delegation.RootRunId.Trim() : delegation.RunId.Trim())
             : null;
+        string? shardOwnerKey = isDelegation
+            ? PaseoWorkspaceCoordinator.BuildDelegationOwnerKey(effectiveRootRunId!)
+            : (task!.Id > 0 ? PaseoWorkspaceCoordinator.BuildTaskOwnerKey(task.Id) : null);
 
+        using IDisposable lifecycleScope = _workspaceCoordinator.EnterLifecycleOperationScope();
+        if (!string.IsNullOrWhiteSpace(shardOwnerKey))
+        {
+            return await _workspaceCoordinator.ExecuteUnderWorkspaceLockAsync(
+                shardOwnerKey,
+                ct => LaunchSessionUnderWorkspaceGuardAsync(
+                    request,
+                    isDelegation,
+                    delegation,
+                    task,
+                    repoWorkingDir,
+                    effectiveWorkingDir,
+                    effectiveRootRunId,
+                    shardOwnerKey,
+                    ct),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return await LaunchSessionUnderWorkspaceGuardAsync(
+            request,
+            isDelegation,
+            delegation,
+            task,
+            repoWorkingDir,
+            effectiveWorkingDir,
+            effectiveRootRunId,
+            shardOwnerKey: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<AdapterLaunchResult> LaunchSessionUnderWorkspaceGuardAsync(
+        AdapterLaunchRequest request,
+        bool isDelegation,
+        DelegationLaunchContext? delegation,
+        TaskItem? task,
+        string repoWorkingDir,
+        string effectiveWorkingDir,
+        string? effectiveRootRunId,
+        string? shardOwnerKey,
+        CancellationToken cancellationToken)
+    {
         // Task 模式按 [#taskId] 复用工单工作区；Delegation 模式按 [WFD-ROOT:<rootRunId>] 复用可自动归档的临时只读工作区，
         // 彻底杜绝 taskId<=0 导致的永久工作区泄漏。
         (string? taskWorkspaceId, bool workspaceNewlyCreated) = isDelegation
@@ -302,6 +347,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             }
 
             createdAgentId = agentId;
+            _workspaceCoordinator.RecordSessionWorkspaceOwnership(agentId, taskWorkspaceId, shardOwnerKey);
 
             return new AdapterLaunchResult
             {
@@ -557,35 +603,104 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             return false;
         }
 
-        // 先归档当前会话，再在串行门控内复核同工作区是否仍存在其他活跃会话，
-        // 避免同一 [WFD-ROOT:*] 共享工作区下多个兄弟会话并发归档时互相观测为活跃而导致工作区永久泄漏。
+        using IDisposable lifecycleScope = _workspaceCoordinator.EnterLifecycleOperationScope();
+
+        // 先归档当前会话，再按规范归属键（task:{taskId} / wfd:{rootRunId}，仅非托管回退 ws:{workspaceId}）分片加锁，
+        // 在锁内复核同工作区是否仍存在其他活跃会话再决定是否归档工作区，彻底消除 Launch/Archive TOCTOU 与兄弟并发归档泄漏，
+        // 同时保持跨工单/跨委派 100% 并发吞吐。
         PaseoCliResult result = await _cliRunner
             .RunAsync(["archive", sessionId, "--force", "--json"], workingDirectory: null, cancellationToken)
             .ConfigureAwait(false);
 
         bool archivedOrAlreadyArchived = result.IsSuccess || IsAlreadyArchivedError(result);
-        if (archivedOrAlreadyArchived)
+        if (!archivedOrAlreadyArchived)
         {
-            await _workspaceArchiveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                (string? workspaceId, bool hasOtherActiveAgents) = await _workspaceCoordinator
-                    .TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(workspaceId) && !hasOtherActiveAgents)
-                {
-                    await _workspaceCoordinator
-                        .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                _workspaceArchiveGate.Release();
-            }
+            return false;
         }
 
-        return archivedOrAlreadyArchived;
+        if (_workspaceCoordinator.TryGetCachedOwnerKeyForSession(sessionId, out string? knownOwnerKey) &&
+            !string.IsNullOrWhiteSpace(knownOwnerKey))
+        {
+            await _workspaceCoordinator.ExecuteUnderWorkspaceLockAsync(
+                knownOwnerKey,
+                async ct =>
+                {
+                    (string? wsId, bool hasOtherActive) = await _workspaceCoordinator
+                        .TryGetAgentWorkspaceOwnershipAsync(sessionId, ct)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(wsId) && !hasOtherActive)
+                    {
+                        await _workspaceCoordinator
+                            .TryArchiveTaskWorkspaceIfOwnedAsync(wsId, ct)
+                            .ConfigureAwait(false);
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        long epochBeforeDiscovery = _workspaceCoordinator.CurrentLifecycleEpoch;
+        (string? workspaceId, bool hasOtherActiveAgents) = await _workspaceCoordinator
+            .TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken)
+            .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(workspaceId))
+        {
+            return true;
+        }
+
+        bool overlappedBeforeLock = _workspaceCoordinator.ActiveLifecycleOpCount > 1 ||
+            _workspaceCoordinator.CurrentLifecycleEpoch != epochBeforeDiscovery;
+        if (hasOtherActiveAgents && !overlappedBeforeLock)
+        {
+            return true;
+        }
+
+        (string ownerKey, bool? knownManagedFromListing) = await _workspaceCoordinator
+            .ResolveWorkspaceOwnerKeyAsync(workspaceId, cancellationToken)
+            .ConfigureAwait(false);
+
+        await _workspaceCoordinator.ExecuteUnderWorkspaceLockAsync(
+            ownerKey,
+            async ct =>
+            {
+                bool contested = _workspaceCoordinator.ActiveLifecycleOpCount > 1 ||
+                    _workspaceCoordinator.CurrentLifecycleEpoch != epochBeforeDiscovery;
+                if (contested)
+                {
+                    (string? freshWorkspaceId, bool freshHasOtherActive) = await _workspaceCoordinator
+                        .TryGetAgentWorkspaceOwnershipAsync(sessionId, ct)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(freshWorkspaceId) && !freshHasOtherActive)
+                    {
+                        await _workspaceCoordinator
+                            .TryArchiveTaskWorkspaceIfOwnedAsync(freshWorkspaceId, ct)
+                            .ConfigureAwait(false);
+                    }
+
+                    return;
+                }
+
+                if (hasOtherActiveAgents)
+                {
+                    return;
+                }
+
+                if (knownManagedFromListing == true)
+                {
+                    await _workspaceCoordinator
+                        .TryArchiveKnownManagedWorkspaceAsync(workspaceId, ct)
+                        .ConfigureAwait(false);
+                }
+                else if (knownManagedFromListing is null)
+                {
+                    await _workspaceCoordinator
+                        .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, ct)
+                        .ConfigureAwait(false);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return true;
     }
 
     public async Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)

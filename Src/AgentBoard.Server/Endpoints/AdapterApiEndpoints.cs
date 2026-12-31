@@ -60,10 +60,9 @@ public static class AdapterApiEndpoints
             string name,
             RegisterRemoteAdapterApiRequest request,
             HarnessAdapterRegistry adapterRegistry,
-            RemoteBridgeConnectionStore connectionStore,
+            AdapterManagementService adapterManagement,
             IHttpClientFactory httpClientFactory,
-            ILogger<RemoteBridgeHarnessAdapter> bridgeLogger,
-            BoardChangeNotifier notifier) =>
+            ILogger<RemoteBridgeHarnessAdapter> bridgeLogger) =>
             ExecuteSafe(() =>
             {
                 string normalizedName = HarnessAdapterRegistry.ValidateDynamicAdapterName(name);
@@ -73,23 +72,8 @@ public static class AdapterApiEndpoints
                 }
 
                 RemoteBridgeRegistration registration = BuildRegistrationFromRequest(normalizedName, request);
-
-                RemoteBridgeHarnessAdapter bridgeAdapter;
-                if (adapterRegistry.TryResolve(normalizedName, out IHarnessAdapter? existing) &&
-                    existing is RemoteBridgeHarnessAdapter existingBridge)
-                {
-                    existingBridge.UpdateRegistration(registration, markAvailable: true);
-                    bridgeAdapter = existingBridge;
-                }
-                else
-                {
-                    bridgeAdapter = new RemoteBridgeHarnessAdapter(registration, httpClientFactory, initiallyAvailable: true, logger: bridgeLogger);
-                    adapterRegistry.RegisterOrUpdateDynamic(bridgeAdapter);
-                }
-
-                RemoteBridgeRegistration snapshot = bridgeAdapter.GetRegistrationSnapshot();
-                connectionStore.Upsert(snapshot);
-                notifier.NotifyChanged($"adapter_registered:{normalizedName}");
+                (RemoteBridgeHarnessAdapter bridgeAdapter, RemoteBridgeRegistration snapshot) =
+                    adapterManagement.RegisterOrUpdateRemoteBridge(registration, httpClientFactory, bridgeLogger);
 
                 return Results.Ok(new
                 {
@@ -110,8 +94,7 @@ public static class AdapterApiEndpoints
         app.MapDelete(ServerConsts.ROUTE_ADAPTER_REGISTER, (
             string name,
             HarnessAdapterRegistry adapterRegistry,
-            RemoteBridgeConnectionStore connectionStore,
-            BoardChangeNotifier notifier) =>
+            AdapterManagementService adapterManagement) =>
             ExecuteSafe(() =>
             {
                 if (adapterRegistry.IsBuiltIn(name))
@@ -119,14 +102,7 @@ public static class AdapterApiEndpoints
                     return Results.BadRequest(new { error = $"适配器 \"{name}\" 为内置适配器，禁止注销。" });
                 }
 
-                bool removedFromRegistry = adapterRegistry.RemoveDynamic(name);
-                bool removedFromStore = connectionStore.Remove(name);
-                bool removed = removedFromRegistry || removedFromStore;
-                if (removed)
-                {
-                    notifier.NotifyChanged($"adapter_unregistered:{name}");
-                }
-
+                bool removed = adapterManagement.UnregisterRemoteBridge(name);
                 return Results.Ok(new { removed, adapterName = name });
             }));
 
@@ -165,6 +141,7 @@ public static class AdapterApiEndpoints
                 supportsInterruptWithoutArchive = caps.SupportsInterruptWithoutArchive,
                 supportsSessionResume = caps.SupportsSessionResume,
                 supportsLiveSteering = caps.SupportsLiveSteering,
+                supportsAuthoritativeSessionLookup = caps.SupportsAuthoritativeSessionLookup,
                 steeringDegradationReason = caps.SteeringDegradationReason
             }
         };
