@@ -1969,13 +1969,8 @@ internal static class CommandRouter
 
             case "bind-wait":
             {
-                long taskId = args.RequireTaskId(2, context);
-                payload["taskId"] = taskId;
-                ParsedCommandArgs.SetIfNotNull(payload, "sessionId", args.GetRawString("session-id") ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null));
-                ParsedCommandArgs.SetIfNotNull(payload, "sessionTitle", args.GetText("session-title", "title"));
-                ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
-                ParsedCommandArgs.SetIfNotNull(payload, "wakeExistingSession", args.GetBool("wake-existing", "wake-existing-session"));
-                return PrintInvokeResult(await client.InvokeToolAsync("board_bind_wait_session", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+                JsonObject bindPayload = BuildBindWaitSessionPayload(args, context, out long taskId);
+                return PrintInvokeResult(await client.InvokeToolAsync("board_bind_wait_session", bindPayload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
             }
 
             case "switch-new":
@@ -1988,6 +1983,50 @@ internal static class CommandRouter
             default:
                 throw new CliUsageException($"不支持的 session 子命令：'{sub}'（支持 attach | bind-wait | switch-new）。");
         }
+    }
+
+    internal static JsonObject BuildBindWaitSessionPayload(
+        ParsedCommandArgs args,
+        ResolvedCliContext context,
+        out long taskId)
+    {
+        JsonObject payload = args.CreateArgsBuilder();
+        taskId = args.RequireTaskId(2, context);
+        payload["taskId"] = taskId;
+
+        string? explicitSessionId = args.GetRawString("session-id")
+            ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null);
+        if (!string.IsNullOrWhiteSpace(explicitSessionId))
+        {
+            payload["sessionId"] = explicitSessionId.Trim();
+        }
+        else if (!HasNonEmptyStringProperty(payload, "sessionId"))
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "sessionId", context.SessionId);
+        }
+
+        ParsedCommandArgs.SetIfNotNull(payload, "sessionTitle", args.GetText("session-title", "title"));
+
+        string? explicitAdapterName = args.GetRawString("adapter", "adapter-name");
+        if (!string.IsNullOrWhiteSpace(explicitAdapterName))
+        {
+            payload["adapterName"] = explicitAdapterName.Trim();
+        }
+        else if (!HasNonEmptyStringProperty(payload, "adapterName"))
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "adapterName", context.AdapterName);
+        }
+
+        ParsedCommandArgs.SetIfNotNull(payload, "wakeExistingSession", args.GetBool("wake-existing", "wake-existing-session"));
+        return payload;
+    }
+
+    private static bool HasNonEmptyStringProperty(JsonObject payload, string propertyName)
+    {
+        return payload.TryGetPropertyValue(propertyName, out JsonNode? node)
+            && node is JsonValue val
+            && val.TryGetValue<string>(out string? text)
+            && !string.IsNullOrWhiteSpace(text);
     }
 
     private static async Task<int> HandleKnowledgeAsync(

@@ -1,8 +1,14 @@
+using System.Net;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Cli;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -10,10 +16,15 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Git.Services;
+using AgentBoard.Protocol;
+using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Storage;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -469,50 +480,40 @@ public sealed class V0131LifecycleAndReliabilityTests : IDisposable
         Assert.True(SessionUsageLedgerCollector.SupportsAsyncExitUsageBackfill(backfillAdapter));
         Assert.False(SessionUsageLedgerCollector.SupportsAsyncExitUsageBackfill(nonBackfillAdapter));
 
-        TimeSpan prevDelay = SessionUsageLedgerCollector.AsyncBackfillInitialDelay;
-        TimeSpan prevTimeout = SessionUsageLedgerCollector.AsyncBackfillTimeout;
-        try
+        await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+            ledgerService,
+            backfillAdapter,
+            NullLogger.Instance,
+            task.Id,
+            "sess-backfill-1",
+            "gemini-4-neon",
+            "complete",
+            durationMs: 1200,
+            CancellationToken.None,
+            asyncBackfillInitialDelayOverride: TimeSpan.FromMilliseconds(20),
+            asyncBackfillTimeoutOverride: TimeSpan.FromSeconds(5),
+            repoId: s.Config.RepositoryId);
+
+        // 等待后台补采完成并回写同一条台账记录
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        TaskLedgerEntry? entry = null;
+        while (DateTimeOffset.UtcNow < deadline)
         {
-            SessionUsageLedgerCollector.AsyncBackfillInitialDelay = TimeSpan.FromMilliseconds(20);
-            SessionUsageLedgerCollector.AsyncBackfillTimeout = TimeSpan.FromSeconds(5);
-
-            await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
-                ledgerService,
-                backfillAdapter,
-                NullLogger.Instance,
-                task.Id,
-                "sess-backfill-1",
-                "gemini-4-neon",
-                "complete",
-                durationMs: 1200,
-                CancellationToken.None);
-
-            // 等待后台补采完成并回写同一条台账记录
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-            TaskLedgerEntry? entry = null;
-            while (DateTimeOffset.UtcNow < deadline)
+            entry = ledgerService.GetTaskLedger(task.Id).FirstOrDefault(e => e.SessionId == "sess-backfill-1");
+            if (entry is not null && entry.InputTokens == 91379)
             {
-                entry = ledgerService.GetTaskLedger(task.Id).FirstOrDefault(e => e.SessionId == "sess-backfill-1");
-                if (entry is not null && entry.InputTokens == 91379)
-                {
-                    break;
-                }
-                await Task.Delay(30);
+                break;
             }
+            await Task.Delay(30);
+        }
 
-            Assert.NotNull(entry);
-            Assert.Equal(1, backfillAdapter.WaitBackfillCalls);
-            Assert.Equal(91379L, entry!.InputTokens);
-            Assert.Equal(1096L, entry.OutputTokens);
-            Assert.Equal(85757L, entry.CachedTokens);
-            Assert.Equal("paseo:inspect", entry.UsageSource);
-            Assert.Single(ledgerService.GetTaskLedger(task.Id));
-        }
-        finally
-        {
-            SessionUsageLedgerCollector.AsyncBackfillInitialDelay = prevDelay;
-            SessionUsageLedgerCollector.AsyncBackfillTimeout = prevTimeout;
-        }
+        Assert.NotNull(entry);
+        Assert.Equal(1, backfillAdapter.WaitBackfillCalls);
+        Assert.Equal(91379L, entry!.InputTokens);
+        Assert.Equal(1096L, entry.OutputTokens);
+        Assert.Equal(85757L, entry.CachedTokens);
+        Assert.Equal("paseo:inspect", entry.UsageSource);
+        Assert.Single(ledgerService.GetTaskLedger(task.Id));
     }
 
     // 行为: #B5 MultiRepoMcpDispatcher 与 BoardMcpToolDispatcher 对未知 MCP 方法返回标准 -32601 且仅打 LogDebug（无 WRN 堆栈），并支持 prompts/list 与 resources/templates/list
@@ -683,6 +684,397 @@ public sealed class V0131LifecycleAndReliabilityTests : IDisposable
                  && p.Prompt.Contains("Cancelled", StringComparison.Ordinal));
     }
 
+    // 行为: session bind-wait 存在性核验：权威适配器 NotFound 硬拒 400 INVALID_ARGUMENTS，Idle 放行无告警，Unknown/超时/异常/离线及 ProcessCli（ClaudeCode/Codex）安全降级放行并告警
+    [Fact]
+    public async Task BindWaitSession_ExistenceValidation_RejectsAuthoritativeNotFound_AndDegradesSafelyOnUnknownTimeoutExceptionUnavailableOrProcessCli()
+    {
+        TestStack s = CreateStack("bind-wait-existence-mcp");
+        StubAdapter paseo = new("paseo", supportsResume: true, supportsLiveSteering: true, supportsAuthoritativeLookup: true);
+        StubAdapter claudeCode = new("claudecode", supportsResume: false, supportsLiveSteering: false, supportsAuthoritativeLookup: false)
+        {
+            RunState = Enum_SessionRunState.NotFound
+        };
+        HarnessAdapterRegistry registry = new([paseo, claudeCode]);
+        TaskExecutionCoordinator execCoord = CreateExecutionCoordinator(s, registry);
+        BoardMcpToolDispatcher dispatcher = new(
+            s.Board,
+            execCoord,
+            registry,
+            s.WakeHub,
+            messageService: s.Messages,
+            collabWaitHub: s.CollabHub,
+            governanceService: s.Governance)
+        {
+            BindWaitSessionLookupTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        TaskItem parent = s.Board.CreateTask(new CreateTaskRequest
+        {
+            Title = "权威存在性核验父单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "paseo"
+        });
+        s.Board.CreateTask(new CreateTaskRequest { Title = "子单1", ParentTaskId = parent.Id });
+
+        // 1) 权威适配器 NotFound -> 400 INVALID_ARGUMENTS，且不得落库修改工单
+        paseo.RunState = Enum_SessionRunState.NotFound;
+        McpToolExecutionResult notFoundRes = await ExecuteBindWaitRawAsync(dispatcher, new
+        {
+            taskId = parent.Id,
+            sessionId = "ghost-session-404",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.True(notFoundRes.IsError);
+        Assert.Equal(CliErrorCodes.INVALID_ARGUMENTS, notFoundRes.ErrorCode);
+        Assert.Equal(400, notFoundRes.SuggestedHttpStatusCode);
+        Assert.Contains("NotFound", notFoundRes.TextContent, StringComparison.Ordinal);
+        TaskItem untouched = s.Board.GetTask(parent.Id)!;
+        Assert.Null(untouched.SessionId);
+        Assert.Equal(Enum_SessionDispatchMode.CreateNewSession, untouched.DispatchMode);
+
+        // 2) 权威适配器 Idle -> 正常放行且无告警
+        paseo.RunState = Enum_SessionRunState.Idle;
+        JsonElement okResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "paseo-live-01",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.Equal("paseo-live-01", okResp.GetProperty("sessionId").GetString());
+        Assert.Equal(JsonValueKind.Null, okResp.GetProperty("warning").ValueKind);
+
+        // 3) 权威适配器 Unknown -> 安全降级放行并输出告警
+        paseo.RunState = Enum_SessionRunState.Unknown;
+        JsonElement unknownResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "paseo-unknown-02",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.Equal("paseo-unknown-02", unknownResp.GetProperty("sessionId").GetString());
+        Assert.Contains("Unknown", unknownResp.GetProperty("warning").GetString(), StringComparison.Ordinal);
+
+        // 4) 权威适配器查询超时 -> 安全降级放行并输出告警
+        paseo.StatusHandler = async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle };
+        };
+        JsonElement timeoutResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "paseo-timeout-03",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.Equal("paseo-timeout-03", timeoutResp.GetProperty("sessionId").GetString());
+        Assert.Contains("超时", timeoutResp.GetProperty("warning").GetString(), StringComparison.Ordinal);
+
+        // 5) 权威适配器查询抛异常 -> 安全降级放行并输出告警
+        paseo.StatusHandler = (_, _) => throw new InvalidOperationException("bridge disconnected");
+        JsonElement exResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "paseo-error-04",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.Equal("paseo-error-04", exResp.GetProperty("sessionId").GetString());
+        Assert.Contains("异常", exResp.GetProperty("warning").GetString(), StringComparison.Ordinal);
+
+        // 6) 权威适配器不可用（IsAvailable = false）-> 不发查询，安全降级放行并输出告警
+        paseo.StatusHandler = null;
+        paseo.IsAvailable = false;
+        int callsBeforeUnavailable = paseo.LookupCalls;
+        JsonElement unavailableResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "paseo-offline-05",
+            adapterName = "paseo",
+            wakeExistingSession = true
+        });
+        Assert.Equal(callsBeforeUnavailable, paseo.LookupCalls);
+        Assert.Contains("不可用", unavailableResp.GetProperty("warning").GetString(), StringComparison.Ordinal);
+
+        // 7) ProcessCli 适配器（ClaudeCode，SupportsAuthoritativeSessionLookup = false）-> 跳过查询，安全降级放行并输出告警
+        int cliCallsBefore = claudeCode.LookupCalls;
+        JsonElement cliResp = await InvokeToolAsync(dispatcher, "board_bind_wait_session", new
+        {
+            taskId = parent.Id,
+            sessionId = "claude-cli-sess-06",
+            adapterName = "claudecode",
+            wakeExistingSession = false
+        });
+        Assert.Equal(cliCallsBefore, claudeCode.LookupCalls);
+        Assert.Contains("SupportsAuthoritativeSessionLookup=false", cliResp.GetProperty("warning").GetString(), StringComparison.Ordinal);
+    }
+
+    // 行为: MCP 与 REST /api/tasks/{taskId}/bind-wait-session 省略 sessionId 时回退 CallerSessionId/Header，双缺时拒 400 INVALID_ARGUMENTS，REST 同步执行权威存在性核验
+    [Fact]
+    public async Task BindWaitSession_OmittingSessionId_FallsBackToCallerContext_AndValidatesExistenceAcrossMcpAndRest()
+    {
+        TestStack s = CreateStack("bind-wait-fallback-mcp");
+        StubAdapter paseo = new("paseo", supportsResume: true, supportsLiveSteering: true, supportsAuthoritativeLookup: true)
+        {
+            RunState = Enum_SessionRunState.Idle
+        };
+        HarnessAdapterRegistry registry = new([paseo]);
+        TaskExecutionCoordinator execCoord = CreateExecutionCoordinator(s, registry);
+        BoardMcpToolDispatcher dispatcher = new(
+            s.Board,
+            execCoord,
+            registry,
+            s.WakeHub,
+            messageService: s.Messages,
+            collabWaitHub: s.CollabHub,
+            governanceService: s.Governance);
+
+        TaskItem parent = s.Board.CreateTask(new CreateTaskRequest
+        {
+            Title = "省略 sessionId 回退父单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "paseo"
+        });
+        s.Board.CreateTask(new CreateTaskRequest { Title = "子单1", ParentTaskId = parent.Id });
+
+        // 1) MCP 省略 sessionId，从 CallerSessionId + CallerAdapterName 回退成功
+        McpToolExecutionResult fallbackOk = await ExecuteBindWaitRawAsync(
+            dispatcher,
+            new { taskId = parent.Id, wakeExistingSession = true },
+            new McpToolCallContext(
+                Channel: ToolInvocationChannel.Cli,
+                CallerSessionId: "paseo-caller-auto-1",
+                CallerAdapterName: "paseo"));
+        Assert.False(fallbackOk.IsError, fallbackOk.TextContent);
+        using (JsonDocument doc = JsonDocument.Parse(fallbackOk.TextContent))
+        {
+            Assert.Equal("paseo-caller-auto-1", doc.RootElement.GetProperty("sessionId").GetString());
+        }
+
+        // 2) MCP 省略 sessionId 且无 CallerSessionId -> 400 INVALID_ARGUMENTS
+        McpToolExecutionResult missingBoth = await ExecuteBindWaitRawAsync(
+            dispatcher,
+            new { taskId = parent.Id, wakeExistingSession = true },
+            new McpToolCallContext(Channel: ToolInvocationChannel.Cli, CallerSessionId: null));
+        Assert.True(missingBoth.IsError);
+        Assert.Equal(CliErrorCodes.INVALID_ARGUMENTS, missingBoth.ErrorCode);
+        Assert.Equal(400, missingBoth.SuggestedHttpStatusCode);
+
+        // 3) HTTP REST /api/tasks/{taskId}/bind-wait-session 端到端核验
+        string restHome = CreateSubDir("bind-wait-rest-home");
+        string restRepoRoot = CreateSubDir("bind-wait-rest-repo");
+        StubAdapter restPaseo = new("paseo", supportsResume: true, supportsLiveSteering: true, supportsAuthoritativeLookup: true)
+        {
+            RunState = Enum_SessionRunState.Idle
+        };
+        StubAdapter restCodex = new("codex", supportsResume: false, supportsLiveSteering: false, supportsAuthoritativeLookup: false)
+        {
+            RunState = Enum_SessionRunState.NotFound
+        };
+        HarnessAdapterRegistry restRegistry = new([restPaseo, restCodex]);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.ConfigureHttpJsonOptions(o =>
+        {
+            o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+            o.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
+        });
+
+        BoardChangeNotifier notifier = new();
+        UserBoardConfigStore userStore = new(restHome);
+        ProcessRunner processRunner = new();
+        BoardLogStore globalLogStore = new(Path.Combine(restHome, "logs"), Path.Combine(restHome, "test-logs"));
+        BoardRepositoryManager repoManager = new(userStore, notifier, restRegistry, processRunner, globalLogStore, NullLoggerFactory.Instance);
+        builder.Services.AddSingleton(userStore);
+        builder.Services.AddSingleton(notifier);
+        builder.Services.AddSingleton(new AntigravityConnectionStore(Path.Combine(restHome, "ag-conn.json")));
+        builder.Services.AddSingleton<IProcessRunner>(processRunner);
+        builder.Services.AddSingleton(repoManager);
+        builder.Services.AddSingleton(restRegistry);
+
+        WebApplication app = builder.Build();
+        app.MapBoardApi();
+        await app.StartAsync();
+
+        try
+        {
+            BoardRepositorySummary reg = await repoManager.AddOrCreateRepositoryAsync(
+                restRepoRoot,
+                name: "BindWaitRestRepo",
+                vcsKind: Enum_VcsKind.Directory,
+                workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+                activate: true);
+            BoardRepositoryContext ctx = repoManager.ResolveRequiredContext(reg.Id);
+            TaskItem restParent = ctx.BoardService.CreateTask(new CreateTaskRequest
+            {
+                Title = "REST 核验父单",
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                AdapterName = "paseo"
+            });
+            ctx.BoardService.CreateTask(new CreateTaskRequest { Title = "REST 子单", ParentTaskId = restParent.Id });
+
+            string baseUrl = app.Urls.First();
+            using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, UseCookies = false })
+            {
+                BaseAddress = new Uri(baseUrl)
+            };
+
+            // 3a) REST 省略 body.sessionId，从 X-AgentBoard-Session / X-AgentBoard-Adapter 回退成功
+            using (HttpRequestMessage req = new(HttpMethod.Post, $"/api/tasks/{restParent.Id}/bind-wait-session"))
+            {
+                req.Headers.Add(ProtocolConsts.HEADER_REPO, reg.Id);
+                req.Headers.Add(ProtocolConsts.HEADER_SESSION, "paseo-rest-header-1");
+                req.Headers.Add(ProtocolConsts.HEADER_ADAPTER, "paseo");
+                req.Content = JsonContent.Create(new { sessionTitle = "REST 自动回退" });
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                string respText = await resp.Content.ReadAsStringAsync();
+                Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {(int)resp.StatusCode} ({resp.StatusCode}): {respText}");
+                using JsonDocument body = JsonDocument.Parse(respText);
+                Assert.Equal("paseo-rest-header-1", body.RootElement.GetProperty("sessionId").GetString());
+            }
+
+            // 3b) REST 省略 body.sessionId 且无 Header/Query -> 400 INVALID_ARGUMENTS
+            using (HttpRequestMessage req = new(HttpMethod.Post, $"/api/tasks/{restParent.Id}/bind-wait-session"))
+            {
+                req.Headers.Add(ProtocolConsts.HEADER_REPO, reg.Id);
+                req.Content = JsonContent.Create(new { });
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                using JsonDocument body = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                Assert.Equal(CliErrorCodes.INVALID_ARGUMENTS, body.RootElement.GetProperty("code").GetString());
+            }
+
+            // 3c) REST 权威适配器返回 NotFound -> 400 INVALID_ARGUMENTS
+            restPaseo.RunState = Enum_SessionRunState.NotFound;
+            using (HttpRequestMessage req = new(HttpMethod.Post, $"/api/tasks/{restParent.Id}/bind-wait-session"))
+            {
+                req.Headers.Add(ProtocolConsts.HEADER_REPO, reg.Id);
+                req.Content = JsonContent.Create(new { sessionId = "missing-rest-sess", adapterName = "paseo" });
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                using JsonDocument body = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                Assert.Equal(CliErrorCodes.INVALID_ARGUMENTS, body.RootElement.GetProperty("code").GetString());
+            }
+
+            // 3d) REST 权威适配器返回 Unknown -> 200 放行并带 warning
+            restPaseo.RunState = Enum_SessionRunState.Unknown;
+            using (HttpRequestMessage req = new(HttpMethod.Post, $"/api/tasks/{restParent.Id}/bind-wait-session"))
+            {
+                req.Headers.Add(ProtocolConsts.HEADER_REPO, reg.Id);
+                req.Content = JsonContent.Create(new { sessionId = "unknown-rest-sess", adapterName = "paseo" });
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                string respText = await resp.Content.ReadAsStringAsync();
+                Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {(int)resp.StatusCode} ({resp.StatusCode}): {respText}");
+                using JsonDocument body = JsonDocument.Parse(respText);
+                Assert.Contains("Unknown", body.RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
+            }
+
+            // 3e) REST ProcessCli（codex，SupportsAuthoritativeSessionLookup = false）-> 200 放行、带 warning、零查询
+            using (HttpRequestMessage req = new(HttpMethod.Post, $"/api/tasks/{restParent.Id}/bind-wait-session"))
+            {
+                req.Headers.Add(ProtocolConsts.HEADER_REPO, reg.Id);
+                req.Content = JsonContent.Create(new { sessionId = "codex-rest-sess", adapterName = "codex" });
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                string respText = await resp.Content.ReadAsStringAsync();
+                Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {(int)resp.StatusCode} ({resp.StatusCode}): {respText}");
+                using JsonDocument body = JsonDocument.Parse(respText);
+                Assert.Contains("SupportsAuthoritativeSessionLookup=false", body.RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
+                Assert.Equal(0, restCodex.LookupCalls);
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+            await repoManager.DisposeAsync();
+        }
+    }
+
+    // 行为: CliContext 优先检测 PASEO_AGENT_ID 高于 AGENTBOARD_SESSION_ID；CommandRouter 支持省略 sessionId 自动回退 context.SessionId/AdapterName；Schema 同步更新为 [sessionId] 可选
+    [Fact]
+    public void CliContextAndCommandRouter_PrioritizesPaseoAgentId_AllowsOmittedBindWaitSessionId_AndUpdatesCatalogSchemas()
+    {
+        // 1) PASEO_AGENT_ID 优先级严格高于 AGENTBOARD_SESSION_ID（防脏壳环境变量劫持）
+        Dictionary<string, string?> pollutedShellEnv = new(StringComparer.Ordinal)
+        {
+            [ProtocolConsts.ENV_PASEO_AGENT_ID] = "paseo-live-agent-1",
+            [ProtocolConsts.ENV_SESSION_ID] = "stale-agentboard-sess-0",
+            [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = "ag-conv-0"
+        };
+        Assert.Equal("paseo-live-agent-1", ResolvedCliContext.ResolveSessionId(k => pollutedShellEnv.GetValueOrDefault(k)));
+
+        // 2) 无 PASEO_AGENT_ID 时依次回退 AGENTBOARD_SESSION_ID > ANTIGRAVITY_CONVERSATION_ID > CLAUDE_CODE_SESSION_ID > CODEX_THREAD_ID > DSH_SESSION_ID > DEEPSEEK_HARNESS_SESSION_ID
+        Dictionary<string, string?> nonPaseoEnv = new(StringComparer.Ordinal)
+        {
+            [ProtocolConsts.ENV_SESSION_ID] = "ab-sess-2",
+            [ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID] = "ag-conv-2"
+        };
+        Assert.Equal("ab-sess-2", ResolvedCliContext.ResolveSessionId(k => nonPaseoEnv.GetValueOrDefault(k)));
+
+        Dictionary<string, string?> codexFallbackEnv = new(StringComparer.Ordinal)
+        {
+            ["CODEX_THREAD_ID"] = "codex-thread-3",
+            ["DSH_SESSION_ID"] = "dsh-sess-3"
+        };
+        Assert.Equal("codex-thread-3", ResolvedCliContext.ResolveSessionId(k => codexFallbackEnv.GetValueOrDefault(k)));
+
+        // 3) CommandRouter.BuildBindWaitSessionPayload 省略 <sessionId> 自动填充 context.SessionId 与 context.AdapterName
+        ResolvedCliContext cliContext = new()
+        {
+            ServerBaseUrl = "http://127.0.0.1:5000",
+            UserHomeDirectory = _tempRoot,
+            SessionId = "paseo-auto-sess-42",
+            AdapterName = "Paseo"
+        };
+        ParsedCommandArgs omittedArgs = ParsedCommandArgs.Parse(["session", "bind-wait", "61", "--wake-existing"]);
+        JsonObject omittedPayload = CommandRouter.BuildBindWaitSessionPayload(omittedArgs, cliContext, out long omittedTaskId);
+        Assert.Equal(61L, omittedTaskId);
+        Assert.Equal("paseo-auto-sess-42", omittedPayload["sessionId"]?.GetValue<string>());
+        Assert.Equal("Paseo", omittedPayload["adapterName"]?.GetValue<string>());
+        Assert.True(omittedPayload["wakeExistingSession"]?.GetValue<bool>());
+
+        // 4) 显式传入 positional[3] 与 --adapter 时优先覆盖 context
+        ParsedCommandArgs explicitArgs = ParsedCommandArgs.Parse(["session", "bind-wait", "61", "explicit-sess-99", "--adapter", "antigravity"]);
+        JsonObject explicitPayload = CommandRouter.BuildBindWaitSessionPayload(explicitArgs, cliContext, out long explicitTaskId);
+        Assert.Equal(61L, explicitTaskId);
+        Assert.Equal("explicit-sess-99", explicitPayload["sessionId"]?.GetValue<string>());
+        Assert.Equal("antigravity", explicitPayload["adapterName"]?.GetValue<string>());
+
+        // 5) CliCapabilitiesCatalog 与 McpToolCatalog 同步将 sessionId 标记为可选（required 仅 ['taskId']）
+        CliCapabilitiesSchemaResponse cliSchema = CliCapabilitiesCatalog.BuildSchema(topic: "session", role: null, includeExamples: false);
+        CliCommandSchemaDescriptor bindWaitCmd = Assert.Single(cliSchema.Commands, c => c.Tool == "board_bind_wait_session");
+        Assert.Equal("session bind-wait <taskId> [sessionId]", bindWaitCmd.Command);
+        Assert.Equal(["taskId"], bindWaitCmd.Parameters.Required);
+
+        string mcpCatalogJson = JsonSerializer.Serialize(McpToolCatalog.BuildToolDefinitions());
+        using JsonDocument mcpDoc = JsonDocument.Parse(mcpCatalogJson);
+        JsonElement bindWaitTool = mcpDoc.RootElement.EnumerateArray()
+            .Single(t => string.Equals(t.GetProperty("name").GetString(), "board_bind_wait_session", StringComparison.Ordinal));
+        List<string> mcpRequired = bindWaitTool.GetProperty("inputSchema").GetProperty("required")
+            .EnumerateArray()
+            .Select(e => e.GetString()!)
+            .ToList();
+        Assert.Equal(["taskId"], mcpRequired);
+    }
+
+    private static async Task<McpToolExecutionResult> ExecuteBindWaitRawAsync(
+        BoardMcpToolDispatcher dispatcher,
+        object args,
+        McpToolCallContext? context = null)
+    {
+        using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(args));
+        return await dispatcher.ExecuteToolAsync(
+            "board_bind_wait_session",
+            doc.RootElement,
+            context ?? new McpToolCallContext(Channel: ToolInvocationChannel.Cli),
+            CancellationToken.None);
+    }
+
     private static async Task<JsonElement> InvokeToolAsync(BoardMcpToolDispatcher dispatcher, string toolName, object args)
     {
         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(args));
@@ -801,18 +1193,26 @@ public sealed class V0131LifecycleAndReliabilityTests : IDisposable
         MergeWaitHub MergeHub,
         SessionWakeHub WakeHub);
 
-    private sealed class StubAdapter(string name, bool supportsResume, bool supportsLiveSteering) : IHarnessAdapter
+    private sealed class StubAdapter(
+        string name,
+        bool supportsResume,
+        bool supportsLiveSteering,
+        bool supportsAuthoritativeLookup = false) : IHarnessAdapter
     {
         private int _seq;
+        private int _lookupCalls;
         public string Name => name;
         public bool IsAvailable { get; set; } = true;
-        public string StatusSummary => "ready";
+        public string StatusSummary => IsAvailable ? "ready" : "offline";
         public Enum_SessionRunState RunState { get; set; } = Enum_SessionRunState.Idle;
+        public int LookupCalls => Volatile.Read(ref _lookupCalls);
+        public Func<string, CancellationToken, Task<AdapterSessionStatus>>? StatusHandler { get; set; }
         public HarnessCapabilities Capabilities => new()
         {
             DisplayName = name,
             SupportsSessionResume = supportsResume,
-            SupportsLiveSteering = supportsLiveSteering
+            SupportsLiveSteering = supportsLiveSteering,
+            SupportsAuthoritativeSessionLookup = supportsAuthoritativeLookup
         };
 
         public List<(string SessionId, string Prompt)> SentPrompts { get; } = [];
@@ -837,7 +1237,15 @@ public sealed class V0131LifecycleAndReliabilityTests : IDisposable
         }
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
-            => Task.FromResult(new AdapterSessionStatus { RunState = RunState, OpenHint = sessionId });
+        {
+            Interlocked.Increment(ref _lookupCalls);
+            if (StatusHandler is not null)
+            {
+                return StatusHandler(sessionId, cancellationToken);
+            }
+
+            return Task.FromResult(new AdapterSessionStatus { RunState = RunState, OpenHint = sessionId });
+        }
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
         public string BuildSessionOpenHint(string sessionId) => sessionId;

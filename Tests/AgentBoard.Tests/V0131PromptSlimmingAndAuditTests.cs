@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
@@ -12,6 +13,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
+using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
@@ -524,18 +526,38 @@ public sealed class V0131PromptSlimmingAndAuditTests : IDisposable
         Assert.True(compiledBrick.Succeeded, string.Join("; ", compiledBrick.Diagnostics.Select(d => d.Message)));
         CompiledWorkflowStep exploreStep = compiledBrick.Graph!.GetStepRequired("explore_and_design");
 
-        Assert.Contains("agentboard task create-batch --file", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("parentTaskId", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("publishImmediately: false", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("tempKey", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("dependsOnTempKeys", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("dependencyTempKeys", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("workflowId", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("builtin:direct-feature", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("workflowInputs", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("allowedScopes", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("excludedScopes", exploreStep.Prompt, StringComparison.Ordinal);
-        Assert.Contains("contextRefs", exploreStep.Prompt, StringComparison.Ordinal);
+        string explorePrompt = exploreStep.Prompt ?? string.Empty;
+        Assert.Contains("agentboard task create-batch --file", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("parentTaskId", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("publishImmediately: false", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("严禁在顶层放 `publishImmediately`", explorePrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("顶层包含 `parentTaskId`（待填父单号）、`publishImmediately: false`", explorePrompt, StringComparison.Ordinal);
+        int tasksArrayIndex = explorePrompt.IndexOf("tasks[]", StringComparison.Ordinal);
+        int childPublishFlagIndex = explorePrompt.IndexOf("publishImmediately: false", StringComparison.Ordinal);
+        Assert.True(tasksArrayIndex > 0 && childPublishFlagIndex > tasksArrayIndex,
+            "publishImmediately: false 必须声明在 tasks[] 子单对象说明内，不得放在顶层说明中。");
+        Assert.Contains("tempKey", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("dependsOnTempKeys", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("dependencyTempKeys", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("workflowId", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("builtin:direct-feature", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("workflowInputs", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("allowedScopes", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("excludedScopes", explorePrompt, StringComparison.Ordinal);
+        Assert.Contains("contextRefs", explorePrompt, StringComparison.Ordinal);
+
+        // 契约双向对齐：CreateTaskBatchApiRequest 顶层放 publishImmediately 必须 400 报错，放 tasks[] 子单对象内必须合法通过
+        CreateTaskBatchApiRequest invalidTopLevel = JsonSerializer.Deserialize<CreateTaskBatchApiRequest>(
+            """{"parentTaskId":1,"publishImmediately":false,"tasks":[{"tempKey":"t1","title":"子单"}]}""",
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        ArgumentException topLevelEx = Assert.Throws<ArgumentException>(() => invalidTopLevel.ValidateTopLevelFields());
+        Assert.Contains("publishImmediately", topLevelEx.Message, StringComparison.Ordinal);
+
+        CreateTaskBatchApiRequest validChildLevel = JsonSerializer.Deserialize<CreateTaskBatchApiRequest>(
+            """{"parentTaskId":1,"tasks":[{"tempKey":"t1","title":"子单","publishImmediately":false}]}""",
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        validChildLevel.ValidateTopLevelFields();
+        Assert.False(Assert.Single(validChildLevel.Tasks).PublishImmediately);
 
         // 2) #C3: WorkflowPromptComposer 紧凑退出门禁标题（无嵌套双括号）且对 RequiredOutputs/WorkspaceClean 不重复样板句
         WorkflowCompileResult directFeature = library.LoadAndCompile("builtin:direct-feature");

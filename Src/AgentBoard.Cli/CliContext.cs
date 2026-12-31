@@ -85,15 +85,8 @@ internal sealed class ResolvedCliContext
             Environment.GetEnvironmentVariable(ProtocolConsts.ENV_TOOL_PROFILE),
             options.ToolProfile);
 
-        // 会话反查优先级：AGENTBOARD_SESSION_ID > PASEO_AGENT_ID > ANTIGRAVITY_CONVERSATION_ID > Claude Code / Codex / DeepSeek Harness
-        string? sessionId = FirstNonEmpty(
-            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_SESSION_ID),
-            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_PASEO_AGENT_ID),
-            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID),
-            Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID"),
-            Environment.GetEnvironmentVariable("CODEX_THREAD_ID"),
-            Environment.GetEnvironmentVariable("DSH_SESSION_ID"),
-            Environment.GetEnvironmentVariable("DEEPSEEK_HARNESS_SESSION_ID"));
+        // 会话反查优先级：PASEO_AGENT_ID > AGENTBOARD_SESSION_ID > ANTIGRAVITY_CONVERSATION_ID > Claude Code / Codex / DeepSeek Harness
+        string? sessionId = ResolveSessionId(Environment.GetEnvironmentVariable);
 
         string? rootSessionId = FirstNonEmpty(
             Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID));
@@ -134,6 +127,21 @@ internal sealed class ResolvedCliContext
             Pretty = options.Pretty,
             TextOutput = options.TextOutput
         };
+    }
+
+    public static string? ResolveSessionId(Func<string, string?> getEnvironmentVariable)
+    {
+        ArgumentNullException.ThrowIfNull(getEnvironmentVariable);
+
+        // 会话反查优先级：PASEO_AGENT_ID > AGENTBOARD_SESSION_ID > ANTIGRAVITY_CONVERSATION_ID > Claude Code / Codex / DeepSeek Harness
+        return FirstNonEmpty(
+            getEnvironmentVariable(ProtocolConsts.ENV_PASEO_AGENT_ID),
+            getEnvironmentVariable(ProtocolConsts.ENV_SESSION_ID),
+            getEnvironmentVariable(ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID),
+            getEnvironmentVariable("CLAUDE_CODE_SESSION_ID"),
+            getEnvironmentVariable("CODEX_THREAD_ID"),
+            getEnvironmentVariable("DSH_SESSION_ID"),
+            getEnvironmentVariable("DEEPSEEK_HARNESS_SESSION_ID"));
     }
 
     public static string? DetectHarnessAdapterName(string? explicitAdapterName = null)

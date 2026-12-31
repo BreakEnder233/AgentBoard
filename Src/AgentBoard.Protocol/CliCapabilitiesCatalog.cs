@@ -1189,17 +1189,17 @@ public static class CliCapabilitiesCatalog
             }),
             "agentboard session attach sess_123 --adapter antigravity"),
 
-        Cmd("session", "session bind-wait <taskId> <sessionId>", "board_bind_wait_session", RolesOrchOps, true, true, "none", false,
+        Cmd("session", "session bind-wait <taskId> [sessionId]", "board_bind_wait_session", RolesOrchOps, true, true, "none", false,
             "Register a source design session or bind an existing session to wait for prerequisites",
-            Schema(["taskId", "sessionId"], new()
+            Schema(["taskId"], new()
             {
                 ["taskId"] = Prop("integer", "--task-id|positional[2]"),
-                ["sessionId"] = Prop("string", "--session-id|positional[3]"),
+                ["sessionId"] = Prop("string", "--session-id|positional[3]", description: "Target session ID (optional; falls back to detected host session or caller context)"),
                 ["sessionTitle"] = Prop("string", "--session-title|--title"),
                 ["adapterName"] = Prop("string", "--adapter|--adapter-name", description: "Adapter name for bind-wait source session"),
                 ["wakeExistingSession"] = Prop("boolean", "--wake-existing|--wake-existing-session", defaultVal: "false")
             }),
-            "agentboard session bind-wait 61 sess_123 --adapter antigravity"),
+            "agentboard session bind-wait 61 --adapter antigravity"),
 
         Cmd("session", "session switch-new <taskId>", "board_switch_to_new_session", RolesOrchOps, true, true, "none", false,
             "Switch a bound waiting task back to launching a fresh scheduler session",

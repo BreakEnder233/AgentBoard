@@ -125,7 +125,7 @@ internal static class CliHelpText
             case "session":
                 Console.WriteLine("用法:");
                 Console.WriteLine("  agentboard session attach <sessionId> [--adapter A] [--title T]");
-                Console.WriteLine("  agentboard session bind-wait <taskId> <sessionId> [--adapter A] [--session-title T] [--wake-existing]");
+                Console.WriteLine("  agentboard session bind-wait <taskId> [sessionId] [--adapter A] [--session-title T] [--wake-existing]");
                 Console.WriteLine("  agentboard session switch-new <taskId>");
                 break;
 

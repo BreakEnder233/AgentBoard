@@ -1007,7 +1007,7 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId", "sessionId" },
+                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },

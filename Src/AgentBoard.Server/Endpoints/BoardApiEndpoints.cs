@@ -14,6 +14,7 @@ using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Logging;
+using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
@@ -223,26 +224,58 @@ public static class BoardApiEndpoints
             }
         });
 
-        app.MapPost("/api/tasks/{taskId:long}/bind-wait-session", (
+        app.MapPost("/api/tasks/{taskId:long}/bind-wait-session", async (
             long taskId,
-            BindWaitSessionApiRequest request,
+            BindWaitSessionApiRequest? request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager) =>
-            ExecuteSafe(() =>
+            BoardRepositoryManager repoManager,
+            HarnessAdapterRegistry adapterRegistry,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                string? adapterName = !string.IsNullOrWhiteSpace(request.AdapterName)
-                    ? request.AdapterName.Trim()
+                string? sessionId = !string.IsNullOrWhiteSpace(request?.SessionId)
+                    ? request!.SessionId.Trim()
+                    : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_SESSION, ProtocolConsts.QUERY_SESSION_ID);
+                if (string.IsNullOrWhiteSpace(sessionId))
+                {
+                    throw new ArgumentException("缺少 sessionId，且请求头或查询参数中未提供当前会话 ID。", "sessionId");
+                }
+
+                string? adapterName = !string.IsNullOrWhiteSpace(request?.AdapterName)
+                    ? request!.AdapterName.Trim()
                     : ExtractOptionalHeaderOrQuery(httpContext.Request, ProtocolConsts.HEADER_ADAPTER, ProtocolConsts.QUERY_ADAPTER);
+
+                TaskItem? existingTask = ctx.BoardService.GetTask(taskId);
+                string? lookupWarning = null;
+                if (existingTask is not null)
+                {
+                    string targetAdapterName = BoardMcpToolDispatcher.ResolveBindWaitTargetAdapterName(
+                        existingTask,
+                        adapterName,
+                        sessionId,
+                        ctx.BoardService.Config.DefaultAdapter);
+                    ILogger? logger = httpContext.RequestServices
+                        .GetService<ILoggerFactory>()
+                        ?.CreateLogger("AgentBoard.Server.Endpoints.BoardApiEndpoints");
+                    lookupWarning = await BoardMcpToolDispatcher.ValidateBindWaitSessionExistenceAsync(
+                        adapterRegistry,
+                        targetAdapterName,
+                        sessionId,
+                        logger,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
                 TaskItem updated = ctx.BoardService.BindWaitingSession(
                     taskId,
-                    request.SessionId,
-                    request.SessionTitle,
+                    sessionId,
+                    request?.SessionTitle,
                     adapterName,
                     out string? issuedOrchestratorToken,
                     out string? warning);
-                return Results.Ok(BuildTaskPayloadWithExtras(updated, issuedOrchestratorToken, warning));
-            }));
+                string? combinedWarning = BoardMcpToolDispatcher.CombineBindWaitWarnings(warning, lookupWarning);
+                return Results.Ok(BuildTaskPayloadWithExtras(updated, issuedOrchestratorToken, combinedWarning));
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/switch-new-session", (
             long taskId,
