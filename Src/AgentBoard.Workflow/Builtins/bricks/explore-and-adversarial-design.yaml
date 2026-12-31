@@ -115,6 +115,7 @@ steps:
       严格执行契约：
       1. **绝对只读工作区**：严禁修改任何仓库代码、配置或 `.agentboard/` 下的受保护文件；全部中间详设与最终产物均写入当前委派运行的产物目录（`StorageDirPath`）。
       2. **代码探索与详设**：逐文件核验与需求相关的真实代码符号、并发锁序、6-VCS / 多 Harness 边界及既有测试契约，将完整详细设计写入产物目录中的 `detailed-design.md`，并按需起草批量拆单草案文件（如 `batch-draft.json`）。
+         - 若产出 `batch-draft.json`，必须严格遵守 `agentboard task create-batch --file` 真实契约：顶层包含 `parentTaskId`（待填父单号）、`publishImmediately: false`、`tasks` 数组；每个子单使用 `tempKey`、`title`、`description`、`dependsOnTempKeys`（**严禁误写 `dependencyTempKeys`**）、`workflowId`（使用真实标准引用如 `builtin:direct-feature`，**严禁虚构 `repo:*`**）、`workflowInputs`、`allowedScopes`、`excludedScopes`、`contextRefs`。
       3. **Depth 2 异构对抗评审**：
          - 调用 CLI 拉起 Depth 2 只读对抗评审员（最多 {{inputs.maxAdversarialRounds}} 轮，直到阻塞项清零）：
            `agentboard wf delegate --workflow {{inputs.criticWorkflow}} --parent-run <当前AGENTBOARD_WORKFLOW_RUN_ID> --with designPath=<detailed-design.md路径> --with round=1 --with criticModel={{inputs.criticModel}} --model {{inputs.criticModel}} --wait`

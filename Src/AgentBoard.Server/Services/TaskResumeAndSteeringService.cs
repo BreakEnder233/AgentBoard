@@ -279,7 +279,7 @@ public sealed class TaskResumeAndSteeringService
                     cliAdapter.RememberSessionWorkingDirectory(restored.SessionId, preferredDir);
                 }
 
-                string inPlacePrompt = BuildInPlaceResumePrompt(restored, effectiveReason, checkpointSummary);
+                string inPlacePrompt = BuildInPlaceResumePrompt(restored, effectiveReason);
                 IReadOnlyList<TaskSteeringNote>? resumeInPlaceSteering = _steeringService?.ConsumePendingForStep(
                     restored.Id,
                     restored.WorkflowRunId,
@@ -521,7 +521,8 @@ public sealed class TaskResumeAndSteeringService
     public async Task<string> BuildVcsNeutralResumeCheckpointAsync(
         TaskItem task,
         string reason,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool? isReadOnly = null)
     {
         ArgumentNullException.ThrowIfNull(task);
 
@@ -587,7 +588,10 @@ public sealed class TaskResumeAndSteeringService
             lines.Add("- 相对基线已修改文件：当前未检测到相对基线的改动文件（或工作区尚未产出改动）。");
         }
 
-        lines.Add("- 续跑要求：当前工单正从休眠挂起中恢复，请先核对保留工作区内的既有改动与测试进度，切勿重复覆盖或重置已完成工作，直接从断点继续完成并交付。");
+        bool readOnlyTask = isReadOnly ?? (task.ExecutionMode == Enum_ExecutionMode.PlanOnly || task.SessionLaunchedReadOnly);
+        lines.Add(readOnlyTask
+            ? "- 续跑要求：当前只读工单正从休眠挂起中恢复，请基于保留工作区继续完成只读审查/分析并按原指令提交结论，切勿修改代码。"
+            : "- 续跑要求：当前工单正从休眠挂起中恢复，请先核对保留工作区内的既有改动与测试进度，切勿重复覆盖或重置已完成工作，直接从断点继续完成并交付。");
         return string.Join("\n", lines);
     }
 
@@ -763,13 +767,29 @@ public sealed class TaskResumeAndSteeringService
         };
     }
 
-    private static string BuildInPlaceResumePrompt(TaskItem task, string reason, string checkpointSummary)
+    /// <summary>
+    /// 构造原地续跑（InPlace）极简恢复消息：原会话已握有完整工作区/分支/历史上下文，
+    /// 去掉重复原因与全量文件清单（控制在 ~350 B 以内），并严格区分只读与可写续跑指令。
+    /// </summary>
+    public static string BuildInPlaceResumePrompt(TaskItem task, string reason, bool? isReadOnly = null)
     {
-        return $"""
-            [AgentBoard 休眠恢复通知]
-            工单 #{task.Id}（{task.Title}）已从休眠挂起状态恢复，请继续之前的开发与验证工作。
+        ArgumentNullException.ThrowIfNull(task);
+        string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "休眠恢复继续执行" : reason.Trim();
+        bool readOnly = isReadOnly ?? (task.ExecutionMode == Enum_ExecutionMode.PlanOnly || task.SessionLaunchedReadOnly);
+        return readOnly
+            ? $"[休眠恢复] 工单 #{task.Id}（{effectiveReason}）。请继续完成只读审查并按原指令提交评审结论，切勿修改代码。"
+            : $"[休眠恢复] 工单 #{task.Id}（{effectiveReason}）。请从断点继续完成剩余修改、验证并推进交付。";
+    }
 
-            {checkpointSummary}
-            """;
+    /// <summary>
+    /// 构造工作流步骤原地续跑（InPlace）极简恢复消息：严格区分只读步骤（review/audit 等）与可写步骤。
+    /// </summary>
+    public static string BuildWorkflowInPlaceResumePrompt(string stepId, string reason, bool isReadOnly)
+    {
+        string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "休眠恢复继续执行" : reason.Trim();
+        string effectiveStep = string.IsNullOrWhiteSpace(stepId) ? "当前步骤" : stepId.Trim();
+        return isReadOnly
+            ? $"[休眠恢复] {effectiveReason}。请继续完成只读步骤 `{effectiveStep}` 的审查并按原指令提交评审结论，切勿修改代码。"
+            : $"[休眠恢复] {effectiveReason}。请从断点继续完成步骤 `{effectiveStep}` 的剩余修改、验证并推进。";
     }
 }

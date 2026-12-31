@@ -277,6 +277,33 @@ public sealed class MultiRepoMcpDispatcher
 
         try
         {
+            if (method is not (
+                "ping" or
+                "tools/list" or
+                "resources/list" or
+                "resources/read" or
+                "resources/templates/list" or
+                "prompts/list" or
+                "tools/call"))
+            {
+                _logger.LogDebug("收到未知或未实现的 MCP 方法 {Method}，返回标准 JSON-RPC -32601。", method);
+                string methodNotFoundJson = JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id,
+                    error = new
+                    {
+                        code = -32601,
+                        message = $"Method not found: {method}"
+                    }
+                }, JsonOptions);
+                return new McpJsonRpcHttpResult(
+                    StatusCodes.Status200OK,
+                    methodNotFoundJson,
+                    SessionId: activeSession?.SessionId,
+                    IsSessionExpired: false);
+            }
+
             bool supportsMcpAppUi = activeSession?.SupportsMcpAppUi == true;
             string? effectiveToolProfile = FirstNonEmpty(requestContext?.ToolProfile, activeSession?.ToolProfile);
             McpExposureMode effectiveMcpMode = ResolveEffectiveMcpMode(activeSession, requestContext);
@@ -292,8 +319,10 @@ public sealed class MultiRepoMcpDispatcher
                 },
                 "resources/list" => HandleResourcesList(),
                 "resources/read" => HandleResourcesRead(root),
+                "resources/templates/list" => new { resourceTemplates = Array.Empty<object>() },
+                "prompts/list" => new { prompts = Array.Empty<object>() },
                 "tools/call" => await HandleToolCallAsync(root, activeSession, requestContext, cancellationToken).ConfigureAwait(false),
-                _ => throw new NotSupportedException($"不支持的 MCP 方法：{method}")
+                _ => throw new InvalidOperationException($"Unreachable MCP method: {method}")
             };
 
             string okJson = JsonSerializer.Serialize(new

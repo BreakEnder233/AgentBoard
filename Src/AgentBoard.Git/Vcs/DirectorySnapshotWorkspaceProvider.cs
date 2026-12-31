@@ -705,7 +705,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             return null;
         }
 
-        if (!manifest.Entries.ContainsKey(normalized))
+        if (!manifest.Entries.TryGetValue(normalized, out BaselineEntry? isolatedEntry))
         {
             return null;
         }
@@ -715,7 +715,16 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             string repoFile = VcsFileSystemHelper.ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
             if (File.Exists(repoFile))
             {
-                return await File.ReadAllBytesAsync(repoFile, cancellationToken).ConfigureAwait(false);
+                byte[] repoBytes = await File.ReadAllBytesAsync(repoFile, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(isolatedEntry.Sha256))
+                {
+                    string actualSha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(repoBytes));
+                    if (!string.Equals(actualSha, isolatedEntry.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
+                }
+                return repoBytes;
             }
         }
         catch

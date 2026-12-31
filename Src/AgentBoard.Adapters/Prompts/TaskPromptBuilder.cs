@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
@@ -15,6 +16,10 @@ public static class TaskPromptBuilder
     private const int MAX_PROMPT_ATTACHMENTS = 10;
     private const int MAX_PROMPT_REVIEW_ATTACHMENTS = 2;
     private const int MAX_PROMPT_WORKSPACE_FILES = 12;
+    internal const int READ_ONLY_REVIEW_PARENT_CONTEXT_INLINE_MAX_BYTES = 1024;
+    private static readonly Regex InternalWorkflowReviewerRegex = new(
+        @"[（(]workflow:[^）)\r\n]*[）)]|[（(][^）)\r\n]*wfe_[A-Za-z0-9_-]+[^）)\r\n]*[）)]",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
     public static string BuildSessionTitle(TaskItem task)
     {
         string modePrefix = task.ExecutionMode switch
@@ -156,19 +161,28 @@ public static class TaskPromptBuilder
         VcsCapabilities? vcsCapabilities = null,
         string? stableWorkflowPrefix = null,
         string? readOnlyWorkingDir = null,
-        string? externalTaskSpecPath = null)
+        string? externalTaskSpecPath = null,
+        bool isReviewStep = false)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         TaskItem task = detail.Task;
         ParentContextSnapshot? parentCtx = detail.ParentContext;
         bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
+        bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(workspaceMode, "readonly", StringComparison.OrdinalIgnoreCase) ||
+                              string.IsNullOrWhiteSpace(worktreePath);
+        bool isReadOnlyReviewStep = isReadOnlyStep && (isReviewStep || IsReviewOrAuditStepId(stepId));
+        bool pointerOnlyParentContext = isReadOnlyReviewStep
+            && hasSharedParentPrefix
+            && parentCtx is not null
+            && ShouldUsePointerOnlyForParentContext(parentCtx);
 
         // === 1. 顶部稳定前缀区（跨步骤字节级一致，永不截断，最大化 Prompt Prefix Cache 命中）===
         StringBuilder topSb = new();
         if (hasSharedParentPrefix && parentCtx is not null)
         {
-            AppendSharedParentPrefix(topSb, parentCtx, config, profile);
+            AppendSharedParentPrefix(topSb, parentCtx, config, profile, pointerOnly: pointerOnlyParentContext);
         }
 
         topSb.AppendLine($"你正在执行工作流工单 **#{task.Id}：{task.Title}**（Workflow：`{task.WorkflowId ?? "未指定"}`，优先级：{task.Priority}）。");
@@ -198,9 +212,6 @@ public static class TaskPromptBuilder
         string immutableTopPrefix = topSb.ToString();
 
         // === 2. 底部易变后缀区：4 个可折叠区块 + 不可截断的工作区边界与步骤正文（含 StepToken/wf advance）===
-        bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(workspaceMode, "readonly", StringComparison.OrdinalIgnoreCase) ||
-                              string.IsNullOrWhiteSpace(worktreePath);
         bool hasVisibleAttachments = detail.Attachments.Any(a => !IsInternalStorageArtifact(a.RelativePath, a.FileName));
         bool hasVisibleWorkspaceFiles = detail.WorkspaceFiles.Any(f => !IsInternalStorageArtifact(f.RelativePath, f.FileName));
         bool shouldShowStorage = !string.IsNullOrWhiteSpace(detail.StorageDirPath) &&
@@ -451,24 +462,56 @@ public static class TaskPromptBuilder
         StringBuilder sb,
         ParentContextSnapshot parentCtx,
         BoardProjectConfig config,
-        HarnessPromptProfile profile)
+        HarnessPromptProfile profile,
+        bool pointerOnly = false)
     {
         // 同父单下所有子单共享前缀字节级一致，最大化 Prompt Prefix Cache 命中
         sb.AppendLine($"## 共享项目与父单调研上下文（所属父工单 #{parentCtx.ParentTaskId}：{parentCtx.ParentTitle}）");
         AppendRepositoryHeaderLine(sb, config, profile);
-        sb.AppendLine($"- 父单底稿：`{parentCtx.SharedContextDocRelativePath}`（`{parentCtx.SharedContextDocAbsolutePath}`）");
-        sb.AppendLine();
-        sb.AppendLine(parentCtx.SharedContextInlineContent);
-        if (parentCtx.SharedContextTruncated)
+        if (pointerOnly)
         {
+            string docPath = !string.IsNullOrWhiteSpace(parentCtx.SharedContextDocAbsolutePath)
+                ? parentCtx.SharedContextDocAbsolutePath
+                : (parentCtx.SharedContextDocRelativePath ?? string.Empty);
+            sb.AppendLine($"- 父单共享底稿：`{docPath}`（按需查阅，不全文内联）");
+        }
+        else
+        {
+            sb.AppendLine($"- 父单底稿：`{parentCtx.SharedContextDocRelativePath}`（`{parentCtx.SharedContextDocAbsolutePath}`）");
             sb.AppendLine();
-            sb.AppendLine($"> 注：父单底稿共 {parentCtx.SharedContextTotalLines} 行（{FormatFileSize(parentCtx.SharedContextTotalBytes)}），上方仅内联前段；其余细节请按需分段读取 `{parentCtx.SharedContextDocAbsolutePath}`。");
+            sb.AppendLine(parentCtx.SharedContextInlineContent);
+            if (parentCtx.SharedContextTruncated)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"> 注：父单底稿共 {parentCtx.SharedContextTotalLines} 行（{FormatFileSize(parentCtx.SharedContextTotalBytes)}），上方仅内联前段；其余细节请按需分段读取 `{parentCtx.SharedContextDocAbsolutePath}`。");
+            }
         }
 
         AppendParentReferenceFiles(sb, parentCtx, profile);
         sb.AppendLine();
         sb.AppendLine("---");
         sb.AppendLine();
+    }
+
+    private static bool IsReviewOrAuditStepId(string? stepId)
+    {
+        if (string.IsNullOrWhiteSpace(stepId))
+        {
+            return false;
+        }
+
+        return stepId.Contains("review", StringComparison.OrdinalIgnoreCase)
+            || stepId.Contains("audit", StringComparison.OrdinalIgnoreCase)
+            || stepId.Contains("critic", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldUsePointerOnlyForParentContext(ParentContextSnapshot parentCtx)
+    {
+        int inlineBytes = string.IsNullOrEmpty(parentCtx.SharedContextInlineContent)
+            ? 0
+            : Encoding.UTF8.GetByteCount(parentCtx.SharedContextInlineContent);
+        long effectiveBytes = Math.Max(parentCtx.SharedContextTotalBytes, inlineBytes);
+        return effectiveBytes > READ_ONLY_REVIEW_PARENT_CONTEXT_INLINE_MAX_BYTES;
     }
 
     private static void AppendRepositoryHeaderLine(
@@ -1482,23 +1525,18 @@ public static class TaskPromptBuilder
             sb.AppendLine("## 全部子工单交付汇总");
             foreach (TaskItem sub in detail.Subtasks.OrderBy(item => item.Id))
             {
-                string commitPart = !string.IsNullOrWhiteSpace(sub.MergedCommitHash)
-                    ? $"合入 `{sub.MergedCommitHash[..Math.Min(12, sub.MergedCommitHash.Length)]}`"
+                string commitHash = !string.IsNullOrWhiteSpace(sub.MergedCommitHash)
+                    ? sub.MergedCommitHash[..Math.Min(8, sub.MergedCommitHash.Length)]
                     : !string.IsNullOrWhiteSpace(sub.DeliveredBranchHash)
-                        ? $"交付 `{sub.DeliveredBranchHash[..Math.Min(12, sub.DeliveredBranchHash.Length)]}`"
-                        : "无提交哈希";
-                string govSuffix = sub.CurrentScopeRevision > 0 || sub.LatestReviewVerdict != Enum_ReviewVerdict.None
-                    ? $"，Rev.{sub.CurrentScopeRevision}，评审={sub.LatestReviewVerdict}"
+                        ? sub.DeliveredBranchHash[..Math.Min(8, sub.DeliveredBranchHash.Length)]
+                        : "-";
+                string verdictPart = sub.LatestReviewVerdict != Enum_ReviewVerdict.None
+                    ? $" | 评审:{sub.LatestReviewVerdict}"
                     : string.Empty;
-                string summaryText = string.IsNullOrWhiteSpace(sub.CompletionSummary) ? "已完成" : sub.CompletionSummary;
-                sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status}]（{commitPart}{govSuffix}）：{summaryText}");
-                if (sub.ChangedFiles.Count > 0)
-                {
-                    const int maxSubFiles = 12;
-                    string filesList = string.Join("、", sub.ChangedFiles.Take(maxSubFiles).Select(f => $"`{f}`"));
-                    string filesSuffix = sub.ChangedFiles.Count > maxSubFiles ? $" 等共 {sub.ChangedFiles.Count} 个文件" : string.Empty;
-                    sb.AppendLine($"  - 改动文件（{sub.ChangedFiles.Count}）：{filesList}{filesSuffix}");
-                }
+                string filesPart = FormatCompactSubtaskChangedFiles(sub.ChangedFiles);
+                string storageIndex = $"task-storage/task-{sub.Id}";
+                string summaryText = CompressSubtaskCompletionSummary(sub.CompletionSummary);
+                sb.AppendLine($"- #{sub.Id}《{sub.Title}》[{sub.Status}] | `{commitHash}`{verdictPart} | {filesPart} | 索引:`{storageIndex}` | {summaryText}");
             }
             sb.AppendLine();
 
@@ -1829,15 +1867,56 @@ public static class TaskPromptBuilder
             string reviewPart = string.Empty;
             if (!string.IsNullOrWhiteSpace(pre.ReviewSummary))
             {
-                string brief = pre.ReviewSummary.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+                string brief = SanitizePrerequisiteReviewSummary(pre.ReviewSummary);
                 if (brief.Length > 120)
                 {
                     brief = brief[..120] + "…";
                 }
-                reviewPart = $" | 审查：{brief}";
+                if (!string.IsNullOrEmpty(brief))
+                {
+                    reviewPart = $" | 审查：{brief}";
+                }
             }
             sb.AppendLine($"- #{pre.TaskId}《{pre.Title}》| {shortCommit} | {pre.ChangedFiles.Count} 文件{dirPart}{reviewPart}");
         }
+    }
+
+    private static string SanitizePrerequisiteReviewSummary(string reviewSummary)
+    {
+        string normalized = reviewSummary.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+        string cleaned = InternalWorkflowReviewerRegex.Replace(normalized, string.Empty).Trim();
+        return cleaned;
+    }
+
+    private static string FormatCompactSubtaskChangedFiles(IReadOnlyList<string>? changedFiles)
+    {
+        if (changedFiles is null || changedFiles.Count == 0)
+        {
+            return "0 文件";
+        }
+
+        if (changedFiles.Count <= 5)
+        {
+            string inlineAll = string.Join("、", changedFiles.Select(f => $"`{f}`"));
+            return $"{changedFiles.Count} 文件：{inlineAll}";
+        }
+
+        string top3 = string.Join("、", changedFiles.Take(3).Select(f => $"`{f}`"));
+        return $"{changedFiles.Count} 文件：{top3} 等共 {changedFiles.Count} 个文件";
+    }
+
+    private static string CompressSubtaskCompletionSummary(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            return "已完成";
+        }
+
+        string singleLine = string.Join(
+            ' ',
+            summary.Replace("\r\n", " ").Replace('\n', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        const int maxChars = 140;
+        return singleLine.Length > maxChars ? singleLine[..maxChars] + "…" : singleLine;
     }
 
     private static string ResolvePrimaryChangedDirectory(IReadOnlyList<string>? changedFiles)
@@ -1895,7 +1974,7 @@ public static class TaskPromptBuilder
             }
             if (!string.IsNullOrWhiteSpace(pre.ReviewSummary))
             {
-                string compactReview = pre.ReviewSummary.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+                string compactReview = SanitizePrerequisiteReviewSummary(pre.ReviewSummary);
                 if (compactReview.Length > 240)
                 {
                     compactReview = compactReview[..240] + "…";
@@ -2033,8 +2112,9 @@ public static class TaskPromptBuilder
             ? HarnessPromptProfile.Generic.AuditSubagentGuidance
             : profile.AuditSubagentGuidance.Trim();
 
+        string trimmedAuditGuidance = auditGuidance.TrimEnd('。', '.');
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁）");
-        sb.AppendLine($"1. **优先托管只读审计**：执行 `{auditRunCmd}`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖；降级手工审计须每轮派全新只读子代理并执行 `{auditRecordCmd}`：{auditGuidance}）。");
+        sb.AppendLine($"1. **优先托管只读审计**：执行 `{auditRunCmd}`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖）；降级手工审计时须每轮{trimmedAuditGuidance}，再执行 `{auditRecordCmd}`。");
         sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`。");
         sb.AppendLine($"3. **整改与测试**：`[收尾]` 需改代码时经 `{planStartCmd}` 获取隔离目录，跑全量验证须走 `{testRunCmd}` 托管队列（勿终端裸跑）后再复审，达成 `Passed` 方可收尾关闭。");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)

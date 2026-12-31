@@ -4162,7 +4162,7 @@ public sealed class TaskBoardService
         string sessionId,
         string? sessionTitle = null,
         string? adapterName = null)
-        => RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName, out _, out _);
+        => RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName, out _, out _, out _);
 
     public TaskItem RegisterSourceSessionForWrapUp(
         long taskId,
@@ -4171,6 +4171,16 @@ public sealed class TaskBoardService
         string? adapterName,
         out string? issuedOrchestratorToken,
         out string? warning)
+        => RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle, adapterName, out issuedOrchestratorToken, out warning, out _);
+
+    public TaskItem RegisterSourceSessionForWrapUp(
+        long taskId,
+        string sessionId,
+        string? sessionTitle,
+        string? adapterName,
+        out string? issuedOrchestratorToken,
+        out string? warning,
+        out bool preservedWakeExisting)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4179,6 +4189,7 @@ public sealed class TaskBoardService
 
         TaskItem updated;
         warning = null;
+        preservedWakeExisting = false;
         (string plaintextToken, string tokenHash) = OrchestratorTokenHelper.IssueToken();
         issuedOrchestratorToken = plaintextToken;
 
@@ -4200,10 +4211,26 @@ public sealed class TaskBoardService
             string trimmedId = sessionId.Trim();
             string resolvedAdapter = string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim();
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
-            RecordAssociatedSession(task, task.SessionId);
-            RecordAssociatedSession(task, trimmedId);
-            UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "SourceDesign");
+
+            bool isSameBoundWakeSession =
+                task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession &&
+                !string.IsNullOrWhiteSpace(task.SessionId) &&
+                string.Equals(task.SessionId.Trim(), trimmedId, StringComparison.OrdinalIgnoreCase);
+
+            if (isSameBoundWakeSession)
+            {
+                preservedWakeExisting = true;
+                RecordAssociatedSession(task, trimmedId);
+                UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "OrchestratorBindWait");
+            }
+            else
+            {
+                task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
+                RecordAssociatedSession(task, task.SessionId);
+                RecordAssociatedSession(task, trimmedId);
+                UpsertSessionRecord(task, trimmedId, resolvedAdapter, task.Model, stepId: null, now, purpose: "SourceDesign");
+            }
+
             task.OrchestratorTokenHash = tokenHash;
             if (!string.IsNullOrWhiteSpace(sessionTitle))
             {
@@ -4213,6 +4240,7 @@ public sealed class TaskBoardService
 
             string? zeroSubtaskWarning = BuildZeroSubtaskPlanOnlyWarning(task, allTasks);
             warning = zeroSubtaskWarning;
+            bool preserved = preservedWakeExisting;
 
             _repository.ExecuteInTransaction(() =>
             {
@@ -4220,8 +4248,12 @@ public sealed class TaskBoardService
                 _repository.AppendEvent(
                     task.Id,
                     Enum_EventKind.SystemNotice,
-                    $"已登记原设计会话：{trimmedId}（全部前置完成后将自动拉起干净的收尾会话，新旧会话均记入本工单下以便一并归档）。",
-                    $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=SourceDesign");
+                    preserved
+                        ? $"工单已绑定原会话唤醒模式（{trimmedId}），重复登记同一会话已保持 WakeBoundSession 模式不被静默降级。"
+                        : $"已登记原设计会话：{trimmedId}（全部前置完成后将自动拉起干净的收尾会话，新旧会话均记入本工单下以便一并归档）。",
+                    preserved
+                        ? $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=OrchestratorBindWait; PreservedWakeExisting=true"
+                        : $"SessionId={trimmedId}; Adapter={resolvedAdapter}; Purpose=SourceDesign");
                 if (!string.IsNullOrWhiteSpace(zeroSubtaskWarning))
                 {
                     _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, zeroSubtaskWarning);

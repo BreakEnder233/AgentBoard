@@ -208,8 +208,10 @@ public sealed class ParentIndependentAuditService
         string storageDir = _boardService.Storage.GetTaskStorageDir(parent.Id, createIfMissing: true);
         string auditsDir = Path.Combine(storageDir, "audits");
         Directory.CreateDirectory(auditsDir);
+        string promptTempDir = Path.Combine(storageDir, BoardCoreConsts.INTERNAL_STORAGE_DIR_NAME);
+        Directory.CreateDirectory(promptTempDir);
 
-        int maxDiffBytes = Math.Max(4096, reviewCfg.MaxDiffBytes);
+        int maxPatchBytes = Math.Max(Math.Max(4096, reviewCfg.MaxDiffBytes), BoardCoreConsts.DEFAULT_STEP_DIFF_PATCH_MAX_BYTES);
         (List<string> aggregatedFiles, string boundedDiff, Dictionary<string, string?> currentNonGitTextSnapshot) =
             await BuildAggregatedAuditDiffAsync(
                 parent,
@@ -217,8 +219,31 @@ public sealed class ParentIndependentAuditService
                 preWorktree,
                 previousRound,
                 auditsDir,
-                maxDiffBytes,
+                maxPatchBytes,
                 cancellationToken).ConfigureAwait(false);
+
+        // 超过 10 KB 内联上限时自动落盘为 audits/round-{n}.patch（覆盖 Git / SVN / Directory 全部 VCS），Prompt 仅内联统计与路径指针
+        string? savedPatchFilePath = null;
+        string? diffStatSummary = null;
+        int boundedDiffBytes = string.IsNullOrEmpty(boundedDiff)
+            ? 0
+            : Encoding.UTF8.GetByteCount(boundedDiff);
+        if (boundedDiffBytes > BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES)
+        {
+            string patchPath = Path.Combine(auditsDir, $"round-{nextRound}.patch");
+            try
+            {
+                await File.WriteAllTextAsync(patchPath, boundedDiff, new UTF8Encoding(false), cancellationToken)
+                    .ConfigureAwait(false);
+                savedPatchFilePath = patchPath;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "父单 #{ParentTaskId} 第 {Round} 轮审计补丁落盘 {PatchPath} 失败，将仅内联 diff --stat 摘要", parent.Id, nextRound, patchPath);
+            }
+
+            diffStatSummary = BuildUnifiedDiffStatSummary(boundedDiff);
+        }
 
         // 4) 组装标准化分轮次只读审计 Prompt 与 JSON 裁决文件目标
         string verdictFilePath = Path.Combine(auditsDir, $"round-{nextRound}-verdict-{Guid.NewGuid().ToString("N")[..6]}.json");
@@ -231,7 +256,9 @@ public sealed class ParentIndependentAuditService
             maxRounds,
             previousRound,
             verdictFilePath,
-            _vcsProvider.Capabilities);
+            _vcsProvider.Capabilities,
+            savedPatchFilePath,
+            diffStatSummary);
 
         // 5) 拉起 ReadOnlyMode=true 独立只读审计会话（接入统一瞬时重试）
         AdapterLaunchResult? launched = null;
@@ -254,7 +281,7 @@ public sealed class ParentIndependentAuditService
                     WorktreePath = hasParentWorktree ? parent.WorktreePath! : _boardService.Config.RepositoryRoot,
                     ModelOverride = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel,
                     ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
-                    PromptTempDirectory = storageDir,
+                    PromptTempDirectory = promptTempDir,
                     RepositoryId = _boardService.Config.RepositoryId,
                     ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
                     Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", $"parent-audit-r{nextRound}"]
@@ -500,12 +527,15 @@ public sealed class ParentIndependentAuditService
         int maxRounds,
         TaskParentAuditRound? previousRound,
         string verdictFilePath,
-        VcsCapabilities vcs)
+        VcsCapabilities vcs,
+        string? savedPatchFilePath = null,
+        string? diffStatSummary = null)
     {
         bool isCapRound = roundNumber >= maxRounds;
         StringBuilder sb = new();
         sb.AppendLine($"你是独立代码审计专家，请对父工单 **#{parent.Id}：{parent.Title}** 执行第 **{roundNumber} / {maxRounds}** 轮只读独立审计。");
         sb.AppendLine("- **只读硬约束**：严禁修改、新建或删除工作区内的任何源码、测试或配置文件；严禁执行提交、变基、合并或推送命令。");
+        sb.AppendLine("- **禁止冗余全量测试**：各子工单均已通过托管全量测试与独立代码审查后合入，本轮请聚焦**跨子单集成缺口、架构红线、契约一致性与遗漏回归风险**做只读源码/Diff 审计，**严禁重复裸跑全量 `dotnet test` / 完整测试套件**（仅在发现确凿疑似编译或契约破坏且需要最小单点验证时才可运行定向命令）。");
         if (!string.IsNullOrWhiteSpace(parent.WorktreePath))
         {
             sb.AppendLine($"- 父单工作区目录（只读参考，严禁修改）：`{parent.WorktreePath}`");
@@ -587,11 +617,40 @@ public sealed class ParentIndependentAuditService
 
         if (!string.IsNullOrWhiteSpace(boundedDiff))
         {
+            int diffBytes = Encoding.UTF8.GetByteCount(boundedDiff);
+            bool offloadPatch = diffBytes > BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES
+                || !string.IsNullOrWhiteSpace(savedPatchFilePath);
+
             sb.AppendLine();
-            sb.AppendLine(roundNumber > 1 ? "## 本轮增量 Unified Diff（有界截断）" : "## 聚合 Unified Diff（有界截断）");
-            sb.AppendLine("```diff");
-            sb.AppendLine(boundedDiff.TrimEnd());
-            sb.AppendLine("```");
+            if (offloadPatch)
+            {
+                sb.AppendLine(roundNumber > 1
+                    ? "## 本轮增量 Diff 统计与补丁路径（已按 >10 KB 阈值落盘）"
+                    : "## 聚合 Diff 统计与补丁路径（已按 >10 KB 阈值落盘）");
+                string effectiveStat = !string.IsNullOrWhiteSpace(diffStatSummary)
+                    ? diffStatSummary.TrimEnd()
+                    : BuildUnifiedDiffStatSummary(boundedDiff);
+                if (!string.IsNullOrWhiteSpace(effectiveStat))
+                {
+                    sb.AppendLine(effectiveStat);
+                }
+
+                if (!string.IsNullOrWhiteSpace(savedPatchFilePath))
+                {
+                    sb.AppendLine($"- 完整补丁文件（共 {diffBytes} 字节，已跳过内联以节省上下文，请按需分段读取）：`{savedPatchFilePath}`");
+                }
+                else
+                {
+                    sb.AppendLine($"- 完整 Diff 正文共 {diffBytes} 字节，超过 {BoardCoreConsts.DEFAULT_STEP_DIFF_INLINE_MAX_BYTES} 字节内联上限已跳过内联，请结合上方变更统计与文件清单按需只读查看。");
+                }
+            }
+            else
+            {
+                sb.AppendLine(roundNumber > 1 ? "## 本轮增量 Unified Diff（有界截断）" : "## 聚合 Unified Diff（有界截断）");
+                sb.AppendLine("```diff");
+                sb.AppendLine(boundedDiff.TrimEnd());
+                sb.AppendLine("```");
+            }
         }
 
         string verdictRelativePath = $"audits/{Path.GetFileName(verdictFilePath)}";
@@ -604,6 +663,131 @@ public sealed class ParentIndependentAuditService
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges" | "Blocked", "summary": "一句话总结本轮审查结论", "findings": ["[P1] 文件路径:行号 具体缺陷说明", "[Nit] 可选改进建议"]}""");
         sb.AppendLine("```");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// 从标准 Unified Diff 文本构建 VCS 中立的紧凑 <c>diff --stat</c> 行级变更摘要（统一兼容 Git / SVN / Directory）。
+    /// </summary>
+    public static string BuildUnifiedDiffStatSummary(string unifiedDiff, int maxFiles = 60)
+    {
+        if (string.IsNullOrWhiteSpace(unifiedDiff))
+        {
+            return string.Empty;
+        }
+
+        List<(string Path, int Added, int Removed)> stats = [];
+        Dictionary<string, int> indexByPath = new(StringComparer.OrdinalIgnoreCase);
+        string? currentPath = null;
+        string? pendingOldPath = null;
+        int totalAdded = 0;
+        int totalRemoved = 0;
+
+        static string? NormalizeDiffHeaderPath(string raw)
+        {
+            string trimmed = raw.Trim();
+            int tabIdx = trimmed.IndexOf('\t');
+            if (tabIdx >= 0)
+            {
+                trimmed = trimmed[..tabIdx].Trim();
+            }
+
+            trimmed = trimmed.Trim('"');
+            if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "/dev/null", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (trimmed.StartsWith("a/", StringComparison.Ordinal) || trimmed.StartsWith("b/", StringComparison.Ordinal))
+            {
+                trimmed = trimmed[2..];
+            }
+
+            return trimmed.Replace('\\', '/');
+        }
+
+        void EnsureCurrentPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            currentPath = path;
+            if (!indexByPath.ContainsKey(path))
+            {
+                indexByPath[path] = stats.Count;
+                stats.Add((path, 0, 0));
+            }
+        }
+
+        using StringReader reader = new(unifiedDiff);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (line.StartsWith("diff --git ", StringComparison.Ordinal))
+            {
+                pendingOldPath = null;
+                int bIdx = line.LastIndexOf(" b/", StringComparison.Ordinal);
+                if (bIdx > 0)
+                {
+                    EnsureCurrentPath(NormalizeDiffHeaderPath(line[(bIdx + 1)..]));
+                }
+                continue;
+            }
+
+            if (line.StartsWith("--- ", StringComparison.Ordinal))
+            {
+                pendingOldPath = NormalizeDiffHeaderPath(line[4..]);
+                continue;
+            }
+
+            if (line.StartsWith("+++ ", StringComparison.Ordinal))
+            {
+                string? newPath = NormalizeDiffHeaderPath(line[4..]) ?? pendingOldPath;
+                EnsureCurrentPath(newPath);
+                pendingOldPath = null;
+                continue;
+            }
+
+            if (currentPath is null || line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line[0] == '+' && !line.StartsWith("+++", StringComparison.Ordinal))
+            {
+                int idx = indexByPath[currentPath];
+                (string p, int a, int r) = stats[idx];
+                stats[idx] = (p, a + 1, r);
+                totalAdded++;
+            }
+            else if (line[0] == '-' && !line.StartsWith("---", StringComparison.Ordinal))
+            {
+                int idx = indexByPath[currentPath];
+                (string p, int a, int r) = stats[idx];
+                stats[idx] = (p, a, r + 1);
+                totalRemoved++;
+            }
+        }
+
+        if (stats.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        int cap = Math.Max(1, maxFiles);
+        StringBuilder sb = new();
+        sb.AppendLine($"- `diff --stat` 汇总：共 **{stats.Count}** 个文件，行级变更 `+{totalAdded} / -{totalRemoved}`");
+        foreach ((string path, int added, int removed) in stats.Take(cap))
+        {
+            sb.AppendLine($"  - `{path}` (+{added}/-{removed})");
+        }
+        if (stats.Count > cap)
+        {
+            sb.AppendLine($"  - … 其余 {stats.Count - cap} 个文件详见落盘补丁");
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     private (string AdapterName, string Model) ResolveAuditorAdapterAndModel(

@@ -31,6 +31,13 @@ public sealed partial class TaskGovernanceService
     public const string AGENT_CLI_APPROVAL_SOURCE = ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI;
 
     private static readonly AsyncLocal<string?> AmbientAgentApprovalSource = new();
+    private static readonly AsyncLocal<int> OfflineMessageWakeSuppressDepth = new();
+
+    /// <summary>
+    /// 指示当前异步调用链内是否正在由调用方统一接管工单唤醒（例如 <c>approve-expand</c> 水合后由单点唤醒协调器统一处理），
+    /// 此时 <c>ParentEscalationCoordinator.OnTaskMessageSent</c> 应跳过自动离线唤醒以避免双路唤醒竞态。
+    /// </summary>
+    public static bool IsOfflineMessageWakeSuppressed => OfflineMessageWakeSuppressDepth.Value > 0;
 
     /// <summary>
     /// 判断审批渠道是否属于人工 UI 渠道（严格白名单：仅 user:ui；agent:cli / agent:mcp / agent:parent_task:* 等一律归类为非人工通道）。
@@ -766,6 +773,34 @@ public sealed partial class TaskGovernanceService
         long? expectedRevision = null,
         bool allowExcludedOverride = false)
     {
+        (TaskScopeRevision revision, IReadOnlyList<string> newlyAddedPaths, _) = ApproveExpandScopeWithNotification(
+            taskId,
+            pendingRevisionId,
+            paths,
+            reason,
+            approvalText,
+            approvedBy,
+            approvalSource,
+            callerFromTaskId,
+            expectedRevision,
+            allowExcludedOverride,
+            suppressOfflineWake: false);
+        return (revision, newlyAddedPaths);
+    }
+
+    public (TaskScopeRevision Revision, IReadOnlyList<string> NewlyAddedPaths, long? NotificationMessageId) ApproveExpandScopeWithNotification(
+        long taskId,
+        long? pendingRevisionId = null,
+        IReadOnlyList<string>? paths = null,
+        string? reason = null,
+        string? approvalText = null,
+        string approvedBy = "user",
+        string approvalSource = "user:ui",
+        long? callerFromTaskId = null,
+        long? expectedRevision = null,
+        bool allowExcludedOverride = false,
+        bool suppressOfflineWake = false)
+    {
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
         string effectiveApprovalSource = ResolveEffectiveApprovalSource(approvalSource);
@@ -989,13 +1024,14 @@ public sealed partial class TaskGovernanceService
         string decisionContent = rejectedRemainder is not null
             ? $"扩范围申请已部分批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：已批准允许范围 {string.Join("、", resultRevision.AddedPaths)}；未批准（已驳回，请勿修改）{string.Join("、", rejectedRemainder.AddedPaths)}。审批意见：{resultRevision.ApprovalText}"
             : $"扩范围申请已批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：新增允许范围 {string.Join("、", resultRevision.AddedPaths)}。审批意见：{resultRevision.ApprovalText}";
-        NotifyChildScopeDecision(
+        long? notificationMessageId = NotifyChildScopeDecision(
             taskId,
             callerFromTaskId,
             isUserChannel,
             Enum_MessageKind.Reply,
-            decisionContent);
-        return (resultRevision, pathsToReturn);
+            decisionContent,
+            suppressOfflineWake: suppressOfflineWake);
+        return (resultRevision, pathsToReturn, notificationMessageId);
     }
 
     /// <summary>
@@ -1793,27 +1829,34 @@ public sealed partial class TaskGovernanceService
         return string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim();
     }
 
-    private void NotifyChildScopeDecision(
+    private long? NotifyChildScopeDecision(
         long childTaskId,
         long? fromTaskId,
         bool isUserChannel,
         Enum_MessageKind kind,
-        string content)
+        string content,
+        bool suppressOfflineWake = false)
     {
         if (_messageService is null || string.IsNullOrWhiteSpace(content))
         {
-            return;
+            return null;
+        }
+
+        if (suppressOfflineWake)
+        {
+            OfflineMessageWakeSuppressDepth.Value++;
         }
 
         try
         {
-            _messageService.SendMessage(childTaskId, new SendTaskMessageRequest
+            TaskMessage sent = _messageService.SendMessage(childTaskId, new SendTaskMessageRequest
             {
                 FromTaskId = fromTaskId,
                 SenderRole = isUserChannel ? Enum_MessageSenderRole.User : Enum_MessageSenderRole.Agent,
                 Kind = kind,
                 Content = content
             });
+            return sent.Id;
         }
         catch (Exception ex)
         {
@@ -1824,6 +1867,14 @@ public sealed partial class TaskGovernanceService
                 childTaskId,
                 fromTaskId,
                 kind);
+            return null;
+        }
+        finally
+        {
+            if (suppressOfflineWake)
+            {
+                OfflineMessageWakeSuppressDepth.Value = Math.Max(0, OfflineMessageWakeSuppressDepth.Value - 1);
+            }
         }
     }
 

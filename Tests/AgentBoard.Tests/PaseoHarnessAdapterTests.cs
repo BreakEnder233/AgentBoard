@@ -105,7 +105,9 @@ public sealed class PaseoHarnessAdapterTests
 
             string[] files = Directory.GetFiles(promptDir, "dispatch-prompt-7-*.md");
             Assert.Single(files);
-            Assert.Contains(files[0], directArg);
+            string normalizedPromptPath = files[0].Replace('\\', '/');
+            Assert.Contains(normalizedPromptPath, directArg);
+            Assert.DoesNotContain('\\', directArg);
             Assert.Equal("多行任务\n详细说明", File.ReadAllText(files[0]));
         }
         finally
@@ -412,7 +414,9 @@ public sealed class PaseoHarnessAdapterTests
 
             string[] files = Directory.GetFiles(promptDir, "dispatch-prompt-397-*.md");
             Assert.Single(files);
-            Assert.Contains(files[0], runArgs[^1]);
+            string normalizedPromptPath = files[0].Replace('\\', '/');
+            Assert.Contains(normalizedPromptPath, runArgs[^1]);
+            Assert.DoesNotContain('\\', runArgs[^1]);
             Assert.Equal(longPrompt, File.ReadAllText(files[0]));
         }
         finally
@@ -693,6 +697,152 @@ public sealed class PaseoHarnessAdapterTests
         IReadOnlyList<string> queueArgs = runner.Invocations[1];
         int queueIdx = queueArgs.ToList().IndexOf("--behavior");
         Assert.True(queueIdx >= 0 && queueArgs[queueIdx + 1] == "queue", $"期望 --behavior queue，实际：{string.Join(' ', queueArgs)}");
+    }
+
+    // 行为: #B1 Paseo 重启后未归档且 Capabilities.Persistence=true 的 closed 会话应识别为 Idle（closed(persistent)），仅归档或非持久化 closed 映射为 Exited
+    [Fact]
+    public async Task GetSessionStatusAsync_ClosedPersistentUnarchived_MapsToIdle_WhileNonPersistentOrArchivedMapsToExited()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        // 1) closed + !archived + Capabilities.Persistence=true (PascalCase) -> Idle + Summary="closed(persistent)"
+        runner.Enqueue(new PaseoCliResult(0, """
+            {
+              "Id": "ag_persist_1",
+              "Name": "重启后持久化会话",
+              "Status": "closed",
+              "Archived": false,
+              "Capabilities": { "Persistence": true }
+            }
+            """, string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty)); // logs empty -> preserves Summary="closed(persistent)"
+
+        // 2) closed + !archived + capabilities.persistence=false (camelCase) -> Exited
+        runner.Enqueue(new PaseoCliResult(0, """
+            {
+              "agent": {
+                "id": "ag_ephemeral_2",
+                "status": "closed",
+                "archived": false,
+                "capabilities": { "persistence": false }
+              }
+            }
+            """, string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+
+        // 3) closed + archived=true + Capabilities.Persistence=true -> Exited
+        runner.Enqueue(new PaseoCliResult(0, """
+            {
+              "Id": "ag_archived_3",
+              "Status": "closed",
+              "Archived": true,
+              "Capabilities": { "Persistence": true }
+            }
+            """, string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+
+        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+
+        AdapterSessionStatus persistent = await adapter.GetSessionStatusAsync("ag_persist_1", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Idle, persistent.RunState);
+        Assert.Equal("closed(persistent)", persistent.Summary);
+
+        AdapterSessionStatus ephemeral = await adapter.GetSessionStatusAsync("ag_ephemeral_2", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Exited, ephemeral.RunState);
+
+        AdapterSessionStatus archived = await adapter.GetSessionStatusAsync("ag_archived_3", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Exited, archived.RunState);
+    }
+
+    // 行为: #B1 PaseoPromptFileStore 写入单轮提示词指令中的路径统一使用正斜杠 '/' 避免 Windows 混斜杠
+    [Fact]
+    public void PromptFileStore_NormalizesPathSeparatorsToForwardSlash()
+    {
+        string taskInstr = PaseoPromptFileStore.BuildSingleTurnPromptInstruction(
+            636,
+            "[#636] 路径归一",
+            @"D:\Workspace\AgentBoard\.agentboard\task-636\dispatch-prompt-636-abcd1234.md");
+        Assert.Contains("D:/Workspace/AgentBoard/.agentboard/task-636/dispatch-prompt-636-abcd1234.md", taskInstr);
+        Assert.DoesNotContain('\\', taskInstr);
+
+        string delInstr = PaseoPromptFileStore.BuildSingleTurnPromptInstructionForDelegation(
+            "wfd_123",
+            "只读探索",
+            @"C:\Users\dev\.agentboard\delegations\wfd_123\dispatch-prompt-wfd_123-11223344.md");
+        Assert.Contains("C:/Users/dev/.agentboard/delegations/wfd_123/dispatch-prompt-wfd_123-11223344.md", delInstr);
+        Assert.DoesNotContain('\\', delInstr);
+    }
+
+    // 行为: #B3 PaseoHarnessAdapter 默认异步用量回填窗口为 30s / 1s 轮询间隔
+    [Fact]
+    public void DefaultUsageBackfillSettings_Use30sMaxWaitAnd1sPollInterval()
+    {
+        PaseoHarnessAdapter adapter = new(new FakePaseoCliRunner(supportsDirectMultiLine: true));
+        Assert.Equal(TimeSpan.FromSeconds(30), adapter.UsageBackfillMaxWait);
+        Assert.Equal(TimeSpan.FromSeconds(1), adapter.UsageBackfillPollInterval);
+    }
+
+    // 行为: #B3 Paseo inspect LastUsage 正确将未缓存 InputTokens 与 CachedTokens 归一为总输入，避免丢弃未缓存输入或伪造 100% 命中率
+    [Fact]
+    public void TryParseUsageFromInspectJson_NormalizesPaseoExclusiveLastUsage_WithoutDiscardingUncachedOrFaking100PercentCache()
+    {
+        // 1) 真实 Paseo 输出：InputTokens(未缓存)=5622 < CachedTokens(缓存命中)=85757 -> 总输入=91379，Cached=85757
+        string realInspectJson = """
+            {
+              "Id": "ag_usage_1",
+              "Status": "idle",
+              "Model": "gemini-4-neon",
+              "LastUsage": {
+                "InputTokens": 5622,
+                "OutputTokens": 1096,
+                "CachedTokens": 85757,
+                "CostUsd": 0.042
+              }
+            }
+            """;
+        AdapterSessionUsage? usage1 = PaseoHarnessAdapter.TryParseUsageFromInspectJson("ag_usage_1", realInspectJson);
+        Assert.NotNull(usage1);
+        Assert.Equal(91379L, usage1!.InputTokens);
+        Assert.Equal(1096L, usage1.OutputTokens);
+        Assert.Equal(85757L, usage1.CachedTokens);
+        Assert.True(usage1.CachedTokens < usage1.InputTokens);
+        Assert.Equal(0.042m, usage1.EstimatedCostUsd);
+
+        // 2) 未缓存输入大于缓存命中时（12000 uncached + 4000 cached）同样相加为 16000
+        string uncachedLargerJson = """
+            {
+              "agent": {
+                "id": "ag_usage_2",
+                "lastUsage": {
+                  "inputTokens": 12000,
+                  "outputTokens": 500,
+                  "cachedTokens": 4000,
+                  "costUsd": 0.015
+                }
+              }
+            }
+            """;
+        AdapterSessionUsage? usage2 = PaseoHarnessAdapter.TryParseUsageFromInspectJson("ag_usage_2", uncachedLargerJson);
+        Assert.NotNull(usage2);
+        Assert.Equal(16000L, usage2!.InputTokens);
+        Assert.Equal(500L, usage2.OutputTokens);
+        Assert.Equal(4000L, usage2.CachedTokens);
+
+        // 3) 显式标记 inputTokensIncludesCached=true 时保持原值不重复累加
+        string explicitInclusiveJson = """
+            {
+              "Id": "ag_usage_3",
+              "LastUsage": {
+                "InputTokens": 10000,
+                "OutputTokens": 300,
+                "CachedTokens": 4000,
+                "inputTokensIncludesCached": true
+              }
+            }
+            """;
+        AdapterSessionUsage? usage3 = PaseoHarnessAdapter.TryParseUsageFromInspectJson("ag_usage_3", explicitInclusiveJson);
+        Assert.NotNull(usage3);
+        Assert.Equal(10000L, usage3!.InputTokens);
+        Assert.Equal(4000L, usage3.CachedTokens);
     }
 
     private sealed class FakePaseoCliRunner : IPaseoCliRunner

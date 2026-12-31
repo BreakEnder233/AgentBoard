@@ -2,7 +2,7 @@ namespace AgentBoard.Server.Services;
 
 /// <summary>
 /// 全局 Delegated（<c>wfd_*</c>）工作流后台看护服务：
-/// - 启动阶段先行执行 <see cref="DelegatedWorkflowService.RecoverInterruptedRunsAsync"/> 清理中断委派与残留只读 worktree；
+/// - 启动阶段先行执行 <see cref="DelegatedWorkflowService.RecoverInterruptedRunsAsync"/>（内部对尚未就绪的可探活适配器先做有界预探活，避免冷启动抢跑误杀活跃委派），清理中断委派与残留只读 worktree；
 /// - 运行期定期探活活跃委派会话、增量回填 Token 触发根超支级联取消、强制收口硬超时及父已终结的孤儿子委派。
 /// </summary>
 public sealed class DelegatedWorkflowMonitorBackgroundService : BackgroundService

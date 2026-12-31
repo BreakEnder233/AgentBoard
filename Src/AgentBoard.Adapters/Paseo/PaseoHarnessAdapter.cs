@@ -23,8 +23,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private DaemonProbeSnapshot? _cachedProbe;
     private bool _probeInFlight;
 
-    internal TimeSpan UsageBackfillMaxWait { get; init; } = TimeSpan.FromMilliseconds(2500);
-    internal TimeSpan UsageBackfillPollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
+    internal TimeSpan UsageBackfillMaxWait { get; init; } = TimeSpan.FromSeconds(30);
+    internal TimeSpan UsageBackfillPollInterval { get; init; } = TimeSpan.FromSeconds(1);
 
     public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "", ILogger? logger = null)
     {
@@ -805,15 +805,32 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
             string? status = TryGetString(root, "status") ?? TryGetString(root, "state");
             bool isArchived = PaseoJsonHelper.TryGetBoolIgnoreCase(root, "archived", out bool archivedFlag) && archivedFlag;
+            bool hasPersistence = TryReadPersistenceCapability(root);
             string? title = TryGetString(root, "title") ?? TryGetString(root, "name");
             DateTimeOffset? updatedAt = TryParseTimestamp(TryGetString(root, "updatedAt") ?? TryGetString(root, "lastActivityAt"));
 
-            Enum_SessionRunState runState = isArchived ? Enum_SessionRunState.Exited : MapAgentStatus(status);
+            Enum_SessionRunState runState;
+            string? summary = status;
+            if (isArchived)
+            {
+                runState = Enum_SessionRunState.Exited;
+            }
+            else if (string.Equals(status?.Trim(), "closed", StringComparison.OrdinalIgnoreCase) && hasPersistence)
+            {
+                // Paseo 重启后未归档且具备持久化能力的会话状态会显示 closed，实际可通过 send 唤醒，映射为 Idle。
+                runState = Enum_SessionRunState.Idle;
+                summary = "closed(persistent)";
+            }
+            else
+            {
+                runState = MapAgentStatus(status);
+            }
+
             return new AdapterSessionStatus
             {
                 RunState = runState,
                 Title = title,
-                Summary = status,
+                Summary = summary,
                 OpenHint = BuildSessionOpenHint(sessionId),
                 UpdateTimeUtc = updatedAt
             };
@@ -826,6 +843,14 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 OpenHint = BuildSessionOpenHint(sessionId)
             };
         }
+    }
+
+    private static bool TryReadPersistenceCapability(JsonElement root)
+    {
+        return PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "capabilities", out JsonElement capsEl)
+            && capsEl.ValueKind == JsonValueKind.Object
+            && PaseoJsonHelper.TryGetBoolIgnoreCase(capsEl, "persistence", out bool persistenceFlag)
+            && persistenceFlag;
     }
 
     internal static Enum_SessionRunState MapAgentStatus(string? rawStatus)

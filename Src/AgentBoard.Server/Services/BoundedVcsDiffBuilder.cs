@@ -392,7 +392,11 @@ public static class BoundedVcsDiffBuilder
             {
                 TaskItem? ownerSubtask = effectiveSubtasks.FirstOrDefault(s =>
                     s.ChangedFiles.Contains(relPath, StringComparer.OrdinalIgnoreCase));
-                foreach (TaskItem probeTask in ownerSubtask is not null ? new[] { parent, ownerSubtask } : new[] { parent })
+                bool parentHasIsolatedWorkspace = !string.IsNullOrWhiteSpace(parent.WorktreePath);
+                IEnumerable<TaskItem> probeTasks = ownerSubtask is not null
+                    ? (parentHasIsolatedWorkspace ? new[] { ownerSubtask, parent } : new[] { ownerSubtask })
+                    : (parentHasIsolatedWorkspace ? new[] { parent } : Array.Empty<TaskItem>());
+                foreach (TaskItem probeTask in probeTasks)
                 {
                     try
                     {

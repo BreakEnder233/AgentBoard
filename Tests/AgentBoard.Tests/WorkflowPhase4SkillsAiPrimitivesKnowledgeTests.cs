@@ -223,11 +223,11 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
         Assert.Contains("工作流稳定上下文前缀", composed.StablePrefix);
         Assert.Contains("repo:literal-sample", composed.StablePrefix);
         Assert.Contains("{{inputs.secret}}", composed.StablePrefix);
-        // 2) VolatileStepPrompt 含步级独有 Skill（builtin:code-review），严格位于 StepToken / 期望产物 / 退出门禁条件之下
+        // 2) VolatileStepPrompt 含步级独有 Skill（builtin:code-review），严格位于 StepToken / 期望产物 / 退出门禁之下
         int idxStable = composed.FullPrompt.IndexOf("工作流稳定上下文前缀", StringComparison.Ordinal);
         int idxToken = composed.FullPrompt.IndexOf("StepToken", StringComparison.Ordinal);
         int idxOutputs = composed.FullPrompt.IndexOf("期望产物", StringComparison.Ordinal);
-        int idxExit = composed.FullPrompt.IndexOf("退出门禁条件", StringComparison.Ordinal);
+        int idxExit = composed.FullPrompt.IndexOf("### 退出门禁（", StringComparison.Ordinal);
         int idxStepSkills = composed.FullPrompt.IndexOf("挂载领域技能", StringComparison.Ordinal);
         Assert.True(idxStable >= 0 && idxToken > idxStable && idxOutputs > idxToken && idxExit > idxOutputs && idxStepSkills > idxExit);
         Assert.Contains("builtin:code-review", composed.VolatileStepPrompt);

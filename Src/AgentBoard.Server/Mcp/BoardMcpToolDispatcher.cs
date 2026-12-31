@@ -249,6 +249,20 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
         try
         {
+            if (method is not (
+                "initialize" or
+                "ping" or
+                "tools/list" or
+                "resources/list" or
+                "resources/read" or
+                "resources/templates/list" or
+                "prompts/list" or
+                "tools/call"))
+            {
+                _logger.LogDebug("收到未知或未实现的 MCP 方法 {Method}，返回标准 JSON-RPC -32601。", method);
+                return SerializeError(hasId ? idElement : null, -32601, $"Method not found: {method}");
+            }
+
             object? result = method switch
             {
                 "initialize" => new
@@ -269,8 +283,10 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions(includeMcpAppOnlyApproval: false) },
                 "resources/list" => new { resources = McpToolCatalog.BuildResourceDefinitions() },
                 "resources/read" => HandleResourceRead(paramsEl),
+                "resources/templates/list" => new { resourceTemplates = Array.Empty<object>() },
+                "prompts/list" => new { prompts = Array.Empty<object>() },
                 "tools/call" => await DispatchToolCallAsync(paramsEl, cancellationToken, defaultTaskId).ConfigureAwait(false),
-                _ => throw new NotSupportedException($"不支持的 MCP 方法：{method}")
+                _ => throw new InvalidOperationException($"Unreachable MCP method: {method}")
             };
 
             return SerializeResult(idElement, result);
@@ -700,7 +716,35 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 sessionTitle,
                 adapterName,
                 out string? issuedToken,
-                out string? warning);
+                out string? warning,
+                out bool preservedWakeExisting);
+            if (preservedWakeExisting)
+            {
+                string preservedAdapterName = ResolveEffectiveBindAdapterName(registered, adapterName, sessionId);
+                bool preservedSupportsResume = SupportsEventDrivenSessionResume(preservedAdapterName);
+                string? preservedWaitCommand = preservedSupportsResume
+                    ? null
+                    : ServerHostCommandResolver.FormatWaitCommand(
+                        "task",
+                        [registered.Id.ToString(CultureInfo.InvariantCulture)],
+                        repoId: _boardService.Config.RepositoryId);
+                return new
+                {
+                    registered.Id,
+                    status = registered.Status.ToString(),
+                    dispatchMode = registered.DispatchMode.ToString(),
+                    registered.SessionId,
+                    registered.SessionIds,
+                    orchestratorToken = issuedToken,
+                    warning,
+                    preservedWakeExisting = true,
+                    waitCommand = preservedWaitCommand,
+                    instruction = preservedSupportsResume
+                        ? "当前工单已绑定事件驱动原地唤醒模式（WakeBoundSession），重复调用同一会话已自动保持原绑定不被静默降级；发布子单后直接结束本轮休眠，无需运行任何后台 wait 命令（如需显式切回自动新开收尾会话，请调用 session switch-new）。"
+                        : "当前工单已绑定原会话唤醒模式（WakeBoundSession），重复调用同一会话已自动保持原绑定不被静默降级（如需显式切回自动新开收尾会话，请调用 session switch-new）。"
+                };
+            }
+
             return new
             {
                 registered.Id,
@@ -710,6 +754,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 registered.SessionIds,
                 orchestratorToken = issuedToken,
                 warning,
+                preservedWakeExisting = false,
                 waitCommand = (string?)null,
                 instruction = "已将当前原设计会话登记至父工单关联会话列表（归档时将一并归档）。发布全部子单与父单后，请直接向用户汇报并结束本轮，无需运行后台等待命令（避免长时间挂起触发宿主平台空闲提醒消耗冷缓存 Token）；全部子单完成后，AgentBoard 会自动拉起干净的收尾会话并附上全部子单交付摘要，新旧会话均记录在本父单下。"
             };
@@ -722,11 +767,30 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             adapterName,
             out string? issuedWaitToken,
             out string? waitWarning);
+
+        string effectiveAdapterName = ResolveEffectiveBindAdapterName(updated, adapterName, sessionId);
+        if (SupportsEventDrivenSessionResume(effectiveAdapterName))
+        {
+            return new
+            {
+                updated.Id,
+                status = updated.Status.ToString(),
+                dispatchMode = updated.DispatchMode.ToString(),
+                updated.SessionId,
+                updated.SessionIds,
+                orchestratorToken = issuedWaitToken,
+                warning = waitWarning,
+                preservedWakeExisting = false,
+                waitCommand = (string?)null,
+                instruction = "已启用事件驱动原地唤醒模式，发布子单后直接结束本轮休眠，无需运行任何后台 wait 命令；子单出现需仲裁事件或全部终态后，AgentBoard 将通过适配器直接唤醒本会话。"
+            };
+        }
+
         string waitCommand = ServerHostCommandResolver.FormatWaitCommand(
             "task",
             [updated.Id.ToString(CultureInfo.InvariantCulture)],
             repoId: _boardService.Config.RepositoryId);
-        HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
+        HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(effectiveAdapterName);
 
         return new
         {
@@ -737,12 +801,37 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             updated.SessionIds,
             orchestratorToken = issuedWaitToken,
             warning = waitWarning,
+            preservedWakeExisting = false,
             waitCommand,
             instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
                 waitProfile,
                 "waitCommand",
-                "已按显式请求切换为原会话等待唤醒模式；长时间挂起后台进程可能产生额外唤醒开销，推荐使用默认自动拉起新收尾会话模式。")
+                "当前目标适配器不支持事件驱动原地唤醒，已降级为后台 wait 命令模式；若需零挂起开销，可改用支持直连唤醒的适配器或默认自动拉起新收尾会话模式。")
         };
+    }
+
+    private string ResolveEffectiveBindAdapterName(TaskItem task, string? explicitAdapterName, string sessionId)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitAdapterName))
+        {
+            return explicitAdapterName.Trim();
+        }
+
+        string resolved = TaskBoardService.ResolveCurrentSessionAdapter(task, sessionId);
+        if (!string.IsNullOrWhiteSpace(resolved))
+        {
+            return resolved.Trim();
+        }
+
+        return _boardService.Config.DefaultAdapter ?? string.Empty;
+    }
+
+    private bool SupportsEventDrivenSessionResume(string adapterName)
+    {
+        return !string.IsNullOrWhiteSpace(adapterName)
+            && _adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter)
+            && adapter is not null
+            && adapter.Capabilities.SupportsSessionResume;
     }
 
     private object HandleSwitchToNewSession(JsonElement args)

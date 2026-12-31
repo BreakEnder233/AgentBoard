@@ -4223,9 +4223,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         run.RunId,
                         $"{exec.ExecutionId}:resume");
                     string steeringMarkdown = TaskSteeringService.FormatSteeringUpdatesMarkdown(resumeSteeringNotes);
-                    string resumeBody = string.IsNullOrWhiteSpace(checkpointSummary)
-                        ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。"
-                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。";
+                    bool isReadOnlyStep = step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                        || step.EvidenceKind == WorkflowEvidenceKind.Review;
+                    string resumeBody = TaskResumeAndSteeringService.BuildWorkflowInPlaceResumePrompt(
+                        step.Id,
+                        reason,
+                        isReadOnlyStep);
                     string inPlacePrompt = string.IsNullOrWhiteSpace(steeringMarkdown)
                         ? $"{resumeBody}\n\n{stepAdvanceFooter}"
                         : $"{resumeBody}\n\n{steeringMarkdown}\n\n{stepAdvanceFooter}";
@@ -4893,7 +4896,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 vcsCapabilities: _vcsProvider.Capabilities,
                 stableWorkflowPrefix: composed.StablePrefix,
                 readOnlyWorkingDir: step.Workspace == WorkflowWorkspaceMode.ReadOnly && hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
-                externalTaskSpecPath: externalTaskSpecPath);
+                externalTaskSpecPath: externalTaskSpecPath,
+                isReviewStep: step.EvidenceKind == WorkflowEvidenceKind.Review);
 
             string? promptTempDir = string.IsNullOrWhiteSpace(detail.StorageDirPath)
                 ? null
@@ -5734,7 +5738,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     vcsCapabilities: _vcsProvider.Capabilities,
                     stableWorkflowPrefix: composed.StablePrefix,
                     readOnlyWorkingDir: hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
-                    externalTaskSpecPath: externalTaskSpecPath);
+                    externalTaskSpecPath: externalTaskSpecPath,
+                    isReviewStep: rb.BranchDef.EvidenceKind == WorkflowEvidenceKind.Review);
 
                 string sessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(task, rb.BranchDef.BranchId);
                 AdapterLaunchRequest launchRequest = new()
@@ -6126,9 +6131,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
 
                     string advanceFooter = _promptBuilder.BuildStepAdvanceInstruction(run, synthetic, adapter.Capabilities.PromptProfile, ab.StepToken);
-                    string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
-                        ? $"[休眠恢复] {reason}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}"
-                        : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请继续完成并行只读分支 `{branchDef.CompiledBranchId}`。\n\n{advanceFooter}";
+                    string resumeBody = TaskResumeAndSteeringService.BuildWorkflowInPlaceResumePrompt(
+                        branchDef.CompiledBranchId,
+                        reason,
+                        isReadOnly: true);
+                    string inPlacePrompt = $"{resumeBody}\n\n{advanceFooter}";
 
                     try
                     {

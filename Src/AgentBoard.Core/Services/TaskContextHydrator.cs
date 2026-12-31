@@ -1549,16 +1549,21 @@ public static partial class TaskContextHydrator
         {
             "if", "else", "for", "foreach", "while", "switch", "catch", "lock", "using",
             "return", "throw", "new", "case", "yield", "await", "sizeof", "typeof", "nameof",
-            "default", "where", "when", "assert", "super", "this", "base", "try", "do", "fixed"
+            "default", "where", "when", "assert", "super", "this", "base", "try", "do", "fixed",
+            // C# / 类 C 修饰符与关键字黑名单，避免元组返回类型或复杂签名回溯误采修饰符为方法名
+            "static", "public", "private", "protected", "internal", "async", "virtual",
+            "override", "sealed", "abstract", "extern", "unsafe", "readonly", "partial",
+            "ref", "out", "in", "params", "const", "volatile", "export", "inline",
+            "constexpr", "final", "synchronized", "open", "suspend", "operator", "implicit", "explicit"
         };
 
         [GeneratedRegex(@"\b(?:(?:class|struct|record(?:\s+(?:class|struct))?|interface|enum|trait)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)|impl(?:<[^>\n]+>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?(?<name>[A-Za-z_][A-Za-z0-9_]*)|type\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b)", RegexOptions.Compiled)]
         private static partial Regex BraceTypeRegex();
         [GeneratedRegex(@"\b(?:func\s*\([^)]*\)\s*(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?:function|fn|func|fun)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\(|(?:export\s+)?(?:const|let|var)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>)", RegexOptions.Compiled)]
         private static partial Regex BraceKeywordFuncRegex();
-        [GeneratedRegex(@"^(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|readonly|extern|unsafe|partial|export|inline|constexpr|final|synchronized|open|suspend|new)\s+)+(?:[A-Za-z_~][A-Za-z0-9_<>,\.\[\]\?\*&\s:]*?\s+)?(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\(", RegexOptions.Compiled)]
+        [GeneratedRegex(@"^(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|readonly|extern|unsafe|partial|export|inline|constexpr|final|synchronized|open|suspend|new|ref)\s+)+(?:(?:\((?:[^()\n]|\([^()\n]*\))+\)\??|[A-Za-z_~][A-Za-z0-9_\.\[\]\?\*&:]*(?:<(?:[^<>\n]|<[^<>\n]*>)*>[A-Za-z0-9_\.\[\]\?\*&:]*)?)\s+)*(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\(", RegexOptions.Compiled)]
         private static partial Regex BraceMemberMethodRegex();
-        [GeneratedRegex(@"^(?:(?:async|get|set)\s+|(?:[A-Za-z_][A-Za-z0-9_<>*&:\[\]\?]*\s+))?(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\([^;]*\)\s*(?::\s*[^={\n]+)?(?:const\s*)?\{?\s*$", RegexOptions.Compiled)]
+        [GeneratedRegex(@"^(?:(?:async|get|set)\s+|\((?:[^()\n]|\([^()\n]*\))+\)\??\s+|(?:[A-Za-z_][A-Za-z0-9_<>*&:\[\]\?]*\s+))?(?<name>[A-Za-z_~][A-Za-z0-9_]*)\s*(?:<[^>\n]*>)?\s*\([^;]*\)\s*(?::\s*[^={\n]+)?(?:const\s*)?\{?\s*$", RegexOptions.Compiled)]
         private static partial Regex BraceImplicitMethodRegex();
         [GeneratedRegex(@"^(?<indent>[ \t]*)(?:async\s+)?(?<kind>class|def|func)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Compiled)]
         private static partial Regex IndentDeclRegex();
@@ -1631,7 +1636,7 @@ public static partial class TaskContextHydrator
                     }
                     else pending = (p.Name, p.StartLine, p.WaitLines - 1, p.IsType);
                 }
-                if (trimmed.Length > 0 && depth <= 2 && pending is null && TryMatchBraceDecl(trimmed, depth, hasSemi, out string name, out bool isType))
+                if (trimmed.Length > 0 && depth <= 2 && pending is null && TryMatchBraceDecl(trimmed, depth, hasSemi, out string name, out bool isType) && !ControlKeywords.Contains(name))
                 {
                     int nextDepth = Math.Max(0, depth + opens - closes);
                     if (hasOpen && nextDepth <= depth) results.Add(new(name, lineNo, lineNo, isType));

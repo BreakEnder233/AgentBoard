@@ -692,23 +692,37 @@ public static class WorkflowPromptComposer
         if (step.ExitConditions is { Checks.Count: > 0 } exitConds)
         {
             volatileSb.AppendLine();
-            string matchDesc = exitConds.Match == WorkflowCheckMatchMode.Any ? "any（满足任意一项即可）" : "all（必须全部满足）";
-            volatileSb.Append("### 退出门禁条件（advance 前自动校验，match=")
-                .Append(matchDesc)
+            string matchTag = exitConds.Match == WorkflowCheckMatchMode.Any ? "any" : "all";
+            volatileSb.Append("### 退出门禁（match=")
+                .Append(matchTag)
                 .Append("，最多拒绝 ")
                 .Append(exitConds.MaxRejections)
-                .AppendLine(" 次，第 " + exitConds.MaxRejections + " 次将自动升级人工）");
+                .Append(" 次，第 ")
+                .Append(exitConds.MaxRejections)
+                .AppendLine(" 次升级人工）");
             foreach (CompiledWorkflowCheckItem check in exitConds.Checks)
             {
                 volatileSb.Append("- `").Append(check.Kind).Append('`');
-                string detail = FormatCheckItemForPrompt(check, ctx);
-                if (!string.IsNullOrWhiteSpace(detail))
+                string? customDesc = string.IsNullOrWhiteSpace(check.Description) ? null : check.Description.Trim();
+                bool isSimpleBooleanCheck = check.Kind is WorkflowCheckKind.RequiredOutputs
+                    or WorkflowCheckKind.WorkspaceClean
+                    or WorkflowCheckKind.HasChanges
+                    or WorkflowCheckKind.ScopeCompliant;
+                if (isSimpleBooleanCheck && customDesc is not null)
                 {
-                    volatileSb.Append("：").Append(detail);
+                    volatileSb.Append("：").Append(customDesc);
                 }
-                if (!string.IsNullOrWhiteSpace(check.Description))
+                else
                 {
-                    volatileSb.Append("（").Append(check.Description.Trim()).Append('）');
+                    string detail = FormatCheckItemForPrompt(check, ctx);
+                    if (!string.IsNullOrWhiteSpace(detail))
+                    {
+                        volatileSb.Append("：").Append(detail);
+                    }
+                    if (customDesc is not null)
+                    {
+                        volatileSb.Append("（").Append(customDesc).Append('）');
+                    }
                 }
                 volatileSb.AppendLine();
             }

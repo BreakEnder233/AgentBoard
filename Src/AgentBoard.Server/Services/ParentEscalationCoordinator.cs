@@ -61,12 +61,26 @@ public sealed class ParentEscalationCoordinator
     private readonly ConcurrentDictionary<string, int> _arbitrationTurnsBySession = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, DeferredWakeRequest> _deferredWakeByParent = new();
     private readonly ConcurrentDictionary<long, int> _deferredWakeWorkerActive = new();
+    private readonly Lock _sessionWakeDedupeLock = new();
+    private readonly Dictionary<(long TaskId, string SessionId), RecentSessionWakeRecord> _recentSessionWakes = new(SessionWakeKeyComparer.Instance);
 
     private sealed record DeferredWakeRequest(ParentEscalationEvent Escalation, TimeSpan Delay);
+    private sealed record RecentSessionWakeRecord(DateTimeOffset WokenAtUtc, long CoveredMaxMessageId, bool IsScopeApprovedWake, string? Reason);
+
+    private sealed class SessionWakeKeyComparer : IEqualityComparer<(long TaskId, string SessionId)>
+    {
+        public static readonly SessionWakeKeyComparer Instance = new();
+        public bool Equals((long TaskId, string SessionId) x, (long TaskId, string SessionId) y) =>
+            x.TaskId == y.TaskId && string.Equals(x.SessionId, y.SessionId, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((long TaskId, string SessionId) obj) =>
+            HashCode.Combine(obj.TaskId, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.SessionId));
+    }
 
     internal HarnessAdapterRegistry AdapterRegistry => _adapterRegistry;
 
     public Func<DateTimeOffset> UtcNowProvider { get; set; } = static () => DateTimeOffset.UtcNow;
+
+    public TimeSpan SessionWakeDedupeWindowDuration { get; set; } = TimeSpan.FromSeconds(5);
 
     public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
         static (delay, ct) => Task.Delay(delay, ct);
@@ -185,6 +199,13 @@ public sealed class ParentEscalationCoordinator
                 });
                 return;
             }
+        }
+
+        // 若当前异步流正由上层（例如 approve-expand 水合后的单点唤醒协调器）统一接管工单唤醒，
+        // 跳过消息触发的自动离线唤醒，根治双路唤醒竞态。
+        if (TaskGovernanceService.IsOfflineMessageWakeSuppressed)
+        {
+            return;
         }
 
         if (!CollaborationWaitHub.IsActionableWakeMessage(message))
@@ -309,11 +330,23 @@ public sealed class ParentEscalationCoordinator
         string senderLabel = message.SenderRole == Enum_MessageSenderRole.User
             ? "人工/看板用户"
             : message.FromTaskId.HasValue ? $"工单 #{message.FromTaskId.Value}" : "协作方";
-        string wakeReason = $"收到来自 {senderLabel} 的新消息（#{message.Id} / {message.Kind}）：{TruncateForSummary(message.Content, 400)}";
-        return await TryWakeOfflineSessionAsync(latest.Id, wakeReason, cancellationToken).ConfigureAwait(false);
+        string compactReason = $"收到来自 {senderLabel} 的新消息（#{message.Id} / {message.Kind}）";
+        string fullReason = $"{compactReason}：{TruncateForSummary(message.Content, 400)}";
+        return await TryWakeOfflineSessionCoreAsync(
+            latest.Id,
+            fullReason,
+            compactReasonWhenInlined: compactReason,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> TryWakeOfflineSessionAsync(long taskId, string reason, CancellationToken cancellationToken)
+    public Task<bool> TryWakeOfflineSessionAsync(long taskId, string reason, CancellationToken cancellationToken)
+        => TryWakeOfflineSessionCoreAsync(taskId, reason, compactReasonWhenInlined: null, cancellationToken);
+
+    private async Task<bool> TryWakeOfflineSessionCoreAsync(
+        long taskId,
+        string reason,
+        string? compactReasonWhenInlined,
+        CancellationToken cancellationToken)
     {
         TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
         if (task is null || TaskStateMachine.IsTerminal(task.Status))
@@ -330,6 +363,15 @@ public sealed class ParentEscalationCoordinator
         string? sessionId = ResolveDesignerSessionId(task, expectedAdapterName: null, preferArbitrationSession: false);
         if (string.IsNullOrWhiteSpace(sessionId))
         {
+            return false;
+        }
+
+        if (!IsSessionStillActiveForCurrentStep(task.Id, sessionId))
+        {
+            _logger.LogDebug(
+                "工单 #{TaskId} 目标离线唤醒会话 {SessionId} 已不属于当前活跃工作流步骤，跳过旧步骤唤醒。",
+                task.Id,
+                sessionId);
             return false;
         }
 
@@ -350,13 +392,43 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
+        long currentMaxUnreadId = GetMaxUnreadMessageId(task.Id);
+        if (!TryReserveSessionWakeSlot(
+            task.Id,
+            sessionId,
+            isScopeApprovedWake: false,
+            coveredMaxMessageId: currentMaxUnreadId,
+            wakeReason: reason,
+            out DateTimeOffset reservedAt))
+        {
+            _logger.LogDebug(
+                "工单 #{TaskId} 会话 {SessionId} 命中 {Seconds:0.#}s 唤醒去重窗口，跳过重复离线唤醒。",
+                task.Id,
+                sessionId,
+                SessionWakeDedupeWindowDuration.TotalSeconds);
+            return false;
+        }
+
         string prompt = BuildOfflineSessionWakePrompt(
             task,
             reason,
             adapter.Capabilities.PromptProfile,
             out bool allUnreadInlined,
-            out long? maxInlinedMessageId);
-        bool sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
+            out long? maxInlinedMessageId,
+            compactReasonWhenInlined: compactReasonWhenInlined);
+        bool sent = false;
+        try
+        {
+            sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!sent)
+            {
+                ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+            }
+        }
+
         if (sent)
         {
             if (allUnreadInlined && _messageService is not null && maxInlinedMessageId.HasValue)
@@ -696,18 +768,47 @@ public sealed class ParentEscalationCoordinator
         TaskScopeRevision revision,
         IReadOnlyList<string> newlyAddedPaths,
         CancellationToken cancellationToken = default)
+        => TryWakeWorkerAfterScopeApprovedAsync(taskId, revision, newlyAddedPaths, notificationMessageId: null, cancellationToken);
+
+    public Task<bool> TryWakeWorkerAfterScopeApprovedAsync(
+        long taskId,
+        TaskScopeRevision revision,
+        IReadOnlyList<string> newlyAddedPaths,
+        long? notificationMessageId,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(revision);
         IReadOnlyList<string> paths = newlyAddedPaths is { Count: > 0 }
             ? newlyAddedPaths
             : revision.AddedPaths;
-        return TryWakeWorkerAfterScopeApprovedAsync(taskId, paths, revision.Revision, cancellationToken);
+        return TryWakeWorkerAfterScopeApprovedCoreAsync(
+            taskId,
+            paths,
+            revision.Revision,
+            approvalSummary: revision.ApprovalText,
+            notificationMessageId: notificationMessageId,
+            cancellationToken: cancellationToken);
     }
 
-    public async Task<bool> TryWakeWorkerAfterScopeApprovedAsync(
+    public Task<bool> TryWakeWorkerAfterScopeApprovedAsync(
         long taskId,
         IReadOnlyList<string> approvedPaths,
         int scopeRevision,
+        CancellationToken cancellationToken = default)
+        => TryWakeWorkerAfterScopeApprovedCoreAsync(
+            taskId,
+            approvedPaths,
+            scopeRevision,
+            approvalSummary: null,
+            notificationMessageId: null,
+            cancellationToken: cancellationToken);
+
+    private async Task<bool> TryWakeWorkerAfterScopeApprovedCoreAsync(
+        long taskId,
+        IReadOnlyList<string> approvedPaths,
+        int scopeRevision,
+        string? approvalSummary,
+        long? notificationMessageId,
         CancellationToken cancellationToken = default)
     {
         TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
@@ -717,7 +818,7 @@ public sealed class ParentEscalationCoordinator
         }
 
         if (task.Status == Enum_TaskStatus.Waiting &&
-            task.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.HumanAction)
+            task.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.HumanAction or Enum_WaitKind.UserPaused)
         {
             return false;
         }
@@ -725,6 +826,20 @@ public sealed class ParentEscalationCoordinator
         if (_collaborationWaitHub.HasActiveWaiter(task.Id))
         {
             return false;
+        }
+
+        if (task.Status == Enum_TaskStatus.Waiting)
+        {
+            try
+            {
+                task = _boardService.ResumeFromWaiting(
+                    task.Id,
+                    $"扩范围 Rev.{scopeRevision} 已批准并水合，自动恢复等待中的施工会话继续执行。");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "扩范围批准后恢复工单 #{TaskId} Waiting 状态失败（忽略非致命异常）", task.Id);
+            }
         }
 
         WorkflowRunRecord? activeRun = null;
@@ -761,15 +876,15 @@ public sealed class ParentEscalationCoordinator
                 }
             }
         }
-        else if (activeRun is not null && !string.IsNullOrWhiteSpace(activeRun.SessionId))
+        else if (activeRun is not null)
         {
-            string sid = activeRun.SessionId.Trim();
-            if (seenSessions.Add(sid))
+            string? activeStepSessionId = ResolveCurrentStepSessionId(activeRun);
+            if (!string.IsNullOrWhiteSpace(activeStepSessionId) && seenSessions.Add(activeStepSessionId))
             {
                 string adapterName = !string.IsNullOrWhiteSpace(activeRun.AdapterName)
                     ? activeRun.AdapterName.Trim()
-                    : TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
-                targets.Add((sid, adapterName));
+                    : TaskBoardService.ResolveCurrentSessionAdapter(task, activeStepSessionId);
+                targets.Add((activeStepSessionId, adapterName));
             }
         }
 
@@ -782,17 +897,25 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
-        string wakePrompt = BuildScopeApprovedWorkerWakePrompt(task.Id, scopeRevision, approvedPaths);
+        string wakePrompt = BuildScopeApprovedWorkerWakePrompt(task.Id, scopeRevision, approvedPaths, approvalSummary);
         if (targets.Count == 0)
         {
             DegradeScopeApprovedWake(task.Id, activeRun?.RunId, scopeRevision, wakePrompt, "NoActiveSession");
             return false;
         }
 
+        long coveredMsgId = Math.Max(notificationMessageId ?? 0, GetMaxUnreadMessageId(task.Id));
         int wokenCount = 0;
+        int dedupedCount = 0;
         string? lastDegradeReason = null;
         foreach ((string sessionId, string adapterName) in targets)
         {
+            if (!IsSessionStillActiveForCurrentStep(task.Id, sessionId))
+            {
+                lastDegradeReason ??= "SessionStepAdvanced";
+                continue;
+            }
+
             IHarnessAdapter adapter;
             try
             {
@@ -811,13 +934,37 @@ public sealed class ParentEscalationCoordinator
             }
 
             AdapterSessionStatus? status = await TryGetSessionStatusSafeAsync(adapter, sessionId, cancellationToken).ConfigureAwait(false);
+            if (!IsSessionStillActiveForCurrentStep(task.Id, sessionId))
+            {
+                lastDegradeReason ??= "SessionStepAdvanced";
+                continue;
+            }
+
             if (status?.RunState == Enum_SessionRunState.Running)
             {
                 if (adapter.Capabilities.SupportsLiveSteering)
                 {
-                    bool steered = await adapter
-                        .SendLiveSteeringPromptAsync(sessionId, wakePrompt, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out DateTimeOffset reservedAt))
+                    {
+                        dedupedCount++;
+                        continue;
+                    }
+
+                    bool steered = false;
+                    try
+                    {
+                        steered = await adapter
+                            .SendLiveSteeringPromptAsync(sessionId, wakePrompt, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (!steered)
+                        {
+                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+                        }
+                    }
+
                     if (steered)
                     {
                         wokenCount++;
@@ -839,9 +986,27 @@ public sealed class ParentEscalationCoordinator
             {
                 if (adapter.Capabilities.SupportsSessionResume)
                 {
-                    bool resumed = await adapter
-                        .SendPromptToSessionAsync(sessionId, wakePrompt, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (!TryReserveSessionWakeSlot(task.Id, sessionId, isScopeApprovedWake: true, coveredMsgId, out DateTimeOffset reservedAt))
+                    {
+                        dedupedCount++;
+                        continue;
+                    }
+
+                    bool resumed = false;
+                    try
+                    {
+                        resumed = await adapter
+                            .SendPromptToSessionAsync(sessionId, wakePrompt, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (!resumed)
+                        {
+                            ReleaseSessionWakeSlotOnFailure(task.Id, sessionId, reservedAt);
+                        }
+                    }
+
                     if (resumed)
                     {
                         wokenCount++;
@@ -859,6 +1024,7 @@ public sealed class ParentEscalationCoordinator
 
         if (wokenCount > 0)
         {
+            MarkScopeApprovedNotificationRead(task.Id, scopeRevision, notificationMessageId);
             _boardService.AppendTaskNotice(
                 task.Id,
                 $"扩范围 Rev.{scopeRevision} 批准并水合后已自动唤醒 {wokenCount} 个施工会话继续执行。",
@@ -866,8 +1032,243 @@ public sealed class ParentEscalationCoordinator
             return true;
         }
 
+        if (dedupedCount > 0)
+        {
+            MarkScopeApprovedNotificationRead(task.Id, scopeRevision, notificationMessageId);
+            _logger.LogDebug(
+                "工单 #{TaskId} 扩范围 Rev.{ScopeRevision} 唤醒命中短去重窗口（DedupedSessions={Count}），跳过重复唤醒。",
+                task.Id,
+                scopeRevision,
+                dedupedCount);
+            return false;
+        }
+
         DegradeScopeApprovedWake(task.Id, activeRun?.RunId, scopeRevision, wakePrompt, lastDegradeReason ?? "AdapterNoResume");
         return false;
+    }
+
+    private void MarkScopeApprovedNotificationRead(long taskId, int scopeRevision, long? notificationMessageId)
+    {
+        if (_messageService is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (notificationMessageId.HasValue && notificationMessageId.Value > 0)
+            {
+                _messageService.MarkMessagesRead(taskId, [notificationMessageId.Value]);
+                return;
+            }
+
+            string revMarker = $"Scope Rev.{scopeRevision}";
+            List<long> matchedIds = _messageService
+                .GetMessages(taskId, unreadOnly: true)
+                .Where(m => m.Kind == Enum_MessageKind.Reply &&
+                            m.Content.Contains(revMarker, StringComparison.Ordinal))
+                .Select(m => m.Id)
+                .ToList();
+            if (matchedIds.Count > 0)
+            {
+                _messageService.MarkMessagesRead(taskId, matchedIds);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "扩范围批准唤醒后标记工单 #{TaskId} Reply 通知已读失败（非致命）", taskId);
+        }
+    }
+
+    private long GetMaxUnreadMessageId(long taskId)
+    {
+        if (_messageService is null)
+        {
+            return 0;
+        }
+
+        try
+        {
+            IReadOnlyList<TaskMessage> unread = _messageService.GetMessages(taskId, unreadOnly: true);
+            return unread.Count > 0 ? unread.Max(m => m.Id) : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private string? ResolveCurrentStepSessionId(WorkflowRunRecord activeRun)
+    {
+        if (!string.IsNullOrWhiteSpace(activeRun.CurrentExecutionId) && _workflowRunRepository is not null)
+        {
+            try
+            {
+                WorkflowStepExecutionRecord? currentExec = _workflowRunRepository.GetStepExecution(activeRun.CurrentExecutionId);
+                if (currentExec is not null)
+                {
+                    if (currentExec.EndedAtUtc.HasValue)
+                    {
+                        return null;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(currentExec.SessionId))
+                    {
+                        return currentExec.SessionId.Trim();
+                    }
+                }
+            }
+            catch
+            {
+                // 回退到 activeRun.SessionId
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(activeRun.SessionId) ? null : activeRun.SessionId.Trim();
+    }
+
+    private bool IsSessionStillActiveForCurrentStep(long taskId, string sessionId)
+    {
+        if (_workflowRunRepository is null || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return true;
+        }
+
+        WorkflowRunRecord? activeRun;
+        try
+        {
+            activeRun = _workflowRunRepository.GetActiveRunByTaskId(taskId);
+        }
+        catch
+        {
+            return true;
+        }
+
+        if (activeRun is null)
+        {
+            return true;
+        }
+
+        string trimmedSid = sessionId.Trim();
+        if (activeRun.ActiveParallelBranches.Count > 0)
+        {
+            List<string> branchSessions = activeRun.ActiveParallelBranches
+                .Where(b => !b.IsTerminal && !string.IsNullOrWhiteSpace(b.SessionId))
+                .Select(b => b.SessionId!.Trim())
+                .ToList();
+            return branchSessions.Count == 0 ||
+                   branchSessions.Contains(trimmedSid, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeRun.CurrentExecutionId))
+        {
+            try
+            {
+                WorkflowStepExecutionRecord? currentExec = _workflowRunRepository.GetStepExecution(activeRun.CurrentExecutionId);
+                if (currentExec is not null)
+                {
+                    if (currentExec.EndedAtUtc.HasValue)
+                    {
+                        return false;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(currentExec.SessionId))
+                    {
+                        return string.Equals(currentExec.SessionId.Trim(), trimmedSid, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略异常回退 activeRun.SessionId
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeRun.SessionId))
+        {
+            return string.Equals(activeRun.SessionId.Trim(), trimmedSid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
+    }
+
+    private bool TryReserveSessionWakeSlot(
+        long taskId,
+        string sessionId,
+        bool isScopeApprovedWake,
+        long coveredMaxMessageId,
+        out DateTimeOffset reservedAt)
+        => TryReserveSessionWakeSlot(taskId, sessionId, isScopeApprovedWake, coveredMaxMessageId, wakeReason: null, out reservedAt);
+
+    private bool TryReserveSessionWakeSlot(
+        long taskId,
+        string sessionId,
+        bool isScopeApprovedWake,
+        long coveredMaxMessageId,
+        string? wakeReason,
+        out DateTimeOffset reservedAt)
+    {
+        TimeSpan window = SessionWakeDedupeWindowDuration;
+        DateTimeOffset now = UtcNowProvider();
+        reservedAt = now;
+        if (window <= TimeSpan.Zero)
+        {
+            return true;
+        }
+
+        string normalizedSid = sessionId.Trim();
+        string? normalizedReason = string.IsNullOrWhiteSpace(wakeReason) ? null : wakeReason.Trim();
+        (long, string) key = (taskId, normalizedSid);
+        lock (_sessionWakeDedupeLock)
+        {
+            if (_recentSessionWakes.TryGetValue(key, out RecentSessionWakeRecord? existing) &&
+                (now - existing.WokenAtUtc) < window)
+            {
+                bool isDistinctExplicitWake =
+                    !existing.IsScopeApprovedWake &&
+                    !isScopeApprovedWake &&
+                    normalizedReason is not null &&
+                    !string.Equals(existing.Reason, normalizedReason, StringComparison.Ordinal);
+
+                // 扩范围批准唤醒在短窗口内严格去重（含后续并发离线消息唤醒）；
+                // 普通离线唤醒在收到更新未读消息或显式不同原因（如人工 ForceWake）时放行。
+                if (!isDistinctExplicitWake &&
+                    (isScopeApprovedWake || existing.IsScopeApprovedWake || coveredMaxMessageId <= existing.CoveredMaxMessageId))
+                {
+                    return false;
+                }
+            }
+
+            long nextCoveredId = Math.Max(coveredMaxMessageId, existing?.CoveredMaxMessageId ?? 0);
+            _recentSessionWakes[key] = new RecentSessionWakeRecord(now, nextCoveredId, isScopeApprovedWake, normalizedReason);
+            if (_recentSessionWakes.Count >= 256)
+            {
+                List<(long, string)> expired = _recentSessionWakes
+                    .Where(kv => (now - kv.Value.WokenAtUtc) >= window)
+                    .Select(kv => kv.Key)
+                    .ToList();
+                foreach ((long, string) k in expired)
+                {
+                    _recentSessionWakes.Remove(k);
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private void ReleaseSessionWakeSlotOnFailure(long taskId, string sessionId, DateTimeOffset reservedAt)
+    {
+        string normalizedSid = sessionId.Trim();
+        (long, string) key = (taskId, normalizedSid);
+        lock (_sessionWakeDedupeLock)
+        {
+            if (_recentSessionWakes.TryGetValue(key, out RecentSessionWakeRecord? current) &&
+                current.WokenAtUtc == reservedAt)
+            {
+                _recentSessionWakes.Remove(key);
+            }
+        }
     }
 
     private void DegradeScopeApprovedWake(
@@ -905,7 +1306,8 @@ public sealed class ParentEscalationCoordinator
     internal static string BuildScopeApprovedWorkerWakePrompt(
         long taskId,
         int scopeRevision,
-        IReadOnlyList<string>? approvedPaths)
+        IReadOnlyList<string>? approvedPaths,
+        string? approvalSummary = null)
     {
         List<string> cleanPaths = approvedPaths is null
             ? []
@@ -913,6 +1315,12 @@ public sealed class ParentEscalationCoordinator
         string pathsPreview = cleanPaths.Count > 0
             ? string.Join(", ", cleanPaths.Take(4)) + (cleanPaths.Count > 4 ? $" +{cleanPaths.Count - 4}" : string.Empty)
             : "(已更新)";
+        string trimmedApproval = TruncateForSummary(approvalSummary, 400);
+        if (!string.IsNullOrWhiteSpace(trimmedApproval))
+        {
+            return $"[AgentBoard 扩范围已批] #{taskId} Rev.{scopeRevision} 已放行并水合：{pathsPreview}。审批意见：{trimmedApproval}。请继续当前步骤。";
+        }
+
         string raw = $"[AgentBoard 扩范围已批] #{taskId} Rev.{scopeRevision} 已放行并水合：{pathsPreview}。请继续当前步骤。";
         if (Encoding.UTF8.GetByteCount(raw) <= MAX_SCOPE_APPROVED_WORKER_WAKE_BYTES)
         {
@@ -1789,13 +2197,14 @@ public sealed class ParentEscalationCoordinator
         {
             if (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
             {
-                var (_, newlyAdded) = _governanceService!.ApproveExpandScope(
+                var (approvedRevision, newlyAdded, notificationMsgId) = _governanceService!.ApproveExpandScopeWithNotification(
                     escalation.ChildTaskId,
                     pendingRevisionId: pendingRevisionId,
                     approvalText: effectiveReason,
                     approvedBy: "arbiter:flash",
                     approvalSource: "agent:fast_scope_arbiter",
-                    callerFromTaskId: parent.Id);
+                    callerFromTaskId: parent.Id,
+                    suppressOfflineWake: true);
                 if (newlyAdded.Count > 0 && _vcsProvider is not null)
                 {
                     TaskItem? updatedChild = _boardService.GetTaskDetail(escalation.ChildTaskId)?.Task;
@@ -1804,6 +2213,13 @@ public sealed class ParentEscalationCoordinator
                         await _vcsProvider.HydrateExpandedScopesAsync(updatedChild, newlyAdded, cancellationToken).ConfigureAwait(false);
                     }
                 }
+
+                await TryWakeWorkerAfterScopeApprovedAsync(
+                    escalation.ChildTaskId,
+                    approvedRevision,
+                    newlyAdded,
+                    notificationMsgId,
+                    cancellationToken).ConfigureAwait(false);
                 return true;
             }
 
@@ -2285,27 +2701,55 @@ public sealed class ParentEscalationCoordinator
         string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId)
             ? string.Empty
             : $" --repo {repoId}";
+        string prepackedContext = BuildBoundedArbitrationContext(parent, escalation, precollectedVcsSummary);
+        bool contextHasUnreadMessages = prepackedContext.Contains("- 未读请示/消息原文", StringComparison.Ordinal);
+
         StringBuilder sb = new();
         sb.AppendLine($"[父单设计师仲裁] 父单 #{parent.Id}《{parent.Title}》← 子单 #{escalation.ChildTaskId}《{escalation.ChildTaskTitle}》（{FormatKindLabel(escalation.EscalationKind)}）");
-        sb.AppendLine($"- 摘要：{escalation.Summary}");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
+            // 扩范围申请仅输出 1 份结构化摘要（申请 ID + 路径 + 1 份原因），不再与 Summary/未读请示三重复读。
             sb.AppendLine($"- 待审批 ID：`{escalation.PendingScopeRevisionId.Value}`");
+            if (escalation.RequestedPaths.Count > 0)
+            {
+                sb.AppendLine($"- 申请路径：{string.Join("、", escalation.RequestedPaths.Select(p => $"`{p}`"))}");
+            }
+            if (!string.IsNullOrWhiteSpace(escalation.Reason))
+            {
+                sb.AppendLine($"- 说明：{TruncateForSummary(escalation.Reason, 320)}");
+            }
+            else if (!string.IsNullOrWhiteSpace(escalation.Summary))
+            {
+                sb.AppendLine($"- 摘要：{TruncateForSummary(escalation.Summary, 320)}");
+            }
         }
-        if (escalation.RequestedPaths.Count > 0)
+        else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase) && contextHasUnreadMessages)
         {
-            sb.AppendLine($"- 申请路径：{string.Join("、", escalation.RequestedPaths.Select(p => $"`{p}`"))}");
+            // 请示原文已内联在下方上下文中，头部仅保留 1 行事件元信息避免正文重复粘贴。
+            sb.AppendLine($"- 摘要：子工单 #{escalation.ChildTaskId} 发送协作请示（原文已内联见下）。");
         }
-        if (!string.IsNullOrWhiteSpace(escalation.Reason))
+        else
         {
-            sb.AppendLine($"- 说明：{escalation.Reason}");
+            if (!string.IsNullOrWhiteSpace(escalation.Summary))
+            {
+                sb.AppendLine($"- 摘要：{TruncateForSummary(escalation.Summary, 320)}");
+            }
+            if (escalation.RequestedPaths.Count > 0)
+            {
+                sb.AppendLine($"- 申请路径：{string.Join("、", escalation.RequestedPaths.Select(p => $"`{p}`"))}");
+            }
+            if (!string.IsNullOrWhiteSpace(escalation.Reason) &&
+                (string.IsNullOrWhiteSpace(escalation.Summary) ||
+                 !escalation.Summary.Contains(escalation.Reason.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                sb.AppendLine($"- 说明：{TruncateForSummary(escalation.Reason, 320)}");
+            }
         }
 
-        string prepackedContext = BuildBoundedArbitrationContext(parent, escalation, precollectedVcsSummary);
         if (!string.IsNullOrWhiteSpace(prepackedContext))
         {
             sb.AppendLine();
-            sb.AppendLine("## 预打包仲裁上下文（≤2.5KB，已由服务端自动聚合）");
+            sb.AppendLine("## 预打包仲裁上下文");
             sb.AppendLine(prepackedContext);
         }
 
@@ -2313,30 +2757,25 @@ public sealed class ParentEscalationCoordinator
         sb.AppendLine("## 裁决步骤");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
-            sb.AppendLine("1. 基于上方预打包上下文与兄弟冲突预检审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
-            sb.AppendLine("2. 执行裁决：");
+            sb.AppendLine("1. 审慎评估（勿盲目放开配置/预算/基线权限，优先合并/精简/拆单）：");
             sb.AppendLine($"   - 同意：`agentboard gov approve-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task-id {parent.Id} --approval-text \"...\"{repoFlag}`");
-            sb.AppendLine($"   - 驳回并给替代方案：`agentboard gov reject-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task-id {parent.Id} --reason \"...\"{repoFlag}`");
+            sb.AppendLine($"   - 驳回：`agentboard gov reject-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task-id {parent.Id} --reason \"...\"{repoFlag}`");
         }
         else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("1. 基于上方预打包请示原文与范围摘要评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
-            sb.AppendLine($"2. 裁决回复：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Reply -m \"...\"{repoFlag}`（按需配合 `agentboard gov approve-expand`/`reject-expand` 或 `agentboard task create`）。");
+            sb.AppendLine($"1. 评估回复（涉黑名单改用兼容方案）：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Reply -m \"...\"{repoFlag}`。");
         }
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
-            sb.AppendLine($"2. 若子单仍活跃/等待中，发指令修复：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`；");
-            sb.AppendLine($"   若子单已处于 `Failed` 且根因已修复/属瞬时异常，请先发修复指令 `agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"<修复指导>\"{repoFlag}`（重派发会自动内联未读消息），再执行 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\"{repoFlag}`（或等价命令 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<修复指导>\"{repoFlag}`，受父单重试上限保护，达上限或需人工拍板时停止并说明权衡）。");
+            sb.AppendLine($"1. 核查交付校验失败（可用 `agentboard task commits {escalation.ChildTaskId}{repoFlag}` 核对提交）：活跃则 `agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`；");
+            sb.AppendLine($"   若已 `Failed` 且根因已排除，执行 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<原因>\" -m \"<修复指导>\"{repoFlag}`（或 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<原因>\"{repoFlag}`）。");
         }
         else
         {
-            sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复/瞬时派发故障与任务拆分边界调整。");
-            sb.AppendLine($"2. 若子单处于 `Failed` 且根因已排除或属瞬时派发异常，请先发指令补充上下文：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`（重派发时服务端会自动内联未读消息），再执行 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\"{repoFlag}`（或等价命令 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<仲裁重激活原因>\" -m \"<给子单新会话的执行/修复指导>\"{repoFlag}`，受父单重试上限保护，达上限或需人工拍板时列明权衡后结束本轮）；");
-            sb.AppendLine($"   若子单仍活跃/等待中，则发指令指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
+            sb.AppendLine($"1. 核查根因（可查 `agentboard task commits {escalation.ChildTaskId}{repoFlag}`）：活跃则 `agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`；");
+            sb.AppendLine($"   若已 `Failed` 且根因已排除/瞬时故障，执行 `agentboard gov retry-child {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<原因>\" -m \"<修复指导>\"{repoFlag}`（或 `agentboard task retry {escalation.ChildTaskId} --from-task-id {parent.Id} --reason \"<原因>\"{repoFlag}`，受重试上限保护）。");
         }
-        sb.AppendLine($"3. 结束前请顺手核查是否还有其他兄弟子单的未读升级：`agentboard msg list {parent.Id} --unread{repoFlag}`（按需补查 `agentboard task commits {escalation.ChildTaskId}{repoFlag}` / `agentboard task progress {escalation.ChildTaskId}{repoFlag}`）。");
-        sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");
+        sb.AppendLine($"2. 顺手查兄弟未读：`agentboard msg list {parent.Id} --unread{repoFlag}`；**禁止修改主仓库代码**，需人工拍板时列明权衡后结束本轮。");
         return sb.ToString();
     }
 
@@ -2352,10 +2791,10 @@ public sealed class ParentEscalationCoordinator
         StringBuilder ctx = new();
         if (child is not null)
         {
-            ctx.AppendLine($"- 子单状态：`{child.Status}`｜Scope Rev.{child.CurrentScopeRevision}｜评审：`{child.LatestReviewVerdict}`｜重试：{child.RetryCount}（上游冲突：{child.UpstreamConflictRetryCount}）");
+            ctx.AppendLine($"- 子单状态：`{child.Status}`｜Scope Rev.{child.CurrentScopeRevision}｜评审：`{child.LatestReviewVerdict}`｜重试：{child.RetryCount}（冲突：{child.UpstreamConflictRetryCount}）");
             if (!string.IsNullOrWhiteSpace(child.LastError))
             {
-                ctx.AppendLine($"- 最近错误：{TruncateForSummary(child.LastError, 260)}");
+                ctx.AppendLine($"- 最近错误：{TruncateForSummary(child.LastError, 220)}");
             }
 
             string vcsLine = !string.IsNullOrWhiteSpace(precollectedVcsSummary)
@@ -2364,12 +2803,12 @@ public sealed class ParentEscalationCoordinator
             ctx.AppendLine($"- 改动文件/DiffStat：{vcsLine}");
 
             string allowedText = child.AllowedScopes.Count > 0
-                ? string.Join("、", child.AllowedScopes.Take(12).Select(s => $"`{s}`")) + (child.AllowedScopes.Count > 12 ? $" 等 {child.AllowedScopes.Count} 项" : string.Empty)
+                ? string.Join("、", child.AllowedScopes.Take(3).Select(s => $"`{s}`")) + (child.AllowedScopes.Count > 3 ? $" 等共 {child.AllowedScopes.Count} 项" : string.Empty)
                 : "（未限定）";
             ctx.AppendLine($"- 当前批准范围：{allowedText}");
             if (child.ExcludedScopes.Count > 0)
             {
-                string excludedText = string.Join("、", child.ExcludedScopes.Take(8).Select(s => $"`{s}`")) + (child.ExcludedScopes.Count > 8 ? $" 等 {child.ExcludedScopes.Count} 项" : string.Empty);
+                string excludedText = string.Join("、", child.ExcludedScopes.Take(4).Select(s => $"`{s}`")) + (child.ExcludedScopes.Count > 4 ? $" 等共 {child.ExcludedScopes.Count} 项" : string.Empty);
                 ctx.AppendLine($"- 当前排除范围：{excludedText}");
             }
         }
@@ -2407,7 +2846,7 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
-        // 未读请示原文内联
+        // 未读请示原文内联（扩范围申请时跳过与头部完全重复的系统自动摘要，避免 3 遍复读）
         if (_messageService is not null)
         {
             IReadOnlyList<TaskMessage> unreadParentMsgs = _messageService.GetMessages(parent.Id, unreadOnly: true);
@@ -2418,6 +2857,32 @@ public sealed class ParentEscalationCoordinator
             if (relevantUnread.Count == 0 && unreadParentMsgs.Count > 0)
             {
                 relevantUnread = unreadParentMsgs.OrderByDescending(m => m.Id).Take(2).OrderBy(m => m.Id).ToList();
+            }
+
+            if (escalation.PendingScopeRevisionId.HasValue && relevantUnread.Count > 0)
+            {
+                string trimmedSummary = escalation.Summary?.Trim() ?? string.Empty;
+                string trimmedReason = escalation.Reason?.Trim() ?? string.Empty;
+                string revTag = $"申请 #{escalation.PendingScopeRevisionId.Value}";
+                relevantUnread = relevantUnread
+                    .Where(m =>
+                    {
+                        string content = m.Content?.Trim() ?? string.Empty;
+                        if (string.IsNullOrEmpty(content))
+                        {
+                            return m.Attachments.Count > 0;
+                        }
+
+                        if ((!string.IsNullOrEmpty(trimmedSummary) && string.Equals(content, trimmedSummary, StringComparison.OrdinalIgnoreCase)) ||
+                            (!string.IsNullOrEmpty(trimmedReason) && string.Equals(content, trimmedReason, StringComparison.OrdinalIgnoreCase)) ||
+                            (content.Contains(revTag, StringComparison.Ordinal) && content.Contains("申请扩大修改范围", StringComparison.Ordinal)))
+                        {
+                            return false;
+                        }
+
+                        return true;
+                    })
+                    .ToList();
             }
 
             if (relevantUnread.Count > 0)
@@ -2658,7 +3123,8 @@ public sealed class ParentEscalationCoordinator
         string reason,
         HarnessPromptProfile? promptProfile,
         out bool allUnreadInlined,
-        out long? maxInlinedMessageId)
+        out long? maxInlinedMessageId,
+        string? compactReasonWhenInlined = null)
     {
         allUnreadInlined = false;
         maxInlinedMessageId = null;
@@ -2668,12 +3134,10 @@ public sealed class ParentEscalationCoordinator
         string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId)
             ? string.Empty
             : $" --repo {repoId}";
-        StringBuilder sb = new();
-        sb.AppendLine($"[AgentBoard 会话唤醒] 工单 #{task.Id}《{task.Title}》");
-        sb.AppendLine($"- 原因：{reason}");
 
         bool truncated = false;
         int unreadCount = 0;
+        string? unreadSectionText = null;
         if (_messageService is not null)
         {
             IReadOnlyList<TaskMessage> unread = _messageService
@@ -2700,10 +3164,9 @@ public sealed class ParentEscalationCoordinator
 
                 string fullUnreadText = unreadSb.ToString().TrimEnd('\r', '\n');
                 int unreadBytes = Encoding.UTF8.GetByteCount(fullUnreadText);
-                sb.AppendLine($"- 未读消息（共 {unreadCount} 条）：");
                 if (unreadBytes <= MAX_OFFLINE_WAKE_UNREAD_BYTES)
                 {
-                    sb.AppendLine(fullUnreadText);
+                    unreadSectionText = fullUnreadText;
                     allUnreadInlined = true;
                     maxInlinedMessageId = unread[^1].Id;
                 }
@@ -2712,10 +3175,25 @@ public sealed class ParentEscalationCoordinator
                     const string truncMarker = "\n…（未读消息超过 4KB 预算已截断，其余消息保持未读）";
                     int budget = MAX_OFFLINE_WAKE_UNREAD_BYTES - Encoding.UTF8.GetByteCount(truncMarker);
                     string clipped = VcsTextDiffBuilder.TakeUtf8Prefix(fullUnreadText, Math.Max(128, budget)).TrimEnd('\r', '\n');
-                    sb.AppendLine(clipped + truncMarker);
+                    unreadSectionText = clipped + truncMarker;
                     truncated = true;
                 }
             }
+        }
+
+        string effectiveReason = allUnreadInlined
+            ? (!string.IsNullOrWhiteSpace(compactReasonWhenInlined)
+                ? compactReasonWhenInlined
+                : CompactDuplicateMessageReasonIfInlined(reason))
+            : reason;
+
+        StringBuilder sb = new();
+        sb.AppendLine($"[AgentBoard 会话唤醒] 工单 #{task.Id}《{task.Title}》");
+        sb.AppendLine($"- 原因：{effectiveReason}");
+        if (unreadCount > 0 && unreadSectionText is not null)
+        {
+            sb.AppendLine($"- 未读消息（共 {unreadCount} 条）：");
+            sb.AppendLine(unreadSectionText);
         }
 
         if (truncated)
@@ -2823,6 +3301,26 @@ public sealed class ParentEscalationCoordinator
             .Take(5)
             .Reverse()
             .ToList();
+    }
+
+    private static string CompactDuplicateMessageReasonIfInlined(string reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return reason;
+        }
+
+        // 当未读消息原文已完整内联时，剥离 "收到来自 XXX 的新消息（#802 / Reply）：<正文>" 中重复的正文部分，仅保留 1 行元信息。
+        if (reason.StartsWith("收到来自 ", StringComparison.Ordinal))
+        {
+            int splitIdx = reason.IndexOf("）：", StringComparison.Ordinal);
+            if (splitIdx > 0)
+            {
+                return reason[..(splitIdx + 1)];
+            }
+        }
+
+        return reason;
     }
 
     private static string TruncateForSummary(string? text, int maxChars)

@@ -614,7 +614,7 @@ public sealed class WorkflowPhase2ExitConditionsAndCheckPresetTests : IDisposabl
             started.Run!,
             okPresetRes.Graph,
             okPresetRes.Graph.GetStepRequired("impl"));
-        Assert.Contains("退出门禁条件", composed.FullPrompt);
+        Assert.Contains("### 退出门禁（match=", composed.FullPrompt);
         Assert.Contains("WorkspaceClean", composed.FullPrompt);
         Assert.Contains("HasChanges", composed.FullPrompt);
         Assert.Contains("2", composed.FullPrompt);

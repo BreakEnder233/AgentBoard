@@ -571,7 +571,7 @@ public sealed class WorkflowPromptEconomyV013Tests : IDisposable
         // 完整版 VolatileStepPrompt 保留防嵌套约束、审查准则、退出条件与知识（供冷启与追发失败回退）
         Assert.Contains("独立评审会话防嵌套约束", composed.VolatileStepPrompt, StringComparison.Ordinal);
         Assert.Contains("审查准则：", composed.VolatileStepPrompt, StringComparison.Ordinal);
-        Assert.Contains("退出门禁条件", composed.VolatileStepPrompt, StringComparison.Ordinal);
+        Assert.Contains("### 退出门禁（", composed.VolatileStepPrompt, StringComparison.Ordinal);
         Assert.Contains("仓库相关历史经验", composed.VolatileStepPrompt, StringComparison.Ordinal);
 
         // 瘦身版 ReuseDeltaVolatileStepPrompt 省略 R1 样板，保留轮次头 + 新指纹 + 产物路径 + 单行 StepToken/wf advance
@@ -582,7 +582,7 @@ public sealed class WorkflowPromptEconomyV013Tests : IDisposable
         Assert.Contains("st_u2_secret_token", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
         Assert.DoesNotContain("独立评审会话防嵌套约束", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
         Assert.DoesNotContain("审查准则：", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
-        Assert.DoesNotContain("退出门禁条件", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("### 退出门禁", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
         Assert.DoesNotContain("仓库相关历史经验", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
 
         int fullBytes = Encoding.UTF8.GetByteCount(composed.VolatileStepPrompt);

@@ -11,7 +11,117 @@ internal static class PaseoLogAndUsageParser
 {
     public static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson)
     {
-        return AdapterUsageParser.TryParseFromJsonString(sessionId, AdapterConsts.ADAPTER_PASEO, rawJson, "paseo:inspect");
+        AdapterSessionUsage? parsed = AdapterUsageParser.TryParseFromJsonString(
+            sessionId,
+            AdapterConsts.ADAPTER_PASEO,
+            rawJson,
+            "paseo:inspect");
+        if (parsed is null || string.IsNullOrWhiteSpace(rawJson))
+        {
+            return parsed;
+        }
+
+        return NormalizePaseoInspectLastUsage(parsed, rawJson);
+    }
+
+    private static AdapterSessionUsage NormalizePaseoInspectLastUsage(AdapterSessionUsage parsed, string rawJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return parsed;
+            }
+
+            JsonElement agentRoot = PaseoJsonHelper.TryGetPropertyIgnoreCase(root, "agent", out JsonElement nestedAgent) &&
+                                    nestedAgent.ValueKind == JsonValueKind.Object
+                ? nestedAgent
+                : root;
+
+            if (!PaseoJsonHelper.TryGetPropertyIgnoreCase(agentRoot, "lastUsage", out JsonElement lastUsageEl) ||
+                lastUsageEl.ValueKind != JsonValueKind.Object)
+            {
+                return parsed;
+            }
+
+            // 若显式声明 inputTokensIncludesCached=true，尊重调用方语义不重复累加。
+            if ((PaseoJsonHelper.TryGetBoolIgnoreCase(lastUsageEl, "inputTokensIncludesCached", out bool includesCached) && includesCached) ||
+                (PaseoJsonHelper.TryGetBoolIgnoreCase(lastUsageEl, "input_tokens_includes_cached", out bool includesCachedSnake) && includesCachedSnake))
+            {
+                return parsed;
+            }
+
+            // 若包含 Anthropic 互斥缓存字段，AdapterUsageParser 已完成 uncached + cacheRead + cacheCreation 归一。
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(lastUsageEl, "cache_read_input_tokens", out _) ||
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(lastUsageEl, "cache_creation_input_tokens", out _) ||
+                PaseoJsonHelper.TryGetPropertyIgnoreCase(lastUsageEl, "cacheCreationInputTokens", out _))
+            {
+                return parsed;
+            }
+
+            long rawInput = TryReadNonNegativeInt64(lastUsageEl, "inputTokens", "input_tokens");
+            long rawPaseoCached = TryReadNonNegativeInt64(lastUsageEl, "cachedTokens", "cached_tokens");
+            long rawCachedInput = TryReadNonNegativeInt64(lastUsageEl, "cachedInputTokens", "cached_input_tokens");
+
+            // Paseo 原生 LastUsage 口径：InputTokens 为未命中缓存输入、CachedTokens 为缓存命中输入，
+            // 需归一为总输入 InputTokens = rawUncachedInput + cachedTokens，避免丢弃未缓存输入或伪造 100% 命中率。
+            if (rawInput > 0 && rawPaseoCached > 0)
+            {
+                return new AdapterSessionUsage
+                {
+                    SessionId = parsed.SessionId,
+                    AdapterName = parsed.AdapterName,
+                    Model = parsed.Model,
+                    InputTokens = rawInput + rawPaseoCached,
+                    OutputTokens = parsed.OutputTokens,
+                    CachedTokens = rawPaseoCached,
+                    EstimatedCostUsd = parsed.EstimatedCostUsd,
+                    DurationMs = parsed.DurationMs,
+                    Source = parsed.Source
+                };
+            }
+
+            // 兼容 cachedInputTokens > rawInput 的非包含场景（避免把 rawInput 直接丢弃）。
+            if (rawInput > 0 && rawCachedInput > rawInput)
+            {
+                return new AdapterSessionUsage
+                {
+                    SessionId = parsed.SessionId,
+                    AdapterName = parsed.AdapterName,
+                    Model = parsed.Model,
+                    InputTokens = rawInput + rawCachedInput,
+                    OutputTokens = parsed.OutputTokens,
+                    CachedTokens = rawCachedInput,
+                    EstimatedCostUsd = parsed.EstimatedCostUsd,
+                    DurationMs = parsed.DurationMs,
+                    Source = parsed.Source
+                };
+            }
+
+            return parsed;
+        }
+        catch
+        {
+            return parsed;
+        }
+    }
+
+    private static long TryReadNonNegativeInt64(JsonElement obj, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            if (PaseoJsonHelper.TryGetPropertyIgnoreCase(obj, name, out JsonElement el) &&
+                el.ValueKind == JsonValueKind.Number &&
+                el.TryGetInt64(out long val) &&
+                val > 0)
+            {
+                return val;
+            }
+        }
+
+        return 0;
     }
 
     public static AdapterSessionUsage? TryParseUsageFromLogsJson(string sessionId, string? rawLogs)

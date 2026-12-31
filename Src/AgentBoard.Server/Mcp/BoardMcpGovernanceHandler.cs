@@ -168,7 +168,8 @@ internal sealed class BoardMcpGovernanceHandler
                 }
 
                 long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);
-                var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
+                bool suppressOfflineWake = _parentEscalationCoordinator is not null;
+                var (revision, newlyAdded, notificationMessageId) = _governanceService.ApproveExpandScopeWithNotification(
                     taskId,
                     pendingId,
                     paths,
@@ -178,7 +179,8 @@ internal sealed class BoardMcpGovernanceHandler
                     approvalSource,
                     fromTaskId,
                     expectedRevision: expectedRevision,
-                    allowExcludedOverride: allowExcludedOverride);
+                    allowExcludedOverride: allowExcludedOverride,
+                    suppressOfflineWake: suppressOfflineWake);
                 IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
                     revision,
                     autoApproved: true,
@@ -196,7 +198,7 @@ internal sealed class BoardMcpGovernanceHandler
                 if (_parentEscalationCoordinator is not null)
                 {
                     workerWoken = await _parentEscalationCoordinator
-                        .TryWakeWorkerAfterScopeApprovedAsync(taskId, revision, newlyAdded, cancellationToken)
+                        .TryWakeWorkerAfterScopeApprovedAsync(taskId, revision, newlyAdded, notificationMessageId, cancellationToken)
                         .ConfigureAwait(false);
                 }
 

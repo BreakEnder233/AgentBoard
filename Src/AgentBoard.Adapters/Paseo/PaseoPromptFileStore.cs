@@ -75,20 +75,22 @@ internal sealed class PaseoPromptFileStore
                 minRetentionWindow: TimeSpan.FromMinutes(BoardCoreConsts.INTERNAL_DISPATCH_PROMPT_MIN_RETENTION_MINUTES));
         }
 
-        return filePath;
+        return filePath.Replace('\\', '/');
     }
 
     public static string BuildSingleTurnPromptInstruction(long taskId, string sessionTitle, string writtenPromptFile)
     {
-        // 保持单行，避免 Windows .cmd 封装层截断多行参数；仅需一轮直接读取文件并开始执行。
+        // 保持单行，避免 Windows .cmd 封装层截断多行参数；路径统一使用 '/' 避免 Windows 混斜杠。
         string safeTitle = sessionTitle.Replace('\r', ' ').Replace('\n', ' ');
-        return $"工单 #{taskId}（{safeTitle}）完整任务指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
+        string normalizedPath = writtenPromptFile.Replace('\\', '/');
+        return $"工单 #{taskId}（{safeTitle}）完整任务指令已写入：{normalizedPath} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
     }
 
     public static string BuildSingleTurnPromptInstructionForDelegation(string runId, string sessionTitle, string writtenPromptFile)
     {
         string safeTitle = sessionTitle.Replace('\r', ' ').Replace('\n', ' ');
-        return $"只读委派 {runId}（{safeTitle}）完整指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按只读指令直接开始执行，无需等待后续消息或回复就绪确认。";
+        string normalizedPath = writtenPromptFile.Replace('\\', '/');
+        return $"只读委派 {runId}（{safeTitle}）完整指令已写入：{normalizedPath} 。请立即使用文件读取工具读取该文件全部内容并严格按只读指令直接开始执行，无需等待后续消息或回复就绪确认。";
     }
 
     public static void TryDeleteFileQuietly(string? filePath)

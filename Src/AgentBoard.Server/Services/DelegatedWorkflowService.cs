@@ -1354,9 +1354,11 @@ public sealed class DelegatedWorkflowService
             : HardTimeout;
     }
 
+    public TimeSpan StartupAdapterProbeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <summary>
     /// 启动期确定性恢复：
-    /// 1) 扫描上次服务重启前中断的活跃 <c>wfd_*</c> 运行，探活或收口失败并级联取消后代；
+    /// 1) 扫描上次服务重启前中断的活跃 <c>wfd_*</c> 运行，对尚未就绪的可探活适配器先执行有界预探活再判活或收口失败并级联取消后代；
     /// 2) 扫描 <c>~/.agentboard/delegations/*/ro-worktree</c>，对已终结或孤儿只读 worktree 强制执行
     ///    <c>git worktree remove --force</c> + <c>git worktree prune</c> 与目录清理，杜绝 <c>.git/worktrees</c> 残留。
     /// </summary>
@@ -1371,6 +1373,7 @@ public sealed class DelegatedWorkflowService
 
         int recoveredOrTerminated = 0;
         int cascadeCancelled = 0;
+        HashSet<string> preProbedAdapters = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (WorkflowRunRecord run in filtered.OrderBy(r => r.DelegationDepth))
         {
@@ -1407,7 +1410,7 @@ public sealed class DelegatedWorkflowService
             }
 
             // 服务重启后内存 InPlaceReadLease 已清空，且非存活托管会话不可恢复，统一确定性失败并清理工作区
-            bool sessionAlive = await IsManagedSessionStillAliveAsync(latest, cancellationToken).ConfigureAwait(false);
+            bool sessionAlive = await IsManagedSessionStillAliveAsync(latest, preProbedAdapters, cancellationToken).ConfigureAwait(false);
             if (sessionAlive && !string.Equals(latest.IsolationGuarantee, IsolationInPlaceReadLease, StringComparison.Ordinal))
             {
                 // 会话存活且无需恢复已丢失的纯内存读租约：重新挂接运行时跟踪状态（若含 ro-worktree 则补记引用）
@@ -2607,7 +2610,10 @@ public sealed class DelegatedWorkflowService
         return candidates;
     }
 
-    private async Task<bool> IsManagedSessionStillAliveAsync(WorkflowRunRecord run, CancellationToken cancellationToken)
+    private async Task<bool> IsManagedSessionStillAliveAsync(
+        WorkflowRunRecord run,
+        HashSet<string>? preProbedAdapters,
+        CancellationToken cancellationToken)
     {
         if (!string.Equals(run.EffectiveDispatchMode, DispatchModeManaged, StringComparison.Ordinal)
             || string.IsNullOrWhiteSpace(run.SessionId)
@@ -2617,7 +2623,27 @@ public sealed class DelegatedWorkflowService
             return false;
         }
 
-        if (!_adapterRegistry.TryResolve(run.AdapterName, out IHarnessAdapter? adapter) || adapter is null || !adapter.IsAvailable)
+        // 已超过硬超时上限的托管委派不再重挂，直接由启动恢复收口。
+        TimeSpan runTimeout = ResolveHardTimeoutForRun(run.RunId);
+        if (runTimeout > TimeSpan.Zero && (DateTimeOffset.UtcNow - run.CreatedAtUtc) >= runTimeout)
+        {
+            return false;
+        }
+
+        if (!_adapterRegistry.TryResolve(run.AdapterName, out IHarnessAdapter? adapter) || adapter is null)
+        {
+            return false;
+        }
+
+        // 防止启动抢跑：例如 Paseo 启动冷态缓存 IsAvailable=false 时，先触发一次有界 ProbeAsync（5s）再判活。
+        if (!adapter.IsAvailable &&
+            adapter is IProbeableHarnessAdapter probeable &&
+            (preProbedAdapters is null || preProbedAdapters.Add(adapter.Name)))
+        {
+            await TryProbeAdapterBeforeRecoveryAsync(probeable, adapter.Name, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!adapter.IsAvailable)
         {
             return false;
         }
@@ -2625,11 +2651,40 @@ public sealed class DelegatedWorkflowService
         try
         {
             AdapterSessionStatus status = await adapter.GetSessionStatusAsync(run.SessionId, cancellationToken).ConfigureAwait(false);
-            return status.RunState == Enum_SessionRunState.Running;
+            // 未归档且未超硬超时的 Running / Idle（含重启后可恢复持久化会话）均视为存活重挂 _runtimeStates，交由后续监控循环管理。
+            return status.RunState is Enum_SessionRunState.Running or Enum_SessionRunState.Idle;
         }
         catch
         {
             return false;
+        }
+    }
+
+    private async Task TryProbeAdapterBeforeRecoveryAsync(
+        IProbeableHarnessAdapter probeable,
+        string adapterName,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan timeout = StartupAdapterProbeTimeout > TimeSpan.Zero
+            ? StartupAdapterProbeTimeout
+            : TimeSpan.FromSeconds(5);
+        using CancellationTokenSource probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        probeCts.CancelAfter(timeout);
+        try
+        {
+            await probeable.ProbeAsync(clearOnFailure: false, probeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(
+                ex,
+                "Delegated 启动恢复预探活适配器 {Adapter} 失败或超时（>{TimeoutSeconds:0.#}s），将按当前可用态继续判活。",
+                adapterName,
+                timeout.TotalSeconds);
         }
     }
 

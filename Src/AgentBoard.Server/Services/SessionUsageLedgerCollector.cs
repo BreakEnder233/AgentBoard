@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Reflection;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
@@ -8,12 +10,18 @@ namespace AgentBoard.Server.Services;
 /// <summary>
 /// 会话耗时与 Token 用量台账采集辅助：
 /// 限时调用 <see cref="IHarnessAdapter.GetSessionUsageAsync"/>（默认 10 秒，覆盖 RemoteBridge 5 秒超时与 Paseo logs 兜底采集），
-/// 失败或不支持时安全降级为 <c>duration_only</c> 并输出结构化 Debug 日志，绝不抛异常影响主业务流程。
+/// 失败或不支持时安全降级为 <c>duration_only</c> 并输出结构化 Debug 日志；
+/// 对支持 <see cref="IHarnessAdapter.WaitForSessionExitAndUsageAsync"/> 的适配器在同步拿不到用量时启动异步短延迟补采并回写台账，绝不抛异常影响主业务流程。
 /// </summary>
 public static class SessionUsageLedgerCollector
 {
     public const int DEFAULT_USAGE_QUERY_TIMEOUT_SECONDS = 10;
     public static TimeSpan UsageQueryTimeout { get; set; } = TimeSpan.FromSeconds(DEFAULT_USAGE_QUERY_TIMEOUT_SECONDS);
+    public static TimeSpan AsyncBackfillInitialDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+    public static TimeSpan AsyncBackfillTimeout { get; set; } = TimeSpan.FromSeconds(35);
+
+    private static readonly ConcurrentDictionary<Type, bool> AsyncBackfillSupportCache = new();
+    private static readonly ConcurrentDictionary<string, byte> PendingBackfills = new(StringComparer.OrdinalIgnoreCase);
 
     public static async Task TryCollectAndRecordAsync(
         TaskLedgerService? ledgerService,
@@ -36,14 +44,15 @@ public static class SessionUsageLedgerCollector
         string trimmedSessionId = string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId.Trim();
         string resolvedModel = string.IsNullOrWhiteSpace(fallbackModel) ? string.Empty : fallbackModel.Trim();
 
+        IHarnessAdapter? resolvedAdapter = null;
         AdapterSessionUsage? usage = null;
         string? fallbackReason = null;
         if (!string.IsNullOrEmpty(trimmedSessionId) && !string.Equals(effectiveAdapter, "unknown", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
-                IHarnessAdapter adapter = adapterRegistry.Resolve(effectiveAdapter);
-                (usage, fallbackReason) = await TryQueryAdapterUsageAsync(adapter, trimmedSessionId, logger, taskId, cancellationToken).ConfigureAwait(false);
+                resolvedAdapter = adapterRegistry.Resolve(effectiveAdapter);
+                (usage, fallbackReason) = await TryQueryAdapterUsageAsync(resolvedAdapter, trimmedSessionId, logger, taskId, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -67,6 +76,19 @@ public static class SessionUsageLedgerCollector
             durationMs,
             usage,
             fallbackReason);
+
+        if (!HasMeaningfulUsage(usage) && resolvedAdapter is not null && !string.IsNullOrEmpty(trimmedSessionId))
+        {
+            TryScheduleAsyncUsageBackfill(
+                ledgerService,
+                resolvedAdapter,
+                logger,
+                taskId,
+                trimmedSessionId,
+                resolvedModel,
+                phase,
+                durationMs);
+        }
     }
 
     public static async Task TryCollectAndRecordAsync(
@@ -117,6 +139,116 @@ public static class SessionUsageLedgerCollector
             durationMs,
             usage,
             fallbackReason);
+
+        if (!HasMeaningfulUsage(usage) && !string.IsNullOrEmpty(trimmedSessionId))
+        {
+            TryScheduleAsyncUsageBackfill(
+                ledgerService,
+                adapter,
+                logger,
+                taskId,
+                trimmedSessionId,
+                resolvedModel,
+                phase,
+                durationMs);
+        }
+    }
+
+    public static bool SupportsAsyncExitUsageBackfill(IHarnessAdapter adapter)
+    {
+        return AsyncBackfillSupportCache.GetOrAdd(adapter.GetType(), static type =>
+        {
+            InterfaceMapping map = type.GetInterfaceMap(typeof(IHarnessAdapter));
+            for (int i = 0; i < map.InterfaceMethods.Length; i++)
+            {
+                if (string.Equals(
+                    map.InterfaceMethods[i].Name,
+                    nameof(IHarnessAdapter.WaitForSessionExitAndUsageAsync),
+                    StringComparison.Ordinal))
+                {
+                    return map.TargetMethods[i].DeclaringType != typeof(IHarnessAdapter);
+                }
+            }
+
+            return false;
+        });
+    }
+
+    private static bool HasMeaningfulUsage(AdapterSessionUsage? usage)
+    {
+        return usage is not null &&
+            (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CachedTokens > 0 || usage.EstimatedCostUsd > 0m);
+    }
+
+    private static void TryScheduleAsyncUsageBackfill(
+        TaskLedgerService ledgerService,
+        IHarnessAdapter adapter,
+        ILogger logger,
+        long taskId,
+        string sessionId,
+        string fallbackModel,
+        string phase,
+        long durationMs)
+    {
+        if (!SupportsAsyncExitUsageBackfill(adapter))
+        {
+            return;
+        }
+
+        string normalizedPhase = string.IsNullOrWhiteSpace(phase) ? "execution" : phase.Trim();
+        string key = $"{taskId}:{sessionId}:{normalizedPhase}";
+        if (!PendingBackfills.TryAdd(key, 0))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                TimeSpan initialDelay = AsyncBackfillInitialDelay;
+                if (initialDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(initialDelay).ConfigureAwait(false);
+                }
+
+                TimeSpan timeout = AsyncBackfillTimeout > TimeSpan.Zero
+                    ? AsyncBackfillTimeout
+                    : TimeSpan.FromSeconds(35);
+                using CancellationTokenSource timeoutCts = new(timeout);
+                AdapterSessionUsage? backfilled = await adapter
+                    .WaitForSessionExitAndUsageAsync(sessionId, timeoutCts.Token)
+                    .ConfigureAwait(false);
+                if (HasMeaningfulUsage(backfilled))
+                {
+                    RecordCollectedEntry(
+                        ledgerService,
+                        logger,
+                        taskId,
+                        adapter.Name,
+                        sessionId,
+                        fallbackModel,
+                        normalizedPhase,
+                        durationMs,
+                        backfilled,
+                        fallbackReason: null);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "工单 #{TaskId} 会话 {SessionId}（Adapter={Adapter}, Phase={Phase}）后台补采台账用量失败（忽略不影响主流程）",
+                    taskId,
+                    sessionId,
+                    adapter.Name,
+                    normalizedPhase);
+            }
+            finally
+            {
+                PendingBackfills.TryRemove(key, out _);
+            }
+        });
     }
 
     private static async Task<(AdapterSessionUsage? Usage, string? FallbackReason)> TryQueryAdapterUsageAsync(
