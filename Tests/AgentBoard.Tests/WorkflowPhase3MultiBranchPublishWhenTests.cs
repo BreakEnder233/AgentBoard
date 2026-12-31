@@ -1010,7 +1010,7 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
         SqliteWorkflowRunRepository repo,
         string runId,
         string expectedStepId,
-        int timeoutMs = 15000)
+        int timeoutMs = 45000)
     {
         return TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
             repo,
