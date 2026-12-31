@@ -515,6 +515,133 @@ public sealed class VcsSixModeConcurrencyTests
         }
     }
 
+    // 行为: Directory InPlaceBackup 截断模式在 Watcher 溢出后扩范围并取消/回滚，以及初始预备份截断时，均绝不误删主仓既有文件
+    [Fact]
+    public async Task DirectoryInPlace_WatcherOverflowAfterScopeExpandOrTruncatedPreBackup_NeverDeletesPreExistingRepoFiles()
+    {
+        // 场景 A：StatIndex 截断 + Watcher 溢出 -> 扩范围 extra/ -> 既有文件 extra/preexisting.txt 不得误标 Added，取消/回滚零误删
+        using (TempDirectoryScope temp = new("ab-dir-overflow-nodelete"))
+        {
+            string repoDir = temp.CreateSubDirectory("repo");
+            string dataDir = temp.CreateSubDirectory("data");
+            Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+            Directory.CreateDirectory(Path.Combine(repoDir, "extra"));
+            File.WriteAllText(Path.Combine(repoDir, "src", "keep.txt"), "src-v1", Utf8NoBom);
+            string preExistingPath = Path.Combine(repoDir, "extra", "preexisting.txt");
+            File.WriteAllText(preExistingPath, "important-existing-content", Utf8NoBom);
+            File.SetLastWriteTimeUtc(preExistingPath, DateTime.UtcNow.AddMinutes(-10));
+            File.WriteAllText(Path.Combine(repoDir, "extra", "other.txt"), "other-existing", Utf8NoBom);
+            File.SetLastWriteTimeUtc(Path.Combine(repoDir, "extra", "other.txt"), DateTime.UtcNow.AddMinutes(-10));
+
+            BoardProjectConfig cfg = new()
+            {
+                RepositoryRoot = repoDir,
+                DataDirectory = dataDir,
+                VcsKind = Enum_VcsKind.Directory,
+                WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup,
+                InPlaceStatIndexMaxFiles = 1, // 强制 StatIndexTruncated = true，使 extra/preexisting.txt 不在 StatIndex 内
+                SnapshotMaxFiles = 100,
+                SnapshotMaxTotalBytes = 1024 * 1024
+            };
+
+            using DirectorySnapshotWorkspaceProvider provider = new(cfg);
+            TaskItem task = new()
+            {
+                Id = 401,
+                Title = "Dir InPlace Overflow Expand Rollback",
+                AllowedScopes = ["src/"]
+            };
+
+            VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+            task.WorktreePath = lease.WorkspacePath;
+            task.BaselineCommitHash = lease.BaselineId;
+
+            VcsCheckpointInfo cp0 = await provider.SaveCheckpointAsync(task, "cp0", CancellationToken.None);
+
+            // 1) 模拟 Watcher 溢出，再执行扩范围 extra/（fail-closed 拒绝把 extra/preexisting.txt 写入 Entries）
+            provider.SimulateWatcherDropEventsAndOverflowForTest(task.Id);
+            await provider.HydrateExpandedScopesAsync(task, ["extra/"], CancellationToken.None);
+
+            // 2) 溢出补扫后，未改动的既有文件 extra/preexisting.txt 绝不得误判为 Added
+            VcsCandidateSnapshot snapUntouched = await provider.CaptureCandidateAsync(task, CancellationToken.None);
+            Assert.DoesNotContain("extra/preexisting.txt", snapUntouched.ChangedPaths);
+
+            // 3) 若 extra/preexisting.txt 在隔离后被改动，必须按 Modified（非 Added）上报，且检查点回滚 fail-closed 返回 CHECKPOINT_BASELINE_UNAVAILABLE 零写入
+            File.WriteAllText(preExistingPath, "touched-after-isolate", Utf8NoBom);
+            File.SetLastWriteTimeUtc(preExistingPath, DateTime.UtcNow.AddSeconds(2));
+            VcsCandidateSnapshot snapTouched = await provider.CaptureCandidateAsync(task, CancellationToken.None);
+            Assert.True(snapTouched.Files.TryGetValue("extra/preexisting.txt", out VcsFileEntry? touchedEntry));
+            Assert.Equal(VcsFileChangeKind.Modified, touchedEntry!.ChangeKind);
+
+            VcsCheckpointRollbackResult cpRollback = await provider.RollbackToCheckpointAsync(
+                task,
+                cp0.CheckpointId,
+                new VcsCheckpointRollbackOptions { Force = true },
+                CancellationToken.None);
+            Assert.False(cpRollback.Succeeded);
+            Assert.Equal("CHECKPOINT_BASELINE_UNAVAILABLE", cpRollback.ErrorCode);
+            Assert.True(File.Exists(preExistingPath));
+            Assert.Equal("touched-after-isolate", File.ReadAllText(preExistingPath, Utf8NoBom));
+
+            // 4) 同时在完整预备份的 src/ 中新建文件，取消任务触发 ReleaseIsolationAsync -> src/ 新建文件被安全清理，但 extra/preexisting.txt 与 extra/other.txt 完好无损
+            string createdInBackedScope = Path.Combine(repoDir, "src", "brand_new.txt");
+            File.WriteAllText(createdInBackedScope, "new-file", Utf8NoBom);
+            task.Status = Enum_TaskStatus.Cancelled;
+            await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
+
+            Assert.False(File.Exists(createdInBackedScope));
+            Assert.True(File.Exists(preExistingPath));
+            Assert.True(File.Exists(Path.Combine(repoDir, "extra", "other.txt")));
+            Assert.Equal("other-existing", File.ReadAllText(Path.Combine(repoDir, "extra", "other.txt"), Utf8NoBom));
+        }
+
+        // 场景 B：初始预备份命中 SnapshotMaxFiles 截断（ScopeBackupTruncated = true）+ Watcher 溢出 + 取消回滚 -> 截断遗漏的既有文件绝不被误删
+        using (TempDirectoryScope truncTemp = new("ab-dir-trunc-prebackup"))
+        {
+            string repoDir = truncTemp.CreateSubDirectory("repo");
+            string dataDir = truncTemp.CreateSubDirectory("data");
+            Directory.CreateDirectory(Path.Combine(repoDir, "src"));
+            string f1 = Path.Combine(repoDir, "src", "a_existing.txt");
+            string f2 = Path.Combine(repoDir, "src", "b_existing.txt");
+            File.WriteAllText(f1, "keep-a", Utf8NoBom);
+            File.WriteAllText(f2, "keep-b", Utf8NoBom);
+            File.SetLastWriteTimeUtc(f1, DateTime.UtcNow.AddMinutes(-10));
+            File.SetLastWriteTimeUtc(f2, DateTime.UtcNow.AddMinutes(-10));
+
+            BoardProjectConfig cfg = new()
+            {
+                RepositoryRoot = repoDir,
+                DataDirectory = dataDir,
+                VcsKind = Enum_VcsKind.Directory,
+                WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup,
+                InPlaceStatIndexMaxFiles = 1,
+                SnapshotMaxFiles = 1, // 强制初始 preBackupPatterns 截断
+                SnapshotMaxTotalBytes = 1024 * 1024
+            };
+
+            using DirectorySnapshotWorkspaceProvider provider = new(cfg);
+            TaskItem task = new()
+            {
+                Id = 402,
+                Title = "Dir InPlace Truncated PreBackup",
+                AllowedScopes = ["src/"]
+            };
+
+            VcsWorkspaceLease lease = await provider.IsolateAsync(task, CancellationToken.None);
+            task.WorktreePath = lease.WorkspacePath;
+            task.BaselineCommitHash = lease.BaselineId;
+
+            provider.SimulateWatcherDropEventsAndOverflowForTest(task.Id);
+            task.Status = Enum_TaskStatus.Cancelled;
+            await provider.ReleaseIsolationAsync(task, deleteBranch: false, CancellationToken.None);
+
+            Assert.True(File.Exists(f1));
+            Assert.True(File.Exists(f2));
+            Assert.Equal("keep-a", File.ReadAllText(f1, Utf8NoBom));
+            Assert.Equal("keep-b", File.ReadAllText(f2, Utf8NoBom));
+        }
+    }
+
     // 行为: SVN Isolated 并发写回由 _repoWriteLock 串行化；SVN InPlaceBackup 具备 64KB Watcher 且溢出时扩范围 fail-closed 保守保护
     [Fact]
     public async Task SvnIsolatedAndInPlace_ConcurrentApplySerialized_AndWatcherOverflowFailsClosedOnExpand()
@@ -660,21 +787,23 @@ public sealed class VcsSixModeConcurrencyTests
         Assert.True(verifyKept.HadBaseline);
         Assert.True(verifyKept.Passed);
 
-        // 3) 并发竞态压测：同时运行 RefreshSharedMainReadOnlyBaselines 与 ClearReadOnlyWorkspaceBaseline，结束后被清理项绝不复活
+        // 3) 并发竞态压测：同时运行 RefreshSharedMainReadOnlyBaselines 与 ClearReadOnlyWorkspaceBaseline，
+        //    WhenAll 后直接断言（不做二次 Clear）验证被清理项绝不复活且对应磁盘基线文件已不存在
         for (int round = 0; round < 12; round++)
         {
-            string scopeKey = $"plan:{100 + round}";
-            _ = guard.RecordReadOnlyWorkspaceBaseline(100 + round, scopeKey, repoDir);
+            long taskId = 100 + round;
+            string scopeKey = $"plan:{taskId}";
+            _ = guard.RecordReadOnlyWorkspaceBaseline(taskId, scopeKey, repoDir);
             File.WriteAllText(Path.Combine(repoDir, "doc.txt"), $"round-{round}", Utf8NoBom);
 
             Task refreshTask = Task.Run(() => guard.RefreshSharedMainReadOnlyBaselines(repoDir));
             Task clearTask = Task.Run(() => guard.ClearReadOnlyWorkspaceBaseline(scopeKey));
             await Task.WhenAll(refreshTask, clearTask);
 
-            // 无论交错顺序如何，若 clear 已完成，再次确认清理后的最终态内存与磁盘一致且零 .tmp 残留
-            guard.ClearReadOnlyWorkspaceBaseline(scopeKey);
-            ReadOnlyWorkspaceVerificationResult verify = guard.VerifyReadOnlyWorkspaceUntampered(100 + round, scopeKey, throwOnViolation: false);
+            ReadOnlyWorkspaceVerificationResult verify = guard.VerifyReadOnlyWorkspaceUntampered(taskId, scopeKey, throwOnViolation: false);
             Assert.False(verify.HadBaseline);
+            string expectedDiskFile = Path.Combine(baselinesDir, $"plan_{taskId}.json");
+            Assert.False(File.Exists(expectedDiskFile));
         }
 
         Assert.Empty(Directory.GetFiles(baselinesDir, "*.tmp"));

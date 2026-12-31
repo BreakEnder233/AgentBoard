@@ -131,7 +131,7 @@ internal static class VcsFileSystemHelper
     /// <summary>
     /// <see cref="RefCountedAsyncLock"/> 持锁 RAII 句柄：释放时严格先释放信号量再归还引用计数，杜绝竞态销毁。
     /// </summary>
-    internal struct RefCountedLockHandle : IDisposable
+    internal sealed class RefCountedLockHandle : IDisposable
     {
         private RefCountedAsyncLock? _lock;
 

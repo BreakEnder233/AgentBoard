@@ -143,8 +143,9 @@ public sealed class ReadOnlyWorkspaceGuardService
     private readonly Lock _stateLock = new();
     private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _activeScopeGenerations = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _clearedScopes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _clearedDuringRefresh = new(StringComparer.Ordinal);
     private readonly HashSet<string> _persistedScopes = new(StringComparer.Ordinal);
+    private int _activeRefreshCount;
     private long _nextGeneration;
 
     public ReadOnlyWorkspaceGuardService(BoardProjectConfig config)
@@ -221,7 +222,7 @@ public sealed class ReadOnlyWorkspaceGuardService
 
         lock (_stateLock)
         {
-            _clearedScopes.Remove(baseline.ScopeKey);
+            _clearedDuringRefresh.Remove(baseline.ScopeKey);
             _activeScopeGenerations[baseline.ScopeKey] = ++_nextGeneration;
             _readOnlyBaselines[baseline.ScopeKey] = baseline;
             if (TryPersistReadOnlyBaseline(baseline))
@@ -422,7 +423,10 @@ public sealed class ReadOnlyWorkspaceGuardService
             _readOnlyBaselines.TryRemove(normalizedKey, out _);
             _activeScopeGenerations.Remove(normalizedKey);
             _persistedScopes.Remove(normalizedKey);
-            _clearedScopes.Add(normalizedKey);
+            if (_activeRefreshCount > 0)
+            {
+                _clearedDuringRefresh.Add(normalizedKey);
+            }
             DeleteBaselineFileQuietly(ResolveReadOnlyBaselineFilePath(normalizedKey));
         }
     }
@@ -457,7 +461,10 @@ public sealed class ReadOnlyWorkspaceGuardService
                     _readOnlyBaselines.TryRemove(kv.Key, out _);
                     _activeScopeGenerations.Remove(kv.Key);
                     _persistedScopes.Remove(kv.Key);
-                    _clearedScopes.Add(kv.Key);
+                    if (_activeRefreshCount > 0)
+                    {
+                        _clearedDuringRefresh.Add(kv.Key);
+                    }
                     DeleteBaselineFileQuietly(ResolveReadOnlyBaselineFilePath(kv.Key));
                 }
             }
@@ -490,7 +497,10 @@ public sealed class ReadOnlyWorkspaceGuardService
                                 _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
                                 _activeScopeGenerations.Remove(loaded.ScopeKey);
                                 _persistedScopes.Remove(loaded.ScopeKey);
-                                _clearedScopes.Add(loaded.ScopeKey);
+                                if (_activeRefreshCount > 0)
+                                {
+                                    _clearedDuringRefresh.Add(loaded.ScopeKey);
+                                }
                             }
                             DeleteBaselineFileQuietly(file);
                         }
@@ -536,6 +546,7 @@ public sealed class ReadOnlyWorkspaceGuardService
 
         // 1) 在状态锁下采集活跃目标及其代次快照（合并内存与重启后磁盘基线），严禁在快照采集期间持锁。
         Dictionary<string, (ReadOnlyWorkspaceBaseline Baseline, long ExpectedGeneration, bool TrackDiskExistence)> targets = new(StringComparer.Ordinal);
+        bool enteredRefreshWindow = false;
         lock (_stateLock)
         {
             foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines.ToArray())
@@ -587,7 +598,7 @@ public sealed class ReadOnlyWorkspaceGuardService
                                 }
 
                                 string scopeKey = loaded.ScopeKey.Trim();
-                                if (targets.ContainsKey(scopeKey) || _clearedScopes.Contains(scopeKey))
+                                if (targets.ContainsKey(scopeKey) || _clearedDuringRefresh.Contains(scopeKey))
                                 {
                                     continue;
                                 }
@@ -615,66 +626,90 @@ public sealed class ReadOnlyWorkspaceGuardService
                     }
                 }
             }
+
+            if (targets.Count > 0)
+            {
+                _activeRefreshCount++;
+                enteredRefreshWindow = true;
+            }
         }
 
-        if (targets.Count == 0)
+        if (!enteredRefreshWindow)
         {
             return 0;
         }
 
-        // 2) 锁外采集共享主仓新快照。
-        (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
-            CaptureReadOnlyDirectorySnapshot(fullMain);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-
-        // 3) 锁内逐项校验存在性与代次，严禁复活在快照期间被 Clear* 清理的基线或覆盖新记录的更高代次基线。
-        int refreshedCount = 0;
-        lock (_stateLock)
+        try
         {
-            foreach ((string scopeKey, (ReadOnlyWorkspaceBaseline existing, long expectedGen, bool trackDiskExistence)) in targets)
+            // 2) 锁外采集共享主仓新快照。
+            (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
+                CaptureReadOnlyDirectorySnapshot(fullMain);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+
+            // 3) 锁内逐项校验存在性与代次，严禁复活在快照期间被 Clear* 清理的基线或覆盖新记录的更高代次基线。
+            int refreshedCount = 0;
+            lock (_stateLock)
             {
-                if (_clearedScopes.Contains(scopeKey) ||
-                    !_readOnlyBaselines.ContainsKey(scopeKey) ||
-                    !_activeScopeGenerations.TryGetValue(scopeKey, out long currentGen) ||
-                    currentGen != expectedGen)
+                foreach ((string scopeKey, (ReadOnlyWorkspaceBaseline existing, long expectedGen, bool trackDiskExistence)) in targets)
                 {
-                    continue;
+                    if (_clearedDuringRefresh.Contains(scopeKey) ||
+                        !_readOnlyBaselines.ContainsKey(scopeKey) ||
+                        !_activeScopeGenerations.TryGetValue(scopeKey, out long currentGen) ||
+                        currentGen != expectedGen)
+                    {
+                        continue;
+                    }
+
+                    string? filePath = ResolveReadOnlyBaselineFilePath(scopeKey);
+                    if (trackDiskExistence && !string.IsNullOrWhiteSpace(filePath) && !File.Exists(filePath))
+                    {
+                        // 外部实例或并发清理已删除磁盘基线，同步淘汰内存项防复活。
+                        _readOnlyBaselines.TryRemove(scopeKey, out _);
+                        _activeScopeGenerations.Remove(scopeKey);
+                        _persistedScopes.Remove(scopeKey);
+                        continue;
+                    }
+
+                    ReadOnlyWorkspaceBaseline refreshed = new()
+                    {
+                        ScopeKey = scopeKey,
+                        OwnerKey = existing.OwnerKey,
+                        TaskId = existing.TaskId,
+                        TargetDirectory = existing.TargetDirectory,
+                        VcsKind = existing.VcsKind,
+                        IsolationMode = existing.IsolationMode,
+                        GitHeadSignature = gitHeadSig,
+                        TreeFingerprint = fingerprint,
+                        FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
+                        CapturedAtUtc = now
+                    };
+                    _activeScopeGenerations[scopeKey] = ++_nextGeneration;
+                    _readOnlyBaselines[scopeKey] = refreshed;
+                    if (TryPersistReadOnlyBaseline(refreshed))
+                    {
+                        _persistedScopes.Add(scopeKey);
+                    }
+                    refreshedCount++;
+                }
+            }
+
+            return refreshedCount;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (_activeRefreshCount > 0)
+                {
+                    _activeRefreshCount--;
                 }
 
-                string? filePath = ResolveReadOnlyBaselineFilePath(scopeKey);
-                if (trackDiskExistence && !string.IsNullOrWhiteSpace(filePath) && !File.Exists(filePath))
+                if (_activeRefreshCount == 0)
                 {
-                    // 外部实例或并发清理已删除磁盘基线，同步淘汰内存项防复活。
-                    _readOnlyBaselines.TryRemove(scopeKey, out _);
-                    _activeScopeGenerations.Remove(scopeKey);
-                    _persistedScopes.Remove(scopeKey);
-                    continue;
+                    _clearedDuringRefresh.Clear();
                 }
-
-                ReadOnlyWorkspaceBaseline refreshed = new()
-                {
-                    ScopeKey = scopeKey,
-                    OwnerKey = existing.OwnerKey,
-                    TaskId = existing.TaskId,
-                    TargetDirectory = existing.TargetDirectory,
-                    VcsKind = existing.VcsKind,
-                    IsolationMode = existing.IsolationMode,
-                    GitHeadSignature = gitHeadSig,
-                    TreeFingerprint = fingerprint,
-                    FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
-                    CapturedAtUtc = now
-                };
-                _activeScopeGenerations[scopeKey] = ++_nextGeneration;
-                _readOnlyBaselines[scopeKey] = refreshed;
-                if (TryPersistReadOnlyBaseline(refreshed))
-                {
-                    _persistedScopes.Add(scopeKey);
-                }
-                refreshedCount++;
             }
         }
-
-        return refreshedCount;
     }
 
     private (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) CaptureReadOnlyDirectorySnapshot(string targetDir)
@@ -1303,7 +1338,7 @@ public sealed class ReadOnlyWorkspaceGuardService
                 if (loaded is not null)
                 {
                     loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
-                    _clearedScopes.Remove(scopeKey);
+                    _clearedDuringRefresh.Remove(scopeKey);
                     _persistedScopes.Add(scopeKey);
                     _activeScopeGenerations[scopeKey] = ++_nextGeneration;
                     _readOnlyBaselines[scopeKey] = loaded;

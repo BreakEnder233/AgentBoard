@@ -1718,7 +1718,8 @@ public sealed class GitWorkspaceManager
                 };
             }
 
-            if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup &&
+            if ((_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup ||
+                 _runtimeController?.UsesInPlaceWorkspace == true) &&
                 _boardService is not null &&
                 _boardService.HasActiveInPlaceContention(excludeTaskId: null, out long boardHolderTaskId, out bool blockedByReadLease))
             {

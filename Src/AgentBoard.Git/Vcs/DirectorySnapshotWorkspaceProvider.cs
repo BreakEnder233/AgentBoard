@@ -1144,7 +1144,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                         VcsFileEntry curEntry = ctx.Current.Files[rel];
                         bool isNewlyAdded = curEntry.ChangeKind == VcsFileChangeKind.Added &&
                                             !ctx.Manifest.Entries.ContainsKey(rel) &&
-                                            !ctx.Manifest.StatIndex.ContainsKey(rel);
+                                            !ctx.Manifest.StatIndex.ContainsKey(rel) &&
+                                            IsPathProvablyBackedUpForDeletion(ctx.Manifest, rel);
                         if (isNewlyAdded)
                         {
                             ctx.DeleteAfterCpPaths.Add(rel);
@@ -1336,6 +1337,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             {
                 parsed.Entries = new Dictionary<string, BaselineEntry>(parsed.Entries, StringComparer.OrdinalIgnoreCase);
                 parsed.StatIndex = new Dictionary<string, StatIndexEntry>(parsed.StatIndex, StringComparer.OrdinalIgnoreCase);
+                parsed.ScopedRoots ??= [];
+                parsed.BackedUpScopedRoots ??= [];
+                parsed.UnbackedScopedRoots ??= [];
             }
             return parsed;
         }
@@ -1450,11 +1454,12 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
                 List<string> preBackupPatterns = InPlaceWorkspaceEngine.BuildPreBackupPatterns(task);
                 Dictionary<string, BaselineEntry> backedUpEntries = new(StringComparer.OrdinalIgnoreCase);
+                bool scopeBackupTruncated = false;
 
                 if (preBackupPatterns.Count > 0)
                 {
                     ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
-                    (List<ProbedFileInfo> scopeFiles, _) = RepositorySizeProber.ScanFiles(
+                    (List<ProbedFileInfo> scopeFiles, scopeBackupTruncated) = RepositorySizeProber.ScanFiles(
                         repoRoot,
                         ignoreRules,
                         scopeRules,
@@ -1495,7 +1500,10 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                     CreatedAtUtc = isolationStartedAtUtc,
                     IsInPlaceBackup = true,
                     BackupRootPath = backupRoot,
-                    ScopedRoots = preBackupPatterns,
+                    ScopedRoots = [.. preBackupPatterns],
+                    BackedUpScopedRoots = scopeBackupTruncated ? [] : [.. preBackupPatterns],
+                    UnbackedScopedRoots = scopeBackupTruncated ? [.. preBackupPatterns] : [],
+                    ScopeBackupTruncated = scopeBackupTruncated,
                     Entries = backedUpEntries,
                     StatIndex = statIndex,
                     StatIndexTruncated = statTruncated
@@ -1536,7 +1544,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
         ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
         ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(addedPaths);
-        (List<ProbedFileInfo> extraFiles, _) = RepositorySizeProber.ScanFiles(
+        (List<ProbedFileInfo> extraFiles, bool expandScanTruncated) = RepositorySizeProber.ScanFiles(
             repoRoot,
             ignoreRules,
             addedRules,
@@ -1546,7 +1554,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             cancellationToken);
 
         _watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
+        bool watcherOverflowed = _watcherRegistry.HasOverflowed(taskId);
         long isolationBaselineTicksUtc = manifest.CreatedAtUtc.UtcDateTime.Ticks;
+        bool skippedAnyDueToFailClosed = false;
 
         List<ProbedFileInfo> toBackup = [];
         foreach (ProbedFileInfo f in extraFiles)
@@ -1566,7 +1576,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             }
             else if (manifest.StatIndexTruncated)
             {
-                bool watcherOverflowed = _watcherRegistry.HasOverflowed(taskId);
                 bool touchedAfterIsolate = watcherOverflowed ||
                     (watchedDirty is not null && watchedDirty.ContainsKey(f.RelativePath)) ||
                     (isolationBaselineTicksUtc > 0 && f.LastWriteTicksUtc > isolationBaselineTicksUtc);
@@ -1574,12 +1583,22 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 {
                     toBackup.Add(f);
                 }
+                else
+                {
+                    skippedAnyDueToFailClosed = true;
+                }
                 // 截断模式下若发生 Watcher 溢出、事件捕获修改或写入时间晚于隔离起点，采取 fail-closed 严禁拷贝进基线备份。
             }
             // 非截断模式且不在 StatIndex 中：属于隔离后新建的文件，无原始基线，不写入 manifest.Entries。
         }
 
         bool modified = false;
+        if (expandScanTruncated && !manifest.ScopeBackupTruncated)
+        {
+            manifest.ScopeBackupTruncated = true;
+            modified = true;
+        }
+
         if (toBackup.Count > 0)
         {
             Dictionary<string, BaselineEntry> newEntries = new(StringComparer.OrdinalIgnoreCase);
@@ -1592,11 +1611,28 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
             }
         }
 
+        bool expandedScopesUnbacked = expandScanTruncated ||
+            (manifest.StatIndexTruncated && (watcherOverflowed || skippedAnyDueToFailClosed));
         foreach (string p in addedPaths)
         {
             if (!manifest.ScopedRoots.Contains(p, StringComparer.OrdinalIgnoreCase))
             {
                 manifest.ScopedRoots.Add(p);
+                modified = true;
+            }
+
+            if (expandedScopesUnbacked)
+            {
+                if (!manifest.UnbackedScopedRoots.Contains(p, StringComparer.OrdinalIgnoreCase))
+                {
+                    manifest.UnbackedScopedRoots.Add(p);
+                    modified = true;
+                }
+            }
+            else if (!manifest.UnbackedScopedRoots.Contains(p, StringComparer.OrdinalIgnoreCase) &&
+                     !manifest.BackedUpScopedRoots.Contains(p, StringComparer.OrdinalIgnoreCase))
+            {
+                manifest.BackedUpScopedRoots.Add(p);
                 modified = true;
             }
         }
@@ -1783,17 +1819,28 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                         throwOnLimit: false,
                         cancellationToken);
 
+                    long isolationBaselineTicksUtc = manifest.CreatedAtUtc.UtcDateTime.Ticks;
                     foreach (ProbedFileInfo rescanFile in scopedRescanFiles)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         if (manifest.Entries.ContainsKey(rescanFile.RelativePath) ||
                             manifest.StatIndex.ContainsKey(rescanFile.RelativePath) ||
-                            !queuedNewPaths.Add(rescanFile.RelativePath))
+                            queuedNewPaths.Contains(rescanFile.RelativePath))
                         {
                             continue;
                         }
 
-                        needHash.Add((rescanFile.RelativePath, rescanFile, null, true));
+                        if (IsPathProvablyBackedUpForDeletion(manifest, rescanFile.RelativePath))
+                        {
+                            queuedNewPaths.Add(rescanFile.RelativePath);
+                            needHash.Add((rescanFile.RelativePath, rescanFile, null, true));
+                        }
+                        else if (isolationBaselineTicksUtc <= 0 || rescanFile.LastWriteTicksUtc > isolationBaselineTicksUtc)
+                        {
+                            // 未完整备份范围或预备份已截断：疑似隔离后变动的未知基线文件严禁误标为 Added（防回滚误删既有主仓文件），统一按 Modified 上报。
+                            queuedNewPaths.Add(rescanFile.RelativePath);
+                            needHash.Add((rescanFile.RelativePath, rescanFile, null, false));
+                        }
                     }
 
                     string warningMessage = rescanTruncated
@@ -1871,7 +1918,19 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 string targetPath = VcsFileSystemHelper.ResolveSafeTargetPath(repoRoot, entry.RelativePath);
                 if (entry.ChangeKind == VcsFileChangeKind.Added)
                 {
-                    VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, repoRoot);
+                    if (IsPathProvablyBackedUpForDeletion(manifest, entry.RelativePath))
+                    {
+                        VcsFileSystemHelper.DeleteFileAndPruneEmptyParents(targetPath, repoRoot);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "原地目录回滚跳过删除无法证明为新建的文件：task=#{TaskId} path={RelativePath}（StatIndexTruncated={StatTruncated}, ScopeBackupTruncated={ScopeTruncated}）。",
+                            taskId,
+                            entry.RelativePath,
+                            manifest.StatIndexTruncated,
+                            manifest.ScopeBackupTruncated);
+                    }
                 }
                 else if (manifest.Entries.TryGetValue(entry.RelativePath, out BaselineEntry? baseEntry))
                 {
@@ -1883,6 +1942,36 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
                 // 尽力恢复其余受影响文件，不阻断清理流程。
             }
         }
+    }
+
+    private static bool IsPathProvablyBackedUpForDeletion(BaselineManifest manifest, string relativePath)
+    {
+        if (!manifest.IsInPlaceBackup || !manifest.StatIndexTruncated)
+        {
+            return true;
+        }
+
+        if (manifest.ScopeBackupTruncated)
+        {
+            return false;
+        }
+
+        if (manifest.UnbackedScopedRoots.Count > 0)
+        {
+            ScopePathMatcher.ScopeRuleSet unbackedRules = ScopePathMatcher.Compile(manifest.UnbackedScopedRoots);
+            if (unbackedRules.IsMatch(relativePath))
+            {
+                return false;
+            }
+        }
+
+        if (manifest.BackedUpScopedRoots.Count == 0)
+        {
+            return false;
+        }
+
+        ScopePathMatcher.ScopeRuleSet backedUpRules = ScopePathMatcher.Compile(manifest.BackedUpScopedRoots);
+        return backedUpRules.IsMatch(relativePath);
     }
 
     private static void EvaluateNeedHashEntries(
@@ -2092,6 +2181,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
         public bool IsRolledBack { get; set; }
         public string? BackupRootPath { get; set; }
         public List<string> ScopedRoots { get; set; } = [];
+        public List<string> BackedUpScopedRoots { get; set; } = [];
+        public List<string> UnbackedScopedRoots { get; set; } = [];
+        public bool ScopeBackupTruncated { get; set; }
         public Dictionary<string, BaselineEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, StatIndexEntry> StatIndex { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool StatIndexTruncated { get; set; }
