@@ -17,7 +17,7 @@ public sealed class SessionWakeHub
     {
         lock (_syncRoot)
         {
-            return _waiters.ContainsKey(taskId);
+            return _waiters.TryGetValue(taskId, out WaiterRegistration? current) && !current.Claimed;
         }
     }
 
@@ -25,57 +25,103 @@ public sealed class SessionWakeHub
     {
         lock (_syncRoot)
         {
-            return new HashSet<long>(_waiters.Keys);
+            HashSet<long> connected = [];
+            foreach ((long taskId, WaiterRegistration reg) in _waiters)
+            {
+                if (!reg.Claimed)
+                {
+                    connected.Add(taskId);
+                }
+            }
+
+            return connected;
         }
     }
 
-    public async Task<SessionWakeSignal> WaitForDispatchAsync(long taskId, CancellationToken cancellationToken)
+    private bool TryClaimWaiter(long taskId, Guid? expectedWaiterId, out WaiterRegistration? claimed)
+    {
+        lock (_syncRoot)
+        {
+            if (_waiters.TryGetValue(taskId, out WaiterRegistration? current)
+                && !current.Claimed
+                && (!expectedWaiterId.HasValue || current.WaiterId == expectedWaiterId.Value))
+            {
+                current.Claimed = true;
+                _waiters.Remove(taskId);
+                claimed = current;
+                return true;
+            }
+        }
+
+        claimed = null;
+        return false;
+    }
+
+    public async Task<SessionWakeSignal> WaitForDispatchAsync(
+        long taskId,
+        CancellationToken cancellationToken,
+        Func<SessionWakeSignal?>? probeImmediateState = null)
     {
         Guid waiterId = Guid.NewGuid();
         TaskCompletionSource<SessionWakeSignal> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WaiterRegistration registration = new(waiterId, tcs);
         WaiterRegistration? replaced = null;
 
         lock (_syncRoot)
         {
-            if (_waiters.TryGetValue(taskId, out WaiterRegistration? existing))
+            if (_waiters.TryGetValue(taskId, out WaiterRegistration? existing) && !existing.Claimed)
             {
+                existing.Claimed = true;
+                existing.Replaced = true;
                 replaced = existing;
             }
 
-            _waiters[taskId] = new WaiterRegistration(waiterId, tcs);
+            _waiters[taskId] = registration;
         }
 
-        replaced?.CompletionSource.TrySetResult(new SessionWakeSignal
-        {
-            Outcome = "REPLACED",
-            TaskId = taskId,
-            Reason = "已有新的等待连接接管该工单。"
-        });
-
-        _notifier.NotifyChanged($"waiter_connected:{taskId}");
-
-        using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
-        {
-            tcs.TrySetCanceled(cancellationToken);
-        });
-
+        bool connectedNotified = false;
         try
         {
+            replaced?.CompletionSource.TrySetResult(new SessionWakeSignal
+            {
+                Outcome = "REPLACED",
+                TaskId = taskId,
+                Reason = "已有新的等待连接接管该工单。"
+            });
+
+            if (probeImmediateState is not null)
+            {
+                SessionWakeSignal? immediate = probeImmediateState();
+                if (immediate is not null)
+                {
+                    if (TryClaimWaiter(taskId, waiterId, out _))
+                    {
+                        return immediate;
+                    }
+
+                    // 复核期间已被 TryDeliverDispatch / NotifyCancelled / 新连接认领，直接返回已结算信号。
+                    return await tcs.Task.ConfigureAwait(false);
+                }
+            }
+
+            _notifier.NotifyChanged($"waiter_connected:{taskId}");
+            connectedNotified = true;
+
+            using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+            {
+                if (TryClaimWaiter(taskId, waiterId, out WaiterRegistration? claimed))
+                {
+                    claimed!.CompletionSource.TrySetCanceled(cancellationToken);
+                }
+            });
+
             return await tcs.Task.ConfigureAwait(false);
         }
         finally
         {
-            bool removed = false;
-            lock (_syncRoot)
-            {
-                if (_waiters.TryGetValue(taskId, out WaiterRegistration? current) && current.WaiterId == waiterId)
-                {
-                    _waiters.Remove(taskId);
-                    removed = true;
-                }
-            }
+            TryClaimWaiter(taskId, waiterId, out _);
 
-            if (removed)
+            if (connectedNotified && !registration.Replaced)
             {
                 _notifier.NotifyChanged($"waiter_disconnected:{taskId}");
             }
@@ -84,13 +130,9 @@ public sealed class SessionWakeHub
 
     public bool TryDeliverDispatch(long taskId, SessionWakeSignal signal)
     {
-        WaiterRegistration? registration;
-        lock (_syncRoot)
+        if (!TryClaimWaiter(taskId, expectedWaiterId: null, out WaiterRegistration? registration) || registration is null)
         {
-            if (!_waiters.Remove(taskId, out registration))
-            {
-                return false;
-            }
+            return false;
         }
 
         return registration.CompletionSource.TrySetResult(signal);
@@ -98,13 +140,9 @@ public sealed class SessionWakeHub
 
     public void NotifyCancelled(long taskId, string reason)
     {
-        WaiterRegistration? registration;
-        lock (_syncRoot)
+        if (!TryClaimWaiter(taskId, expectedWaiterId: null, out WaiterRegistration? registration) || registration is null)
         {
-            if (!_waiters.Remove(taskId, out registration))
-            {
-                return;
-            }
+            return;
         }
 
         registration.CompletionSource.TrySetResult(new SessionWakeSignal
@@ -115,5 +153,11 @@ public sealed class SessionWakeHub
         });
     }
 
-    private sealed record WaiterRegistration(Guid WaiterId, TaskCompletionSource<SessionWakeSignal> CompletionSource);
+    private sealed class WaiterRegistration(Guid waiterId, TaskCompletionSource<SessionWakeSignal> completionSource)
+    {
+        public Guid WaiterId { get; } = waiterId;
+        public TaskCompletionSource<SessionWakeSignal> CompletionSource { get; } = completionSource;
+        public bool Claimed { get; set; }
+        public bool Replaced { get; set; }
+    }
 }

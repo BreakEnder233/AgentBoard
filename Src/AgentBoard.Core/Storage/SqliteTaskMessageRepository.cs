@@ -16,6 +16,73 @@ public sealed class SqliteTaskMessageRepository : ITaskMessageRepository
         _transactionScope = transactionScope;
     }
 
+    internal bool SharesTransactionScope(ISqliteTransactionScope? scope)
+    {
+        return scope is not null && ReferenceEquals(_transactionScope, scope);
+    }
+
+    internal IReadOnlyList<TaskMessage> ConsumeUnreadMessagesAtomic(
+        long taskId,
+        bool markAcked,
+        DateTimeOffset atUtc,
+        int limit = 200)
+    {
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, ambientTx) =>
+        {
+            List<TaskMessage> unread = [];
+            SqliteConnectionHelper.ExecuteInLocalOrAmbientTransaction(connection, ambientTx, (conn, tx) =>
+            {
+                using (SqliteCommand selectCmd = SqliteConnectionHelper.CreateCommand(conn, tx, """
+                    SELECT Id, TaskId, FromTaskId, FromSessionId, SenderRole, Kind, Content,
+                           CreatedAtUtc, ReadAtUtc, AckedAtUtc
+                    FROM TaskMessages
+                    WHERE TaskId = $taskId AND ReadAtUtc IS NULL
+                    ORDER BY Id DESC
+                    LIMIT $limit;
+                    """))
+                {
+                    selectCmd.Parameters.AddWithValue("$taskId", taskId);
+                    selectCmd.Parameters.AddWithValue("$limit", Math.Max(1, limit));
+                    using SqliteDataReader reader = selectCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        unread.Add(ReadMessage(reader));
+                    }
+                }
+
+                if (unread.Count == 0)
+                {
+                    return;
+                }
+
+                unread.Reverse();
+                string timestamp = atUtc.ToString("O");
+                foreach (TaskMessage msg in unread)
+                {
+                    string updateSql = markAcked
+                        ? """
+                          UPDATE TaskMessages
+                          SET ReadAtUtc = COALESCE(ReadAtUtc, $atUtc),
+                              AckedAtUtc = COALESCE(AckedAtUtc, $atUtc)
+                          WHERE TaskId = $taskId AND Id = $msgId;
+                          """
+                        : """
+                          UPDATE TaskMessages
+                          SET ReadAtUtc = $atUtc
+                          WHERE TaskId = $taskId AND Id = $msgId AND ReadAtUtc IS NULL;
+                          """;
+                    using SqliteCommand updateCmd = SqliteConnectionHelper.CreateCommand(conn, tx, updateSql);
+                    updateCmd.Parameters.AddWithValue("$atUtc", timestamp);
+                    updateCmd.Parameters.AddWithValue("$taskId", taskId);
+                    updateCmd.Parameters.AddWithValue("$msgId", msg.Id);
+                    updateCmd.ExecuteNonQuery();
+                }
+            });
+
+            return (IReadOnlyList<TaskMessage>)unread;
+        });
+    }
+
     public long InsertMessage(TaskMessage message)
     {
         return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>

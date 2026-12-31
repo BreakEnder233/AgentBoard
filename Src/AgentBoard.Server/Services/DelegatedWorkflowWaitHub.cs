@@ -193,56 +193,74 @@ public sealed class DelegatedWorkflowWaitHub
             return immediate;
         }
 
-        while (true)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        TaskCompletionSource<bool> currentTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WaiterRegistration reg = new(normalizedRunId, watchTree, currentTcs);
+
+        lock (_syncRoot)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            _waiters.Add(reg);
+        }
 
-            TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            WaiterRegistration reg = new(normalizedRunId, watchTree, tcs);
-
-            lock (_syncRoot)
-            {
-                _waiters.Add(reg);
-            }
-
+        try
+        {
             _notifier?.NotifyChanged($"delegated_waiter_connected:{normalizedRunId}");
 
-            try
+            while (true)
             {
-                // 注册后双检，消除并发通知丢失窗口。
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // 注册后 / 原位替换 TCS 后双检，消除并发通知丢失窗口。
                 DelegatedRunWaitSignal? afterRegister = probeCondition();
                 if (afterRegister is not null)
                 {
                     return afterRegister;
                 }
 
-                using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+                TaskCompletionSource<bool> tcsToAwait = currentTcs;
+                using (CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
                 {
-                    tcs.TrySetCanceled(cancellationToken);
-                });
-
-                await tcs.Task.ConfigureAwait(false);
-            }
-            finally
-            {
-                lock (_syncRoot)
+                    tcsToAwait.TrySetCanceled(cancellationToken);
+                }))
                 {
-                    _waiters.Remove(reg);
+                    await tcsToAwait.Task.ConfigureAwait(false);
                 }
 
-                _notifier?.NotifyChanged($"delegated_waiter_disconnected:{normalizedRunId}");
+                DelegatedRunWaitSignal? resolved = probeCondition();
+                if (resolved is not null)
+                {
+                    return resolved;
+                }
+
+                // 伪唤醒时在 _syncRoot 内原位替换 TCS，避免摘除重插造成 HasActiveWaiter / ActiveWaiterCount 瞬时抖动。
+                TaskCompletionSource<bool> nextTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (_syncRoot)
+                {
+                    reg.Signal = nextTcs;
+                }
+
+                currentTcs = nextTcs;
+            }
+        }
+        finally
+        {
+            lock (_syncRoot)
+            {
+                _waiters.Remove(reg);
             }
 
-            DelegatedRunWaitSignal? resolved = probeCondition();
-            if (resolved is not null)
-            {
-                return resolved;
-            }
+            _notifier?.NotifyChanged($"delegated_waiter_disconnected:{normalizedRunId}");
         }
     }
 
-    private sealed record WaiterRegistration(
-        string RunId,
-        bool WatchTree,
-        TaskCompletionSource<bool> Signal);
+    private sealed class WaiterRegistration(
+        string runId,
+        bool watchTree,
+        TaskCompletionSource<bool> signal)
+    {
+        public string RunId { get; } = runId;
+        public bool WatchTree { get; } = watchTree;
+        public TaskCompletionSource<bool> Signal { get; set; } = signal;
+    }
 }

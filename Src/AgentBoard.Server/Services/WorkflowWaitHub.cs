@@ -60,15 +60,17 @@ public sealed class WorkflowWaitHub
 
     public void NotifyExecutionChanged(string runId, string? executionId = null, long? taskId = null)
     {
+        bool hasRunId = !string.IsNullOrWhiteSpace(runId);
         List<TaskCompletionSource<bool>> toWake = [];
         lock (_syncRoot)
         {
             foreach (WaiterRegistration waiter in _waiters)
             {
-                bool runMatches = string.Equals(waiter.RunId, runId, StringComparison.Ordinal);
+                bool runMatches = hasRunId && string.Equals(waiter.RunId, runId, StringComparison.Ordinal);
                 bool execMatches = string.IsNullOrWhiteSpace(executionId)
                     || string.Equals(waiter.ExecutionId, executionId, StringComparison.Ordinal);
-                bool taskMatches = taskId.HasValue && waiter.TaskId == taskId.Value;
+                // 仅在 runId 为空时按 taskId 广播，避免指定 runId/executionId 的事件误唤醒同工单的其他执行记录。
+                bool taskMatches = !hasRunId && taskId.HasValue && waiter.TaskId == taskId.Value;
 
                 if ((runMatches && execMatches) || taskMatches)
                 {
@@ -119,63 +121,82 @@ public sealed class WorkflowWaitHub
             return immediate;
         }
 
-        while (true)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        TaskCompletionSource<bool> currentTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WaiterRegistration reg = new(runId, executionId, taskId, currentTcs);
+
+        lock (_syncRoot)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            _waiters.Add(reg);
+        }
 
-            TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            WaiterRegistration reg = new(runId, executionId, taskId, tcs);
-
-            lock (_syncRoot)
-            {
-                _waiters.Add(reg);
-            }
-
+        try
+        {
             if (taskId.HasValue)
             {
                 _notifier?.NotifyChanged($"workflow_waiter_connected:{taskId.Value}");
             }
 
-            try
+            while (true)
             {
-                // 注册后双检，彻底消除并发通知丢失窗口。
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // 注册后 / 原位替换 TCS 后双检，彻底消除并发通知丢失窗口。
                 WorkflowStepWaitSignal? afterRegister = probeCompletedState();
                 if (afterRegister is not null)
                 {
                     return afterRegister;
                 }
 
-                using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+                TaskCompletionSource<bool> tcsToAwait = currentTcs;
+                using (CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
                 {
-                    tcs.TrySetCanceled(cancellationToken);
-                });
+                    tcsToAwait.TrySetCanceled(cancellationToken);
+                }))
+                {
+                    await tcsToAwait.Task.ConfigureAwait(false);
+                }
 
-                await tcs.Task.ConfigureAwait(false);
-            }
-            finally
-            {
+                WorkflowStepWaitSignal? resolved = probeCompletedState();
+                if (resolved is not null)
+                {
+                    return resolved;
+                }
+
+                // 伪唤醒时在 _syncRoot 内原位替换 TCS，避免摘除重插造成 HasActiveWaiter 瞬时抖动。
+                TaskCompletionSource<bool> nextTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (_syncRoot)
                 {
-                    _waiters.Remove(reg);
+                    reg.Signal = nextTcs;
                 }
 
-                if (taskId.HasValue)
-                {
-                    _notifier?.NotifyChanged($"workflow_waiter_disconnected:{taskId.Value}");
-                }
+                currentTcs = nextTcs;
+            }
+        }
+        finally
+        {
+            lock (_syncRoot)
+            {
+                _waiters.Remove(reg);
             }
 
-            WorkflowStepWaitSignal? resolved = probeCompletedState();
-            if (resolved is not null)
+            if (taskId.HasValue)
             {
-                return resolved;
+                _notifier?.NotifyChanged($"workflow_waiter_disconnected:{taskId.Value}");
             }
         }
     }
 
-    private sealed record WaiterRegistration(
-        string RunId,
-        string ExecutionId,
-        long? TaskId,
-        TaskCompletionSource<bool> Signal);
+    private sealed class WaiterRegistration(
+        string runId,
+        string executionId,
+        long? taskId,
+        TaskCompletionSource<bool> signal)
+    {
+        public string RunId { get; } = runId;
+        public string ExecutionId { get; } = executionId;
+        public long? TaskId { get; } = taskId;
+        public TaskCompletionSource<bool> Signal { get; set; } = signal;
+    }
 }

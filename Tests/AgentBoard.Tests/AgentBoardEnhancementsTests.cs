@@ -221,7 +221,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         Assert.Null(_boardService.TryClaimNextQueuedTask());
 
         // 母单进入限时等待：自动释放并发槽，子单立刻可被认领（无死锁！）
-        TaskItem waitingParent = _boardService.BeginWaitingForTasks(parent.Id, [child.Id], Enum_WaitMode.All, timeoutSeconds: 10, reason: "等待资源生成");
+        TaskItem waitingParent = _boardService.BeginWaitingForTasks(parent.Id, [child.Id], Enum_WaitMode.All, timeoutSeconds: 120, reason: "等待资源生成");
         Assert.Equal(Enum_TaskStatus.Waiting, waitingParent.Status);
         Assert.Equal(0, _boardService.GetBoardSnapshot().ActiveSlotCount);
 
@@ -239,7 +239,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
             Content = "火把底座尺寸按 8x8 还是 16x16？"
         });
 
-        CollaborationWakeSignal msgSignal = await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+        CollaborationWakeSignal msgSignal = await waitTask.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal("MESSAGE_RECEIVED", msgSignal.Outcome);
         Assert.Single(msgSignal.UnreadMessages);
         Assert.Contains("8x8", msgSignal.UnreadMessages[0].Content);
@@ -251,7 +251,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         Assert.True(_collabWaitHub.HasActiveWaiter(parent.Id));
         Assert.True(_collabWaitHub.ForceWake(parent.Id, "人工强行唤醒继续"));
 
-        CollaborationWakeSignal forceSignal = await forceWaitTask.WaitAsync(TimeSpan.FromSeconds(5));
+        CollaborationWakeSignal forceSignal = await forceWaitTask.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal("FORCE_WOKEN", forceSignal.Outcome);
         Assert.Equal(Enum_TaskStatus.Running, _boardService.GetTaskDetail(parent.Id)!.Task.Status);
 

@@ -202,19 +202,19 @@ public static class BoardApiEndpoints
                 return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
             }
 
-            if (detail.Task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Cancelled)
+            SessionWakeSignal? immediateSignal = TryBuildImmediateDispatchWaitSignal(detail, taskId);
+            if (immediateSignal is not null)
             {
-                return Results.Ok(new SessionWakeSignal
-                {
-                    Outcome = "CANCELLED",
-                    TaskId = taskId,
-                    Reason = detail.Task.LastError ?? "工单已撤销"
-                });
+                return Results.Ok(immediateSignal);
             }
 
             try
             {
-                SessionWakeSignal signal = await ctx.WakeHub.WaitForDispatchAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                SessionWakeSignal signal = await ctx.WakeHub.WaitForDispatchAsync(
+                    taskId,
+                    httpContext.RequestAborted,
+                    probeImmediateState: () => TryBuildImmediateDispatchWaitSignal(ctx.BoardService.GetTaskDetail(taskId), taskId))
+                    .ConfigureAwait(false);
                 return Results.Ok(signal);
             }
             catch (OperationCanceledException)
@@ -1299,6 +1299,63 @@ public static class BoardApiEndpoints
         }
 
         return node;
+    }
+
+    public static SessionWakeSignal? TryBuildImmediateDispatchWaitSignal(TaskDetailSnapshot? detail, long taskId)
+    {
+        if (detail is null)
+        {
+            return new SessionWakeSignal
+            {
+                Outcome = "CANCELLED",
+                TaskId = taskId,
+                Reason = $"找不到工单 #{taskId}。"
+            };
+        }
+
+        TaskItem task = detail.Task;
+        if (task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Cancelled)
+        {
+            return new SessionWakeSignal
+            {
+                Outcome = "CANCELLED",
+                TaskId = taskId,
+                Reason = task.LastError ?? "工单已撤销"
+            };
+        }
+
+        if (task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Done)
+        {
+            return new SessionWakeSignal
+            {
+                Outcome = "CANCELLED",
+                TaskId = taskId,
+                Reason = $"工单 #{taskId} 已完成，停止等待派发。"
+            };
+        }
+
+        if (task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Failed)
+        {
+            return new SessionWakeSignal
+            {
+                Outcome = "CANCELLED",
+                TaskId = taskId,
+                Reason = task.LastError ?? $"工单 #{taskId} 已进入失败状态，停止等待派发。"
+            };
+        }
+
+        if (task.DispatchMode == AgentBoard.Core.Enums.Enum_SessionDispatchMode.CreateNewSession
+            && task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Running)
+        {
+            return new SessionWakeSignal
+            {
+                Outcome = "REPLACED",
+                TaskId = taskId,
+                Reason = $"工单 #{taskId} 已切换为新建会话模式并开始执行，停止等待派发。"
+            };
+        }
+
+        return null;
     }
 
     internal static string? ExtractOptionalHeaderOrQuery(HttpRequest request, string headerName, string queryName)

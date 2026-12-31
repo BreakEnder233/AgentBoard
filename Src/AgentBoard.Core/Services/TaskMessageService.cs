@@ -11,6 +11,7 @@ public sealed class TaskMessageService
     private readonly ITaskMessageRepository _messageRepository;
     private readonly BoardChangeNotifier _notifier;
     private readonly TaskAttachmentService? _attachmentService;
+    private readonly Lock _consumeLock = new();
 
     /// <summary>工单信箱写入新消息后触发，供调度/唤醒协调器处理父单请示或离线等待会话唤醒。</summary>
     public event Action<TaskMessage, TaskItem>? MessageSent;
@@ -112,25 +113,56 @@ public sealed class TaskMessageService
 
     public IReadOnlyList<TaskMessage> ConsumeUnreadMessages(long taskId, bool markAcked = false)
     {
-        IReadOnlyList<TaskMessage> unread = _messageRepository.GetMessages(taskId, unreadOnly: true);
+        IReadOnlyList<TaskMessage> unread = [];
+        lock (_consumeLock)
+        {
+            if (_messageRepository is SqliteTaskMessageRepository sqliteMessageRepo)
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                if (_taskRepository is ISqliteTransactionScope scope && sqliteMessageRepo.SharesTransactionScope(scope))
+                {
+                    _taskRepository.ExecuteInTransaction(() =>
+                    {
+                        unread = sqliteMessageRepo.ConsumeUnreadMessagesAtomic(taskId, markAcked, now);
+                    });
+                }
+                else
+                {
+                    // 独立构造（未共享 ISqliteTransactionScope）时在 SqliteTaskMessageRepository 内使用单连接本地事务，
+                    // 避免 Cache=Shared 双连接自死锁并保持原子读取+标已读语义。
+                    unread = sqliteMessageRepo.ConsumeUnreadMessagesAtomic(taskId, markAcked, now);
+                }
+            }
+            else
+            {
+                _taskRepository.ExecuteInTransaction(() =>
+                {
+                    unread = _messageRepository.GetMessages(taskId, unreadOnly: true);
+                    if (unread.Count == 0)
+                    {
+                        return;
+                    }
+
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    List<long> ids = unread.Select(m => m.Id).ToList();
+                    if (markAcked)
+                    {
+                        _messageRepository.MarkMessagesAcked(taskId, ids, now);
+                    }
+                    else
+                    {
+                        _messageRepository.MarkMessagesRead(taskId, ids, now);
+                    }
+                });
+            }
+        }
+
         if (unread.Count == 0)
         {
             return unread;
         }
 
         PopulateMessageAttachments(taskId, unread);
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        List<long> ids = unread.Select(m => m.Id).ToList();
-        if (markAcked)
-        {
-            _messageRepository.MarkMessagesAcked(taskId, ids, now);
-        }
-        else
-        {
-            _messageRepository.MarkMessagesRead(taskId, ids, now);
-        }
-
         _notifier.NotifyChanged($"task_messages_read:{taskId}");
         return unread;
     }

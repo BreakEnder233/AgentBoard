@@ -137,7 +137,7 @@ public sealed class MergeRetryCoordinator
                 detail.Task.UpstreamConflictRetryCount != pending.UpstreamConflictRetryCount ||
                 !string.Equals(detail.Task.SessionId, pending.OriginalSessionId, StringComparison.OrdinalIgnoreCase))
             {
-                _mergeWaitHub.ClearPendingRetry(pending.TaskId);
+                _mergeWaitHub.ClearPendingRetry(pending.TaskId, pending.RetryToken);
                 continue;
             }
 
