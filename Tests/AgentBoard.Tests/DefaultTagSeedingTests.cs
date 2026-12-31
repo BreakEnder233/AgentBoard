@@ -3,6 +3,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Tests.TestHelpers;
 
 namespace AgentBoard.Tests;
 
@@ -29,7 +30,7 @@ public sealed class DefaultTagSeedingTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempDir);
         if (Directory.Exists(_tempDir))
         {
             Directory.Delete(_tempDir, recursive: true);

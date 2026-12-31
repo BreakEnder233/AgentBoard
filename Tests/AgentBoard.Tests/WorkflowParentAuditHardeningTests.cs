@@ -10,6 +10,7 @@ using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 using Xunit;
@@ -46,7 +47,7 @@ public sealed class WorkflowParentAuditHardeningTests : IDisposable
 
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -466,18 +467,18 @@ public sealed class WorkflowParentAuditHardeningTests : IDisposable
         {
             if (OperatingSystem.IsWindows())
             {
-                using Process? p = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                });
-                if (p is null) return false;
-                p.WaitForExit(5000);
-                return p.ExitCode == 0 && Directory.Exists(linkPath);
+                TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(
+                    new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    },
+                    TimeSpan.FromSeconds(15));
+                return result.Succeeded && Directory.Exists(linkPath);
             }
 
             Directory.CreateSymbolicLink(linkPath, targetPath);

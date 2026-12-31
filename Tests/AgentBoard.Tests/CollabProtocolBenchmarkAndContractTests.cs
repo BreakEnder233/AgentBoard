@@ -23,12 +23,12 @@ using AgentBoard.Server.Extensions;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -62,7 +62,7 @@ public sealed class CollabProtocolBenchmarkAndContractTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))

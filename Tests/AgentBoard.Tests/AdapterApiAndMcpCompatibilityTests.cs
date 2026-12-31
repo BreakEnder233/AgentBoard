@@ -16,6 +16,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Http;
 
 namespace AgentBoard.Tests;
@@ -41,7 +42,7 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempDir);
         if (Directory.Exists(_tempDir))
         {
             try

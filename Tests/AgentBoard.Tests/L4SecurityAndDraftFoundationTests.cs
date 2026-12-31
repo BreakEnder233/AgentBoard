@@ -28,7 +28,7 @@ public sealed class L4SecurityAndDraftFoundationTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_rootDir);
         try
         {
             if (Directory.Exists(_rootDir))

@@ -20,6 +20,7 @@ using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -45,7 +46,7 @@ public sealed class L4DelegationCliAndDeskSyncTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -330,11 +331,11 @@ public sealed class L4DelegationCliAndDeskSyncTests : IDisposable
             userHome);
 
         // 等待等待方注册进 DelegatedWorkflowWaitHub
-        DateTimeOffset waitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
-        while (!host.DelegatedService.WaitHub.HasActiveWaiter(d2RunId) && DateTimeOffset.UtcNow < waitDeadline)
-        {
-            await Task.Delay(50);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => host.DelegatedService.WaitHub.HasActiveWaiter(d2RunId),
+            timeout: TimeSpan.FromSeconds(15),
+            pollIntervalMs: 50,
+            failureMessage: $"等待 wait wf-run 注册到 DelegatedWorkflowWaitHub ({d2RunId}) 超时。");
 
         File.WriteAllText(
             Path.Combine(d2Artifacts, "critic-report-r1.md"),

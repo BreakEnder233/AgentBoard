@@ -7,6 +7,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 using Xunit;
@@ -27,7 +28,7 @@ public sealed class WorkflowEngineV012EconomyAndInheritanceTests : IDisposable
     {
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);

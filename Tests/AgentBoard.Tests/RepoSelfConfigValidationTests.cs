@@ -9,6 +9,7 @@ using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Services.Presets;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 
 namespace AgentBoard.Tests;
 
@@ -24,7 +25,7 @@ public sealed partial class RepoSelfConfigValidationTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempDataDir);
         try
         {
             if (Directory.Exists(_tempDataDir))

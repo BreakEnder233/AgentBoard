@@ -17,6 +17,7 @@ using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -1555,9 +1556,8 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
-            using Process? p = Process.Start(psi);
-            p?.WaitForExit(5000);
-            if (p is { ExitCode: 0 } && Directory.Exists(linkPath))
+            TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(psi, TimeSpan.FromSeconds(15));
+            if (result.Succeeded && Directory.Exists(linkPath))
             {
                 return true;
             }

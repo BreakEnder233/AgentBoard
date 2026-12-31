@@ -18,6 +18,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -36,7 +37,7 @@ public sealed class WorkflowPhase1TierModelDeltaTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
 
@@ -556,6 +557,7 @@ public sealed class WorkflowPhase1TierModelDeltaTests : IDisposable
 
     private sealed class Phase1RuntimeHarness : IDisposable
     {
+        private readonly string _dataDir;
         public string RepoRoot { get; }
         public TaskBoardService BoardService { get; }
         public SqliteWorkflowRunRepository WorkflowRepo { get; }
@@ -568,6 +570,7 @@ public sealed class WorkflowPhase1TierModelDeltaTests : IDisposable
             string dir = Path.Combine(root, $"rt-{Guid.NewGuid():N}");
             RepoRoot = Path.Combine(dir, "repo");
             string dataDir = Path.Combine(dir, "data");
+            _dataDir = dataDir;
             string globalWf = Path.Combine(dir, "global-wf");
             Directory.CreateDirectory(RepoRoot);
             Directory.CreateDirectory(dataDir);
@@ -626,7 +629,7 @@ public sealed class WorkflowPhase1TierModelDeltaTests : IDisposable
             File.WriteAllText(Path.Combine(dir, $"{bareId}.yaml"), yaml);
         }
 
-        public void Dispose() => SqliteConnection.ClearAllPools();
+        public void Dispose() => TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_dataDir);
     }
 
     private sealed class RecordingAdapter(string name, HarnessPromptProfile profile, Func<string, string, string> tierFallback) : IHarnessAdapter

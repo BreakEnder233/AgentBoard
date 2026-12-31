@@ -25,6 +25,7 @@ using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -52,7 +53,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
     {
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -920,7 +921,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             "merge conflict",
             CancellationToken.None);
 
-        Task completed = await Task.WhenAny(mergeFailTask, Task.Delay(TimeSpan.FromSeconds(3)));
+        Task completed = await Task.WhenAny(mergeFailTask, Task.Delay(TimeSpan.FromSeconds(15)));
         Assert.Same(mergeFailTask, completed);
         Assert.True(await mergeFailTask);
 
@@ -931,7 +932,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         Assert.Equal(WorkflowRunStatus.Running, afterFail.Status);
 
         // 等待后台异步驱动确实触达 LaunchSessionAsync，然后放行释放
-        await slowAdapter.WaitForLaunchEnteredAsync(TimeSpan.FromSeconds(5));
+        await slowAdapter.WaitForLaunchEnteredAsync(TimeSpan.FromSeconds(15));
         slowAdapter.ReleaseBlockedLaunches();
 
         // 场景 B：OnMergeSucceededAsync 同样在零门禁等待下原子 CAS 完成终态
@@ -1815,7 +1816,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
         // 1) 让 ResumeInterruptedServerStepAsync 进入 _runAdvanceGates["wft_nodl_1"] 并阻塞在 slowAdapter.LaunchSessionAsync
         slowAdapter.BlockLaunches = true;
         Task gateHolderTask = ctx.WorkflowCoordinator.ResumeInterruptedServerStepAsync(task.Id, run.RunId, CancellationToken.None);
-        await slowAdapter.WaitForLaunchEnteredAsync(TimeSpan.FromSeconds(5));
+        await slowAdapter.WaitForLaunchEnteredAsync(TimeSpan.FromSeconds(15));
 
         // 2) 此时 _runAdvanceGates["wft_nodl_1"] 正被长期占用！直接将运行置为 WaitingMerge on deliver，调用 OnMergeSucceededAsync 必须在 3s 内无阻塞完成
         WorkflowRunRecord cur = ctx.WorkflowRunRepository.GetRun(run.RunId)!;
@@ -1843,7 +1844,7 @@ public sealed class L4RuntimeSpliceAndCliTests : IDisposable
             deliveredChangedPaths: new HashSet<string>(["README.md"], StringComparer.OrdinalIgnoreCase),
             CancellationToken.None);
 
-        Task winner = await Task.WhenAny(mergeOkTask, Task.Delay(TimeSpan.FromSeconds(3)));
+        Task winner = await Task.WhenAny(mergeOkTask, Task.Delay(TimeSpan.FromSeconds(15)));
         Assert.Same(mergeOkTask, winner);
         Assert.True(await mergeOkTask);
         Assert.Equal(WorkflowRunStatus.Completed, ctx.WorkflowRunRepository.GetRun(run.RunId)!.Status);

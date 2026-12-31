@@ -19,6 +19,7 @@ using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -46,7 +47,7 @@ public sealed class BackendLayerDecouplingTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))

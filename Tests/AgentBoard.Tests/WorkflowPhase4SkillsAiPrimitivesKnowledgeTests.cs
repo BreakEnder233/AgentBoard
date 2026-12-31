@@ -16,6 +16,7 @@ using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -36,7 +37,7 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
     {
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -975,17 +976,18 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
         {
             if (OperatingSystem.IsWindows())
             {
-                using Process p = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                })!;
-                p.WaitForExit(5000);
-                return p.ExitCode == 0;
+                TestAsyncWaitHelper.ProcessRunResult result = TestAsyncWaitHelper.RunProcessWithTimeout(
+                    new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    },
+                    TimeSpan.FromSeconds(15));
+                return result.Succeeded;
             }
 
             Directory.CreateSymbolicLink(linkPath, targetPath);

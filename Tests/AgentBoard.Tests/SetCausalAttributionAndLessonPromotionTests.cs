@@ -20,6 +20,7 @@ using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -45,7 +46,7 @@ public sealed class SetCausalAttributionAndLessonPromotionTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         if (Directory.Exists(_tempRoot))
         {
             try { Directory.Delete(_tempRoot, recursive: true); } catch { /* ignore */ }

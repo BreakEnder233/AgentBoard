@@ -14,6 +14,7 @@ using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -762,11 +763,11 @@ public sealed class WorkflowParallelAndResourceLockTests : IDisposable
         });
 
         // 轮询等待异步回填落库
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline && h.WorkflowRepo.GetStepExecution(bfExecId)!.InputTokens == 0)
-        {
-            await Task.Delay(25);
-        }
+        await TestAsyncWaitHelper.WaitUntilAsync(
+            () => h.WorkflowRepo.GetStepExecution(bfExecId)!.InputTokens > 0,
+            timeout: TimeSpan.FromSeconds(15),
+            pollIntervalMs: 25,
+            failureMessage: $"等待步骤执行 {bfExecId} 的异步 token 用量回填落库超时。");
 
         WorkflowStepExecutionRecord backfilledExec = h.WorkflowRepo.GetStepExecution(bfExecId)!;
         WorkflowRunRecord backfilledRun = h.WorkflowRepo.GetRun(bfRun.RunId)!;

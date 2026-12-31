@@ -22,6 +22,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -83,7 +84,7 @@ public sealed class CollabProtocolCoreTests : IDisposable
     {
         try
         {
-            SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -855,24 +856,11 @@ public sealed class CollabProtocolCoreTests : IDisposable
         string runId,
         string stepId)
     {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            WorkflowTaskRunSnapshot? snap = ctx.WorkflowCoordinator.GetRunSnapshot(runId);
-            if (snap is not null
-                && string.Equals(snap.Run.CurrentStepId, stepId, StringComparison.Ordinal)
-                && !string.IsNullOrWhiteSpace(snap.Run.CurrentExecutionId))
-            {
-                WorkflowStepExecutionRecord? exec = snap.Executions.FirstOrDefault(e => e.ExecutionId == snap.Run.CurrentExecutionId);
-                if (exec is not null && exec.Status == WorkflowStepExecutionStatus.Running && !string.IsNullOrWhiteSpace(exec.SessionId))
-                {
-                    return snap;
-                }
-            }
-
-            await Task.Delay(50);
-        }
-
+        await TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
+            ctx.WorkflowRunRepository,
+            runId,
+            stepId,
+            timeout: TimeSpan.FromSeconds(15));
         return ctx.WorkflowCoordinator.GetRunSnapshot(runId);
     }
 

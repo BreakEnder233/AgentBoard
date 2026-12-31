@@ -27,6 +27,7 @@ using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using AgentBoard.Tests.TestHelpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -45,7 +46,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -538,6 +539,8 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
         public ParentEscalationCoordinator ParentEscalationCoordinator { get; }
         public BoardMcpToolDispatcher Dispatcher { get; }
 
+        private readonly string _caseDir;
+
         public TestRuntimeHarness(
             string rootDir,
             string caseName,
@@ -547,6 +550,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
             int maxParentArbitrationRetries = 3)
         {
             string caseDir = Path.Combine(rootDir, caseName);
+            _caseDir = caseDir;
             string repoRoot = Path.Combine(caseDir, "repo");
             string dataDir = Path.Combine(caseDir, "data");
             Directory.CreateDirectory(Path.Combine(repoRoot, "Src"));
@@ -722,7 +726,7 @@ public sealed class LaunchRetryAndParentArbitrationRetryTests : IDisposable
 
         public void Dispose()
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_caseDir);
         }
     }
 

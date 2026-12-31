@@ -30,7 +30,7 @@ public sealed class WorkflowDslParallelBudgetsAndKnowledgeTests : IDisposable
     {
         try
         {
-            SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);

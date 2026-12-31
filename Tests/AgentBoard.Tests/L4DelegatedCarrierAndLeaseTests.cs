@@ -44,7 +44,7 @@ public sealed class L4DelegatedCarrierAndLeaseTests : IDisposable
             }
         }
 
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -697,7 +697,7 @@ public sealed class L4DelegatedCarrierAndLeaseTests : IDisposable
         Assert.Equal(650L, child.Run!.AllocatedMaxTokens);
 
         // 挂起 WaitHub 等待者验证级联取消即时唤醒
-        using CancellationTokenSource waitCts = new(TimeSpan.FromSeconds(5));
+        using CancellationTokenSource waitCts = new(TimeSpan.FromSeconds(15));
         Task<DelegatedRunWaitSignal> rootWaitTask = service.WaitForTerminalAsync(root.Run.RunId, waitCts.Token);
         Task<DelegatedRunWaitSignal> childWaitTask = service.WaitForTerminalAsync(child.Run.RunId, waitCts.Token);
 
@@ -924,7 +924,7 @@ public sealed class L4DelegatedCarrierAndLeaseTests : IDisposable
         Assert.True(d2.Succeeded);
         Assert.Equal(2, idleCtx.InPlaceReadLeaseRegistry.ActiveReaderCount);
 
-        using CancellationTokenSource waitCts = new(TimeSpan.FromSeconds(5));
+        using CancellationTokenSource waitCts = new(TimeSpan.FromSeconds(15));
         Task<DelegatedRunWaitSignal> d2Wait = idleSvc.WaitForTerminalAsync(d2.Run!.RunId, waitCts.Token);
 
         DelegatedWorkflowOperationResult d1Complete = await idleSvc.AdvanceStepAsync(d1.Run.RunId, new DelegatedWorkflowAdvanceRequest

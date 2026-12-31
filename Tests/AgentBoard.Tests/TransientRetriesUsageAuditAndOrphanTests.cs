@@ -39,7 +39,7 @@ public sealed class TransientRetriesUsageAuditAndOrphanTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -1626,7 +1626,7 @@ public sealed class TransientRetriesUsageAuditAndOrphanTests : IDisposable
         public void Dispose()
         {
             VcsProvider.Dispose();
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(Config.DataDirectory);
         }
     }
 }

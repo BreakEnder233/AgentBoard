@@ -15,6 +15,7 @@ using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -35,7 +36,7 @@ public sealed class WorkflowPhase2ExitConditionsAndCheckPresetTests : IDisposabl
     {
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 Directory.Delete(_tempRoot, recursive: true);
@@ -994,17 +995,15 @@ public sealed class WorkflowPhase2ExitConditionsAndCheckPresetTests : IDisposabl
         }, CancellationToken.None);
         Assert.True(afterImpl.Succeeded);
 
-        // Wait for async test_queue watcher to transition run to "review"
-        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
-        WorkflowRunRecord? curRun = h.WorkflowRepo.GetRun(runId);
-        while (DateTime.UtcNow < deadline && curRun is not null && curRun.CurrentStepId != "review" && !curRun.IsTerminal)
-        {
-            await Task.Delay(50);
-            curRun = h.WorkflowRepo.GetRun(runId);
-        }
+        // Wait for async test_queue watcher to transition run to "review" and persist Running + SessionId
+        WorkflowRunRecord curRun = await TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
+            h.WorkflowRepo,
+            runId,
+            "review",
+            timeout: TimeSpan.FromSeconds(15));
 
         Assert.NotNull(curRun);
-        Assert.Equal("review", curRun!.CurrentStepId);
+        Assert.Equal("review", curRun.CurrentStepId);
 
         // Write review.json and advance review -> final_gate runs all 7 composable checks and completes!
         string storageDir = h.StorageService.GetTaskStorageDir(task.Id, createIfMissing: true);
@@ -1407,7 +1406,7 @@ public sealed class WorkflowPhase2ExitConditionsAndCheckPresetTests : IDisposabl
 
         public void Dispose()
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(Config.DataDirectory);
         }
     }
 

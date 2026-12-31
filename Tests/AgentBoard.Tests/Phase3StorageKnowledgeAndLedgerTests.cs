@@ -25,6 +25,7 @@ using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
@@ -55,7 +56,7 @@ public sealed class Phase3StorageKnowledgeAndLedgerTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -1023,15 +1024,13 @@ public sealed class Phase3StorageKnowledgeAndLedgerTests : IDisposable
         WorkflowTaskOperationResult f3 = await fixH.AdvanceCurrentAsync(run2Id, summary: "已完成隔离修补");
         Assert.Equal("verify_fix", f3.Run!.CurrentStepId);
 
-        // 等待托管测试队列跑完并推进到 audit_review
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        WorkflowRunRecord? afterTest = fixH.WorkflowRepo.GetRun(run2Id);
-        while (DateTimeOffset.UtcNow < deadline && afterTest?.CurrentStepId == "verify_fix")
-        {
-            await Task.Delay(40);
-            afterTest = fixH.WorkflowRepo.GetRun(run2Id);
-        }
-        Assert.Equal("audit_review", afterTest!.CurrentStepId);
+        // 等待托管测试队列跑完并推进到 audit_review 且完成会话拉起与 SessionId 落库
+        WorkflowRunRecord afterTest = await TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
+            fixH.WorkflowRepo,
+            run2Id,
+            "audit_review",
+            timeout: TimeSpan.FromSeconds(15));
+        Assert.Equal("audit_review", afterTest.CurrentStepId);
 
         // 第 2 轮独立审计 PASS
         File.WriteAllText(Path.Combine(dir2, "reviews", "parent-audit-r2.md"), "Verdict: PASS\n修补已通过回归验证。");

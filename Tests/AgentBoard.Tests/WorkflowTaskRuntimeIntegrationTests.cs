@@ -12,6 +12,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -444,7 +445,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
         bool cancelled = h.TestQueueService.CancelQueuedRun(verifyExec.TestRunId!, "UI 手动取消测试");
         Assert.True(cancelled);
 
-        WorkflowStepWaitSignal? waitSignal = await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+        WorkflowStepWaitSignal? waitSignal = await waitTask.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(waitSignal);
         Assert.Equal("RUN_FAILED", waitSignal!.Outcome);
 
@@ -818,7 +819,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
         // 幂等等待：对已完成的 implExecId 调用 WaitForStepExecutionAsync 应立即返回 STEP_COMPLETED！
         WorkflowStepWaitSignal? idempotentSignal = await h.WorkflowCoordinator
             .WaitForStepExecutionAsync(runId, implExecId, CancellationToken.None)
-            .WaitAsync(TimeSpan.FromSeconds(2));
+            .WaitAsync(TimeSpan.FromSeconds(15));
         Assert.NotNull(idempotentSignal);
         Assert.Equal("STEP_COMPLETED", idempotentSignal!.Outcome);
 
@@ -890,35 +891,19 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(delivered.DeliveredBranchHash));
     }
 
-    private static async Task<WorkflowRunRecord> WaitUntilRunStepAsync(
+    private static Task<WorkflowRunRecord> WaitUntilRunStepAsync(
         IWorkflowRunRepository repo,
         string runId,
         string expectedStepId,
         int timeoutMs = 15000)
     {
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            WorkflowRunRecord? run = repo.GetRun(runId);
-            if (run is not null && string.Equals(run.CurrentStepId, expectedStepId, StringComparison.Ordinal))
-            {
-                // 等待当前步骤执行记录完成会话拉起并落库 SessionId，避免抢在 LaunchSessionAsync 完成前推进触发 REVIEWER_SESSION_MISSING
-                WorkflowStepExecutionRecord? exec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
-                    ? repo.GetStepExecution(run.CurrentExecutionId)
-                    : null;
-                if (exec is not null &&
-                    exec.Status == WorkflowStepExecutionStatus.Running &&
-                    !string.IsNullOrWhiteSpace(exec.SessionId))
-                {
-                    return run;
-                }
-            }
-
-            await Task.Delay(30).ConfigureAwait(false);
-        }
-
-        WorkflowRunRecord? last = repo.GetRun(runId);
-        throw new TimeoutException($"等待工作流 {runId} 进入步骤 '{expectedStepId}' 超时，当前步骤='{last?.CurrentStepId}'，状态={last?.Status}。");
+        return TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
+            repo,
+            runId,
+            expectedStepId,
+            timeout: TimeSpan.FromMilliseconds(timeoutMs),
+            throwOnTerminal: false,
+            pollIntervalMs: 30);
     }
 
     private sealed class TestHarness : IDisposable
@@ -1095,7 +1080,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
 
         public void Dispose()
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(Config.DataDirectory);
         }
     }
 

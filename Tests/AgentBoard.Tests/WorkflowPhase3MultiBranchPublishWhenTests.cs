@@ -15,6 +15,7 @@ using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
+using AgentBoard.Tests.TestHelpers;
 using AgentBoard.Workflow.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -35,7 +36,7 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
     {
         try
         {
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TempDirectoryScope.ClearSqlitePoolsUnderDirectory(_tempRoot);
             if (Directory.Exists(_tempRoot))
             {
                 ForceDeleteDirectory(_tempRoot);
@@ -1005,40 +1006,18 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
         return new TaskDeliveryGateService(board, vcsProvider);
     }
 
-    private static async Task<WorkflowRunRecord> WaitUntilRunStepAsync(
+    private static Task<WorkflowRunRecord> WaitUntilRunStepAsync(
         SqliteWorkflowRunRepository repo,
         string runId,
         string expectedStepId,
         int timeoutMs = 15000)
     {
-        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTime.UtcNow < deadline)
-        {
-            WorkflowRunRecord? run = repo.GetRun(runId);
-            if (run is not null && string.Equals(run.CurrentStepId, expectedStepId, StringComparison.Ordinal))
-            {
-                // 必须等到当前步骤执行记录已正式完成会话拉起与 SessionId 落库（避免抢在 LaunchSessionAsync 完成前调用 Advance 触发 REVIEWER_SESSION_MISSING）
-                WorkflowStepExecutionRecord? exec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
-                    ? repo.GetStepExecution(run.CurrentExecutionId)
-                    : null;
-                if (exec is not null &&
-                    exec.Status == WorkflowStepExecutionStatus.Running &&
-                    !string.IsNullOrWhiteSpace(exec.SessionId))
-                {
-                    return run;
-                }
-            }
-
-            if (run is not null && run.IsTerminal)
-            {
-                throw new InvalidOperationException($"工作流意外提前终结：Status={run.Status}, LastError={run.LastError}");
-            }
-
-            await Task.Delay(50).ConfigureAwait(false);
-        }
-
-        WorkflowRunRecord? latest = repo.GetRun(runId);
-        throw new TimeoutException($"等待工作流进入步骤 '{expectedStepId}' 超时，当前步骤='{latest?.CurrentStepId}'，状态={latest?.Status}，错误={latest?.LastError}");
+        return TestAsyncWaitHelper.WaitUntilWorkflowStepReadyAsync(
+            repo,
+            runId,
+            expectedStepId,
+            timeout: TimeSpan.FromMilliseconds(timeoutMs),
+            pollIntervalMs: 50);
     }
 
     private static string Indent(string text, int spaces)
