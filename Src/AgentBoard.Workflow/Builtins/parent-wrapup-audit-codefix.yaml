@@ -36,6 +36,11 @@ inputs:
     required: false
     default: ""
     description: 可选按需隔离修补模型或档位（如 flash / pro；留空继承工单默认模型）
+  autoConvergeAtMaxIterations:
+    type: boolean
+    required: false
+    default: "true"
+    description: 终轮无真实 [P0] 阻塞项时是否自动降级非阻塞项为 [Nit] 并放行（视觉/高严格度任务建议设为 false 熔断升级人工）
 steps:
   - id: summarize_subtasks
     title: 汇总子单交付与边界检查
@@ -72,7 +77,7 @@ steps:
       审查准则：{{inputs.criteria}}
 
       要求：
-      1. 严格只读，独立核查全部子单实际改动边界、技术债残留、跨模块一致性与潜在回归；若本轮前面已进入过隔离修补工作区，同时复核修复提交与测试结果；终轮仅真实 `[P0]` 阻断，其余降级为 `[Nit]`；
+      1. 严格只读，独立核查全部子单实际改动边界、技术债残留、跨模块一致性与潜在回归；若本轮前面已进入过隔离修补工作区，同时复核修复提交与测试结果；终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]` 阻断、其余降级为 `[Nit]`；为 `false` 时严禁降标放水，任何未解 `[P0]`/`[P1]` 须如实判 `NEEDS_CHANGES`/`BLOCKED` 触发熔断升级人工）；
       2. 将结构化审查报告写入运行存储目录 `reviews/parent-audit-r{{step.globalAttempt}}.md`；
       3. 报告首部必须包含机器可解析单行键值对：
          `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
@@ -105,7 +110,7 @@ steps:
         - rejected
         - blocked
     maxIterations: 3
-    autoConvergeAtMaxIterations: true
+    autoConvergeAtMaxIterations: "{{inputs.autoConvergeAtMaxIterations}}"
     onMaxIterations: $escalate
     onPass: record_audit_consensus
     onFail: fix_in_isolated_worktree

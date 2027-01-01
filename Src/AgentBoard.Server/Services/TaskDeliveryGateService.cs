@@ -787,7 +787,8 @@ public sealed class TaskDeliveryGateService
         WorkflowRunRecord? activeRunOverride = null,
         CompiledWorkflowGraph? activeGraphOverride = null,
         bool deferAutoImplementVerificationLedger = false,
-        bool mergeVerificationPassedInPipeline = false)
+        bool mergeVerificationPassedInPipeline = false,
+        bool deferAutoImplementIndependentReview = false)
     {
         ArgumentNullException.ThrowIfNull(detail);
         if (_boardService.Config.WorkflowPolicies is not { Count: > 0 })
@@ -863,8 +864,8 @@ public sealed class TaskDeliveryGateService
                 hasPassedTest = testCheck.IsAllowed;
             }
 
-            bool hasPassedIndependentReview = false;
-            if (_governanceService is not null && !string.IsNullOrWhiteSpace(candidateFingerprint))
+            bool hasPassedIndependentReview = deferAutoImplementIndependentReview;
+            if (!hasPassedIndependentReview && _governanceService is not null && !string.IsNullOrWhiteSpace(candidateFingerprint))
             {
                 TaskReviewRecord? latestReview = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
                 if (latestReview is not null
@@ -922,21 +923,7 @@ public sealed class TaskDeliveryGateService
     }
 
     public static bool IsIndependentReviewRecord(TaskReviewRecord review)
-    {
-        if (review.Verdict != Enum_ReviewVerdict.Passed)
-        {
-            return false;
-        }
-
-        string role = review.ReviewerRole?.Trim() ?? string.Empty;
-
-        // 严格依据不可由外部 CLI/MCP 伪造的特权 ReviewerRole 判定（外部 record_review 始终被钳制为 "agent"），
-        // 彻底封死通过伪造 reviewer 字符串绕过独立 Diff 审查与 Stage 3 Policy 终验的攻击路径。
-        return string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(role, "independent_subagent", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(role, "independent_diff_reviewer", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(role, "workflow_reviewer", StringComparison.OrdinalIgnoreCase);
-    }
+        => TaskGovernanceService.IsIndependentReviewRecord(review);
 
     public static bool IsReservedSystemReviewerIdentity(string reviewer)
     {

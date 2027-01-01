@@ -207,6 +207,9 @@ public static class BoardConfigLoader
         config.StepLabelRules ??= [];
         config.NonCodeDocPatterns ??= [];
         config.IndependentDiffReview ??= new IndependentDiffReviewConfig();
+        config.VisualAudit ??= new VisualAuditConfig();
+        config.VisualAudit.AssetPathPatterns ??= [];
+        config.VisualAudit.EvidencePathPatterns ??= [];
         config.VerifyScalePolicy ??= new VerifyScalePolicyConfig();
         config.VerifyScalePolicy.TestPathPatterns ??= [];
         config.VerifyScalePolicy.DisallowedPatterns ??= [];

@@ -104,7 +104,7 @@ steps:
       审查准则：{{inputs.criteria}}
 
       要求：
-      1. 严禁在审查步骤修改代码文件（必须保持工作区干净且 Candidate 指纹不变）；R2+ 优先结合注入的 `since_last_review` 增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归，终轮仅真实 `[P0]` 阻断，其余降级为 `[Nit]`；
+      1. 严禁在审查步骤修改代码文件（必须保持工作区干净且 Candidate 指纹不变）；R2+ 优先结合注入的 `since_last_review` 增量 Diff 或 `.patch` 指针核对历史阻塞项闭环与新引入回归；终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]` 阻断、其余降级为 `[Nit]`；为 `false` 时严禁降标放水，未解 `[P0]`/`[P1]` 须如实判 `NEEDS_CHANGES`/`BLOCKED` 熔断升级人工）；
       2. 将审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
       3. 报告首部必须包含机器可解析单行键值对：
          `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）

@@ -66,7 +66,9 @@ public sealed class IndependentDiffReviewService
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(task);
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
         IndependentDiffReviewConfig cfg = _boardService.Config.IndependentDiffReview;
+        VisualAuditConfig visualCfg = _boardService.Config.VisualAudit ?? new VisualAuditConfig();
 
         VcsCandidateSnapshot? preWorktree = !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
             ? await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false)
@@ -76,6 +78,46 @@ public sealed class IndependentDiffReviewService
             ?? await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
         string? preFingerprint = string.IsNullOrWhiteSpace(preCandidate.Fingerprint) ? null : preCandidate.Fingerprint;
         long? preExistingReviewId = _governanceService?.GetGovernanceDetail(task.Id).LatestReview?.Id;
+
+        HashSet<string> candidatePaths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string p in preCandidate.Files.Keys)
+        {
+            candidatePaths.Add(p);
+        }
+        foreach (string p in preCandidate.ChangedPaths)
+        {
+            candidatePaths.Add(p);
+        }
+
+        VisualAuditInspectionContext visualCtx = VisualAuditEvidenceHelper.Inspect(
+            candidatePaths,
+            _boardService.Storage,
+            task.Id,
+            effectiveSubtasks: null,
+            _boardService.Config.RepositoryRoot,
+            !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath) ? task.WorktreePath : null,
+            visualCfg);
+
+        if (visualCtx.HasVisualAssets &&
+            visualCfg.RequireVisualEvidenceInTaskStorage &&
+            !visualCtx.HasVisualEvidence)
+        {
+            string assetsPreview = string.Join("、", visualCtx.MatchedVisualAssets.Take(6));
+            if (visualCtx.MatchedVisualAssets.Count > 6)
+            {
+                assetsPreview += $" 等共 {visualCtx.MatchedVisualAssets.Count} 个";
+            }
+
+            string missingMsg = $"工单 #{task.Id} 改动涉及视觉/渲染资产（{assetsPreview}），但工单存储区未上传任何渲染图/对比图证据（PNG/JPG/WEBP）；请先运行仓库视觉出图工具并通过 `agentboard file upload {task.Id} --file <图片路径>` 上传实机渲染截图后重新交卷。";
+            return new IndependentDiffReviewResult(
+                false,
+                Enum_ReviewVerdict.NeedsChanges,
+                "INDEPENDENT_REVIEW_VISUAL_EVIDENCE_MISSING",
+                missingMsg,
+                [$"[P1] {missingMsg}"],
+                null,
+                preFingerprint);
+        }
 
         (string targetAdapterName, string resolvedModel) = ResolveReviewerAdapterAndModel(task, cfg);
         IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
@@ -94,7 +136,7 @@ public sealed class IndependentDiffReviewService
 
         string diffSummary = await BuildBoundedDiffAsync(task, preCandidate, Math.Max(2048, cfg.MaxDiffBytes), cancellationToken)
             .ConfigureAwait(false);
-        string prompt = BuildDiffReviewPrompt(task, preCandidate, diffSummary, verdictFilePath);
+        string prompt = BuildDiffReviewPrompt(task, preCandidate, diffSummary, verdictFilePath, visualCtx);
 
         string effectiveModelOverride = string.IsNullOrWhiteSpace(resolvedModel)
             ? UserConfigConsts.ADAPTER_AUTO
@@ -442,11 +484,12 @@ public sealed class IndependentDiffReviewService
             maxBytes,
             cancellationToken);
 
-    private static string BuildDiffReviewPrompt(
+    internal static string BuildDiffReviewPrompt(
         TaskItem task,
         VcsCandidateSnapshot candidate,
         string diffSummary,
-        string verdictFilePath)
+        string verdictFilePath,
+        VisualAuditInspectionContext? visualContext = null)
     {
         StringBuilder sb = new();
         sb.AppendLine($"你是独立代码 Diff 审查员，请只读审查工单 **#{task.Id}：{task.Title}** 的候选交付变更。");
@@ -467,9 +510,17 @@ public sealed class IndependentDiffReviewService
         sb.AppendLine();
         sb.AppendLine("## 改动概览与 Diff");
         sb.AppendLine(diffSummary);
+        if (visualContext is not null)
+        {
+            VisualAuditEvidenceHelper.AppendVisualReviewGuidanceSection(
+                sb,
+                visualContext,
+                isParentAudit: false,
+                capAutoConvergeDisabledForVisual: false);
+        }
         sb.AppendLine();
         sb.AppendLine("## 输出结论要求");
-        sb.AppendLine($"请重点检查正确性、回归风险、未覆盖边界与测试缺口，将严格 JSON 写入 `{verdictFilePath}`（或直接在最终回复输出下方 JSON 代码块；若具备联网权限也可执行 `agentboard gov record-review {task.Id} --verdict Passed|NeedsChanges`）：");
+        sb.AppendLine($"请重点检查正确性、回归风险、未覆盖边界与测试缺口（如涉及视觉资产，必须结合实图证据核验），将严格 JSON 写入 `{verdictFilePath}`（或直接在最终回复输出下方 JSON 代码块；若具备联网权限也可执行 `agentboard gov record-review {task.Id} --verdict Passed|NeedsChanges`）：");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges", "summary": "简述结论", "findings": ["阻塞问题1"]}""");
         sb.AppendLine("```");

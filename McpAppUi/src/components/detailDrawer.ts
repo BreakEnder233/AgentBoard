@@ -711,9 +711,17 @@ function updateDynamicSlots(
     : '';
 
   // 人类优先摘要卡（交付摘要 / 方案摘要 / 所属父单与标签快速概览）
+  const reviewQualityPill = gov?.latestReviewVerdict && gov.latestReviewVerdict !== 'None'
+    ? (gov.latestReviewVerdict === 'Passed'
+      ? (gov.latestReviewIsIndependent
+        ? `<span class="tag tag-hash" title="独立审查人：${esc(gov.latestReviewReviewer || '-')} (${esc(gov.latestReviewReviewerRole || '-')})">🛡️ 独立审查通过</span>`
+        : `<span class="tag tag-warn" title="提交方内联自检声明（reviewer=${esc(gov.latestReviewReviewer || 'agent')}），非独立审查">⚠️ 仅内联自检</span>`)
+      : `<span class="tag tag-warn">🔍 审查：${esc(gov.latestReviewVerdict)}</span>`)
+    : '';
   const quickMetaPills = [
     detail.parentTask ? `<button type="button" class="link-chip" data-jump-task="${detail.parentTask.id}">↑ 父单 #${detail.parentTask.id} ${esc(detail.parentTask.title)}</button>` : '',
     ...tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`),
+    reviewQualityPill,
     (t.reopenCount ?? 0) > 0 ? `<span class="tag tag-warn">🔁 返工 #${t.reopenCount}</span>` : '',
     t.mergedCommitHash ? `<span class="tag tag-hash mono">已合入 ${esc(shortHash(t.mergedCommitHash))}</span>` : (t.deliveredBranchHash ? `<span class="tag tag-branch mono">分支 ${esc(shortHash(t.deliveredBranchHash))}</span>` : ''),
     `<span class="tag">P${t.priority}</span>`,

@@ -582,7 +582,7 @@ public sealed class TaskMergeOrchestrator
         bool asyncSubmitEligible = _boardService.Config.EnableAsyncSubmitVerification &&
             effectiveAutoMerge &&
             _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
-        bool asyncIndependentReviewEnabled = asyncSubmitEligible &&
+        bool mergePipelineIndependentReviewEnabled = effectiveAutoMerge &&
             _boardService.Config.IndependentDiffReview.Enabled &&
             _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
             _independentDiffReviewService is not null;
@@ -716,13 +716,16 @@ public sealed class TaskMergeOrchestrator
                     bool deferAutoImplementLedger = asyncSubmitEligible
                         && detail.Task.ExecutionMode == Enum_ExecutionMode.AutoImplement
                         && _vcsProvider.Capabilities.SupportsLocalCommit;
+                    bool deferAutoImplementIndependentReview = mergePipelineIndependentReviewEnabled
+                        && detail.Task.ExecutionMode == Enum_ExecutionMode.AutoImplement;
                     await policyGate
                         .EnsureWorkflowPolicyComplianceForDeliveryAsync(
                             detail,
                             changedForScope,
                             candidate.Fingerprint,
                             cancellationToken,
-                            deferAutoImplementVerificationLedger: deferAutoImplementLedger)
+                            deferAutoImplementVerificationLedger: deferAutoImplementLedger,
+                            deferAutoImplementIndependentReview: deferAutoImplementIndependentReview)
                         .ConfigureAwait(false);
                 }
                 if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
@@ -736,10 +739,11 @@ public sealed class TaskMergeOrchestrator
                     advisoryWarnings,
                     cancellationToken).ConfigureAwait(false);
 
-                if (!asyncIndependentReviewEnabled)
+                if (!mergePipelineIndependentReviewEnabled)
                 {
                     bool allowInlineSelfReview = _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
-                        !_boardService.Config.IndependentDiffReview.Enabled;
+                        !_boardService.Config.IndependentDiffReview.Enabled &&
+                        _boardService.Config.AllowInlineSelfReviewOnSubmit;
                     if (allowInlineSelfReview)
                     {
                         _governanceService.TryRecordInlineSelfReviewForSubmit(

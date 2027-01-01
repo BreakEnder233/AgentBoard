@@ -1192,7 +1192,8 @@ public sealed partial class TaskGovernanceService
         string? reportContent,
         IReadOnlyList<string>? findings,
         string reviewer,
-        string reviewerRole)
+        string reviewerRole,
+        string? reportCaption = null)
     {
         if (verdict == Enum_ReviewVerdict.None)
         {
@@ -1209,13 +1210,14 @@ public sealed partial class TaskGovernanceService
             throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         }
 
+        string effectiveCaption = string.IsNullOrWhiteSpace(reportCaption) ? "代码/产物评审报告" : reportCaption.Trim();
         // 磁盘报告写入必须在 SQLite 事务锁（_syncRoot）之外完成。
         (string? normalizedReportPath, string? reportSha256) = ResolveAndPersistReportDocument(
             taskId,
             reportPath,
             reportContent,
             defaultFileName: "review-report.md",
-            caption: "代码/产物评审报告");
+            caption: effectiveCaption);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         Dictionary<string, VcsFileEntry> copiedCandidateFiles = candidateFiles is null
@@ -1274,7 +1276,9 @@ public sealed partial class TaskGovernanceService
         IReadOnlyList<string>? reviewFindings)
     {
         ArgumentNullException.ThrowIfNull(task);
-        if (_config.ReviewPolicy != Enum_ReviewPolicy.Agent || string.IsNullOrWhiteSpace(candidateFingerprint))
+        if (_config.ReviewPolicy != Enum_ReviewPolicy.Agent ||
+            !_config.AllowInlineSelfReviewOnSubmit ||
+            string.IsNullOrWhiteSpace(candidateFingerprint))
         {
             return null;
         }
@@ -1310,9 +1314,41 @@ public sealed partial class TaskGovernanceService
                 ]);
         }
 
-        string? effectiveSummary = !string.IsNullOrWhiteSpace(selfReviewSummary)
-            ? selfReviewSummary.Trim()
+        bool hasExplicitSelfReview = !string.IsNullOrWhiteSpace(selfReviewSummary);
+        string? effectiveSummary = hasExplicitSelfReview
+            ? selfReviewSummary!.Trim()
             : (!string.IsNullOrWhiteSpace(completionSummary) ? completionSummary.Trim() : null);
+
+        StringBuilder reportMd = new();
+        reportMd.AppendLine("# 交卷内联自检声明（非独立审查）");
+        reportMd.AppendLine();
+        reportMd.AppendLine("> ⚠️ 本记录由开发会话交卷时自动登记（`reviewer=agent-submit-inline`），**不代表独立审查结论**；如需严格独立把关，请在仓库配置启用 `independentDiffReview.enabled=true`、`allowInlineSelfReviewOnSubmit=false` 或绑定独立审查工作流。");
+        reportMd.AppendLine();
+        reportMd.AppendLine($"- 候选指纹：`{normalizedFingerprint}`");
+        reportMd.AppendLine($"- 摘要来源：{(hasExplicitSelfReview ? "显式自检说明（selfReviewSummary）" : "回退复用交卷摘要（completionSummary，未提供独立审查报告）")}");
+        if (!string.IsNullOrWhiteSpace(effectiveSummary))
+        {
+            reportMd.AppendLine();
+            reportMd.AppendLine("## 自检摘要");
+            reportMd.AppendLine(effectiveSummary);
+        }
+
+        if (reviewFindings is { Count: > 0 })
+        {
+            List<string> cleanFindings = reviewFindings
+                .Where(f => !string.IsNullOrWhiteSpace(f))
+                .Select(f => f.Trim())
+                .ToList();
+            if (cleanFindings.Count > 0)
+            {
+                reportMd.AppendLine();
+                reportMd.AppendLine("## 自检备注");
+                foreach (string finding in cleanFindings)
+                {
+                    reportMd.AppendLine($"- {finding}");
+                }
+            }
+        }
 
         return RecordReview(
             taskId: task.Id,
@@ -1320,11 +1356,26 @@ public sealed partial class TaskGovernanceService
             baseRef: baseRef,
             candidateFingerprint: normalizedFingerprint,
             candidateFiles: candidateFiles,
-            reportPath: null,
-            reportContent: effectiveSummary,
+            reportPath: "self-review-summary.md",
+            reportContent: reportMd.ToString(),
             findings: reviewFindings,
             reviewer: "agent-submit-inline",
-            reviewerRole: "agent");
+            reviewerRole: "agent",
+            reportCaption: "交卷内联自检声明（非独立审查）");
+    }
+
+    public static bool IsIndependentReviewRecord(TaskReviewRecord? review)
+    {
+        if (review is null || review.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            return false;
+        }
+
+        string role = review.ReviewerRole?.Trim() ?? string.Empty;
+        return string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "independent_subagent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "independent_diff_reviewer", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "workflow_reviewer", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool HasExplicitBlockingInlineFinding(IReadOnlyList<string>? findings)
@@ -1481,7 +1532,8 @@ public sealed partial class TaskGovernanceService
         IReadOnlyList<string>? findings = null,
         string? reportPath = null,
         string? reportContent = null,
-        string? auditedCommitHash = null)
+        string? auditedCommitHash = null,
+        bool? autoConvergeAtCapOverride = null)
         => _parentAuditService.RecordParentAuditRound(
             task,
             subtasks,
@@ -1493,7 +1545,8 @@ public sealed partial class TaskGovernanceService
             findings,
             reportPath,
             reportContent,
-            auditedCommitHash);
+            auditedCommitHash,
+            autoConvergeAtCapOverride);
 
     /// <summary>
     /// 判断单条审计意见是否属于非阻塞级别（兼容 [P2]/[P2-1]/[P2:]/[P3-1]/[Nit-1]/[Info-1]/[Minor-1] 等带编号前缀）。
@@ -1951,6 +2004,10 @@ public sealed partial class TaskGovernanceService
             ExcludedScopeCount = task.ExcludedScopes.Count,
             PendingExpandCount = pendingCount,
             LatestReviewVerdict = task.LatestReviewVerdict,
+            LatestReviewReviewer = latestReview?.Reviewer,
+            LatestReviewReviewerRole = latestReview?.ReviewerRole,
+            LatestReviewIsIndependent = IsIndependentReviewRecord(latestReview),
+            LatestReviewReportPath = latestReview?.ReportPath,
             LatestReviewStale = stale,
             DeliveredByteVerified = delivery?.ByteVerified ?? false,
             RequireParentAuditRound = _config.RequireParentAuditRound && hasEffectiveSubtasks,

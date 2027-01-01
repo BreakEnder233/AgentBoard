@@ -965,6 +965,10 @@ export interface TaskGovernanceSummary {
   excludedScopeCount: number;
   pendingExpandCount: number;
   latestReviewVerdict: string;
+  latestReviewReviewer?: string | null;
+  latestReviewReviewerRole?: string | null;
+  latestReviewIsIndependent?: boolean;
+  latestReviewReportPath?: string | null;
   latestReviewCandidateHash?: string | null;
   latestReviewStale: boolean;
   deliveredByteVerified: boolean;

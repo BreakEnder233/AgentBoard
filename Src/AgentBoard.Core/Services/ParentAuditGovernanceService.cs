@@ -83,7 +83,8 @@ public sealed partial class ParentAuditGovernanceService
         IReadOnlyList<string>? findings = null,
         string? reportPath = null,
         string? reportContent = null,
-        string? auditedCommitHash = null)
+        string? auditedCommitHash = null,
+        bool? autoConvergeAtCapOverride = null)
     {
         ArgumentNullException.ThrowIfNull(task);
         if (verdict == Enum_ReviewVerdict.None)
@@ -193,8 +194,9 @@ public sealed partial class ParentAuditGovernanceService
 
                 // 分轮次硬收敛门禁：
                 // - R1/R2（nextRound < maxRounds）：P0/P1 阻塞，P2/Nit 不阻塞（若仅有非阻塞项则直接放行 Passed）；
-                // - 终审上限轮（nextRound == maxRounds）：仅允许真 [P0]（或显式 Blocked）阻塞并直接转 Blocked 升级人工；
-                //   其余非 [P0] 项统一降级为 [Nit] 记入报告作 follow-up 并放行 Passed。
+                // - 终审上限轮（nextRound == maxRounds）：
+                //   * 当 effectiveAutoConvergeAtCap=true（默认兼容模式）：仅允许真 [P0]（或显式 Blocked）阻塞并转 Blocked 升级人工，其余非 [P0] 项降级为 [Nit] 放行 Passed；
+                //   * 当 effectiveAutoConvergeAtCap=false（严格熔断模式 / 视觉资产护栏）：严禁降标放水，任意未解阻塞项（[P0]/[P1] 等）或显式 Blocked 一律转 Blocked 暂停并升级人工拍板。
                 Enum_ReviewVerdict effectiveVerdict = verdict;
                 List<string> effectiveFindings = [.. normalizedFindings];
                 string? effectiveSummary = normalizedSummary;
@@ -202,56 +204,88 @@ public sealed partial class ParentAuditGovernanceService
                 bool autoConvergedAtCap = false;
                 bool escalatedToHuman = false;
                 bool isCapRound = nextRound >= maxRounds;
+                bool effectiveAutoConvergeAtCap = autoConvergeAtCapOverride ?? _config.ParentAuditAutoConvergeAtCap;
 
                 if (isCapRound && !isUserRole)
                 {
-                    int p0Count = CountTrueP0Findings(effectiveFindings);
-                    if (p0Count == 0 && effectiveFindings.Count == 0 && !string.IsNullOrWhiteSpace(effectiveSummary))
+                    if (!effectiveAutoConvergeAtCap)
                     {
-                        p0Count = CountTrueP0Findings([effectiveSummary]);
-                    }
-                    if (verdict == Enum_ReviewVerdict.Blocked ||
-                        (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
-                    {
-                        effectiveVerdict = Enum_ReviewVerdict.Blocked;
-                        blockingCount = Math.Max(1, p0Count);
-                        escalatedToHuman = true;
-                        string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动暂停（Failed）并升级人工拍板。";
-                        effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
-                            ? escalationNote
-                            : $"{effectiveSummary}（{escalationNote}）";
-                    }
-                    else if (verdict == Enum_ReviewVerdict.NeedsChanges)
-                    {
-                        List<string> downgradedFindings = new(effectiveFindings.Count);
-                        foreach (string rawFinding in effectiveFindings)
+                        int strictBlocking = CountBlockingFindings(verdict, effectiveFindings);
+                        if (verdict == Enum_ReviewVerdict.Blocked ||
+                            (verdict == Enum_ReviewVerdict.NeedsChanges && strictBlocking > 0))
                         {
-                            IReadOnlyList<string> segments = SplitCompositeFindingSegments(rawFinding);
-                            if (segments.Count == 0)
-                            {
-                                continue;
-                            }
-
-                            foreach (string seg in segments)
-                            {
-                                downgradedFindings.Add(IsNonBlockingFinding(seg)
-                                    ? seg
-                                    : $"[Nit][终审降级] {seg}");
-                            }
+                            effectiveVerdict = Enum_ReviewVerdict.Blocked;
+                            blockingCount = Math.Max(1, strictBlocking);
+                            escalatedToHuman = true;
+                            string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且当前已禁用终轮自动收敛，仍有 {blockingCount} 项未解阻塞问题，已自动熔断暂停（Failed）并升级人工拍板。";
+                            effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                                ? escalationNote
+                                : $"{effectiveSummary}（{escalationNote}）";
                         }
-
-                        effectiveFindings = downgradedFindings;
-                        effectiveVerdict = Enum_ReviewVerdict.Passed;
-                        blockingCount = 0;
-                        autoConvergedAtCap = true;
-                        string convergeNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入报告并自动收敛放行 Passed。";
-                        effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
-                            ? convergeNote
-                            : $"{effectiveSummary}（{convergeNote}）";
+                        else if (verdict == Enum_ReviewVerdict.NeedsChanges)
+                        {
+                            effectiveVerdict = Enum_ReviewVerdict.Passed;
+                            blockingCount = 0;
+                            string nonBlockingNote = $"第 {nextRound}/{maxRounds} 轮仅包含非阻塞项（[P2]/[P3]/[Nit]/[Info]/[Minor]），已放行 Passed 并保留建议记录。";
+                            effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                                ? nonBlockingNote
+                                : $"{effectiveSummary}（{nonBlockingNote}）";
+                        }
+                        else
+                        {
+                            blockingCount = 0;
+                        }
                     }
                     else
                     {
-                        blockingCount = 0;
+                        int p0Count = CountTrueP0Findings(effectiveFindings);
+                        if (p0Count == 0 && effectiveFindings.Count == 0 && !string.IsNullOrWhiteSpace(effectiveSummary))
+                        {
+                            p0Count = CountTrueP0Findings([effectiveSummary]);
+                        }
+                        if (verdict == Enum_ReviewVerdict.Blocked ||
+                            (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
+                        {
+                            effectiveVerdict = Enum_ReviewVerdict.Blocked;
+                            blockingCount = Math.Max(1, p0Count);
+                            escalatedToHuman = true;
+                            string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动暂停（Failed）并升级人工拍板。";
+                            effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                                ? escalationNote
+                                : $"{effectiveSummary}（{escalationNote}）";
+                        }
+                        else if (verdict == Enum_ReviewVerdict.NeedsChanges)
+                        {
+                            List<string> downgradedFindings = new(effectiveFindings.Count);
+                            foreach (string rawFinding in effectiveFindings)
+                            {
+                                IReadOnlyList<string> segments = SplitCompositeFindingSegments(rawFinding);
+                                if (segments.Count == 0)
+                                {
+                                    continue;
+                                }
+
+                                foreach (string seg in segments)
+                                {
+                                    downgradedFindings.Add(IsNonBlockingFinding(seg)
+                                        ? seg
+                                        : $"[Nit][终审降级] {seg}");
+                                }
+                            }
+
+                            effectiveFindings = downgradedFindings;
+                            effectiveVerdict = Enum_ReviewVerdict.Passed;
+                            blockingCount = 0;
+                            autoConvergedAtCap = true;
+                            string convergeNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入报告并自动收敛放行 Passed。";
+                            effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                                ? convergeNote
+                                : $"{effectiveSummary}（{convergeNote}）";
+                        }
+                        else
+                        {
+                            blockingCount = 0;
+                        }
                     }
                 }
                 else
@@ -289,7 +323,14 @@ public sealed partial class ParentAuditGovernanceService
                         reportPatch.AppendLine();
                     }
 
-                    reportPatch.AppendLine(isCapRound ? "## 终审上限轮收敛裁决" : "## 审计阻塞升级人工裁决");
+                    string sectionHeading = isCapRound
+                        ? (autoConvergedAtCap
+                            ? "## 终审上限轮收敛裁决"
+                            : (effectiveAutoConvergeAtCap
+                                ? "## 终审上限轮收敛裁决"
+                                : "## 终审上限轮熔断升级人工裁决（已禁用自动收敛）"))
+                        : "## 审计阻塞升级人工裁决";
+                    reportPatch.AppendLine(sectionHeading);
                     reportPatch.AppendLine($"- 最终结论：`{effectiveVerdict}`（原始结论：`{verdict}`，轮次：{nextRound}/{maxRounds}）");
                     if (!string.IsNullOrWhiteSpace(effectiveSummary))
                     {
@@ -297,7 +338,9 @@ public sealed partial class ParentAuditGovernanceService
                     }
                     if (effectiveFindings.Count > 0)
                     {
-                        reportPatch.AppendLine(autoConvergedAtCap ? "- 降级留档 Follow-Up（非阻塞）：" : "- 未解 [P0] / 阻塞项：");
+                        reportPatch.AppendLine(autoConvergedAtCap
+                            ? "- 降级留档 Follow-Up（非阻塞）："
+                            : (effectiveAutoConvergeAtCap ? "- 未解 [P0] / 阻塞项：" : "- 未解阻塞项（已禁用自动收敛）："));
                         foreach (string item in effectiveFindings)
                         {
                             reportPatch.AppendLine($"  - {item}");
@@ -379,7 +422,9 @@ public sealed partial class ParentAuditGovernanceService
                     persistedTask.Status != Enum_TaskStatus.Failed)
                 {
                     string blockReason = isCapRound
-                        ? $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动暂停（Failed）并升级人工拍板。"
+                        ? (effectiveAutoConvergeAtCap
+                            ? $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动暂停（Failed）并升级人工拍板。"
+                            : $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮，已禁用终轮自动收敛）且存在未解阻塞项，已自动暂停（Failed）并升级人工拍板。")
                         : $"父单独立审计（第 {nextRound}/{maxRounds} 轮）被标为 Blocked，已自动暂停（Failed）并升级人工拍板。";
                     persistedTask.Status = Enum_TaskStatus.Failed;
                     persistedTask.LastError = blockReason;

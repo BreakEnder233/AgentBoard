@@ -1613,9 +1613,11 @@ public static class TaskPromptBuilder
         {
             string mergeTail = config.RequireWaitMergeAfterSubmit
                 ? "（加 `--wait` 等合入）。"
-                : config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
-                    ? "（Agent 自审）即结束。"
-                    : "即结束。";
+                : config.ReviewPolicy == Enum_ReviewPolicy.Agent && config.IndependentDiffReview.Enabled
+                    ? "（合入队列将自动拉起只读独立 Diff 审查）即结束。"
+                    : config.ReviewPolicy == Enum_ReviewPolicy.Agent && config.AllowInlineSelfReviewOnSubmit
+                        ? "（内联自检声明）即结束。"
+                        : "即结束。";
             sb.AppendLine($"3. **测试与交卷**：先 `{runTestsCmd}`（{presetPart}自动按范围提交并短路纯文档测试，禁全量）；通过后 `{submitCmd}`{mergeTail}");
         }
         else
@@ -2117,7 +2119,14 @@ public static class TaskPromptBuilder
         string trimmedAuditGuidance = auditGuidance.TrimEnd('。', '.');
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁）");
         sb.AppendLine($"1. **优先托管只读审计**：执行 `{auditRunCmd}`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖）；降级手工审计时须每轮{trimmedAuditGuidance}，再执行 `{auditRecordCmd}`。");
-        sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`。");
+        string capRuleText = config.ParentAuditAutoConvergeAtCap
+            ? "达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`（若涉及视觉资产且启用视觉防放水则禁用终轮自动收敛）。"
+            : "当前仓库已禁用终轮自动收敛（`ParentAuditAutoConvergeAtCap=false`），达上限轮若仍存在未解 `[P0]`/`[P1]` 阻塞项将直接熔断升级人工拍板，严禁放水。";
+        sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；{capRuleText}");
+        if (config.VisualAudit?.RequireVisualEvidenceInTaskStorage == true)
+        {
+            sb.AppendLine($"   - **视觉证据门禁已开启**：若改动命中视觉/渲染资产，须先运行渲染出图工具并通过 `agentboard file upload{ctxFlags} --file <图片路径>` 上传实机渲染图板，否则托管审计将拦截放行。");
+        }
         sb.AppendLine($"3. **分流整改与复审**：审计返回 `NeedsChanges` 时，若阻塞缺陷明确归属单个已合入子单（如模型精修、功能逻辑或视觉返工），**优先执行 `agentboard task reopen <childId> --from-task-id {task.Id} --reason \"<整改要点>\"`** 原单打回该子单（系统将优先热续跑原子单会话、保留原上下文并自动让父单回退 `Blocked` 等待子单重新交付）；仅当属于跨子单微小集成胶水收口时，才经 `{planStartCmd}` 获取隔离目录就地修补并走 `{testRunCmd}` 托管队列后再复审，达成 `Passed` 方可收尾关闭。");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {

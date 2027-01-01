@@ -133,7 +133,7 @@ steps:
 
           契约与收敛纪律：
           - R1 全量检出本维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁把旧非阻塞项/风格偏好扩写为新阻塞；
-          - 终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界或必然失败）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界或必然失败）阻断、其余降级 `[Nit]`；为 `false` 时严禁放水，未解 `[P0]`/`[P1]` 须如实阻断升级人工）；
           - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-a.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
           - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
           - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点与修复建议。
@@ -169,7 +169,7 @@ steps:
 
           契约与收敛纪律：
           - R1 全量检出本维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁新增旧非阻塞理论边界或风格偏好拖延收敛；
-          - 终轮仅真实 `[P0]`（可复现崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确回归）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]`（可复现崩溃/OOM、并发竞态、数据损坏、确定性漂移或明确回归）阻断、其余降级 `[Nit]`；为 `false` 时严禁放水，未解 `[P0]`/`[P1]` 须如实阻断升级人工）；
           - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-b.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
           - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
           - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点与可复现失效场景。
@@ -205,7 +205,7 @@ steps:
 
           契约与收敛纪律：
           - R1 全量检出全维度真实阻塞缺陷；R2+ 仅复核历史阻塞闭环与新改动回归，严禁把旧非阻塞项/风格偏好扩写为新阻塞；
-          - 终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界、崩溃/OOM、并发竞态、数据损坏或必然失败）阻断，其余降级 `[Nit]`，零 `[P0]` 即判 `PASS`；
+          - 终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]`（编译/测试破坏、契约断裂、范围/安全越界、崩溃/OOM、并发竞态、数据损坏或必然失败）阻断、其余降级 `[Nit]`；为 `false` 时严禁放水，未解 `[P0]`/`[P1]` 须如实阻断升级人工）；
           - 通过 `agentboard file write --path reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}-single.md --content <text|@file>` 落盘（建议 `<= 6 KB`）；
           - 首部必含机读行：`Verdict: PASS`（或 `NEEDS_CHANGES` / `BLOCKED`）、`blockingFindings: <N>`、`p0Findings: <N>`；
           - 逐条发现按 `- [P0]` / `- [P1]` / `- [P2]` / `- [Nit]` 列出，附文件路径、符号锚点/失效场景与修复建议。

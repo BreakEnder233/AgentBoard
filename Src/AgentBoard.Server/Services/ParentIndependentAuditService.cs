@@ -222,6 +222,39 @@ public sealed class ParentIndependentAuditService
                 maxPatchBytes,
                 cancellationToken).ConfigureAwait(false);
 
+        VisualAuditConfig visualCfg = _boardService.Config.VisualAudit ?? new VisualAuditConfig();
+        VisualAuditInspectionContext visualCtx = VisualAuditEvidenceHelper.Inspect(
+            aggregatedFiles,
+            _boardService.Storage,
+            parent.Id,
+            effectiveSubtasks,
+            _boardService.Config.RepositoryRoot,
+            hasParentWorktree ? parent.WorktreePath : null,
+            visualCfg);
+        bool visualDisablesCapAutoConverge = visualCtx.HasVisualAssets && visualCfg.DisableCapAutoConvergeForVisualChanges;
+        bool effectiveAutoConvergeAtCap = _boardService.Config.ParentAuditAutoConvergeAtCap && !visualDisablesCapAutoConverge;
+
+        if (visualCtx.HasVisualAssets &&
+            visualCfg.RequireVisualEvidenceInTaskStorage &&
+            !visualCtx.HasVisualEvidence)
+        {
+            string assetsPreview = string.Join("、", visualCtx.MatchedVisualAssets.Take(6));
+            if (visualCtx.MatchedVisualAssets.Count > 6)
+            {
+                assetsPreview += $" 等共 {visualCtx.MatchedVisualAssets.Count} 个";
+            }
+
+            string missingMsg = $"父工单 #{parentTaskId} 聚合改动涉及视觉/渲染资产（{assetsPreview}），但父单及子单受管存储区内未检出任何渲染图/对比图板证据（PNG/JPG/WEBP）；已按 visualAudit.requireVisualEvidenceInTaskStorage=true 拦截审计放行。";
+            return BuildFailureResult(
+                nextRound,
+                maxRounds,
+                "PARENT_AUDIT_VISUAL_EVIDENCE_MISSING",
+                auditorId,
+                sessionId: null,
+                missingMsg,
+                $"请先运行仓库视觉出图/取证工具生成渲染对比图板，通过 `agentboard file upload {parentTaskId} --file <图片路径>` 上传至工单存储区后再重新执行 `agentboard audit run {parentTaskId}`。");
+        }
+
         // 超过 10 KB 内联上限时自动落盘为 audits/round-{n}.patch（覆盖 Git / SVN / Directory 全部 VCS），Prompt 仅内联统计与路径指针
         string? savedPatchFilePath = null;
         string? diffStatSummary = null;
@@ -258,7 +291,10 @@ public sealed class ParentIndependentAuditService
             verdictFilePath,
             _vcsProvider.Capabilities,
             savedPatchFilePath,
-            diffStatSummary);
+            diffStatSummary,
+            autoConvergeAtCap: effectiveAutoConvergeAtCap,
+            visualContext: visualCtx,
+            capAutoConvergeDisabledForVisual: visualDisablesCapAutoConverge);
 
         // 5) 拉起 ReadOnlyMode=true 独立只读审计会话（接入统一瞬时重试）
         AdapterLaunchResult? launched = null;
@@ -481,9 +517,11 @@ public sealed class ParentIndependentAuditService
             findings: parsed.Findings,
             reportPath: reportRelativePath,
             reportContent: reportMarkdown,
-            auditedCommitHash: auditedCommitHash);
+            auditedCommitHash: auditedCommitHash,
+            autoConvergeAtCapOverride: effectiveAutoConvergeAtCap);
 
         bool autoConvergedAtCap = nextRound >= maxRounds &&
+            effectiveAutoConvergeAtCap &&
             parsed.Verdict == Enum_ReviewVerdict.NeedsChanges &&
             recordedRound.Verdict == Enum_ReviewVerdict.Passed;
         bool escalatedToHuman = recordedRound.Verdict == Enum_ReviewVerdict.Blocked;
@@ -494,7 +532,8 @@ public sealed class ParentIndependentAuditService
             maxRounds,
             autoConvergedAtCap,
             escalatedToHuman,
-            _vcsProvider.Capabilities);
+            _vcsProvider.Capabilities,
+            effectiveAutoConvergeAtCap);
 
         return new ParentIndependentAuditResult(
             Succeeded: true,
@@ -529,7 +568,10 @@ public sealed class ParentIndependentAuditService
         string verdictFilePath,
         VcsCapabilities vcs,
         string? savedPatchFilePath = null,
-        string? diffStatSummary = null)
+        string? diffStatSummary = null,
+        bool autoConvergeAtCap = true,
+        VisualAuditInspectionContext? visualContext = null,
+        bool capAutoConvergeDisabledForVisual = false)
     {
         bool isCapRound = roundNumber >= maxRounds;
         StringBuilder sb = new();
@@ -545,7 +587,9 @@ public sealed class ParentIndependentAuditService
 
         sb.AppendLine("## 严重度分级客观红线（必须严格遵守）");
         sb.AppendLine("- **`[P0]`（严重阻塞，任意轮次均阻塞）**：程序崩溃、数据损坏/丢失、安全/权限/沙箱绕过、死锁/资源泄漏、核心功能回归。");
-        sb.AppendLine("- **`[P1]`（重要阻塞，仅 R1/R2 阻塞）**：明确的功能缺陷、接口契约/跨子单集成断裂、越界逻辑错误、既有测试回归。");
+        sb.AppendLine(autoConvergeAtCap
+            ? "- **`[P1]`（重要阻塞，仅 R1/R2 阻塞）**：明确的功能缺陷、接口契约/跨子单集成断裂、越界逻辑错误、既有测试回归、或影响验收的视觉/渲染硬伤。"
+            : "- **`[P1]`（重要阻塞，全部轮次均阻塞，含上限轮）**：明确的功能缺陷、接口契约/跨子单集成断裂、越界逻辑错误、既有测试回归、缺失必需渲染证据或明显视觉/造型硬伤。");
         sb.AppendLine("- **`[P2]`（非阻塞建议）**：可维护性改进、非关键防御性边界加固、轻微技术债清理建议。");
         sb.AppendLine("- **`[Nit]`（非阻塞微调）**：命名/注释/格式/单测健壮性锦上添花。");
         sb.AppendLine("- **明确禁令**：**严禁将“纯测试增强 / 极罕见语言语法长尾 / 代码风格洁癖”标为 `[P1]` 阻塞项**；此类建议只能标为 `[P2]` 或 `[Nit]`，且不得导致返回 `NeedsChanges`。");
@@ -560,9 +604,13 @@ public sealed class ParentIndependentAuditService
         {
             sb.AppendLine($"- **R{roundNumber} 增量复审**：**仅核查上一轮遗留阻塞项是否闭环 + 修复补丁引入的新 `[P0]`/`[P1]` 回归**，严禁发散提出与本轮修复无关的无关新需求或风格吹毛求疵。");
         }
-        else
+        else if (autoConvergeAtCap)
         {
             sb.AppendLine($"- **R{roundNumber} 终审上限轮（硬收敛收口）**：**仅允许真 `[P0]`（崩溃/数据损坏/安全绕过/死锁/功能回归）阻塞**。任何非 `[P0]` 的边界硬化、单测健壮性微调或风格债请统一标为 `[Nit]`（记入 follow-up）并返回 `Passed` 放行；仅当确认存在未解真 `[P0]` 时返回 `Blocked` 升级人工拍板。");
+        }
+        else
+        {
+            sb.AppendLine($"- **R{roundNumber} 终审上限轮（严格熔断模式，已禁用自动收敛）**：**严禁为收敛而放水或将未解 `[P1]` 缺陷/视觉硬伤降级为 `[Nit]` 放行**！若确认全部 `[P0]`/`[P1]` 阻塞项已彻底闭环且无新回归，方可返回 `Passed`；若仍存在任意未解 `[P0]` 或 `[P1]` 阻塞项，必须如实返回 `NeedsChanges` 或 `Blocked`，服务端将自动熔断暂停并升级人工拍板。");
         }
 
         if (previousRound is not null)
@@ -651,6 +699,15 @@ public sealed class ParentIndependentAuditService
                 sb.AppendLine(boundedDiff.TrimEnd());
                 sb.AppendLine("```");
             }
+        }
+
+        if (visualContext is not null)
+        {
+            VisualAuditEvidenceHelper.AppendVisualReviewGuidanceSection(
+                sb,
+                visualContext,
+                isParentAudit: true,
+                capAutoConvergeDisabledForVisual: capAutoConvergeDisabledForVisual);
         }
 
         string verdictRelativePath = $"audits/{Path.GetFileName(verdictFilePath)}";
@@ -1170,7 +1227,8 @@ public sealed class ParentIndependentAuditService
         int maxRounds,
         bool autoConvergedAtCap,
         bool escalatedToHuman,
-        VcsCapabilities vcs)
+        VcsCapabilities vcs,
+        bool autoConvergeAtCapEnabled = true)
     {
         if (round.Verdict == Enum_ReviewVerdict.Passed)
         {
@@ -1182,7 +1240,9 @@ public sealed class ParentIndependentAuditService
         if (escalatedToHuman || round.Verdict == Enum_ReviewVerdict.Blocked)
         {
             return round.RoundNumber >= maxRounds
-                ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（{round.BlockingFindingsCount} 项），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
+                ? (autoConvergeAtCapEnabled
+                    ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（{round.BlockingFindingsCount} 项），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
+                    : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限（已禁用终轮自动收敛）且存在未解阻塞项（{round.BlockingFindingsCount} 项），已自动熔断暂停（Failed）并升级人工拍板。")
                 : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计被标为 Blocked（{round.BlockingFindingsCount} 项），已自动暂停（Failed）并升级人工拍板。";
         }
 

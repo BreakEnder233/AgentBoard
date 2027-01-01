@@ -266,7 +266,9 @@ public static class BoardConfigHotReloader
             config.DefaultTestTarget,
             config.EnableTestProfiling,
             config.EnableAsyncSubmitVerification,
+            config.AllowInlineSelfReviewOnSubmit,
             config.MaxParentAuditRounds,
+            config.ParentAuditAutoConvergeAtCap,
             config.MaxParentArbitrationRetries,
             config.MaxTransientDispatchRetries,
             config.DispatchLaunchMaxRetries,
@@ -277,6 +279,7 @@ public static class BoardConfigHotReloader
             config.ChildIdleEscalateAfterSeconds,
             config.OrchestratorEventDebounceSeconds,
             config.IndependentDiffReview,
+            config.VisualAudit,
             config.VerifyFailFastInBatch,
             config.VerifyScalePolicy,
             config.CodeComplexityPolicy,
@@ -439,7 +442,9 @@ public static class BoardConfigHotReloader
         target.SetupCommandTimeoutSeconds = source.SetupCommandTimeoutSeconds;
         target.EnableTestProfiling = source.EnableTestProfiling;
         target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
+        target.AllowInlineSelfReviewOnSubmit = source.AllowInlineSelfReviewOnSubmit;
         target.MaxParentAuditRounds = source.MaxParentAuditRounds;
+        target.ParentAuditAutoConvergeAtCap = source.ParentAuditAutoConvergeAtCap;
         target.MaxParentArbitrationRetries = Math.Clamp(
             source.MaxParentArbitrationRetries,
             0,
@@ -469,6 +474,7 @@ public static class BoardConfigHotReloader
             ? source.OrchestratorEventDebounceSeconds
             : 10;
         target.IndependentDiffReview = CloneIndependentDiffReviewConfig(source.IndependentDiffReview);
+        target.VisualAudit = CloneVisualAuditConfig(source.VisualAudit);
         target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
         target.VerifyScalePolicy = CloneVerifyScalePolicyConfig(source.VerifyScalePolicy);
         target.CodeComplexityPolicy = CloneCodeComplexityPolicyConfig(source.CodeComplexityPolicy);
@@ -522,6 +528,23 @@ public static class BoardConfigHotReloader
             PollIntervalMs = source.PollIntervalMs,
             MaxDiffBytes = source.MaxDiffBytes,
             RequirePassedVerdict = source.RequirePassedVerdict
+        };
+    }
+
+    private static VisualAuditConfig CloneVisualAuditConfig(VisualAuditConfig? source)
+    {
+        if (source is null)
+        {
+            return new VisualAuditConfig();
+        }
+
+        return new VisualAuditConfig
+        {
+            AssetPathPatterns = [.. (source.AssetPathPatterns ?? [])],
+            EvidencePathPatterns = [.. (source.EvidencePathPatterns ?? [])],
+            RequireVisualEvidenceInTaskStorage = source.RequireVisualEvidenceInTaskStorage,
+            RubricDocPath = source.RubricDocPath,
+            DisableCapAutoConvergeForVisualChanges = source.DisableCapAutoConvergeForVisualChanges
         };
     }
 

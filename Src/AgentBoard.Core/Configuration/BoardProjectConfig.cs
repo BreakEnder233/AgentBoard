@@ -163,9 +163,12 @@ public sealed class BoardProjectConfig
     public bool RequireTestBeforeSubmit { get; set; } = false;
     public bool EnableAsyncSubmitVerification { get; set; } = false;
     public bool RequireWalkthroughByDefault { get; set; } = false;
+    public bool AllowInlineSelfReviewOnSubmit { get; set; } = true;
     public bool RequireParentAuditRound { get; set; } = true;
     public int MaxParentAuditRounds { get; set; } = 3;
+    public bool ParentAuditAutoConvergeAtCap { get; set; } = true;
     public IndependentDiffReviewConfig IndependentDiffReview { get; set; } = new();
+    public VisualAuditConfig VisualAudit { get; set; } = new();
     public int ContextHydrationMaxTotalBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES;
     public int ContextHydrationMaxSnippetBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES;
     public int ContextHydrationMaxRefs { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_REFS;
@@ -418,6 +421,56 @@ public sealed class IndependentDiffReviewConfig
     public int PollIntervalMs { get; set; } = 1000;
     public int MaxDiffBytes { get; set; } = 64 * 1024;
     public bool RequirePassedVerdict { get; set; } = true;
+}
+
+/// <summary>
+/// 视觉/渲染资产独立审查与父单审计护栏配置：
+/// 命中视觉资产路径改动时，在独立 Diff 审查与父单独立审计中自动注入工单存储区渲染图证据与评审宪章，
+/// 并支持按策略强制拦截缺失视觉证据的交付及禁用终轮自动收敛放水。
+/// </summary>
+public sealed class VisualAuditConfig
+{
+    public List<string> AssetPathPatterns { get; set; } =
+    [
+        "**/*.glb",
+        "**/*.gltf",
+        "**/*.fbx",
+        "**/*.obj",
+        "**/*.png",
+        "**/*.jpg",
+        "**/*.jpeg",
+        "**/*.webp",
+        "**/*.gdshader",
+        "**/*.shader",
+        "**/*.hlsl",
+        "**/*.glsl",
+        "**/*.wgsl",
+        "**/*.tscn",
+        "**/*.tres"
+    ];
+
+    public List<string> EvidencePathPatterns { get; set; } =
+    [
+        "**/*.png",
+        "**/*.jpg",
+        "**/*.jpeg",
+        "**/*.webp"
+    ];
+
+    /// <summary>
+    /// 命中视觉资产改动但工单（及子单）存储区未上传任何渲染图/对比图证据时，是否在服务端直接拦截并提示补传。
+    /// </summary>
+    public bool RequireVisualEvidenceInTaskStorage { get; set; } = false;
+
+    /// <summary>
+    /// 可选视觉验收宪章/规范文档的仓库内相对路径（例如 docs/art-direction/visual-qa-rubric.md）。
+    /// </summary>
+    public string? RubricDocPath { get; set; }
+
+    /// <summary>
+    /// 命中视觉资产改动时，是否自动禁用父单审计终轮自动收敛（即使全局 ParentAuditAutoConvergeAtCap=true，视觉单终轮也严格熔断升级人工）。
+    /// </summary>
+    public bool DisableCapAutoConvergeForVisualChanges { get; set; } = true;
 }
 
 public sealed class VerifyScalePolicyConfig

@@ -15,6 +15,10 @@ public sealed class TaskGovernanceSummary
     public int ExcludedScopeCount { get; set; }
     public int PendingExpandCount { get; set; }
     public Enum_ReviewVerdict LatestReviewVerdict { get; set; } = Enum_ReviewVerdict.None;
+    public string? LatestReviewReviewer { get; set; }
+    public string? LatestReviewReviewerRole { get; set; }
+    public bool LatestReviewIsIndependent { get; set; }
+    public string? LatestReviewReportPath { get; set; }
     public bool LatestReviewStale { get; set; }
     public bool DeliveredByteVerified { get; set; }
     public bool RequireParentAuditRound { get; set; }

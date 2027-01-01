@@ -81,7 +81,7 @@ steps:
       审查准则：{{inputs.criteria}}
 
       要求：
-      1. 严格只读，严禁盲信作者结论，独立核对关键假设、接口契约、并发安全、错误处理与边界条件；R2+ 仅复核历史阻塞项闭环与新改动回归，终轮仅真实 `[P0]` 阻断，非 `[P0]` 降级为 `[Nit]`；
+      1. 严格只读，严禁盲信作者结论，独立核对关键假设、接口契约、并发安全、错误处理与边界条件；R2+ 仅复核历史阻塞项闭环与新改动回归；终轮收敛策略 `autoConvergeAtMaxIterations={{inputs.autoConvergeAtMaxIterations}}`（为 `true` 时终轮仅真实 `[P0]` 阻断、非 `[P0]` 降级为 `[Nit]`；为 `false` 时严禁放水，未解 `[P0]`/`[P1]` 须如实阻断升级人工）；
       2. 将结构化审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
       3. 报告首部必须包含机器可解析单行键值对：
          `Verdict: PASS`（或 `Verdict: NEEDS_CHANGES` / `Verdict: BLOCKED`）
