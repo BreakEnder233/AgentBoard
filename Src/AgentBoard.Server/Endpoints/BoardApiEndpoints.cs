@@ -554,6 +554,27 @@ public static class BoardApiEndpoints
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
+        app.MapPost("/api/tasks/{taskId:long}/reopen", async (
+            long taskId,
+            ReopenTaskApiRequest? request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                long? expectedRevision = ResolveExpectedRevision(httpContext, request?.ExpectedRevision);
+                TaskItem updated = await ctx.Coordinator.ReopenTaskAsync(
+                    taskId,
+                    reason: request?.Reason ?? string.Empty,
+                    resumePreviousSession: request?.ResumePreviousSession ?? true,
+                    fromTaskId: request?.FromTaskId,
+                    expectedRevision: expectedRevision,
+                    actor: "user:ui",
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                return Results.Ok(updated);
+            }).ConfigureAwait(false));
+
         app.MapPost("/api/tasks/{taskId:long}/start-now", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             ExecuteSafe(() =>
             {

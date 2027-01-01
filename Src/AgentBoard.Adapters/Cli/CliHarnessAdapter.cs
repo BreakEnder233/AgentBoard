@@ -76,6 +76,50 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     public void RememberSessionWorkingDirectory(string sessionId, string? workingDirectory) =>
         _sessionStore.RememberSessionWorkingDirectory(sessionId, workingDirectory);
 
+    public bool CanResumeSessionInWorkingDirectory(string sessionId, string? targetWorkingDirectory)
+    {
+        if (!_profile.SupportsSessionResume || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetWorkingDirectory))
+        {
+            return true;
+        }
+
+        string trimmedId = sessionId.Trim();
+        string? knownDir = null;
+        if (_sessionStore.TryGetTrackedWorkingDirectory(trimmedId, out string? tracked) && !string.IsNullOrWhiteSpace(tracked))
+        {
+            knownDir = tracked;
+        }
+        else if (_sessionStore.TryFindSessionEntry(trimmedId, null, out _, out CliNativeSessionStore.PersistedNativeSessionEntry? persisted)
+                 && !string.IsNullOrWhiteSpace(persisted?.WorkingDirectory))
+        {
+            knownDir = persisted.WorkingDirectory;
+        }
+
+        if (string.IsNullOrWhiteSpace(knownDir))
+        {
+            return false;
+        }
+
+        try
+        {
+            string normKnown = Path.GetFullPath(knownDir).TrimEnd('\\', '/');
+            string normTarget = Path.GetFullPath(targetWorkingDirectory.Trim()).TrimEnd('\\', '/');
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return string.Equals(normKnown, normTarget, cmp);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal int TrackedWorkingDirCount => _sessionStore.TrackedWorkingDirCount;
     internal int TrackedMcpBindingCount => _sessionStore.TrackedMcpBindingCount;
     internal bool HasTrackedSessionState(string sessionId) => _sessionStore.HasTrackedSessionState(sessionId);

@@ -28,5 +28,6 @@ public enum Enum_EventKind
     ReviewRecorded = 23,
     DeliveryVerified = 24,
     DeliveryMismatch = 25,
-    ParentAuditRecorded = 26
+    ParentAuditRecorded = 26,
+    Reopened = 27
 }

@@ -17,6 +17,13 @@ public interface IHarnessAdapter
         Task.FromResult(false);
     Task<bool> SendLiveSteeringPromptAsync(string sessionId, string prompt, CancellationToken cancellationToken = default) =>
         SendPromptToSessionAsync(sessionId, prompt, cancellationToken);
+    /// <summary>
+    /// 校验目标会话是否支持在指定新工作目录（例如原单重开后新分配的隔离 Worktree）中安全热续跑。
+    /// 服务端托管型适配器（Paseo / RemoteBridge）默认跟随 SupportsSessionResume；
+    /// 绑定本地 cwd 的 CLI 适配器（Claude Code / Codex）须复写并校验工作目录一致性。
+    /// </summary>
+    bool CanResumeSessionInWorkingDirectory(string sessionId, string? targetWorkingDirectory) =>
+        Capabilities.SupportsSessionResume;
     Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);

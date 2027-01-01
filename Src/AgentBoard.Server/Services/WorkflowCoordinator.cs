@@ -5050,6 +5050,151 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             WorkflowSessionSlot? retiredSlotForUsage = slotResolution.RetiredSlotForUsageCollection;
 
+            // 原单重开热续跑（Option B · 工作流首步作者会话）：若当前为重开后首个可写非评审步骤且存在可安全续跑的原会话，优先热续跑并写入槽位。
+            if (slotResolution.ReusableSlot is null
+                && !forceFreshSession
+                && step.Workspace != WorkflowWorkspaceMode.ReadOnly
+                && !slotResolution.IsReviewRole
+                && !string.IsNullOrWhiteSpace(task.ReopenResumeSessionId))
+            {
+                string reopenSid = task.ReopenResumeSessionId.Trim();
+                bool canResume = adapter.CanResumeSessionInWorkingDirectory(reopenSid, effectiveWorkingDir);
+                if (canResume && adapter.Capabilities.SupportsLiveProbe)
+                {
+                    try
+                    {
+                        using CancellationTokenSource probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        probeCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        AdapterSessionStatus? liveStatus = await adapter.GetSessionStatusAsync(reopenSid, probeCts.Token).ConfigureAwait(false);
+                        if (liveStatus?.RunState is Enum_SessionRunState.NotFound or Enum_SessionRunState.Running)
+                        {
+                            canResume = false;
+                        }
+                    }
+                    catch
+                    {
+                        // 探测超时继续尝试续跑，失败则透明降级冷启
+                    }
+                }
+
+                _boardService.ClearReopenResumeSessionId(task.Id);
+                if (canResume)
+                {
+                    string reopenDeltaBody = BuildReuseDeltaBodyForStep(
+                        composed,
+                        stepActionFooter,
+                        run.CurrentStepToken,
+                        resumeContextFooter);
+                    string reopenHeader =
+                        $"[AgentBoard 工作流原单重开返工 #{Math.Max(1, task.ReopenCount)}] 工单 #{task.Id}（新运行 `{run.RunId}` / 步骤 `{step.Id}`）\n" +
+                        $"- 打回原因：{(string.IsNullOrWhiteSpace(task.ReopenReason) ? "父单或人工打回精修" : task.ReopenReason.Trim())}\n" +
+                        $"- ⚠️ 新隔离工作区：`{effectiveWorkingDir}`" +
+                        (!string.IsNullOrWhiteSpace(branchName) ? $"（分支 `{branchName}`）" : string.Empty) +
+                        "（请务必切换到该新工作区执行修改，严禁操作旧路径）\n\n";
+                    string reopenStepPrompt = reopenHeader + BuildReuseDeltaPrompt(
+                        slotResolution.ResolvedSlotKey ?? step.LocalStepId,
+                        nextTurnNumber: 1,
+                        maxTurns: Math.Max(1, slotResolution.EffectiveMaxTurns),
+                        reopenDeltaBody,
+                        injectedUnreadMessages);
+
+                    bool sentReopen;
+                    try
+                    {
+                        sentReopen = await adapter
+                            .SendPromptToSessionAsync(reopenSid, reopenStepPrompt, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning(ex, "工作流工单 #{TaskId} 重开热续跑原会话 {SessionId} 失败，降级冷启新会话", task.Id, reopenSid);
+                        sentReopen = false;
+                    }
+
+                    if (sentReopen)
+                    {
+                        DateTimeOffset now = DateTimeOffset.UtcNow;
+                        string resolvedKey = slotResolution.ResolvedSlotKey ?? step.LocalStepId;
+                        (bool updatedReopen, WorkflowRunRecord currentRunReopen) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                        {
+                            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+                            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+                            TaskItem? latestTask = repo.GetTask(task.Id);
+                            if (latestRun is null
+                                || latestRun.IsTerminal
+                                || latestExec is null
+                                || IsStepExecutionTerminal(latestExec)
+                                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
+                            {
+                                return (false, latestRun ?? run);
+                            }
+
+                            latestExec.SessionId = reopenSid;
+                            latestExec.AdapterName = targetAdapterName;
+                            latestExec.Model = effectiveModel;
+                            latestExec.Status = WorkflowStepExecutionStatus.Running;
+                            _workflowRepository.UpdateStepExecution(latestExec);
+
+                            latestRun.SessionSlots[resolvedKey] = new WorkflowSessionSlot
+                            {
+                                SlotKey = resolvedKey,
+                                SessionId = reopenSid,
+                                AdapterName = targetAdapterName,
+                                WorkingDir = effectiveWorkingDir,
+                                WorkspaceMode = step.Workspace,
+                                Model = effectiveModel,
+                                TurnCount = 1,
+                                StablePrefixSha256 = slotResolution.StablePrefixSha256,
+                                IsReviewRole = false,
+                                CreatedAtUtc = now,
+                                LastUsedAtUtc = now
+                            };
+                            latestRun.SessionId = reopenSid;
+                            latestRun.AdapterName = targetAdapterName;
+                            latestRun.Model = effectiveModel;
+                            latestRun.UpdatedAtUtc = now;
+                            _workflowRepository.UpdateRun(latestRun);
+
+                            if (latestTask is not null && !TaskStateMachine.IsTerminal(latestTask.Status))
+                            {
+                                latestTask.SessionId = reopenSid;
+                                latestTask.SessionLaunchedReadOnly = false;
+                                latestTask.UpdatedAtUtc = now;
+                                repo.UpdateTask(latestTask);
+                            }
+
+                            repo.AppendEvent(
+                                task.Id,
+                                Enum_EventKind.SystemNotice,
+                                $"工作流原单重开步骤 '{step.Id}' 已热续跑原执行会话 {reopenSid}（Adapter={targetAdapterName}），新隔离工作区：{effectiveWorkingDir}。",
+                                $"StepId={step.Id}; SessionId={reopenSid}; RunId={run.RunId}");
+                            return (true, latestRun);
+                        }, r => r.Item1 ? $"workflow_step_dispatched:{taskId}" : null);
+
+                        if (updatedReopen)
+                        {
+                            if (shouldConsumeUnreadOnSuccess)
+                            {
+                                _messageService!.MarkMessagesRead(task.Id, injectedMessageIds);
+                            }
+                            StateProbe.UpdateFromRun(taskId, currentRunReopen, graph);
+                        }
+                        else
+                        {
+                            _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
+                        }
+
+                        return BuildOperationSuccess(currentRunReopen, graph, taskId, composed);
+                    }
+                }
+                else
+                {
+                    _boardService.AppendTaskNotice(
+                        task.Id,
+                        $"工作流原单重开步骤 '{step.Id}' 无法热续跑原会话 {reopenSid}（适配器 {adapter.Name} 不支持或工作目录变更），已自动降级携带完整返工上下文冷启新会话。");
+                }
+            }
+
             if (slotResolution.ReusableSlot is { } reusableSlot && !string.IsNullOrWhiteSpace(slotResolution.ResolvedSlotKey))
             {
                 string reuseDeltaBodyPrompt = BuildReuseDeltaBodyForStep(

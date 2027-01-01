@@ -151,6 +151,10 @@ export interface BoardTransport {
     }
   ): Promise<unknown>;
   retryTask(taskId: number, retryMode?: WorkflowRetryMode): Promise<unknown>;
+  reopenTask(
+    taskId: number,
+    payload: { reason: string; resumePreviousSession?: boolean; fromTaskId?: number; expectedRevision?: number }
+  ): Promise<unknown>;
   startTaskNow(taskId: number): Promise<unknown>;
   requeueTask(taskId: number, reason?: string): Promise<unknown>;
   archiveTask(taskId: number, archived: boolean, includeSubtasks?: boolean): Promise<TaskArchiveResult>;
@@ -665,6 +669,16 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/retry`, {
       method: 'POST',
       body: JSON.stringify(retryMode ? { retryMode } : {})
+    });
+  }
+
+  reopenTask(
+    taskId: number,
+    payload: { reason: string; resumePreviousSession?: boolean; fromTaskId?: number; expectedRevision?: number }
+  ): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/reopen`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
     });
   }
 

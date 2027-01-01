@@ -654,6 +654,7 @@ internal static class CommandRouter
             "export-report" or "export_report" => "export_report",
             "grant-scale-waiver" or "grant_scale_waiver" => "grant_scale_waiver",
             "retry-child" or "retry_child" => "retry_child",
+            "reopen-task" or "reopen_task" or "reopen" => "reopen_task",
             _ => throw new CliUsageException($"不支持的 gov 动作：'{sub}'。")
         };
 
@@ -683,6 +684,16 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "allowExcludedOverride", args.GetBool("allow-excluded-override"));
         ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id", "from-task"));
         ParsedCommandArgs.SetIfNotNull(payload, "retryMode", args.GetRawString("retry-mode", "workflow-retry-mode"));
+        bool? freshSession = args.GetBool("fresh-session");
+        bool? resumePrev = args.GetBool("resume-previous-session", "resume-session");
+        if (freshSession == true)
+        {
+            payload["resumePreviousSession"] = false;
+        }
+        else if (resumePrev.HasValue)
+        {
+            payload["resumePreviousSession"] = resumePrev.Value;
+        }
         ParsedCommandArgs.SetIfNotNull(payload, "planVersion", args.GetInt("plan-version"));
         ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
         ParsedCommandArgs.SetIfNotNull(payload, "auditorId", args.GetRawString("auditor-id", "auditor"));
@@ -700,7 +711,7 @@ internal static class CommandRouter
         // 跨工单仲裁类治理动作（approve_expand / reject_expand / grant_scale_waiver / retry_child）中，
         // 位置参数 taskId 是“被审批/被重试的目标工单”，绝不可作为 taskIdOverride 覆写 X-AgentBoard-Task / 信封 TaskId，
         // 否则会导致无绑定编排会话被误判为目标工单自批，或覆盖父单会话自身的绑定工单 ID。
-        long? envelopeTaskIdOverride = action is "approve_expand" or "reject_expand" or "grant_scale_waiver" or "retry_child"
+        long? envelopeTaskIdOverride = action is "approve_expand" or "reject_expand" or "grant_scale_waiver" or "retry_child" or "reopen_task"
             ? null
             : taskId;
         string? orchestratorTokenOverride = args.GetRawString("orchestrator-token");
@@ -1936,6 +1947,11 @@ internal static class CommandRouter
                     retryMode,
                     ct).ConfigureAwait(false);
                 return PrintInvokeResult(res, context);
+            }
+
+            case "reopen":
+            {
+                return await InvokeGovernanceActionAsync(client, context, args, "reopen_task", taskPosIdx: 2, ct).ConfigureAwait(false);
             }
 
             default:

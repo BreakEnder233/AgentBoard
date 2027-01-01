@@ -65,11 +65,11 @@ internal static class CliHelpText
         if (showOrchestrator)
         {
             Console.WriteLine("Orchestrator 编排命令 (+15 工具):");
-            Console.WriteLine("  task list|create|create-batch|update|publish|cancel|archive|commits|retry");
+            Console.WriteLine("  task list|create|create-batch|update|publish|cancel|archive|commits|retry|reopen");
             Console.WriteLine("  plan submit [taskId] -m <s|@file> [--scopes ...]     提交方案切 PlanReady");
             Console.WriteLine("  plan start [taskId] [--scopes ...] [--plan-sha256 H] 方案获批后隔离工作区开工");
             Console.WriteLine("  session attach|bind-wait|switch-new                  绑定/登记等待/重置会话");
-            Console.WriteLine("  gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver|retry-child");
+            Console.WriteLine("  gov approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver|retry-child|reopen-task");
             Console.WriteLine("  audit run [taskId] / audit record [taskId]           父单独立审计快捷别名");
             Console.WriteLine("  kb search|record|list|reindex                        检索与沉淀项目经验库");
             Console.WriteLine("  ext list|describe|schema|plan|run|verify|jobs        声明式受控扩展预检、幂等执行与核验");

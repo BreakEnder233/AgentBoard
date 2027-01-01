@@ -1016,6 +1016,119 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
             }
 
+            // 原单重开热续跑（Option B）：优先复用原子单执行会话保留完整设计与建模上下文，不具备条件时透明降级冷启新会话。
+            if (!string.IsNullOrWhiteSpace(task.ReopenResumeSessionId))
+            {
+                string resumeSid = task.ReopenResumeSessionId.Trim();
+                bool resumed = false;
+                string fallbackReason = string.Empty;
+
+                if (!adapter.IsAvailable)
+                {
+                    fallbackReason = $"适配器 {adapter.Name} 不可用";
+                }
+                else if (!adapter.CanResumeSessionInWorkingDirectory(resumeSid, worktreePath))
+                {
+                    fallbackReason = adapter.Capabilities.SupportsSessionResume
+                        ? $"适配器 {adapter.Name} 绑定旧工作目录与新隔离区不一致"
+                        : $"适配器 {adapter.Name} 不支持原会话续跑";
+                }
+                else
+                {
+                    AdapterSessionStatus? liveStatus = null;
+                    if (adapter.Capabilities.SupportsLiveProbe)
+                    {
+                        try
+                        {
+                            using CancellationTokenSource probeCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveCt);
+                            probeCts.CancelAfter(TimeSpan.FromSeconds(5));
+                            liveStatus = await adapter.GetSessionStatusAsync(resumeSid, probeCts.Token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // 探测超时按可续跑尝试投递
+                        }
+                    }
+
+                    if (liveStatus?.RunState == Enum_SessionRunState.NotFound)
+                    {
+                        fallbackReason = $"原会话 {resumeSid} 在远端已不存在";
+                    }
+                    else if (liveStatus?.RunState == Enum_SessionRunState.Running)
+                    {
+                        fallbackReason = $"原会话 {resumeSid} 仍在运行中，避免并发双写";
+                    }
+                    else
+                    {
+                        IReadOnlyList<TaskMessage> unreadForResume = TaskPromptBuilder.SelectUnreadMessagesWithinBudget(detail.Messages);
+                        string reopenResumePrompt = TaskPromptBuilder.BuildReopenResumePrompt(
+                            detail,
+                            _boardService.Config,
+                            worktreePath,
+                            branchName,
+                            promptProfile,
+                            _vcsProvider.Capabilities,
+                            unreadForResume,
+                            launchSteeringMd);
+                        try
+                        {
+                            resumed = await adapter
+                                .SendPromptToSessionAsync(resumeSid, reopenResumePrompt, effectiveCt)
+                                .ConfigureAwait(false);
+                            if (!resumed)
+                            {
+                                fallbackReason = $"适配器 {adapter.Name} 续跑调用返回 false";
+                            }
+                            else if (_messageService is not null && unreadForResume.Count > 0)
+                            {
+                                _messageService.MarkMessagesRead(task.Id, unreadForResume.Select(m => m.Id).Where(id => id > 0));
+                            }
+                        }
+                        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            fallbackReason = $"适配器 {adapter.Name} 续跑异常：{ex.Message}";
+                            resumed = false;
+                        }
+                    }
+                }
+
+                _boardService.ClearReopenResumeSessionId(task.Id);
+                if (resumed)
+                {
+                    if (effectiveCt.IsCancellationRequested
+                        || !_boardService.TryBindExecutionContextIfActive(
+                            task.Id,
+                            resumeSid,
+                            task.SessionTitle ?? sessionTitle,
+                            branchName,
+                            worktreePath,
+                            out _,
+                            adapter.Name,
+                            ResolveEffectiveLaunchModel(task, adapter),
+                            stepId: null,
+                            sessionLaunchedReadOnly: launchReadOnly))
+                    {
+                        await ReleaseNewlyAcquiredWorkspaceOnAbortAsync(newlyAcquiredWorkspace, acquiredLease, task.Id, dispatchLease).ConfigureAwait(false);
+                        _logger.LogWarning("工单 #{TaskId} 原单重开热续跑会话 {SessionId} 返回前任务已退出活跃态，已安全中止写回。", task.Id, resumeSid);
+                        return;
+                    }
+
+                    _boardService.AppendTaskNotice(
+                        task.Id,
+                        $"原单重开已热续跑原执行会话 {resumeSid}（Adapter={adapter.Name}），新隔离工作区：{worktreePath ?? _boardService.Config.RepositoryRoot}。");
+                    _logger.LogInformation("工单 #{TaskId} 原单重开已热续跑原执行会话 {SessionId}（{Adapter}）", task.Id, resumeSid, adapter.Name);
+                    return;
+                }
+
+                _boardService.AppendTaskNotice(
+                    task.Id,
+                    $"原单重开未能热续跑原会话 {resumeSid}（{fallbackReason}），已自动安全降级为携带完整返工上下文冷启新会话。");
+            }
+
             List<string> tags =
             [
                 AdapterConsts.TAG_AGENT_BOARD,
@@ -2069,6 +2182,26 @@ public sealed class TaskExecutionCoordinator : IDisposable
             expectedRevision: expectedRevision,
             revisionOperationName: revisionOperationName,
             switchToNewSessionIfNonWorkflow: switchToNewSessionIfNonWorkflow);
+    }
+
+    public Task<TaskItem> ReopenTaskAsync(
+        long taskId,
+        string reason,
+        bool resumePreviousSession = true,
+        long? fromTaskId = null,
+        long? expectedRevision = null,
+        string? actor = null,
+        CancellationToken cancellationToken = default)
+    {
+        _ = cancellationToken;
+        TaskItem reopened = _boardService.ReopenTask(
+            taskId,
+            reason,
+            resumePreviousSession: resumePreviousSession,
+            fromTaskId: fromTaskId,
+            expectedRevision: expectedRevision,
+            actor: actor);
+        return Task.FromResult(reopened);
     }
 
     public async Task<TaskItem> RequeueTaskAsync(

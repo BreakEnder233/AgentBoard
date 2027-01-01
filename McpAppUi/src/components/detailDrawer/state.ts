@@ -79,7 +79,10 @@ export const detailDrawerState = {
   lastRenderedHumanSlotKey: '',
   detailRuntimeCanvas: null as WorkflowDagCanvasController | null,
   detailWfViewMode: 'graph' as 'graph' | 'strip',
-  foldOpenByKey: new Map<string, boolean>()
+  foldOpenByKey: new Map<string, boolean>(),
+  reopenFormOpenByTask: new Set<number>(),
+  reopenReasonDraftByTask: new Map<number, string>(),
+  reopenResumeByTask: new Map<number, boolean>()
 };
 
 export function isDetailFoldOpen(taskId: number, foldKey: string, defaultOpen = false): boolean {
@@ -165,6 +168,9 @@ export function clearDetailDrawerCaches(): void {
   detailDrawerState.currentTaskRevisionById.clear();
   detailDrawerState.lastRenderedHumanSlotKey = '';
   detailDrawerState.foldOpenByKey.clear();
+  detailDrawerState.reopenFormOpenByTask.clear();
+  detailDrawerState.reopenReasonDraftByTask.clear();
+  detailDrawerState.reopenResumeByTask.clear();
 }
 
 export function hasUnsavedDetailChanges(): boolean {

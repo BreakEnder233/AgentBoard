@@ -337,6 +337,10 @@ export interface TaskItem {
   completedAtUtc?: string | null;
   isArchived?: boolean;
   archivedAtUtc?: string | null;
+  reopenCount?: number;
+  reopenReason?: string | null;
+  reopenResumeSessionId?: string | null;
+  previousMergedCommits?: string[];
 }
 
 export interface TaskArchiveResult {

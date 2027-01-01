@@ -77,4 +77,8 @@ public sealed class TaskItem
     public DateTimeOffset? CompletedAtUtc { get; set; }
     public bool IsArchived { get; set; }
     public DateTimeOffset? ArchivedAtUtc { get; set; }
+    public int ReopenCount { get; set; }
+    public string? ReopenReason { get; set; }
+    public string? ReopenResumeSessionId { get; set; }
+    public List<string> PreviousMergedCommits { get; set; } = [];
 }

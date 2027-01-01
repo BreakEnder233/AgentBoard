@@ -513,6 +513,17 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_retry_task', retryMode ? { taskId, retryMode } : { taskId });
   }
 
+  reopenTask(
+    taskId: number,
+    payload: { reason: string; resumePreviousSession?: boolean; fromTaskId?: number; expectedRevision?: number }
+  ): Promise<unknown> {
+    return this.callTool('board_manage_governance', {
+      taskId,
+      action: 'reopen_task',
+      ...payload
+    });
+  }
+
   startTaskNow(taskId: number): Promise<unknown> {
     return this.callTool('board_start_task_now', { taskId });
   }

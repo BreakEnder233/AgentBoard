@@ -100,6 +100,7 @@ public static class TaskPromptBuilder
         }
 
         AppendOptionalMetaLine(sb, detail, vcs);
+        AppendReopenContextSection(sb, task, worktreePath, branchName, vcs);
 
         AppendCommonContextSections(
             sb,
@@ -192,6 +193,7 @@ public static class TaskPromptBuilder
         }
 
         AppendOptionalMetaLine(topSb, detail, vcs);
+        AppendReopenContextSection(topSb, task, worktreePath, branchName, vcs);
 
         AppendWorkflowStableCoreSections(
             topSb,
@@ -2116,7 +2118,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁）");
         sb.AppendLine($"1. **优先托管只读审计**：执行 `{auditRunCmd}`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖）；降级手工审计时须每轮{trimmedAuditGuidance}，再执行 `{auditRecordCmd}`。");
         sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`。");
-        sb.AppendLine($"3. **整改与测试**：`[收尾]` 需改代码时经 `{planStartCmd}` 获取隔离目录，跑全量验证须走 `{testRunCmd}` 托管队列（勿终端裸跑）后再复审，达成 `Passed` 方可收尾关闭。");
+        sb.AppendLine($"3. **分流整改与复审**：审计返回 `NeedsChanges` 时，若阻塞缺陷明确归属单个已合入子单（如模型精修、功能逻辑或视觉返工），**优先执行 `agentboard task reopen <childId> --from-task-id {task.Id} --reason \"<整改要点>\"`** 原单打回该子单（系统将优先热续跑原子单会话、保留原上下文并自动让父单回退 `Blocked` 等待子单重新交付）；仅当属于跨子单微小集成胶水收口时，才经 `{planStartCmd}` 获取隔离目录就地修补并走 `{testRunCmd}` 托管队列后再复审，达成 `Passed` 方可收尾关闭。");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {
             string preview = govSummary.LatestParentAuditFindings.Count > 0
@@ -2125,6 +2127,121 @@ public static class TaskPromptBuilder
             sb.AppendLine($"4. **当前审计进度**：已完成第 {govSummary.ParentAuditRoundCount}/{config.MaxParentAuditRounds} 轮（结论 `{govSummary.LatestParentAuditVerdict}`，阻塞 {govSummary.LatestParentAuditBlockingCount} 项{preview}），继续执行 `{auditRunCmd}` 增量复审。");
         }
         sb.AppendLine();
+    }
+
+    private static void AppendReopenContextSection(
+        StringBuilder sb,
+        TaskItem task,
+        string? worktreePath,
+        string? branchName,
+        VcsCapabilities vcs)
+    {
+        if (task.ReopenCount <= 0 || string.IsNullOrWhiteSpace(task.ReopenReason))
+        {
+            return;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"## 🔁 原单重开返工（Reopen #{task.ReopenCount}）");
+        sb.AppendLine($"- **返工原因 / 审计阻塞项**：{task.ReopenReason.Trim()}");
+        if (task.PreviousMergedCommits.Count > 0)
+        {
+            string commits = string.Join(", ", task.PreviousMergedCommits.TakeLast(3).Select(c => $"`{FormatShortCommit(c)}`"));
+            sb.AppendLine($"- **历史已合入基线**：{commits}（已合入最新主干；本次返工基于最新主干增量精修）");
+        }
+        if (!string.IsNullOrWhiteSpace(worktreePath))
+        {
+            string branchPart = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(branchName)
+                ? $"（分支 `{branchName}`）"
+                : string.Empty;
+            sb.AppendLine($"- **新隔离工作区**：`{worktreePath}`{branchPart}（严禁修改旧路径或主仓库目录）");
+        }
+        if (!string.IsNullOrWhiteSpace(task.CompletionSummary))
+        {
+            sb.AppendLine($"- **上轮交付摘要**：{task.CompletionSummary.Trim()}");
+        }
+    }
+
+    public static string BuildReopenResumePrompt(
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        string? worktreePath,
+        string? branchName,
+        HarnessPromptProfile? promptProfile = null,
+        VcsCapabilities? vcsCapabilities = null,
+        IReadOnlyList<TaskMessage>? unreadMessages = null,
+        string? launchSteeringMd = null)
+    {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
+        TaskItem task = detail.Task;
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+        string testCmd = $"agentboard test run{ctxFlags} --wait";
+        string submitCmd = task.AutoMerge
+            ? $"agentboard submit{ctxFlags} --auto-merge true --summary \"<返工交付摘要>\""
+            : $"agentboard submit{ctxFlags} --summary \"<返工交付摘要>\"";
+
+        StringBuilder sb = new();
+        sb.AppendLine($"[AgentBoard 原单重开返工 #{Math.Max(1, task.ReopenCount)}] 工单 **#{task.Id}：{task.Title}**");
+        sb.AppendLine("你此前已完成本工单并合入主干，现因父单审计或人工验收打回需要原地精修；系统已复用你原本的完整上下文热续跑本会话。");
+        sb.AppendLine();
+        sb.AppendLine("## 1. 返工目标与新工作区（务必切换目录）");
+        if (!string.IsNullOrWhiteSpace(task.ReopenReason))
+        {
+            sb.AppendLine($"- **打回原因 / 整改要求**：{task.ReopenReason.Trim()}");
+        }
+        if (task.PreviousMergedCommits.Count > 0)
+        {
+            string commits = string.Join(", ", task.PreviousMergedCommits.TakeLast(3).Select(c => $"`{FormatShortCommit(c)}`"));
+            sb.AppendLine($"- **历史已合入提交**：{commits}（已包含在当前最新主干中）");
+        }
+        if (!string.IsNullOrWhiteSpace(worktreePath))
+        {
+            string branchPart = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(branchName)
+                ? $"（新分支 `{branchName}`）"
+                : string.Empty;
+            sb.AppendLine($"- **⚠️ 新分配隔离工作区**：`{worktreePath}`{branchPart}");
+            sb.AppendLine("  **必须切换到该新隔离目录执行后续全部代码/资产修改、测试与提交，严禁读写旧目录或主仓库目录！**");
+        }
+        if (task.AllowedScopes.Count > 0)
+        {
+            sb.AppendLine($"- **允许修改范围（Scope Rev.{task.CurrentScopeRevision}）**：`{string.Join("`, `", task.AllowedScopes)}`（越界须 `agentboard scope expand{ctxFlags}`）");
+        }
+
+        if (unreadMessages is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 2. 未读返工指令与协调消息");
+            foreach (TaskMessage msg in unreadMessages)
+            {
+                string sender = msg.SenderRole == Enum_MessageSenderRole.User
+                    ? "用户"
+                    : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
+                sb.AppendLine($"- [#{msg.Id}][{sender}/{msg.Kind}] {msg.Content.Trim()}");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(launchSteeringMd))
+        {
+            sb.AppendLine();
+            sb.AppendLine(launchSteeringMd.Trim());
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 3. 验证与重新交付");
+        if (vcs.SupportsLocalCommit)
+        {
+            sb.AppendLine("- 修改完毕后在**新隔离工作区**完成 `git commit`（不留未提交改动）；");
+        }
+        sb.AppendLine($"- 跑通托管测试队列：`{testCmd}`；");
+        sb.AppendLine($"- 提交交付合入：`{submitCmd}`。");
+        return sb.ToString().Trim();
+    }
+
+    private static string FormatShortCommit(string hash)
+    {
+        string trimmed = hash.Trim();
+        return trimmed.Length <= 12 ? trimmed : trimmed[..12];
     }
 
     private static VcsCapabilities ResolveEffectiveVcsCapabilities(VcsCapabilities? vcsCapabilities, BoardProjectConfig? config)

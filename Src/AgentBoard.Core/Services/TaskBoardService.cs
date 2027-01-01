@@ -2065,6 +2065,302 @@ public sealed class TaskBoardService
     }
 
     /// <summary>
+    /// 原单重开（Option B）：将已完成（Done）工单基于最新主干重开进入排队返工，
+    /// 保留历史合入提交记录与原执行会话候选（供支持续跑的 Harness 热续跑），
+    /// 并自动将父单（含正在收尾审计中的无工作区 PlanOnly 父单）及未启动的下游依赖回退至 Blocked 等待重新合入。
+    /// </summary>
+    public TaskItem ReopenTask(
+        long taskId,
+        string reason,
+        bool resumePreviousSession = true,
+        long? fromTaskId = null,
+        long? expectedRevision = null,
+        string? actor = null,
+        string? revisionOperationName = null)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new ArgumentException("原单重开（reopen）必须填写明确的整改原因或审计阻塞项说明（reason）。", nameof(reason));
+        }
+
+        string trimmedReason = reason.Trim();
+        string actorLabel = string.IsNullOrWhiteSpace(actor)
+            ? (fromTaskId.HasValue ? $"父单 #{fromTaskId.Value}" : "用户")
+            : actor.Trim();
+
+        TaskItem updated;
+        string? previousCommit;
+        string? candidateResumeSessionId;
+        List<TaskItem> readyManualTasks;
+
+        lock (_mutationLock)
+        {
+            _pendingHumanActionNotifications.Clear();
+            try
+            {
+                IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+                Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+                TaskItem task = RequireTask(taskById, taskId);
+
+                if (expectedRevision.HasValue && task.Revision != expectedRevision.Value)
+                {
+                    throw new StaleRevisionException(task.Id, expectedRevision.Value, task.Revision, revisionOperationName ?? "reopen_task");
+                }
+
+                if (task.IsArchived)
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 已归档，请先取消归档后再执行原单重开。");
+                }
+
+                if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单（ExternalSession），不支持原单重开。");
+                }
+
+                if (!TaskStateMachine.CanReopen(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，仅已完成（Done）工单支持原单重开（reopen）。");
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                previousCommit = !string.IsNullOrWhiteSpace(task.MergedCommitHash)
+                    ? task.MergedCommitHash.Trim()
+                    : (!string.IsNullOrWhiteSpace(task.DeliveredBranchHash) ? task.DeliveredBranchHash.Trim() : null);
+
+                if (!string.IsNullOrWhiteSpace(previousCommit) &&
+                    !task.PreviousMergedCommits.Contains(previousCommit, StringComparer.OrdinalIgnoreCase))
+                {
+                    task.PreviousMergedCommits.Add(previousCommit);
+                }
+
+                candidateResumeSessionId = resumePreviousSession
+                    ? ResolvePreferredReopenWorkerSessionId(task)
+                    : null;
+
+                string? previousWorkflowRunId = task.WorkflowRunId;
+                task.ReopenCount++;
+                task.ReopenReason = trimmedReason;
+                task.ReopenResumeSessionId = candidateResumeSessionId;
+                task.MergedCommitHash = null;
+                task.DeliveredBranchHash = null;
+                task.BaselineCommitHash = null;
+                task.WorktreePath = null;
+                task.BranchName = null;
+                task.WorkflowRunId = null;
+                task.CompletedAtUtc = null;
+                task.LastError = null;
+                task.RetryCount = 0;
+                task.UpstreamConflictRetryCount = 0;
+                task.LastMergeConflictBaseHash = null;
+                task.LatestReviewVerdict = Enum_ReviewVerdict.None;
+                task.LatestReviewCandidateHash = null;
+                ClearWaitingFields(task);
+
+                ApplyPublishedStatusUnderLock(task, AreTaskPrerequisitesSatisfied(task, allTasks, taskById), now);
+                task.UpdatedAtUtc = now;
+
+                string detailParts = string.Join("; ", new[]
+                {
+                    $"ReopenCount={task.ReopenCount}",
+                    $"Actor={actorLabel}",
+                    !string.IsNullOrWhiteSpace(previousCommit) ? $"PreviousCommit={previousCommit}" : null,
+                    !string.IsNullOrWhiteSpace(previousWorkflowRunId) ? $"PreviousWorkflowRunId={previousWorkflowRunId}" : null,
+                    !string.IsNullOrWhiteSpace(candidateResumeSessionId) ? $"ResumeCandidateSessionId={candidateResumeSessionId}" : "ResumeCandidateSessionId=none"
+                }.Where(s => s is not null));
+
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, $"原单重开返工（第 {task.ReopenCount} 次）：{trimmedReason}");
+                    _repository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.Reopened,
+                        $"工单已原单重开返工（第 {task.ReopenCount} 次，来源：{actorLabel}，进入状态：{task.Status}）：{trimmedReason}",
+                        detailParts);
+
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        ReconcileParentPrerequisiteStatesUnderLock(
+                            [(task.ParentTaskId.Value, task.Id, "原单重开返工")],
+                            allTasks,
+                            taskById,
+                            now,
+                            allowReblockPlanningParent: true);
+                    }
+
+                    // 下游显式依赖保护：尚未启动（Queued / Waiting(HumanAction)）的下游回退 Blocked；已运行/终态下游不强行打断，仅补提醒事件。
+                    foreach (TaskItem dependent in allTasks)
+                    {
+                        if (dependent.Id == task.Id || dependent.IsArchived || !dependent.DependencyIds.Contains(task.Id))
+                        {
+                            continue;
+                        }
+
+                        if (dependent.Status == Enum_TaskStatus.Queued ||
+                            (dependent.Status == Enum_TaskStatus.Waiting && IsManualHumanActionWaiting(dependent)))
+                        {
+                            ApplyPublishedStatusUnderLock(dependent, prerequisitesSatisfied: false, now);
+                            _pendingHumanActionNotifications.RemoveAll(t => t.Id == dependent.Id);
+                            dependent.UpdatedAtUtc = now;
+                            _repository.UpdateTask(dependent);
+                            _repository.RecordStageTransition(dependent.Id, dependent.Status, now, $"上游工单 #{task.Id} 原单重开返工回退阻塞");
+                            _repository.AppendEvent(
+                                dependent.Id,
+                                Enum_EventKind.StatusChanged,
+                                $"因上游依赖工单 #{task.Id} 原单重开返工，本工单已自动回退至阻塞状态等待上游重新交付。");
+                        }
+                        else if (!TaskStateMachine.IsTerminal(dependent.Status) &&
+                                 dependent.Status is not (Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked))
+                        {
+                            _repository.AppendEvent(
+                                dependent.Id,
+                                Enum_EventKind.SystemNotice,
+                                $"上游依赖工单 #{task.Id} 已原单重开返工（第 {task.ReopenCount} 次）：{trimmedReason}；请注意核对接口或产物变更。");
+                        }
+                    }
+                });
+
+                updated = task;
+                readyManualTasks = DrainPendingHumanActionNotificationsUnderLock();
+            }
+            catch
+            {
+                _pendingHumanActionNotifications.Clear();
+                throw;
+            }
+        }
+
+        // 写入未读高优返工指令到子单信箱，确保无论热续跑原会话还是降级冷启都能完整获取返工要求与上次合入基线
+        if (_messageService is not null)
+        {
+            try
+            {
+                string commitHint = !string.IsNullOrWhiteSpace(previousCommit)
+                    ? $"\n- 上次已合入提交：`{previousCommit}`（已位于最新主干中，本次重开将基于最新主干分配全新隔离工作区）"
+                    : string.Empty;
+                string instructionBody =
+                    $"[原单重开返工 #{updated.ReopenCount}] 来源：{actorLabel}\n" +
+                    $"- 整改要求：{trimmedReason}{commitHint}\n" +
+                    "- 请在本次重开分配的新隔离工作区中落实上述整改，跑通托管测试与评审后重新提交交付。";
+                Enum_MessageSenderRole senderRole = fromTaskId.HasValue
+                    ? Enum_MessageSenderRole.Agent
+                    : Enum_MessageSenderRole.User;
+                _messageService.SendMessage(
+                    updated.Id,
+                    new SendTaskMessageRequest
+                    {
+                        Content = instructionBody,
+                        Kind = Enum_MessageKind.Instruction,
+                        SenderRole = senderRole,
+                        FromTaskId = fromTaskId
+                    });
+            }
+            catch
+            {
+                // 信箱写入失败不阻断已提交的重开状态转换
+            }
+        }
+
+        DispatchHumanActionReadyNotifications(readyManualTasks);
+        PublishTaskActivity(
+            updated,
+            fromTaskId.HasValue ? BoardActivityActorKinds.AGENT : BoardActivityActorKinds.HUMAN,
+            "task_reopened",
+            BoardActivityTargetTypes.TASK,
+            $"task-{updated.Id}",
+            $"工单 #{updated.Id} 已原单重开返工（第 {updated.ReopenCount} 次）：{trimmedReason}",
+            $"task_reopened:{updated.Id}");
+        return updated;
+    }
+
+    public void ClearReopenResumeSessionId(long taskId)
+    {
+        lock (_mutationLock)
+        {
+            TaskItem? task = _repository.GetTask(taskId);
+            if (task is null || string.IsNullOrWhiteSpace(task.ReopenResumeSessionId))
+            {
+                return;
+            }
+
+            task.ReopenResumeSessionId = null;
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() => _repository.UpdateTask(task));
+        }
+    }
+
+    internal static string? ResolvePreferredReopenWorkerSessionId(TaskItem task)
+    {
+        static bool IsNonWorkerPurpose(string? purpose) =>
+            !string.IsNullOrWhiteSpace(purpose) &&
+            (string.Equals(purpose, "SourceDesign", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "OrchestratorBindWait", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "ExternalSession", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "Attached", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "External", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "Creator", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(purpose, "Arbitration", StringComparison.OrdinalIgnoreCase));
+
+        static bool IsEligibleWorkerSid(TaskItem item, string? rawSid)
+        {
+            if (string.IsNullOrWhiteSpace(rawSid))
+            {
+                return false;
+            }
+
+            string trimmed = rawSid.Trim();
+            if (trimmed.StartsWith("bound-", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.CreatorSessionId) &&
+                string.Equals(trimmed, item.CreatorSessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            foreach (TaskSessionRecord rec in item.SessionRecords)
+            {
+                if (string.Equals(rec.SessionId, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                    IsNonWorkerPurpose(rec.Purpose))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // 1. 优先当前主 SessionId（最贴近最后一次施工/交付会话）
+        if (IsEligibleWorkerSid(task, task.SessionId))
+        {
+            return task.SessionId!.Trim();
+        }
+
+        // 2. 倒序扫描 SessionRecords 寻找最近的非只读/非评审施工会话
+        for (int i = task.SessionRecords.Count - 1; i >= 0; i--)
+        {
+            TaskSessionRecord rec = task.SessionRecords[i];
+            if (IsEligibleWorkerSid(task, rec.SessionId))
+            {
+                return rec.SessionId.Trim();
+            }
+        }
+
+        // 3. 兜底扫描 SessionIds
+        for (int i = task.SessionIds.Count - 1; i >= 0; i--)
+        {
+            if (IsEligibleWorkerSid(task, task.SessionIds[i]))
+            {
+                return task.SessionIds[i].Trim();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// 统计工单自上次人工重试以来，连续由父单仲裁触发的重试次数（用于防死循环熔断）。
     /// </summary>
     public int CountConsecutiveParentArbitrationRetries(long taskId)
@@ -5221,7 +5517,8 @@ public sealed class TaskBoardService
         IEnumerable<(long ParentId, long ChildId, string Action)> triggers,
         IReadOnlyList<TaskItem> allTasks,
         Dictionary<long, TaskItem> taskById,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        bool allowReblockPlanningParent = false)
     {
         Queue<(long ParentId, long ChildId, string Action)> queue = new();
         HashSet<long> queued = [];
@@ -5314,8 +5611,31 @@ public sealed class TaskBoardService
                     }
                     break;
 
+                case Enum_TaskStatus.Planning when allowReblockPlanningParent
+                    && parent.ExecutionMode == Enum_ExecutionMode.PlanOnly
+                    && string.IsNullOrWhiteSpace(parent.WorktreePath):
+                    if (!prereqsSatisfied)
+                    {
+                        ClearWaitingFields(parent);
+                        parent.Status = Enum_TaskStatus.Blocked;
+                        parent.UpdatedAtUtc = now;
+                        _repository.UpdateTask(parent);
+                        string actionLabel = string.IsNullOrWhiteSpace(action) ? "原单重开返工" : action;
+                        _repository.RecordStageTransition(parent.Id, parent.Status, now, "子单重开返工，父单回退阻塞等待复审");
+                        _repository.AppendEvent(
+                            parent.Id,
+                            Enum_EventKind.StatusChanged,
+                            $"因{actionLabel}子工单{childRef}，收尾中的父单已自动回退至阻塞状态（释放执行槽）；待子单重新交付后将自动解锁复审。");
+
+                        if (parent.ParentTaskId.HasValue && queued.Add(parent.ParentTaskId.Value))
+                        {
+                            queue.Enqueue((parent.ParentTaskId.Value, parent.Id, "回退阻塞"));
+                        }
+                    }
+                    break;
+
                 default:
-                    // Planning / PlanReady / Running / MergeQueued / Waiting(Collaboration/WorkflowApproval/UserPaused) / Failed / Cancelled
+                    // Planning(非无工作区 PlanOnly) / PlanReady / Running / MergeQueued / Waiting(Collaboration/WorkflowApproval/UserPaused) / Failed / Cancelled
                     // 运行中不强制打断，Failed/Cancelled 不自动变更
                     break;
             }

@@ -556,6 +556,75 @@ internal sealed class BoardMcpGovernanceHandler
                 };
             }
 
+            case "reopen_task":
+            {
+                if (channel != ToolInvocationChannel.McpAppUi &&
+                    string.Equals(callContext.Role, ProtocolConsts.ROLE_WORKER, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new GovernanceGateException(
+                        "CLI_ROLE_FORBIDDEN",
+                        taskId,
+                        "角色 'worker' 禁止执行 reopen_task 原单重开；仅允许父单编排会话、运维角色或人工 UI 执行。");
+                }
+
+                string? reason = McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "summary")
+                    ?? McpJsonArgReader.GetString(args, "approvalText");
+                bool resumePreviousSession = McpJsonArgReader.GetBool(args, "resumePreviousSession") ?? true;
+                long? explicitFromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = explicitFromTaskId ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 && defaultTaskId.Value != taskId ? defaultTaskId.Value : null);
+                long? expectedRevision = BoardMcpToolDispatcher.ResolveExpectedRevision(args);
+
+                TaskItem targetTask = _boardService.GetTaskDetail(taskId)?.Task
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+                if (channel != ToolInvocationChannel.McpAppUi)
+                {
+                    if (defaultTaskId.HasValue && defaultTaskId.Value == taskId)
+                    {
+                        throw new GovernanceGateException(
+                            "GOVERNANCE_GATE",
+                            taskId,
+                            $"禁止工单 #{taskId} 自我调用 reopen_task；须由父单或外部编排/人工发起原单重开。");
+                    }
+
+                    if (fromTaskId.HasValue &&
+                        targetTask.ParentTaskId.HasValue &&
+                        fromTaskId.Value != targetTask.ParentTaskId.Value)
+                    {
+                        throw new GovernanceGateException(
+                            "GOVERNANCE_GATE",
+                            taskId,
+                            $"工单 #{taskId} 归属父单 #{targetTask.ParentTaskId.Value}，禁止非归属工单 #{fromTaskId.Value} 执行原单重开。");
+                    }
+                }
+
+                string actor = channel == ToolInvocationChannel.McpAppUi
+                    ? "user:ui"
+                    : (fromTaskId.HasValue ? $"parent:#{fromTaskId.Value} ({agentChannelSource})" : agentChannelSource);
+
+                TaskItem reopened = await _coordinator.ReopenTaskAsync(
+                    taskId,
+                    reason: reason ?? string.Empty,
+                    resumePreviousSession: resumePreviousSession,
+                    fromTaskId: fromTaskId,
+                    expectedRevision: expectedRevision,
+                    actor: actor,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                return new
+                {
+                    taskId = reopened.Id,
+                    parentTaskId = reopened.ParentTaskId,
+                    revision = reopened.Revision,
+                    status = reopened.Status.ToString(),
+                    reopenCount = reopened.ReopenCount,
+                    reopenReason = reopened.ReopenReason,
+                    reopenResumeSessionId = reopened.ReopenResumeSessionId,
+                    previousMergedCommits = reopened.PreviousMergedCommits
+                };
+            }
+
             default:
                 throw new ArgumentException($"不支持的治理操作：{action}。");
         }

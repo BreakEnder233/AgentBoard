@@ -357,6 +357,9 @@ function updateDynamicSlots(
       actions.push('<button type="button" class="btn btn-primary btn-sm" id="actRetry">↻ 重新激活</button>');
     }
   }
+  if (t.status === 'Done' && !t.isArchived && t.executionMode !== 'ExternalSession') {
+    actions.push('<button type="button" class="btn btn-warn btn-sm" id="actReopenToggle" title="基于最新主干原单重开返工，优先热续跑原执行会话">↺ 原单重开返工</button>');
+  }
   if (isWorkflowTask && !['Done', 'Cancelled'].includes(t.status)) {
     actions.push('<button type="button" class="btn btn-danger btn-sm" id="actWorkflowAbort" title="中止工作流运行并撤销该工单（保留现场与日志）">⛔ 强制中止工作流</button>');
   }
@@ -405,6 +408,9 @@ function updateDynamicSlots(
   } else if (effectiveIsStaleSession) {
     warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话已持续空闲，疑似等待人工确认或忘记提交交付，请打开会话查看或点击“↻ 重置回排队”。</div>');
   }
+  if ((t.reopenCount ?? 0) > 0 && t.reopenReason && !['Done', 'Cancelled'].includes(t.status)) {
+    warnings.push(`<div class="banner banner-warn">🔁 <strong>原单重开返工 #${t.reopenCount}</strong>：${esc(t.reopenReason)}</div>`);
+  }
   if (detail.unreadMessageCount > 0 && !collabWaiterConnected) {
     warnings.push(`<div class="banner banner-warn">✉ 当前有 ${detail.unreadMessageCount} 条未读信箱消息（将在目标会话调用看板工具或交卷前送达）。</div>`);
   }
@@ -415,8 +421,40 @@ function updateDynamicSlots(
     : '';
   const testProgressHtml = renderDetailTestProgressSection(payload.latestTestRun);
 
+  const reopenFormOpen = t.status === 'Done' && !t.isArchived && t.executionMode !== 'ExternalSession' && detailDrawerState.reopenFormOpenByTask.has(t.id);
+  const reopenDraft = detailDrawerState.reopenReasonDraftByTask.get(t.id) || '';
+  const reopenResumeChecked = detailDrawerState.reopenResumeByTask.get(t.id) ?? true;
+  const reopenCardHtml = reopenFormOpen
+    ? `
+      <div class="wf-approval-card" id="detailReopenCard">
+        <div class="wf-approval-head">
+          <span class="wf-approval-title">↺ 原单重开返工（#${t.id}）</span>
+          <span class="text-faint" style="font-size:11px;">基于最新主干分配新隔离工作区，父单与未启动下游自动回退阻塞等待重审</span>
+        </div>
+        <textarea id="reopenReasonInput" rows="2" placeholder="填写打回精修/返工要求（必填）...">${esc(reopenDraft)}</textarea>
+        <div class="action-bar" style="justify-content:space-between;align-items:center;">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="reopenResumeCheck" type="checkbox" ${reopenResumeChecked ? 'checked' : ''} />
+            <span>优先热续跑原执行会话（保留原设计与上下文缓存）</span>
+          </label>
+          <div class="action-bar">
+            <button type="button" class="btn btn-sm" id="actReopenCancel">取消</button>
+            <button type="button" class="btn btn-warn btn-sm" id="actReopenConfirm">↺ 确认重开返工</button>
+          </div>
+        </div>
+      </div>
+    `
+    : '';
+
+  // 刷新前保存重开说明草稿，防止轮询清空输入
+  const prevReopenInput = document.getElementById('reopenReasonInput') as HTMLTextAreaElement | null;
+  if (prevReopenInput && reopenFormOpen) {
+    detailDrawerState.reopenReasonDraftByTask.set(t.id, prevReopenInput.value);
+  }
+
   document.getElementById('detailSlotTop')!.innerHTML = `
     <div class="action-bar">${actions.join('')}</div>
+    ${reopenCardHtml}
     ${warnings.join('')}
     ${mergeProgressHtml}
     ${testProgressHtml}
@@ -676,6 +714,7 @@ function updateDynamicSlots(
   const quickMetaPills = [
     detail.parentTask ? `<button type="button" class="link-chip" data-jump-task="${detail.parentTask.id}">↑ 父单 #${detail.parentTask.id} ${esc(detail.parentTask.title)}</button>` : '',
     ...tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`),
+    (t.reopenCount ?? 0) > 0 ? `<span class="tag tag-warn">🔁 返工 #${t.reopenCount}</span>` : '',
     t.mergedCommitHash ? `<span class="tag tag-hash mono">已合入 ${esc(shortHash(t.mergedCommitHash))}</span>` : (t.deliveredBranchHash ? `<span class="tag tag-branch mono">分支 ${esc(shortHash(t.deliveredBranchHash))}</span>` : ''),
     `<span class="tag">P${t.priority}</span>`,
     `<span class="tag">${esc(t.adapterName)} / ${esc(t.model)}</span>`
@@ -782,6 +821,7 @@ function updateDynamicSlots(
             <div class="kv-k">合入 / 交付</div>
             <div class="mono">
               ${t.mergedCommitHash ? `主干：${esc(t.mergedCommitHash)}` : t.deliveredBranchHash ? `分支：${esc(t.deliveredBranchHash)}` : '-'}
+              ${(t.previousMergedCommits && t.previousMergedCommits.length > 0) ? `<br/><span class="text-muted">历史合入：${t.previousMergedCommits.map(c => esc(shortHash(c))).join(' → ')}</span>` : ''}
             </div>
             ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
             ${changedFilesRowHtml}
@@ -1560,6 +1600,68 @@ function bindDynamicSlotEvents(
       detailDrawerState.workflowRetryModeByTask.set(task.id, retryModeEl.value as WorkflowRetryMode);
     };
   }
+
+  const reopenToggleBtn = document.getElementById('actReopenToggle');
+  if (reopenToggleBtn) {
+    reopenToggleBtn.onclick = () => {
+      if (detailDrawerState.reopenFormOpenByTask.has(task.id)) {
+        detailDrawerState.reopenFormOpenByTask.delete(task.id);
+      } else {
+        detailDrawerState.reopenFormOpenByTask.add(task.id);
+      }
+      updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+      const inputEl = document.getElementById('reopenReasonInput') as HTMLTextAreaElement | null;
+      inputEl?.focus();
+    };
+  }
+
+  const reopenReasonInput = document.getElementById('reopenReasonInput') as HTMLTextAreaElement | null;
+  if (reopenReasonInput) {
+    reopenReasonInput.oninput = () => {
+      detailDrawerState.reopenReasonDraftByTask.set(task.id, reopenReasonInput.value);
+    };
+  }
+  const reopenResumeCheck = document.getElementById('reopenResumeCheck') as HTMLInputElement | null;
+  if (reopenResumeCheck) {
+    reopenResumeCheck.onchange = () => {
+      detailDrawerState.reopenResumeByTask.set(task.id, reopenResumeCheck.checked);
+    };
+  }
+  const reopenCancelBtn = document.getElementById('actReopenCancel');
+  if (reopenCancelBtn) {
+    reopenCancelBtn.onclick = () => {
+      detailDrawerState.reopenFormOpenByTask.delete(task.id);
+      updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+    };
+  }
+  wire('actReopenConfirm', async () => {
+    const reasonEl = document.getElementById('reopenReasonInput') as HTMLTextAreaElement | null;
+    const resumeEl = document.getElementById('reopenResumeCheck') as HTMLInputElement | null;
+    const reason = (reasonEl?.value || detailDrawerState.reopenReasonDraftByTask.get(task.id) || '').trim();
+    if (!reason) {
+      showToast('请填写原单重开返工原因', { isError: true });
+      reasonEl?.focus();
+      return;
+    }
+    const resumePreviousSession = resumeEl ? resumeEl.checked : (detailDrawerState.reopenResumeByTask.get(task.id) ?? true);
+    try {
+      await transport.reopenTask(task.id, {
+        reason,
+        resumePreviousSession,
+        expectedRevision: task.revision
+      });
+      detailDrawerState.reopenFormOpenByTask.delete(task.id);
+      detailDrawerState.reopenReasonDraftByTask.delete(task.id);
+      showToast(`工单 #${task.id} 已原单重开返工（${resumePreviousSession ? '将优先热续跑原会话' : '将冷启新会话'}）`);
+      await callbacks.onRefresh();
+    } catch (err) {
+      const handled = await handleStaleRevisionConflict(err, {
+        actionLabel: `原单重开工单 #${task.id}`,
+        onRefresh: () => callbacks.onRefresh()
+      });
+      if (!handled) throw err;
+    }
+  });
 
   wire('actRetry', async () => {
     const mode = (retryModeEl?.value as WorkflowRetryMode | undefined) || detailDrawerState.workflowRetryModeByTask.get(task.id);

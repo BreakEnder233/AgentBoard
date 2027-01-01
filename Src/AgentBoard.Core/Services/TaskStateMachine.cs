@@ -70,6 +70,11 @@ public static class TaskStateMachine
         return status is Enum_TaskStatus.Failed or Enum_TaskStatus.Cancelled;
     }
 
+    public static bool CanReopen(Enum_TaskStatus status)
+    {
+        return status == Enum_TaskStatus.Done;
+    }
+
     public static bool CanSubmitPlan(Enum_TaskStatus status)
     {
         return status is Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady or Enum_TaskStatus.Waiting;
