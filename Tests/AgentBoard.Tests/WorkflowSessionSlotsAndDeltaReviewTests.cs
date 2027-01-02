@@ -1331,6 +1331,329 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
         Assert.Equal(expectedGateVerdict, lastGate!.Verdict);
     }
 
+    // 行为: 环路中只读步骤与可写步骤误共用 sessionKey: author 时，只读步自动隔离至 author::readonly 伴生槽而不覆写作者槽；作者、只读上传与独立复审三槽跨轮均 100% 复用，且支持 Git 隔离与 Directory InPlaceBackup 两种 VCS 模式
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadOnlyStepSharingAuthorSlot_UsesCompanionSlotWithoutClobberingAuthor_AndReusesAllThreeRoles(bool useDirectoryInPlace)
+    {
+        using Pkg2TestHarness h = new(Path.Combine(_tempRoot, $"companion-slot-{(useDirectoryInPlace ? "dir" : "git")}"), useDirectoryInPlace: useDirectoryInPlace);
+        const string yaml = """
+            schemaVersion: 1
+            id: visual-pingpong-guard
+            name: 只读伴生槽防乒乓与独立复审复用测试
+            kind: workflow
+            entry: impl
+            maxTotalSteps: 20
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                evidenceKind: code
+                prompt: 初次实现视觉资产
+                next: upload_proof
+              - id: upload_proof
+                kind: agent
+                workspace: read_only
+                session: reuse
+                sessionKey: author
+                evidenceKind: artifact
+                prompt: 只读上传取证图板
+                next: blind_review
+              - id: blind_review
+                kind: agent
+                workspace: read_only
+                session: reuse
+                sessionKey: visual_reviewer
+                evidenceKind: review
+                governanceBridge: record_review
+                prompt: 独立多模态复审（R{{step.globalAttempt}}）
+                outputs:
+                  - path: reviews/visual-r{{step.globalAttempt}}.md
+                    required: true
+                next: verdict_gate
+              - id: verdict_gate
+                kind: verify
+                mode: check
+                maxIterations: 3
+                onPass: deliver
+                onFail: fix_defects
+                onMaxIterations: $escalate
+                checks:
+                  - kind: verdict
+                    artifactPath: reviews/visual-r{{steps.blind_review.globalAttempt}}.md
+                    verdictField: Verdict
+                    passValues: [PASS]
+                    failValues: [FAIL, NEEDS_CHANGES, BLOCKED]
+                    maxBlockingFindings: 0
+              - id: fix_defects
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                evidenceKind: code
+                prompt: 精修视觉缺陷
+                next: upload_proof
+              - id: deliver
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("visual-pingpong-guard", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "只读伴生槽与复审复用验证",
+            WorkflowId = "repo:visual-pingpong-guard",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+
+        // 1) impl 落位 author (Isolated)
+        WorkflowRunRecord runImpl = h.WorkflowRepo.GetRun(runId)!;
+        string authorSid = runImpl.SessionSlots["author"].SessionId;
+        Assert.Equal(WorkflowWorkspaceMode.Isolated, runImpl.SessionSlots["author"].WorkspaceMode);
+        Assert.Equal(1, runImpl.SessionSlots["author"].TurnCount);
+
+        // 2) impl -> upload_proof (ReadOnly + sessionKey: author)：不得覆写 author，应自动隔离到 author::readonly
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runImpl.CurrentStepToken!,
+            Summary = "impl done"
+        }, CancellationToken.None)).Succeeded);
+
+        WorkflowRunRecord runUpload1 = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("upload_proof", runUpload1.CurrentStepId);
+        Assert.Equal(authorSid, runUpload1.SessionSlots["author"].SessionId);
+        Assert.Equal(WorkflowWorkspaceMode.Isolated, runUpload1.SessionSlots["author"].WorkspaceMode);
+        Assert.True(runUpload1.SessionSlots.ContainsKey("author::readonly"));
+        string uploaderSid = runUpload1.SessionSlots["author::readonly"].SessionId;
+        Assert.NotEqual(authorSid, uploaderSid);
+        Assert.Equal(WorkflowWorkspaceMode.ReadOnly, runUpload1.SessionSlots["author::readonly"].WorkspaceMode);
+
+        // 3) upload_proof -> blind_review (R1)
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runUpload1.CurrentStepToken!,
+            Summary = "upload r1 done"
+        }, CancellationToken.None)).Succeeded);
+
+        WorkflowRunRecord runRev1 = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("blind_review", runRev1.CurrentStepId);
+        string reviewerSid = runRev1.SessionSlots["visual_reviewer"].SessionId;
+        Assert.NotEqual(authorSid, reviewerSid);
+        Assert.NotEqual(uploaderSid, reviewerSid);
+        Assert.True(runRev1.SessionSlots["visual_reviewer"].IsReviewRole);
+
+        // 4) blind_review R1 判 FAIL -> verdict_gate -> fix_defects（必须复用 impl 的 authorSid，且刷新 SessionTitle）
+        string storageDir = h.StorageService.GetTaskStorageDir(task.Id, createIfMissing: true);
+        Directory.CreateDirectory(Path.Combine(storageDir, "reviews"));
+        File.WriteAllText(Path.Combine(storageDir, "reviews", "visual-r1.md"), "Verdict: FAIL\nblockingFindings: 1\np0Findings: 0\n- [P1] fix rim", TestGitHelper.Utf8NoBom);
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runRev1.CurrentStepToken!,
+            Summary = "r1 fail",
+            Verdict = "FAIL",
+            ArtifactPath = "reviews/visual-r1.md"
+        }, CancellationToken.None)).Succeeded);
+
+        WorkflowRunRecord runFix1 = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("fix_defects", runFix1.CurrentStepId);
+        Assert.Equal(authorSid, runFix1.SessionSlots["author"].SessionId);
+        Assert.Equal(2, runFix1.SessionSlots["author"].TurnCount);
+        TaskItem taskDuringFix = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(authorSid, taskDuringFix.SessionId);
+        Assert.Contains("[Flow:fix_defects]", taskDuringFix.SessionTitle ?? string.Empty, StringComparison.Ordinal);
+
+        // 5) fix_defects -> upload_proof R2（必须复用 author::readonly 的 uploaderSid）
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runFix1.CurrentStepToken!,
+            Summary = "fix r1 done"
+        }, CancellationToken.None)).Succeeded);
+
+        WorkflowRunRecord runUpload2 = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("upload_proof", runUpload2.CurrentStepId);
+        Assert.Equal(uploaderSid, runUpload2.SessionSlots["author::readonly"].SessionId);
+        Assert.Equal(2, runUpload2.SessionSlots["author::readonly"].TurnCount);
+        Assert.Equal(authorSid, runUpload2.SessionSlots["author"].SessionId);
+
+        // 6) upload_proof R2 -> blind_review R2（必须复用 R1 的 reviewerSid）
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runUpload2.CurrentStepToken!,
+            Summary = "upload r2 done"
+        }, CancellationToken.None)).Succeeded);
+
+        WorkflowRunRecord runRev2 = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("blind_review", runRev2.CurrentStepId);
+        Assert.Equal(reviewerSid, runRev2.SessionSlots["visual_reviewer"].SessionId);
+        Assert.Equal(2, runRev2.SessionSlots["visual_reviewer"].TurnCount);
+        Assert.Equal(3, h.PrimaryAdapter.LaunchedRequests.Count); // 仅冷启 3 个角色会话（author / author::readonly / visual_reviewer）
+
+        // 验证事件轨迹清晰记录了伴生槽隔离事件
+        IReadOnlyList<TaskEvent> events = h.BoardService.GetTaskDetail(task.Id)!.Events;
+        Assert.Contains(events, e => e.Detail is not null && e.Detail.Contains("CompanionSlot=true", StringComparison.Ordinal));
+        Assert.Contains(events, e => e.Message.Contains("author::readonly", StringComparison.Ordinal));
+    }
+
+    // 行为: 槽位未复用（如追发失败 send_prompt_failed 或轮次达上限 turn_limit_reached）时，必须在 TaskEvents 记录明确 RejectionReason 便于排查
+    [Fact]
+    public async Task SlotReuseFallbackAndTurnRotation_EmitStructuredRejectionReasonEvent()
+    {
+        using Pkg2TestHarness h = new(Path.Combine(_tempRoot, "slot-miss-diag"));
+        const string yaml = """
+            schemaVersion: 1
+            id: slot-miss-diag
+            name: 槽位未命中诊断事件测试
+            kind: workflow
+            entry: s1
+            maxTotalSteps: 10
+            steps:
+              - id: s1
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                maxSlotReuseTurns: 2
+                prompt: 步骤 1
+                next: s2
+              - id: s2
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                maxSlotReuseTurns: 2
+                prompt: 步骤 2
+                next: s3
+              - id: s3
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                maxSlotReuseTurns: 2
+                prompt: 步骤 3
+                next: deliver
+              - id: deliver
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("slot-miss-diag", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "槽位诊断可观测性",
+            WorkflowId = "repo:slot-miss-diag",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+
+        // s1 -> s2：正常复用（Turn 2/2）
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = h.WorkflowRepo.GetRun(runId)!.CurrentStepToken!,
+            Summary = "s1 done"
+        }, CancellationToken.None)).Succeeded);
+
+        // s2 -> s3：达到 maxSlotReuseTurns=2 -> 触发 turn_limit_reached 轮转并落库诊断事件
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = h.WorkflowRepo.GetRun(runId)!.CurrentStepToken!,
+            Summary = "s2 done"
+        }, CancellationToken.None)).Succeeded);
+
+        IReadOnlyList<TaskEvent> events = h.BoardService.GetTaskDetail(task.Id)!.Events;
+        Assert.Contains(events, e =>
+            e.Detail is not null
+            && e.Detail.Contains("RejectionReason=turn_limit_reached", StringComparison.Ordinal));
+    }
+
+    // 行为: WorkflowValidator 静态检测环路内 read_only 与 isolated 共用 sessionKey 发出 SESSION_SLOT_WORKSPACE_MODE_PINGPONG 告警；单向 read_only->isolated 或独立 sessionKey 不误报
+    [Fact]
+    public void WorkflowValidator_DetectsIntraRoundSessionSlotWorkspacePingPong_WithoutFalsePositives()
+    {
+        string baseDir = Path.Combine(_tempRoot, "pingpong-validator");
+        string repoRoot = Path.Combine(baseDir, "repo");
+        string globalRoot = Path.Combine(baseDir, "global");
+        Directory.CreateDirectory(Path.Combine(repoRoot, ".agentboard", "workflows"));
+        Directory.CreateDirectory(globalRoot);
+        WorkflowLibraryStore library = new(globalRoot, repoRoot);
+
+        const string pingPongYaml = """
+            schemaVersion: 1
+            id: pingpong-warn
+            name: 环路读写乒乓告警测试
+            kind: workflow
+            entry: impl
+            maxTotalSteps: 20
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                prompt: 实现
+                next: upload
+              - id: upload
+                kind: agent
+                workspace: read_only
+                session: reuse
+                sessionKey: author
+                prompt: 只读上传
+                next: gate
+              - id: gate
+                kind: verify
+                mode: check
+                maxIterations: 2
+                onPass: deliver
+                onFail: fix
+                onMaxIterations: $escalate
+                checks:
+                  - kind: workspace_clean
+              - id: fix
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                prompt: 精修
+                next: upload
+              - id: deliver
+                kind: deliver
+                mode: complete
+            """;
+        File.WriteAllText(Path.Combine(repoRoot, ".agentboard", "workflows", "pingpong-warn.yaml"), pingPongYaml, TestGitHelper.Utf8NoBom);
+
+        WorkflowCompileResult pingPongRes = library.LoadAndCompile("repo:pingpong-warn");
+        Assert.True(pingPongRes.Succeeded);
+        WorkflowDiagnostic? warn = pingPongRes.Diagnostics.FirstOrDefault(d => d.Code == "SESSION_SLOT_WORKSPACE_MODE_PINGPONG");
+        Assert.NotNull(warn);
+        Assert.True(warn!.IsWarning);
+        Assert.Equal("upload", warn.StepId);
+
+        // 修复为独立 sessionKey 后零告警
+        string fixedYaml = pingPongYaml.Replace("sessionKey: author\n    prompt: 只读上传", "sessionKey: proof_uploader\n    prompt: 只读上传", StringComparison.Ordinal);
+        File.WriteAllText(Path.Combine(repoRoot, ".agentboard", "workflows", "pingpong-fixed.yaml"), fixedYaml.Replace("id: pingpong-warn", "id: pingpong-fixed", StringComparison.Ordinal), TestGitHelper.Utf8NoBom);
+        WorkflowCompileResult fixedRes = library.LoadAndCompile("repo:pingpong-fixed");
+        Assert.True(fixedRes.Succeeded);
+        Assert.DoesNotContain(fixedRes.Diagnostics, d => d.Code == "SESSION_SLOT_WORKSPACE_MODE_PINGPONG");
+
+        // 内置单向流 plan-review-implement（read_only -> isolated 无回环）零乒乓告警
+        WorkflowCompileResult planImplRes = library.LoadAndCompile("builtin:plan-review-implement");
+        Assert.True(planImplRes.Succeeded);
+        Assert.DoesNotContain(planImplRes.Diagnostics, d => d.Code == "SESSION_SLOT_WORKSPACE_MODE_PINGPONG");
+    }
+
     private static void ClearReadOnlyAttributes(string root)
     {
         foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
@@ -1369,7 +1692,8 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
         public Pkg2TestHarness(
             string baseDir,
             bool primarySupportsResume = true,
-            HarnessPromptProfile? primaryProfile = null)
+            HarnessPromptProfile? primaryProfile = null,
+            bool useDirectoryInPlace = false)
         {
             RepoRoot = Path.Combine(baseDir, "repo");
             GlobalWorkflowsRoot = Path.Combine(baseDir, "global-workflows");
@@ -1422,7 +1746,7 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
                 notifier,
                 NullLogger<TestExecutionQueueService>.Instance);
 
-            VcsProvider = new StubVcsProvider(RepoRoot, Path.Combine(baseDir, "worktrees"));
+            VcsProvider = new StubVcsProvider(RepoRoot, Path.Combine(baseDir, "worktrees"), useDirectoryInPlace);
             testQueueService.SetVcsProvider(VcsProvider);
 
             PrimaryAdapter = new StubHarnessAdapter("primary", primarySupportsResume, primaryProfile);
@@ -1579,12 +1903,14 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
     {
         private readonly string _repoRoot;
         private readonly string _wtRoot;
+        private readonly bool _useDirectoryInPlace;
         private int _cpSeq;
 
-        public StubVcsProvider(string repoRoot, string wtRoot)
+        public StubVcsProvider(string repoRoot, string wtRoot, bool useDirectoryInPlace = false)
         {
             _repoRoot = repoRoot;
             _wtRoot = wtRoot;
+            _useDirectoryInPlace = useDirectoryInPlace;
             Directory.CreateDirectory(_wtRoot);
         }
 
@@ -1592,21 +1918,42 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
         public bool ThrowOnReviewCheckpointSave { get; set; }
         public Func<int, VcsCheckpointDiffResult>? DiffOverride { get; set; }
 
-        public VcsCapabilities Capabilities => new()
-        {
-            VcsKind = Enum_VcsKind.Git,
-            EffectiveIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
-            SupportsBranch = true,
-            SupportsLocalCommit = true,
-            SupportsAutoStageCommit = true,
-            UsesInPlaceWorkspace = false
-        };
+        public VcsCapabilities Capabilities => _useDirectoryInPlace
+            ? new()
+            {
+                VcsKind = Enum_VcsKind.Directory,
+                EffectiveIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup,
+                SupportsBranch = false,
+                SupportsLocalCommit = false,
+                SupportsAutoStageCommit = false,
+                UsesInPlaceWorkspace = true
+            }
+            : new()
+            {
+                VcsKind = Enum_VcsKind.Git,
+                EffectiveIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
+                SupportsBranch = true,
+                SupportsLocalCommit = true,
+                SupportsAutoStageCommit = true,
+                UsesInPlaceWorkspace = false
+            };
 
         public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) =>
             Task.FromResult<string?>("base-001");
 
         public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
         {
+            if (_useDirectoryInPlace)
+            {
+                return Task.FromResult(new VcsWorkspaceLease
+                {
+                    WorkspacePath = _repoRoot,
+                    BranchName = null,
+                    BaselineId = "base-001",
+                    IsInPlace = true
+                });
+            }
+
             string wt = Path.Combine(_wtRoot, $"task-{task.Id}");
             Directory.CreateDirectory(wt);
             foreach (string file in Directory.GetFiles(_repoRoot))

@@ -5158,6 +5158,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             if (latestTask is not null && !TaskStateMachine.IsTerminal(latestTask.Status))
                             {
                                 latestTask.SessionId = reopenSid;
+                                latestTask.SessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
                                 latestTask.SessionLaunchedReadOnly = false;
                                 latestTask.UpdatedAtUtc = now;
                                 repo.UpdateTask(latestTask);
@@ -5195,6 +5196,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
             }
 
+            bool sendPromptFallbackTriggered = false;
             if (slotResolution.ReusableSlot is { } reusableSlot && !string.IsNullOrWhiteSpace(slotResolution.ResolvedSlotKey))
             {
                 string reuseDeltaBodyPrompt = BuildReuseDeltaBodyForStep(
@@ -5282,10 +5284,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                         if (latestTask is not null && !TaskStateMachine.IsTerminal(latestTask.Status))
                         {
-                            if (!string.Equals(latestTask.SessionId, reusableSlot.SessionId, StringComparison.Ordinal))
+                            string reusedStepTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
+                            bool isStepReadOnly = step.Workspace == WorkflowWorkspaceMode.ReadOnly;
+                            if (!string.Equals(latestTask.SessionId, reusableSlot.SessionId, StringComparison.Ordinal)
+                                || !string.Equals(latestTask.SessionTitle, reusedStepTitle, StringComparison.Ordinal)
+                                || latestTask.SessionLaunchedReadOnly != isStepReadOnly)
                             {
                                 latestTask.SessionId = reusableSlot.SessionId;
-                                latestTask.SessionLaunchedReadOnly = step.Workspace == WorkflowWorkspaceMode.ReadOnly;
+                                latestTask.SessionTitle = reusedStepTitle;
+                                latestTask.SessionLaunchedReadOnly = isStepReadOnly;
                                 latestTask.UpdatedAtUtc = now;
                                 repo.UpdateTask(latestTask);
                             }
@@ -5321,6 +5328,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
 
                 // 追发失败：标记旧槽采集用量，并严格回退完整冷启动 Prompt 新建会话
+                sendPromptFallbackTriggered = true;
                 retiredSlotForUsage = reusableSlot;
             }
 
@@ -5421,9 +5429,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             bool shouldPersistSlot = !string.IsNullOrWhiteSpace(slotResolution.ResolvedSlotKey)
                 && (step.Session == WorkflowSessionMode.Reuse || !string.IsNullOrWhiteSpace(step.SessionKey));
+            string? effectiveMissReason = sendPromptFallbackTriggered
+                ? "send_prompt_failed"
+                : slotResolution.RejectionReason;
 
             DateTimeOffset boundAt = DateTimeOffset.UtcNow;
-            (bool updatedAfterLaunch, WorkflowRunRecord currentRunAfterLaunch) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            (bool updatedAfterLaunch, WorkflowRunRecord currentRunAfterLaunch, string? persistedSlotKey) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
                 WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
                 WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
@@ -5437,7 +5448,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     || TaskStateMachine.IsTerminal(latestTask.Status)
                     || (latestTask.Status == Enum_TaskStatus.Waiting && latestTask.WaitKind == Enum_WaitKind.UserPaused))
                 {
-                    return (false, latestRun ?? run);
+                    return (false, latestRun ?? run, (string?)null);
                 }
 
                 TaskBoardService.ApplyExecutionContextInTransaction(
@@ -5459,11 +5470,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 latestExec.Status = WorkflowStepExecutionStatus.Running;
                 _workflowRepository.UpdateStepExecution(latestExec);
 
+                string? writeSlotKey = null;
                 if (shouldPersistSlot)
                 {
-                    latestRun.SessionSlots[slotResolution.ResolvedSlotKey!] = new WorkflowSessionSlot
+                    writeSlotKey = slotResolution.ResolvedSlotKey!;
+                    // 并发/事务兜底：ReadOnly 步骤绝不覆写同一 slotKey 下已有的可写（非 ReadOnly）会话槽，防止乒乓击穿。
+                    if (step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                        && !writeSlotKey.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
+                        && latestRun.SessionSlots.TryGetValue(writeSlotKey, out WorkflowSessionSlot? existingAtWrite)
+                        && existingAtWrite.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly)
                     {
-                        SlotKey = slotResolution.ResolvedSlotKey!,
+                        writeSlotKey += ReadOnlyCompanionSlotSuffix;
+                    }
+
+                    latestRun.SessionSlots[writeSlotKey] = new WorkflowSessionSlot
+                    {
+                        SlotKey = writeSlotKey,
                         SessionId = launched.SessionId,
                         AdapterName = targetAdapterName,
                         WorkingDir = effectiveWorkingDir,
@@ -5477,16 +5499,54 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     };
                 }
 
+                if (ShouldRecordSlotMissDiagnosticEvent(effectiveMissReason))
+                {
+                    string displaySlotKey = writeSlotKey ?? slotResolution.ResolvedSlotKey ?? "-";
+                    repo.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.SystemNotice,
+                        $"工作流步骤 '{step.Id}' 未复用角色槽位 '{displaySlotKey}'（原因：{effectiveMissReason}），已冷启新会话 {launched.SessionId}。",
+                        $"StepId={step.Id}; SlotKey={displaySlotKey}; RejectionReason={effectiveMissReason}; SessionId={launched.SessionId}");
+                }
+                else if (slotResolution.UsedReadOnlyCompanionSlot && !string.IsNullOrWhiteSpace(writeSlotKey))
+                {
+                    repo.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.SystemNotice,
+                        $"工作流步骤 '{step.Id}'（只读）主槽位已被可写会话占用，已自动隔离至只读伴生槽 '{writeSlotKey}'（会话 {launched.SessionId}，不覆写原可写槽）。",
+                        $"StepId={step.Id}; SlotKey={writeSlotKey}; CompanionSlot=true; SessionId={launched.SessionId}");
+                }
+
                 latestRun.SessionId = launched.SessionId;
                 latestRun.AdapterName = targetAdapterName;
                 latestRun.Model = effectiveModel;
                 latestRun.UpdatedAtUtc = boundAt;
                 _workflowRepository.UpdateRun(latestRun);
-                return (true, latestRun);
+                return (true, latestRun, writeSlotKey);
             }, r => r.Item1 ? $"workflow_step_dispatched:{taskId}" : null);
 
             if (updatedAfterLaunch)
             {
+                if (ShouldRecordSlotMissDiagnosticEvent(effectiveMissReason))
+                {
+                    _logger.LogInformation(
+                        "工作流步骤 '{StepId}'（工单 #{TaskId}）未复用槽位 '{SlotKey}'（原因：{Reason}），已冷启新会话 {SessionId}",
+                        step.Id,
+                        taskId,
+                        persistedSlotKey ?? slotResolution.ResolvedSlotKey ?? "-",
+                        effectiveMissReason,
+                        launched.SessionId);
+                }
+                else if (slotResolution.UsedReadOnlyCompanionSlot)
+                {
+                    _logger.LogInformation(
+                        "工作流步骤 '{StepId}'（工单 #{TaskId}，ReadOnly）因主槽位已被可写会话占用，已隔离至只读伴生槽 '{SlotKey}'（SessionId={SessionId}）",
+                        step.Id,
+                        taskId,
+                        persistedSlotKey ?? slotResolution.ResolvedSlotKey ?? "-",
+                        launched.SessionId);
+                }
+
                 _sessionWorkingDirs[launched.SessionId] = effectiveWorkingDir;
                 if (shouldConsumeUnreadOnSuccess)
                 {
@@ -5537,6 +5597,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
+    private const string ReadOnlyCompanionSlotSuffix = "::readonly";
+
     private sealed record SlotResolutionResult(
         string? ResolvedSlotKey,
         bool IsReviewRole,
@@ -5544,7 +5606,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string StablePrefixSha256,
         WorkflowSessionSlot? ReusableSlot,
         WorkflowSessionSlot? RetiredSlotForUsageCollection,
-        string? RejectionReason);
+        string? RejectionReason,
+        bool UsedReadOnlyCompanionSlot = false);
+
+    private static bool ShouldRecordSlotMissDiagnosticEvent(string? reason)
+    {
+        return !string.IsNullOrWhiteSpace(reason)
+            && !string.Equals(reason, "session_fresh_or_forced", StringComparison.Ordinal)
+            && !string.Equals(reason, "slot_miss", StringComparison.Ordinal);
+    }
 
     private sealed record ParallelBranchLaunchPlan(
         WorkflowActiveParallelBranch ActiveBranch,
@@ -5592,11 +5662,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     }
 
     private static string? ResolveEffectiveSlotKey(
+        WorkflowRunRecord? run,
         CompiledWorkflowStep step,
         WorkflowTemplateContext templateContext,
         bool isParallelBranch,
-        bool isReviewRole)
+        bool isReviewRole,
+        out bool usedReadOnlyCompanionSlot)
     {
+        usedReadOnlyCompanionSlot = false;
         if (!string.IsNullOrWhiteSpace(step.SessionKey))
         {
             string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(step.SessionKey)
@@ -5604,6 +5677,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 : step.SessionKey.Trim();
             if (!string.IsNullOrEmpty(rendered))
             {
+                // 防乒乓覆写：若显式 sessionKey 已被可写（非 ReadOnly）会话占用，而当前步为 ReadOnly，
+                // 自动路由至独立的只读伴生槽 `<key>::readonly`，保留原可写槽不被覆写，同时让同类只读步跨轮自复用。
+                if (step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                    && run is not null
+                    && !rendered.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
+                    && run.SessionSlots.TryGetValue(rendered, out WorkflowSessionSlot? existingPrimary)
+                    && existingPrimary.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly)
+                {
+                    usedReadOnlyCompanionSlot = true;
+                    return rendered + ReadOnlyCompanionSlotSuffix;
+                }
+
                 return rendered;
             }
         }
@@ -5664,10 +5749,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _promptBuilder.BuildComposeOptions(task));
 
             string? slotKey = ResolveEffectiveSlotKey(
+                initialRun,
                 currentStep,
                 stepTplCtx,
                 isParallelBranch: false,
-                isReviewRole: false);
+                isReviewRole: false,
+                out _);
             if (string.IsNullOrWhiteSpace(slotKey)
                 || !initialRun.SessionSlots.TryGetValue(slotKey, out WorkflowSessionSlot? slot)
                 || slot.IsReviewRole
@@ -5799,20 +5886,26 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         HashSet<string>? siblingClaimedSessionIds)
     {
         bool isReviewRole = IsIndependentReviewRoleStep(graph, step);
-        string? resolvedSlotKey = ResolveEffectiveSlotKey(step, composed.TemplateContext, isParallelBranch, isReviewRole);
+        string? resolvedSlotKey = ResolveEffectiveSlotKey(
+            run,
+            step,
+            composed.TemplateContext,
+            isParallelBranch,
+            isReviewRole,
+            out bool usedReadOnlyCompanionSlot);
         int effectiveMaxTurns = ResolveEffectiveMaxSlotReuseTurns(step);
         string currentStablePrefixSha256 = ComputeStablePrefixSha256(composed.StablePrefix);
 
         // 条件 1: !forceFreshSession && effectiveSessionMode == Reuse
         if (forceFreshSession || composed.EffectiveSessionMode != WorkflowSessionMode.Reuse)
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "session_fresh_or_forced");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "session_fresh_or_forced", usedReadOnlyCompanionSlot);
         }
 
         // 条件 2: adapter.Capabilities.SupportsSessionResume == true
         if (!adapter.Capabilities.SupportsSessionResume)
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "adapter_no_resume");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "adapter_no_resume", usedReadOnlyCompanionSlot);
         }
 
         // 条件 3: resolvedSlotKey 非空且命中 run.SessionSlots
@@ -5820,25 +5913,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             || !run.SessionSlots.TryGetValue(resolvedSlotKey, out WorkflowSessionSlot? slot)
             || string.IsNullOrWhiteSpace(slot.SessionId))
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "slot_miss");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "slot_miss", usedReadOnlyCompanionSlot);
         }
 
         // 条件 4: 有界轮转 slot.TurnCount < effectiveMaxTurns
         if (slot.TurnCount >= effectiveMaxTurns)
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "turn_limit_reached");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "turn_limit_reached", usedReadOnlyCompanionSlot);
         }
 
         // 条件 5: AdapterName 忽略大小写一致
         if (!string.Equals(slot.AdapterName, targetAdapterName, StringComparison.OrdinalIgnoreCase))
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "adapter_mismatch");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "adapter_mismatch", usedReadOnlyCompanionSlot);
         }
 
         // 条件 6: Model 忽略大小写一致
         if (!string.Equals(slot.Model, effectiveModel, StringComparison.OrdinalIgnoreCase))
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "model_mismatch");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "model_mismatch", usedReadOnlyCompanionSlot);
         }
 
         // 条件 7: ReadOnly/Writable 模式匹配且 WorkingDir 一致
@@ -5846,13 +5939,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         bool workingDirMatch = UserBoardConfigStore.PathsEqual(slot.WorkingDir, effectiveWorkingDir);
         if (!workspaceModeMatch || !workingDirMatch)
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "workspace_or_dir_mismatch");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "workspace_or_dir_mismatch", usedReadOnlyCompanionSlot);
         }
 
         // 条件 8: StablePrefixSha256 一致
         if (!string.Equals(slot.StablePrefixSha256 ?? string.Empty, currentStablePrefixSha256, StringComparison.OrdinalIgnoreCase))
         {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "stable_prefix_changed");
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "stable_prefix_changed", usedReadOnlyCompanionSlot);
         }
 
         // 条件 9: 运行期独立性二次兜底（评审角色槽严禁复用非评审槽或同并行兄弟分支的 SessionId，反之亦然）
@@ -5864,12 +5957,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 && string.Equals(other.SessionId, slot.SessionId, StringComparison.OrdinalIgnoreCase));
             if (sharesNonReviewSession)
             {
-                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "review_shares_non_review_session");
+                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "review_shares_non_review_session", usedReadOnlyCompanionSlot);
             }
 
             if (siblingClaimedSessionIds is not null && siblingClaimedSessionIds.Contains(slot.SessionId))
             {
-                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "review_shares_sibling_session");
+                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "review_shares_sibling_session", usedReadOnlyCompanionSlot);
             }
         }
         else
@@ -5880,12 +5973,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 && string.Equals(other.SessionId, slot.SessionId, StringComparison.OrdinalIgnoreCase));
             if (sharesReviewSession)
             {
-                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "author_shares_review_session");
+                return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, slot, "author_shares_review_session", usedReadOnlyCompanionSlot);
             }
         }
 
         siblingClaimedSessionIds?.Add(slot.SessionId);
-        return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, slot, null, null);
+        return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, slot, null, null, usedReadOnlyCompanionSlot);
     }
 
     private static string BuildReuseDeltaBodyForStep(
@@ -6467,13 +6560,31 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                     LastUsedAtUtc = boundAt
                                 };
                             }
+
+                            int reusedTurn = latestRun.SessionSlots.TryGetValue(slotKey, out WorkflowSessionSlot? refreshedSlot)
+                                ? refreshedSlot.TurnCount
+                                : (item.Plan.SlotResolution.ReusableSlot?.TurnCount ?? 1) + 1;
+                            repo.AppendEvent(
+                                task.Id,
+                                Enum_EventKind.SystemNotice,
+                                $"并行分支 '{item.Plan.BranchDef.CompiledBranchId}' 已增量复用角色槽位 '{slotKey}' 会话 {sid}（第 {reusedTurn}/{item.Plan.SlotResolution.EffectiveMaxTurns} 轮，Adapter={item.Plan.TargetAdapterName}）。",
+                                $"StepId={item.Plan.BranchDef.CompiledBranchId}; SlotKey={slotKey}; SessionId={sid}");
                         }
                         else if (item.Plan.BranchDef.Session == WorkflowSessionMode.Reuse
                             || !string.IsNullOrWhiteSpace(item.Plan.BranchDef.SessionKey))
                         {
-                            latestRun.SessionSlots[slotKey] = new WorkflowSessionSlot
+                            string writeSlotKey = slotKey;
+                            if (item.Plan.BranchDef.Workspace == WorkflowWorkspaceMode.ReadOnly
+                                && !writeSlotKey.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
+                                && latestRun.SessionSlots.TryGetValue(writeSlotKey, out WorkflowSessionSlot? existingAtWrite)
+                                && existingAtWrite.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly)
                             {
-                                SlotKey = slotKey,
+                                writeSlotKey += ReadOnlyCompanionSlotSuffix;
+                            }
+
+                            latestRun.SessionSlots[writeSlotKey] = new WorkflowSessionSlot
+                            {
+                                SlotKey = writeSlotKey,
                                 SessionId = sid,
                                 AdapterName = item.Plan.TargetAdapterName,
                                 WorkingDir = effectiveWorkingDir,
@@ -6485,6 +6596,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                 CreatedAtUtc = boundAt,
                                 LastUsedAtUtc = boundAt
                             };
+
+                            string? branchMissReason = item.Plan.SlotResolution.ReusableSlot is not null
+                                ? "send_prompt_failed"
+                                : item.Plan.SlotResolution.RejectionReason;
+                            if (ShouldRecordSlotMissDiagnosticEvent(branchMissReason))
+                            {
+                                repo.AppendEvent(
+                                    task.Id,
+                                    Enum_EventKind.SystemNotice,
+                                    $"并行分支 '{item.Plan.BranchDef.CompiledBranchId}' 未复用角色槽位 '{writeSlotKey}'（原因：{branchMissReason}），已冷启新会话 {sid}。",
+                                    $"StepId={item.Plan.BranchDef.CompiledBranchId}; SlotKey={writeSlotKey}; RejectionReason={branchMissReason}; SessionId={sid}");
+                            }
                         }
                     }
                 }

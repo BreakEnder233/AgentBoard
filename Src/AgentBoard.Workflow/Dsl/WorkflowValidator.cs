@@ -87,7 +87,7 @@ public static partial class WorkflowValidator
         ValidateTopLevelConfigs(graph, stepMap, diagnostics);
         ValidateBrickMetadata(graph, diagnostics);
         ValidateStepSemantics(graph, stepMap, validStepAndBranchIds, diagnostics);
-        ValidateSessionSlotIsolation(graph, diagnostics);
+        ValidateSessionSlotIsolation(graph, stepMap, diagnostics);
         ValidateStepRoutingConfigs(graph, diagnostics);
         ValidateCompiledStepTemplateReferences(graph, validStepAndBranchIds, diagnostics);
         ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
@@ -2272,6 +2272,7 @@ public static partial class WorkflowValidator
 
     private static void ValidateSessionSlotIsolation(
         CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
         List<WorkflowDiagnostic> diagnostics)
     {
         // 收集所有被 reviewer_independent.StepIds 引用的独立评审步骤/分支
@@ -2312,6 +2313,36 @@ public static partial class WorkflowValidator
         // 不误杀 quick-bugfix/self_review（isolated）与 parent-wrapup-audit/record_audit_consensus
         List<(string SlotKey, string StepId)> reviewRoleSlots = [];
         Dictionary<string, string> authorRoleSlots = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (List<string> ReadOnlySteps, List<string> IsolatedSteps)> slotWorkspaceGroups =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        void TrackSlotWorkspace(string slotKey, string stepId, WorkflowWorkspaceMode workspace, WorkflowSessionMode session)
+        {
+            if (session == WorkflowSessionMode.Fresh)
+            {
+                return;
+            }
+
+            if (workspace is not (WorkflowWorkspaceMode.ReadOnly or WorkflowWorkspaceMode.Isolated))
+            {
+                return;
+            }
+
+            if (!slotWorkspaceGroups.TryGetValue(slotKey, out (List<string> ReadOnlySteps, List<string> IsolatedSteps) group))
+            {
+                group = ([], []);
+                slotWorkspaceGroups[slotKey] = group;
+            }
+
+            if (workspace == WorkflowWorkspaceMode.ReadOnly)
+            {
+                group.ReadOnlySteps.Add(stepId);
+            }
+            else
+            {
+                group.IsolatedSteps.Add(stepId);
+            }
+        }
 
         foreach (CompiledWorkflowStep step in graph.Steps)
         {
@@ -2334,6 +2365,11 @@ public static partial class WorkflowValidator
                 {
                     authorRoleSlots[key] = step.Id;
                 }
+
+                if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
+                {
+                    TrackSlotWorkspace(key, step.Id, step.Workspace, step.Session);
+                }
             }
 
             foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
@@ -2351,6 +2387,8 @@ public static partial class WorkflowValidator
                 {
                     reviewRoleSlots.Add((key, branch.CompiledBranchId));
                 }
+
+                TrackSlotWorkspace(key, step.Id, branch.Workspace, branch.Session);
             }
         }
 
@@ -2364,6 +2402,89 @@ public static partial class WorkflowValidator
                     reviewStepId));
             }
         }
+
+        // 检测同一轮环路内 read_only 与 isolated 步骤共用同一 sessionKey（乒乓覆写风险告警）
+        foreach ((string slotKey, (List<string> readOnlySteps, List<string> isolatedSteps)) in slotWorkspaceGroups)
+        {
+            if (readOnlySteps.Count == 0 || isolatedSteps.Count == 0)
+            {
+                continue;
+            }
+
+            HashSet<string> isolatedSet = new(isolatedSteps, StringComparer.Ordinal);
+            HashSet<string> readOnlySet = new(readOnlySteps, StringComparer.Ordinal);
+
+            // 计算所有可从任一 isolated 步骤不跨轮（!StartsNewRound）到达的节点
+            HashSet<string> reachableFromIsolated = CollectIntraRoundReachable(isolatedSteps, stepMap);
+            HashSet<string> reportedReadOnlySteps = new(StringComparer.Ordinal);
+
+            foreach (string roStepId in readOnlySteps)
+            {
+                if (!reachableFromIsolated.Contains(roStepId) || !reportedReadOnlySteps.Add(roStepId))
+                {
+                    continue;
+                }
+
+                // 若该 read_only 步骤也可在不跨轮的路径上回达任一共享同 slotKey 的 isolated 步骤，则存在环路乒乓风险
+                HashSet<string> reachableFromRo = CollectIntraRoundReachable([roStepId], stepMap);
+                string? targetIsoStepId = isolatedSet.FirstOrDefault(reachableFromRo.Contains);
+                if (targetIsoStepId is not null)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "SESSION_SLOT_WORKSPACE_MODE_PINGPONG",
+                        $"步骤 '{roStepId}'（workspace: read_only）与可写步骤 '{targetIsoStepId}'（workspace: isolated）在同一循环内共用了 sessionKey '{slotKey}'；读写模式切换无法复用同一会话（运行期将自动隔离至只读伴生槽 '{slotKey}::readonly' 防覆写），建议为只读步骤显式分配独立 sessionKey。",
+                        roStepId,
+                        IsWarning: true));
+                }
+            }
+        }
+    }
+
+    private static HashSet<string> CollectIntraRoundReachable(
+        IEnumerable<string> startStepIds,
+        Dictionary<string, CompiledWorkflowStep> stepMap)
+    {
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        Queue<string> queue = new();
+
+        foreach (string startId in startStepIds)
+        {
+            if (!stepMap.TryGetValue(startId, out CompiledWorkflowStep? startStep))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in startStep.OutgoingEdges)
+            {
+                if (!edge.StartsNewRound
+                    && stepMap.ContainsKey(edge.ToStepId)
+                    && visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            string currentId = queue.Dequeue();
+            if (!stepMap.TryGetValue(currentId, out CompiledWorkflowStep? current))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in current.OutgoingEdges)
+            {
+                if (!edge.StartsNewRound
+                    && stepMap.ContainsKey(edge.ToStepId)
+                    && visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return visited;
     }
 
     private static void ValidateBrickMetadata(
