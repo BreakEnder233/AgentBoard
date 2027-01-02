@@ -612,4 +612,211 @@ public sealed class WorkflowHardeningAuditFixesTests : IDisposable
         Assert.Contains("reviews/visual-blind-r2.md", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
         Assert.DoesNotContain("BOILERPLATE_ONLY_ON_COLD_START", composed.ReuseDeltaVolatileStepPrompt, StringComparison.Ordinal);
     }
+
+    // 行为: Escalated 视觉盲审熔断后，DescribeEscalation 识别交付前审批与交付目标，OverrideEscalatedStep 联动批准并推进至 deliver，且通过 Stage 3 交付账本终验
+    [Fact]
+    public void EscalatedWorkflow_HumanOverride_AdvancesPastPreDeliveryApproval_AndPassesDeliveryLedger()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "esc-override-repo");
+        string globalRoot = Path.Combine(_tempRoot, "esc-override-global");
+        Directory.CreateDirectory(Path.Combine(repoRoot, ".agentboard", "workflows"));
+        Directory.CreateDirectory(globalRoot);
+
+        const string yaml = """
+            schemaVersion: 1
+            id: visual-esc-test
+            name: 视觉熔断人类裁决测试流
+            kind: workflow
+            entry: impl
+            maxTotalSteps: 20
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                evidenceKind: code
+                prompt: 实现模型
+                next: run_tests
+              - id: run_tests
+                kind: verify
+                mode: test_queue
+                verifyPreset: default
+                maxIterations: 2
+                onMaxIterations: $escalate
+                onPass: review
+                onFail: impl
+              - id: review
+                kind: agent
+                workspace: read_only
+                session: reuse
+                sessionKey: reviewer
+                model: pro
+                evidenceKind: review
+                governanceBridge: record_review
+                prompt: 视觉盲审
+                outputs:
+                  - path: reviews/visual-blind-r{{step.globalAttempt}}.md
+                    required: true
+                next: verdict_gate
+              - id: verdict_gate
+                kind: verify
+                mode: check
+                maxIterations: 1
+                autoConvergeAtMaxIterations: false
+                onMaxIterations: $escalate
+                onPass: human_visual_approval
+                onFail: impl
+                checks:
+                  - kind: verdict
+                    artifactPath: reviews/visual-blind-r{{steps.review.globalAttempt}}.md
+                    maxBlockingFindings: 0
+                  - kind: workspace_clean
+                  - kind: reviewer_independent
+                    requireCandidateMatch: true
+              - id: human_visual_approval
+                kind: approval
+                prompt: 请人工终审
+                onApprove: deliver
+                onReject: impl
+                maxIterations: 3
+                onMaxIterations: $escalate
+              - id: deliver
+                kind: deliver
+                mode: auto
+            """;
+        File.WriteAllText(Path.Combine(repoRoot, ".agentboard", "workflows", "visual-esc-test.yaml"), yaml, TestGitHelper.Utf8NoBom);
+
+        WorkflowLibraryStore library = new(globalRoot, repoRoot);
+        WorkflowCompileResult compiled = library.LoadAndCompile("repo:visual-esc-test");
+        Assert.True(compiled.Succeeded, string.Join("; ", compiled.Diagnostics.Select(d => d.Message)));
+        CompiledWorkflowGraph graph = compiled.Graph!;
+
+        const string candidateFp = "fp-visual-r4-clean";
+        WorkflowRuntimeEngine engine = new();
+        WorkflowStartResult started = engine.StartRun(graph, new WorkflowStartOptions
+        {
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            TaskId = 109,
+            RepoId = "factofactory",
+            AdapterName = "paseo",
+            Model = "pro",
+            StorageDirPath = Path.Combine(_tempRoot, "esc-storage")
+        });
+        Assert.True(started.Succeeded);
+        WorkflowRunRecord run = started.Run!;
+        WorkflowStepExecutionRecord exec = started.InitialExecution!;
+        List<WorkflowStepExecutionRecord> allExecs = [exec];
+
+        // impl -> run_tests -> review -> verdict_gate (fail -> $escalate)
+        WorkflowAdvanceResult a1 = engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            SessionId = "sess-author",
+            CandidateFingerprint = candidateFp
+        });
+        exec = a1.NextExecution!;
+        allExecs.Add(exec);
+
+        WorkflowAdvanceResult a2 = engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            Succeeded = true,
+            Verdict = "pass",
+            CandidateFingerprint = candidateFp
+        });
+        exec = a2.NextExecution!;
+        allExecs.Add(exec);
+
+        WorkflowAdvanceResult a3 = engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            SessionId = "sess-reviewer",
+            ArtifactPath = "reviews/visual-blind-r1.md",
+            Verdict = "BLOCKED",
+            CandidateFingerprint = candidateFp
+        });
+        exec = a3.NextExecution!;
+        allExecs.Add(exec);
+
+        WorkflowAdvanceResult a4 = engine.Advance(run, exec, graph, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            Succeeded = false,
+            Verdict = "fail",
+            CandidateFingerprint = candidateFp
+        });
+        Assert.Equal(WorkflowRunStatus.Escalated, run.Status);
+
+        WorkflowEscalationSummary? escSummary = WorkflowRuntimeEngine.DescribeEscalation(run, graph, allExecs);
+        Assert.NotNull(escSummary);
+        Assert.Equal("verdict_gate", escSummary!.EscalatedStepId);
+        Assert.True(escSummary.CanApproveOverride);
+        Assert.Equal("human_visual_approval", escSummary.OverrideTargetStepId);
+        Assert.Equal("human_visual_approval", escSummary.AutoApproveApprovalStepId);
+        Assert.Equal("deliver", escSummary.FinalApproveTargetStepId);
+        Assert.True(escSummary.CanRemediate);
+        Assert.Equal("impl", escSummary.RemediateTargetStepId);
+        Assert.Contains("reviews/visual-blind-r1.md", escSummary.ArtifactPaths);
+
+        // 人类在受信任 UI 点击批准放行 -> 同步完成 verdict_gate (OnPass) 与 human_visual_approval (OnApprove) 并切入 deliver
+        WorkflowEscalationOverrideResult overrideRes = engine.OverrideEscalatedStep(
+            run,
+            graph,
+            nextSequence: allExecs.Count + 1,
+            candidateFingerprint: candidateFp,
+            note: "人类审阅 5 图板后确认可接受，批准放行交付",
+            approvedBy: "user",
+            approvalSource: "user:http_api",
+            autoApproveImmediatePreDeliveryApproval: true,
+            executions: allExecs);
+        Assert.True(overrideRes.Succeeded, string.Join("; ", overrideRes.Diagnostics.Select(d => d.Message)));
+        Assert.True(overrideRes.PassedPreDeliveryApproval);
+        Assert.NotNull(overrideRes.OverrideExecution);
+        Assert.NotNull(overrideRes.AutoApprovedExecution);
+        Assert.NotNull(overrideRes.NextExecution);
+        Assert.Equal("deliver", overrideRes.NextExecution!.StepId);
+        Assert.Equal(WorkflowRunStatus.WaitingMerge, run.Status);
+
+        allExecs.Add(overrideRes.OverrideExecution!);
+        allExecs.Add(overrideRes.AutoApprovedExecution!);
+        allExecs.Add(overrideRes.NextExecution!);
+
+        // Stage 3 交付期账本终验必须同时通过 code_verify + independent_review + human_approval
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "factofactory",
+            RepositoryName = "FactoFactory",
+            RepositoryRoot = repoRoot,
+            DataDirectory = Path.Combine(_tempRoot, "esc-override-data"),
+            WorkflowPolicies =
+            [
+                new WorkflowPolicyRule
+                {
+                    Id = "strict-visual",
+                    Enabled = true,
+                    Match = new WorkflowPolicyMatch { Tags = ["visual-qa"] },
+                    RequireCapabilities = ["code_verify", "independent_review", "human_approval"],
+                    MinReviewModelTier = "pro"
+                }
+            ]
+        };
+        WorkflowPolicyContext deliveryCtx = new()
+        {
+            Config = cfg,
+            Stage = WorkflowPolicyEvaluationStage.Delivery,
+            TaskTags = ["visual-qa"],
+            DefaultModel = "pro"
+        };
+        WorkflowPolicyEvaluationResult ledgerEval = WorkflowPolicyEvaluator.EvaluateDeliveryLedger(
+            deliveryCtx,
+            new WorkflowDeliveryLedgerContext
+            {
+                Graph = graph,
+                Run = run,
+                StepExecutions = allExecs,
+                FinalCandidateFingerprint = candidateFp
+            });
+        Assert.True(ledgerEval.Passed, string.Join("; ", ledgerEval.Violations.Select(v => v.Message)));
+    }
 }

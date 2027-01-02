@@ -190,6 +190,10 @@ export interface BoardTransport {
     runId: string,
     payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[]; expectedTaskRevision?: number }
   ): Promise<unknown>;
+  resolveWorkflowEscalation(
+    runId: string,
+    payload: { decision: 'approve' | 'remediate'; note?: string; autoApprovePreDeliveryApproval?: boolean; expectedTaskRevision?: number }
+  ): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
   getLedgerAnalytics(filterParams?: Record<string, unknown>): Promise<TaskLedgerSummaryReport | null>;
@@ -881,6 +885,16 @@ export class WebBoardTransport implements BoardTransport {
     payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[]; expectedTaskRevision?: number }
   ): Promise<unknown> {
     return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/approval`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  resolveWorkflowEscalation(
+    runId: string,
+    payload: { decision: 'approve' | 'remediate'; note?: string; autoApprovePreDeliveryApproval?: boolean; expectedTaskRevision?: number }
+  ): Promise<unknown> {
+    return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/resolve-escalation`, {
       method: 'POST',
       body: JSON.stringify(payload)
     });

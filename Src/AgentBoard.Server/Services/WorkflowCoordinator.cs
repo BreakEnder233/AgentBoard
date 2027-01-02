@@ -2357,6 +2357,331 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
+    private static bool IsHumanUiApprovalSource(string? approvalSource)
+    {
+        if (string.IsNullOrWhiteSpace(approvalSource))
+        {
+            return false;
+        }
+
+        string normalized = approvalSource.Trim();
+        return string.Equals(normalized, ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "user:http_api", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "user:mcp_app", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public Task<WorkflowTaskOperationResult> ResolveEscalationAsync(
+        string runId,
+        string decision,
+        string? note = null,
+        string approvedBy = "user",
+        string approvalSource = "user:ui",
+        bool autoApprovePreDeliveryApproval = true,
+        CancellationToken cancellationToken = default,
+        long? expectedTaskRevision = null)
+    {
+        return ExecuteUnderAdvanceGateAsync(
+            runId,
+            gate => ResolveEscalationUnderGateAsync(
+                runId,
+                decision,
+                note,
+                approvedBy,
+                approvalSource,
+                autoApprovePreDeliveryApproval,
+                gate,
+                cancellationToken,
+                expectedTaskRevision),
+            cancellationToken);
+    }
+
+    private async Task<WorkflowTaskOperationResult> ResolveEscalationUnderGateAsync(
+        string runId,
+        string decision,
+        string? note,
+        string approvedBy,
+        string approvalSource,
+        bool autoApprovePreDeliveryApproval,
+        RunGateToken gate,
+        CancellationToken cancellationToken,
+        long? expectedTaskRevision)
+    {
+        WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
+            ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+        if (!initialRun.TaskId.HasValue)
+        {
+            throw new InvalidOperationException($"工作流运行 '{runId}' 未绑定工单。");
+        }
+
+        long taskId = initialRun.TaskId.Value;
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(initialRun);
+
+        if (!IsHumanUiApprovalSource(approvalSource))
+        {
+            throw new GovernanceGateException(
+                CliErrorCodes.APPROVAL_REQUIRES_HUMAN,
+                taskId,
+                $"工作流运行 '{runId}' 的升级人工裁决仅允许人类经受信任 UI 通道操作，禁止代理或未授权通道绕过。");
+        }
+
+        if (expectedTaskRevision.HasValue)
+        {
+            _boardService.EnsureExpectedRevision(taskId, expectedTaskRevision.Value, "workflow_resolve_escalation");
+        }
+
+        if (initialRun.Status != WorkflowRunStatus.Escalated)
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "RUN_NOT_ESCALATED",
+                $"工作流运行 '{runId}' 当前状态为 {initialRun.Status}，并非 Escalated 升级待裁决状态。");
+        }
+
+        string normalizedDecision = (decision ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalizedDecision is "remediate" or "reject" or "fix")
+        {
+            string trimmedNote = note?.Trim() ?? string.Empty;
+            long? effectiveRevisionForResume = expectedTaskRevision;
+            if (!string.IsNullOrWhiteSpace(trimmedNote))
+            {
+                if (_steeringService is not null)
+                {
+                    SteeringEnqueueResult enqueued = _steeringService.EnqueueNote(
+                        taskId,
+                        new EnqueueSteeringNoteRequest
+                        {
+                            Content = $"【人类升级裁决修订意见】{trimmedNote}",
+                            Author = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim(),
+                            DeliveryMode = Enum_SteeringDeliveryMode.NextStepBoundary,
+                            WorkflowRunId = runId,
+                            ExpectedRevision = effectiveRevisionForResume,
+                            DeliveryChannel = approvalSource
+                        });
+                    effectiveRevisionForResume = effectiveRevisionForResume.HasValue ? enqueued.RevisionAfter : null;
+                }
+                else
+                {
+                    _boardService.AppendTaskNotice(
+                        taskId,
+                        $"人类对升级工单下达修订意见并退回精修：{trimmedNote}");
+                    effectiveRevisionForResume = null;
+                }
+            }
+
+            await ResumeFailedWorkflowStepCoreAsync(
+                taskId,
+                cancellationToken,
+                expectedRevision: effectiveRevisionForResume,
+                revisionOperationName: "workflow_resolve_escalation",
+                eventMessageOverride: string.IsNullOrWhiteSpace(trimmedNote)
+                    ? $"人类在升级裁决中选择退回精修（run={runId}）。"
+                    : $"人类在升级裁决中附带修订意见退回精修（run={runId}）：{trimmedNote}",
+                eventDetail: $"EscalationResolved; Decision=remediate; Source={approvalSource}").ConfigureAwait(false);
+
+            WorkflowRunRecord refreshedRun = _workflowRepository.GetRun(runId) ?? initialRun;
+            CompiledWorkflowGraph refreshedGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(refreshedRun);
+            return BuildOperationSuccess(refreshedRun, refreshedGraph, taskId);
+        }
+
+        if (normalizedDecision is not ("approve" or "override" or "override_pass"))
+        {
+            return BuildOperationFailure(
+                initialRun,
+                graph,
+                "INVALID_ESCALATION_DECISION",
+                $"不支持的升级裁决动作 '{decision}'（支持 approve / remediate）。");
+        }
+
+        // 核验候选工作区必须干净（存在活跃隔离工作区时采集实时候选指纹，防止脏工作区进入交付）。
+        VcsCandidateSnapshot? candidateSnapshot = null;
+        TaskItem? preTask = _boardService.GetTaskDetail(taskId)?.Task;
+        if (preTask is not null
+            && await _vcsProvider.HasActiveWorkspaceAsync(preTask, cancellationToken).ConfigureAwait(false))
+        {
+            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(preTask, cancellationToken).ConfigureAwait(false);
+            if (!snap.IsClean)
+            {
+                return BuildOperationFailure(
+                    initialRun,
+                    graph,
+                    "WORKSPACE_NOT_CLEAN",
+                    "当前工单隔离工作区存在未提交改动，拒绝直接放行交付；请先提交或选择退回精修。");
+            }
+
+            candidateSnapshot = snap;
+        }
+
+        StateProbe.EnterServerSideTransition(taskId);
+        try
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string effectiveApprover = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
+
+            (WorkflowEscalationOverrideResult overrideRes, WorkflowRunRecord updatedRun, CompiledWorkflowGraph latestGraph, bool shouldDriveNext) =
+                _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                {
+                    WorkflowRunRecord run = _workflowRepository.GetRun(runId)
+                        ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                    int expectedGraphVersion = run.GraphVersion;
+                    string? expectedExecId = run.CurrentExecutionId;
+                    CompiledWorkflowGraph txGraph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                    if (expectedTaskRevision.HasValue)
+                    {
+                        repo.EnsureTaskRevision(taskId, expectedTaskRevision.Value, "workflow_resolve_escalation");
+                    }
+
+                    IReadOnlyList<WorkflowStepExecutionRecord> existingExecs = _workflowRepository.GetStepExecutions(runId);
+                    int nextSeq = existingExecs.Count > 0 ? existingExecs.Max(e => e.Sequence) + 1 : 1;
+                    string? effectiveFingerprint = candidateSnapshot?.Fingerprint;
+                    if (string.IsNullOrWhiteSpace(effectiveFingerprint))
+                    {
+                        effectiveFingerprint = existingExecs
+                            .OrderByDescending(e => e.Sequence)
+                            .Select(e => e.CandidateFingerprint)
+                            .FirstOrDefault(fp => !string.IsNullOrWhiteSpace(fp));
+                    }
+
+                    WorkflowEscalationOverrideResult res = _engine.OverrideEscalatedStep(
+                        run,
+                        txGraph,
+                        nextSeq,
+                        effectiveFingerprint,
+                        note,
+                        effectiveApprover,
+                        approvalSource,
+                        autoApprovePreDeliveryApproval,
+                        nowUtc: now,
+                        executions: existingExecs);
+
+                    if (!res.Succeeded || res.Run is null || res.OverrideExecution is null || res.NextExecution is null)
+                    {
+                        return (res, run, txGraph, false);
+                    }
+
+                    _workflowRepository.InsertStepExecution(res.OverrideExecution);
+                    if (res.AutoApprovedExecution is not null)
+                    {
+                        _workflowRepository.InsertStepExecution(res.AutoApprovedExecution);
+                    }
+                    _workflowRepository.InsertStepExecution(res.NextExecution);
+                    if (res.NextBranchExecutions is { Count: > 0 })
+                    {
+                        foreach (WorkflowStepExecutionRecord bExec in res.NextBranchExecutions)
+                        {
+                            _workflowRepository.InsertStepExecution(bExec);
+                        }
+                    }
+
+                    _workflowRepository.UpdateRunWithCasOrThrow(res.Run, expectedGraphVersion, expectedExecId);
+
+                    TaskItem task = repo.GetTask(taskId)
+                        ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                    ClearTaskWaitingFields(task);
+                    task.LastError = null;
+                    task.RetryCount = 0;
+
+                    CompiledWorkflowStep nextStep = txGraph.GetStepRequired(res.NextExecution.StepId);
+                    bool dispatchPaused = _boardService.Runtime.DispatchPaused;
+                    int maxConcurrent = _boardService.Runtime.EffectiveMaxConcurrency;
+                    int activeSlots = repo.GetAllTasks().Count(t =>
+                        t.Id != taskId
+                        && t.ExecutionMode != Enum_ExecutionMode.ExternalSession
+                        && t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning);
+                    // Deliver / Approval 属于服务端步，不占用 LLM 并发槽，可直接驱动入合并队列或等待审批。
+                    bool canDriveImmediately = nextStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Approval
+                        || (!dispatchPaused && activeSlots < maxConcurrent);
+
+                    string noteSuffix = string.IsNullOrWhiteSpace(note) ? string.Empty : $"：{note.Trim()}";
+                    string approvedLabel = res.AutoApprovedExecution is not null
+                        ? $"人类升级裁决批准放行（豁免 {res.OverrideExecution.StepId} 并批准 {res.AutoApprovedExecution.StepId} → {nextStep.Id}）"
+                        : $"人类升级裁决批准放行（豁免 {res.OverrideExecution.StepId} → {nextStep.Id}）";
+
+                    if (canDriveImmediately)
+                    {
+                        task.Status = Enum_TaskStatus.Running;
+                        task.UpdatedAtUtc = now;
+                        repo.UpdateTask(task);
+                        repo.RecordStageTransition(task.Id, Enum_TaskStatus.Running, now, approvedLabel);
+                        repo.AppendEvent(
+                            task.Id,
+                            Enum_EventKind.WaitingResumed,
+                            $"{approvedLabel}{noteSuffix}",
+                            detail: $"EscalationResolved; Decision=approve; Source={approvalSource}; NextStep={nextStep.Id}");
+                    }
+                    else
+                    {
+                        task.Status = Enum_TaskStatus.Queued;
+                        task.UpdatedAtUtc = now;
+                        repo.UpdateTask(task);
+                        repo.RecordStageTransition(task.Id, Enum_TaskStatus.Queued, now, $"{approvedLabel}（等待调度槽位）");
+                        repo.AppendEvent(
+                            task.Id,
+                            Enum_EventKind.WaitingResumed,
+                            $"{approvedLabel}（等待调度槽位）{noteSuffix}",
+                            detail: $"EscalationResolved; Decision=approve; Source={approvalSource}; NextStep={nextStep.Id}");
+                    }
+
+                    if (task.ParentTaskId.HasValue)
+                    {
+                        IReadOnlyList<TaskItem> allTasks = repo.GetAllTasks();
+                        Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(t => t.Id);
+                        _boardService.ReconcileParentPrerequisiteStatesInTransaction(
+                            [task.ParentTaskId.Value],
+                            allTasks,
+                            taskById,
+                            now,
+                            triggerChildTaskId: task.Id,
+                            triggerAction: "人类升级裁决放行");
+                    }
+
+                    return (res, res.Run, txGraph, canDriveImmediately);
+                }, $"workflow_escalation_resolved:{taskId}");
+
+            if (!overrideRes.Succeeded)
+            {
+                return new WorkflowTaskOperationResult(
+                    false,
+                    updatedRun,
+                    latestGraph,
+                    _workflowRepository.GetStepExecutions(runId),
+                    _promptBuilder.TryComposeCurrentStep(updatedRun, latestGraph, _boardService.GetTaskDetail(taskId)?.Task),
+                    overrideRes.Diagnostics);
+            }
+
+            if (overrideRes.PassedPreDeliveryApproval && candidateSnapshot is not null && _governanceService is not null)
+            {
+                _governanceService.RecordReview(
+                    taskId,
+                    Enum_ReviewVerdict.Passed,
+                    baseRef: candidateSnapshot.BaselineId,
+                    candidateFingerprint: candidateSnapshot.Fingerprint,
+                    candidateFiles: candidateSnapshot.Files,
+                    reportPath: null,
+                    reportContent: string.IsNullOrWhiteSpace(note)
+                        ? $"人类升级裁决已批准放行（豁免 {overrideRes.OverrideExecution?.StepId}）。"
+                        : note.Trim(),
+                    findings: null,
+                    reviewer: effectiveApprover,
+                    reviewerRole: "user");
+            }
+
+            StateProbe.UpdateFromRun(taskId, updatedRun, latestGraph);
+            WaitHub.NotifyExecutionChanged(runId, overrideRes.OverrideExecution?.ExecutionId, taskId);
+
+            if (shouldDriveNext && !updatedRun.IsTerminal)
+            {
+                return await DriveCurrentStepUnderGateAsync(taskId, runId, gate, _disposeCts.Token).ConfigureAwait(false);
+            }
+
+            return BuildOperationSuccess(updatedRun, latestGraph, taskId);
+        }
+        finally
+        {
+            StateProbe.ExitServerSideTransition(taskId);
+        }
+    }
+
     public Task<WorkflowTaskOperationResult> ResolveApprovalAsync(
         string runId,
         bool approved,
@@ -2436,17 +2761,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.EnterServerSideTransition(taskId);
         try
         {
-            // 若当前审批步骤属于“交付前人工审批”，预先采集干净候选指纹，审批通过后同步签发 user 评审记录以满足 RequiredHuman。
-            bool isHumanUiChannel = string.Equals(
-                approvalSource,
-                ProtocolConsts.CHANNEL_APPROVAL_SOURCE_USER_UI,
-                StringComparison.OrdinalIgnoreCase);
+            // 若当前审批通过且存在活跃干净工作区，预先采集候选指纹（写入 Approval 执行记录以供 Stage 3 交付账本核验 human_approval，
+            // 并在属于“交付前人工审批”时同步签发 user 评审记录以满足 RequiredHuman）。
+            bool isHumanUiChannel = IsHumanUiApprovalSource(approvalSource);
             VcsCandidateSnapshot? humanReviewSnapshot = null;
+            string? approvalCandidateFingerprint = null;
             bool isPreDeliveryApproval = approved
                 && isHumanUiChannel
                 && _governanceService is not null
                 && TaskDeliveryGateService.IsPreDeliveryHumanApprovalStep(graph, approvalStep);
-            if (isPreDeliveryApproval)
+            if (approved)
             {
                 TaskItem? preApprovalTask = _boardService.GetTaskDetail(taskId)?.Task;
                 if (preApprovalTask is not null
@@ -2455,7 +2779,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(preApprovalTask, cancellationToken).ConfigureAwait(false);
                     if (snap.IsClean && !string.IsNullOrWhiteSpace(snap.Fingerprint))
                     {
-                        humanReviewSnapshot = snap;
+                        approvalCandidateFingerprint = snap.Fingerprint;
+                        if (isPreDeliveryApproval)
+                        {
+                            humanReviewSnapshot = snap;
+                        }
                     }
                 }
             }
@@ -2496,6 +2824,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         Approved = approved,
                         ApprovalNonce = approvalNonce,
                         Summary = note,
+                        CandidateFingerprint = approvalCandidateFingerprint,
                         NowUtc = now
                     });
 

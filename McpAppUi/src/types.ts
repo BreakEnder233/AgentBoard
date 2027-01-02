@@ -2187,6 +2187,24 @@ export interface WorkflowPendingApprovalPayload {
   updatedAtUtc?: string;
 }
 
+export interface WorkflowEscalationPayload {
+  escalatedStepId: string;
+  escalatedStepTitle?: string;
+  escalatedStepKind?: string;
+  reason?: string;
+  canApproveOverride: boolean;
+  overrideTargetStepId?: string | null;
+  overrideTargetStepTitle?: string | null;
+  autoApproveApprovalStepId?: string | null;
+  finalApproveTargetStepId?: string | null;
+  finalApproveTargetStepTitle?: string | null;
+  canRemediate: boolean;
+  remediateTargetStepId?: string | null;
+  remediateTargetStepTitle?: string | null;
+  artifactPaths?: string[];
+  storageDirPath?: string | null;
+}
+
 export interface WorkflowRunDetailPayload {
   repoId?: string | null;
   run: WorkflowRunSummary;
@@ -2194,6 +2212,7 @@ export interface WorkflowRunDetailPayload {
   graphPreview?: WorkflowGraphPreview | null;
   currentPrompt?: WorkflowCurrentPromptPayload | null;
   pendingApproval?: WorkflowPendingApprovalPayload | null;
+  escalation?: WorkflowEscalationPayload | null;
   executions: WorkflowStepExecutionSummary[];
 }
 

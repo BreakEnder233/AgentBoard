@@ -569,6 +569,8 @@ export function renderWorkflowDetailSlot(
   const previewPayload = task.workflowId ? detailDrawerState.workflowPreviewCache.get(task.workflowId) : undefined;
   const effectivePreview = wfRun?.graphPreview || previewPayload?.preview || null;
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
+  const escalationInfo = !isApprovalWait && wfRun?.run?.status === 'Escalated' ? (wfRun.escalation || null) : null;
+  const isEscalatedDecision = Boolean(runId && escalationInfo && (escalationInfo.canApproveOverride || escalationInfo.canRemediate));
   const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
   const cachedApproval = approvalCacheKey ? detailDrawerState.workflowApprovalCache.get(approvalCacheKey) : undefined;
   const pendingApproval = cachedApproval || wfRun?.pendingApproval || null;
@@ -607,6 +609,10 @@ export function renderWorkflowDetailSlot(
     approvalArtifacts: pendingApproval?.artifactPaths || [],
     requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
     approvalErr,
+    escalationStep: escalationInfo?.escalatedStepId || '',
+    escalationCanApprove: Boolean(escalationInfo?.canApproveOverride),
+    escalationFinalTarget: escalationInfo?.finalApproveTargetStepId || '',
+    escalationRemediateTarget: escalationInfo?.remediateTargetStepId || '',
     wsFileSig: workspaceFiles.map(f => `${f.relativePath}:${f.updatedAtUtc}`).join('|'),
     attCount: attachments.length,
     analyticsRounds: wfAnalytics?.rounds?.length ?? -1,
@@ -620,8 +626,8 @@ export function renderWorkflowDetailSlot(
     return;
   }
 
-  // 在重新渲染前保存用户在审批意见框中的草稿，避免后台轮询或状态切换冲掉输入。
-  const prevNoteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
+  // 在重新渲染前保存用户在审批/升级裁决意见框中的草稿，避免后台轮询或状态切换冲掉输入。
+  const prevNoteEl = (document.getElementById('wfApprovalNote') || document.getElementById('wfEscalationNote')) as HTMLTextAreaElement | null;
   if (prevNoteEl && runId) {
     detailDrawerState.workflowApprovalDraftByRun.set(runId, prevNoteEl.value);
   }
@@ -630,7 +636,7 @@ export function renderWorkflowDetailSlot(
 
   let approvalCardHtml = '';
   let approvalMaterials: ApprovalMaterialItem[] = [];
-  const approvalStorageDir = pendingApproval?.storageDirPath || payload.detail.storageDirPath || null;
+  const approvalStorageDir = pendingApproval?.storageDirPath || escalationInfo?.storageDirPath || payload.detail.storageDirPath || null;
   if (isApprovalWait && runId) {
     const nonce = pendingApproval?.approvalNonce || '';
     const promptText = pendingApproval?.prompt || task.waitReason || '工作流执行至人工审批关卡，请审阅当前产物的质量与范围后决定批准继续或驳回修改。';
@@ -661,6 +667,48 @@ export function renderWorkflowDetailSlot(
             ${!nonce ? '<button type="button" class="btn btn-sm" id="actWfRefreshApproval">刷新审批凭证</button>' : ''}
             <button type="button" class="btn btn-danger btn-sm" id="actWfReject" ${nonce ? '' : 'disabled'}>✕ 驳回</button>
             <button type="button" class="btn btn-success btn-sm" id="actWfApprove" ${nonce ? '' : 'disabled'}>✓ 批准并继续</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (isEscalatedDecision && runId && escalationInfo) {
+    const draftVal = detailDrawerState.workflowApprovalDraftByRun.get(runId) || '';
+    const syntheticApproval: WorkflowPendingApprovalPayload = {
+      runId,
+      waitingApproval: false,
+      stepId: escalationInfo.escalatedStepId,
+      prompt: escalationInfo.reason,
+      artifactPaths: escalationInfo.artifactPaths || [],
+      storageDirPath: escalationInfo.storageDirPath || payload.detail.storageDirPath || null
+    };
+    approvalMaterials = collectApprovalMaterials(payload, syntheticApproval, wfExecutions);
+    const materialsHtml = renderApprovalMaterialsHtml(approvalMaterials, approvalStorageDir);
+    const finalTargetId = escalationInfo.finalApproveTargetStepId || escalationInfo.overrideTargetStepId || '';
+    const approveBtnLabel = escalationInfo.autoApproveApprovalStepId
+      ? `✓ 人类批准放行（→ ${finalTargetId}）`
+      : `✓ 人类豁免放行（→ ${finalTargetId}）`;
+    const approveHint = escalationInfo.autoApproveApprovalStepId
+      ? `点击批准将由人类直接豁免 ${escalationInfo.escalatedStepId} 并同步批准 ${escalationInfo.autoApproveApprovalStepId}，直接进入 ${finalTargetId}。`
+      : (escalationInfo.canApproveOverride
+        ? `点击批准将由人类豁免 ${escalationInfo.escalatedStepId} 并推进至 ${finalTargetId}。`
+        : '当前升级步骤没有可跳过放行的下游节点，请填写修订意见退回精修或中止工单。');
+    approvalCardHtml = `
+      <div class="wf-approval-card">
+        <div class="wf-approval-head">
+          <span class="wf-approval-title">⚠ 工作流熔断升级 · 人类裁决</span>
+          <span class="action-bar" style="gap:4px;">
+            <span class="tag tag-err">${esc(escalationInfo.escalatedStepId)}</span>
+            <span class="tag tag-warn">Escalated</span>
+          </span>
+        </div>
+        <div class="wf-approval-prompt">${esc(escalationInfo.reason || '工作流达到循环上限或触发熔断，请审阅下方取证产物与报告后由人类拍板。')}</div>
+        ${materialsHtml}
+        <textarea id="wfEscalationNote" rows="2" placeholder="可选填写人类放行说明，或填写具体修订指导意见后点击退回精修...">${esc(draftVal)}</textarea>
+        <div class="action-bar" style="justify-content:space-between;align-items:center;">
+          <span class="text-faint" style="font-size:11px;">${esc(approveHint)}</span>
+          <div class="action-bar">
+            ${escalationInfo.canRemediate ? `<button type="button" class="btn btn-warn btn-sm" id="actWfEscRemediate">↩ 带意见退回精修（→ ${esc(escalationInfo.remediateTargetStepId || '')}）</button>` : ''}
+            ${escalationInfo.canApproveOverride ? `<button type="button" class="btn btn-success btn-sm" id="actWfEscApprove">${esc(approveBtnLabel)}</button>` : ''}
           </div>
         </div>
       </div>
@@ -805,7 +853,7 @@ export function renderWorkflowDetailSlot(
     };
   });
 
-  if (isApprovalWait && runId) {
+  if ((isApprovalWait || isEscalatedDecision) && runId) {
     const approvalScope = approvalHost || host;
     const openMaterialImage = (item: ApprovalMaterialItem) => {
       if (item.attachment) {
@@ -1021,6 +1069,51 @@ export function renderWorkflowDetailSlot(
     if (approveBtn) approveBtn.onclick = () => { void resolveApproval(true); };
     const rejectBtn = document.getElementById('actWfReject');
     if (rejectBtn) rejectBtn.onclick = () => { void resolveApproval(false); };
+
+    const escNoteEl = document.getElementById('wfEscalationNote') as HTMLTextAreaElement | null;
+    if (escNoteEl) {
+      escNoteEl.oninput = () => {
+        detailDrawerState.workflowApprovalDraftByRun.set(runId, escNoteEl.value);
+      };
+    }
+
+    const resolveEscalation = async (decision: 'approve' | 'remediate') => {
+      const escApproveBtn = document.getElementById('actWfEscApprove') as HTMLButtonElement | null;
+      const escRemediateBtn = document.getElementById('actWfEscRemediate') as HTMLButtonElement | null;
+      try {
+        const noteNow = (document.getElementById('wfEscalationNote') as HTMLTextAreaElement | null)?.value.trim() || undefined;
+        if (escApproveBtn) escApproveBtn.disabled = true;
+        if (escRemediateBtn) escRemediateBtn.disabled = true;
+        await transport.resolveWorkflowEscalation(runId, {
+          decision,
+          note: noteNow,
+          autoApprovePreDeliveryApproval: true,
+          expectedTaskRevision: task.revision
+        });
+        detailDrawerState.workflowApprovalDraftByRun.delete(runId);
+        detailDrawerState.workflowRunLastFetchAt.delete(runId);
+        showToast(decision === 'approve'
+          ? '人类升级裁决已批准放行，工作流将继续推进交付'
+          : '已附带意见退回精修步骤继续执行');
+        await callbacks.onRefresh();
+      } catch (err) {
+        const handled = await handleStaleRevisionConflict(err, {
+          actionLabel: `工作流升级裁决（工单 #${task.id}）`,
+          onRefresh: () => callbacks.onRefresh()
+        });
+        if (!handled) {
+          showToast(`工作流升级裁决失败：${(err as Error).message}`);
+        }
+        detailDrawerState.workflowRunLastFetchAt.delete(runId);
+        if (escApproveBtn) escApproveBtn.disabled = false;
+        if (escRemediateBtn) escRemediateBtn.disabled = false;
+      }
+    };
+
+    const escApproveBtn = document.getElementById('actWfEscApprove');
+    if (escApproveBtn) escApproveBtn.onclick = () => { void resolveEscalation('approve'); };
+    const escRemediateBtn = document.getElementById('actWfEscRemediate');
+    if (escRemediateBtn) escRemediateBtn.onclick = () => { void resolveEscalation('remediate'); };
   }
 }
 

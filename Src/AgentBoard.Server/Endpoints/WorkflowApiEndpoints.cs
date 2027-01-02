@@ -1132,6 +1132,80 @@ public static class WorkflowApiEndpoints
                 return Results.Ok(WorkflowApplicationService.BuildSanitizedOperationPayload(resolved));
             }).ConfigureAwait(false));
 
+        app.MapPost("/api/workflows/runs/{runId}/resolve-escalation", async (
+            string runId,
+            ResolveWorkflowEscalationApiRequest request,
+            HttpContext httpContext,
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (!UiTrustGuard.TryResolveHighRiskHttpCaller(
+                httpContext,
+                out OrchestratorCallerIdentity? caller,
+                out IResult? forbiddenResult))
+            {
+                return forbiddenResult!;
+            }
+
+            if (caller is null || !caller.IsTrustedUiChannel)
+            {
+                return Results.Json(
+                    new
+                    {
+                        error = "工作流升级人工裁决（resolve-escalation）仅允许人类通过受信任本机 UI 通道操作，禁止代理或未授权会话绕过。",
+                        code = AgentBoard.Protocol.CliErrorCodes.APPROVAL_REQUIRES_HUMAN
+                    },
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            return await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                string normalizedRunId = runId.Trim();
+                if (!normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"仅 task_bound 工作流运行支持升级人工裁决（runId='{normalizedRunId}'）。");
+                }
+
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardRepositoryContext ctx = workflowApp.ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                long? expectedRevision = BoardApiEndpoints.ResolveExpectedRevision(
+                    httpContext,
+                    request.ExpectedTaskRevision ?? request.IfRevision);
+
+                const string auditSource = "user:http_api";
+                WorkflowTaskOperationResult resolved = await ctx.WorkflowCoordinator
+                    .ResolveEscalationAsync(
+                        normalizedRunId,
+                        decision: request.Decision,
+                        note: request.Note,
+                        approvedBy: "user",
+                        approvalSource: auditSource,
+                        autoApprovePreDeliveryApproval: request.AutoApprovePreDeliveryApproval ?? true,
+                        cancellationToken: cancellationToken,
+                        expectedTaskRevision: expectedRevision)
+                    .ConfigureAwait(false);
+
+                ILogger logger = loggerFactory.CreateLogger("WorkflowApprovalAudit");
+                LogHttpApprovalAudit(
+                    logger,
+                    $"resolve_escalation:{request.Decision}",
+                    "POST /api/workflows/runs/{runId}/resolve-escalation",
+                    httpContext,
+                    normalizedRunId,
+                    resolved.Run?.TaskId,
+                    resolved.Run?.CurrentStepId,
+                    approved: string.Equals(request.Decision?.Trim(), "approve", StringComparison.OrdinalIgnoreCase),
+                    succeeded: resolved.Succeeded);
+
+                if (!resolved.Succeeded)
+                {
+                    throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(resolved.Diagnostics));
+                }
+
+                return Results.Ok(WorkflowApplicationService.BuildSanitizedTaskBoundOperationPayload(resolved, ctx.RepoId));
+            }).ConfigureAwait(false);
+        });
+
         app.MapGet("/api/workflows/runs/{runId}/executions/{executionId}/wait", async (
             string runId,
             string executionId,

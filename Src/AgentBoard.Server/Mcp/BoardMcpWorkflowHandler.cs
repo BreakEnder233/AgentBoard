@@ -697,7 +697,55 @@ public sealed class BoardMcpWorkflowHandler
             throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
         }
 
-        throw new ArgumentException($"不支持的审批操作：{action}（支持 get / resolve）。");
+        if (action == "resolve_escalation")
+        {
+            if (!runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"仅 task_bound 工作流运行支持升级人工裁决（runId='{runId}'）。");
+            }
+
+            string decision = (McpJsonArgReader.GetString(args, "decision") ?? "approve").Trim();
+            string? note = McpJsonArgReader.GetString(args, "note")
+                ?? McpJsonArgReader.GetString(args, "reason");
+            bool autoApprovePreDeliveryApproval = McpJsonArgReader.GetBool(args, "autoApprovePreDeliveryApproval") ?? true;
+            long? expectedTaskRevision = McpJsonArgReader.GetLong(args, "expectedTaskRevision")
+                ?? McpJsonArgReader.GetLong(args, "expectedRevision")
+                ?? McpJsonArgReader.GetLong(args, "ifRevision")
+                ?? BoardMcpToolDispatcher.CurrentAmbientExpectedRevision;
+
+            BoardRepositoryContext ctx = _workflowApp.ResolveTaskBoundContext(runId, repoSelector);
+            WorkflowTaskOperationResult resolved = await ctx.WorkflowCoordinator
+                .ResolveEscalationAsync(
+                    runId,
+                    decision: decision,
+                    note: note,
+                    approvedBy: "user",
+                    approvalSource: auditSource,
+                    autoApprovePreDeliveryApproval: autoApprovePreDeliveryApproval,
+                    cancellationToken: cancellationToken,
+                    expectedTaskRevision: expectedTaskRevision)
+                .ConfigureAwait(false);
+
+            _logger.LogInformation(
+                "WorkflowApprovalAudit action=resolve_escalation:{Decision} source={Source} sessionId={SessionId} client={ClientName} repoId={RepoId} runId={RunId} taskId={TaskId} succeeded={Succeeded}",
+                decision,
+                auditSource,
+                session.SessionId,
+                session.ClientName ?? "<unknown>",
+                ctx.RepoId,
+                runId,
+                resolved.Run?.TaskId,
+                resolved.Succeeded);
+
+            if (!resolved.Succeeded)
+            {
+                throw new InvalidOperationException(WorkflowApplicationService.FormatDiagnostics(resolved.Diagnostics));
+            }
+
+            return WorkflowApplicationService.BuildSanitizedTaskBoundOperationPayload(resolved, ctx.RepoId);
+        }
+
+        throw new ArgumentException($"不支持的审批操作：{action}（支持 get / resolve / resolve_escalation）。");
     }
 
     private object HandleSerializeWorkflow(JsonElement args, BoardRepositoryContext? ctx)

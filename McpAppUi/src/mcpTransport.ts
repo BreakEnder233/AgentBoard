@@ -734,6 +734,13 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_workflow_approval', { action: 'resolve', runId, ...payload });
   }
 
+  resolveWorkflowEscalation(
+    runId: string,
+    payload: { decision: 'approve' | 'remediate'; note?: string; autoApprovePreDeliveryApproval?: boolean; expectedTaskRevision?: number }
+  ): Promise<unknown> {
+    return this.callTool('board_workflow_approval', { action: 'resolve_escalation', runId, ...payload });
+  }
+
   forceWake(taskId: number, reason?: string): Promise<unknown> {
     return this.callTool('board_force_wake', { taskId, reason });
   }

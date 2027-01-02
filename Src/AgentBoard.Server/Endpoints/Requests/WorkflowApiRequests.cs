@@ -102,6 +102,15 @@ public sealed class ResolveWorkflowApprovalApiRequest
     public string? FaultKind { get; set; }
 }
 
+public sealed class ResolveWorkflowEscalationApiRequest
+{
+    public string Decision { get; set; } = "approve";
+    public string? Note { get; set; }
+    public bool? AutoApprovePreDeliveryApproval { get; set; }
+    public long? ExpectedTaskRevision { get; set; }
+    public long? IfRevision { get; set; }
+}
+
 public sealed class UpdateLessonLifecycleApiRequest
 {
     public string? Action { get; set; }

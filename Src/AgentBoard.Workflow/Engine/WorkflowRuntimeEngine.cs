@@ -106,6 +106,33 @@ public readonly record struct WorkflowReworkCauseAttribution(
     Enum_CauseConfidence Confidence,
     string? Note);
 
+public sealed record WorkflowEscalationSummary(
+    string EscalatedStepId,
+    string EscalatedStepTitle,
+    string EscalatedStepKind,
+    string Reason,
+    bool CanApproveOverride,
+    string? OverrideTargetStepId,
+    string? OverrideTargetStepTitle,
+    string? AutoApproveApprovalStepId,
+    string? FinalApproveTargetStepId,
+    string? FinalApproveTargetStepTitle,
+    bool CanRemediate,
+    string? RemediateTargetStepId,
+    string? RemediateTargetStepTitle,
+    IReadOnlyList<string> ArtifactPaths);
+
+public sealed record WorkflowEscalationOverrideResult(
+    bool Succeeded,
+    WorkflowRunRecord? Run,
+    WorkflowStepExecutionRecord? OverrideExecution,
+    WorkflowStepExecutionRecord? AutoApprovedExecution,
+    WorkflowStepExecutionRecord? NextExecution,
+    WorkflowStepDirective? Directive,
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics,
+    IReadOnlyList<WorkflowStepExecutionRecord>? NextBranchExecutions = null,
+    bool PassedPreDeliveryApproval = false);
+
 public sealed record WorkflowAdvanceResult(
     bool Succeeded,
     WorkflowRunRecord Run,
@@ -1910,6 +1937,601 @@ public sealed class WorkflowRuntimeEngine
         };
 
         return new WorkflowStartResult(true, run, execution, BuildDirective(run, execution, step), []);
+    }
+
+    /// <summary>
+    /// 解析已升级人工处理（Escalated）的工作流运行上下文，供看板 UI 展示可读的“人类批准放行”与“带意见退回精修”决策入口。
+    /// </summary>
+    public static WorkflowEscalationSummary? DescribeEscalation(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        IReadOnlyList<WorkflowStepExecutionRecord>? executions = null)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+
+        if (run.Status != WorkflowRunStatus.Escalated)
+        {
+            return null;
+        }
+
+        string? escalatedStepId = ResolveEscalatedStepId(run, graph, executions, explicitFallbackStepId: null);
+        if (string.IsNullOrWhiteSpace(escalatedStepId) || graph.FindStep(escalatedStepId) is not { } escalatedStep)
+        {
+            return null;
+        }
+
+        (string? overrideTargetId, _) = ResolveEscalationOverrideTarget(escalatedStep, graph);
+        CompiledWorkflowStep? overrideTargetStep = !string.IsNullOrWhiteSpace(overrideTargetId)
+            ? graph.FindStep(overrideTargetId)
+            : null;
+
+        string? autoApproveApprovalStepId = null;
+        CompiledWorkflowStep? finalApproveTargetStep = overrideTargetStep;
+        if (overrideTargetStep is not null
+            && IsPreDeliveryApprovalTarget(graph, overrideTargetStep)
+            && !string.IsNullOrWhiteSpace(overrideTargetStep.OnApprove)
+            && graph.FindStep(overrideTargetStep.OnApprove) is { } afterApprovalStep)
+        {
+            autoApproveApprovalStepId = overrideTargetStep.Id;
+            finalApproveTargetStep = afterApprovalStep;
+        }
+
+        string? remediateTargetId = ResolveEscalationRemediateTarget(escalatedStep, graph);
+        CompiledWorkflowStep? remediateTargetStep = !string.IsNullOrWhiteSpace(remediateTargetId)
+            ? graph.FindStep(remediateTargetId)
+            : null;
+
+        List<string> artifactPaths = CollectEscalationArtifactPaths(run, graph, executions, escalatedStep, overrideTargetStep);
+        string reason = !string.IsNullOrWhiteSpace(run.OutcomeSummary)
+            ? run.OutcomeSummary.Trim()
+            : (!string.IsNullOrWhiteSpace(run.LastError)
+                ? run.LastError.Trim()
+                : $"步骤 '{escalatedStep.Id}' 已升级人工处理。");
+
+        return new WorkflowEscalationSummary(
+            EscalatedStepId: escalatedStep.Id,
+            EscalatedStepTitle: escalatedStep.Title ?? escalatedStep.Id,
+            EscalatedStepKind: escalatedStep.Kind.ToString(),
+            Reason: reason,
+            CanApproveOverride: overrideTargetStep is not null,
+            OverrideTargetStepId: overrideTargetStep?.Id,
+            OverrideTargetStepTitle: overrideTargetStep?.Title,
+            AutoApproveApprovalStepId: autoApproveApprovalStepId,
+            FinalApproveTargetStepId: finalApproveTargetStep?.Id,
+            FinalApproveTargetStepTitle: finalApproveTargetStep?.Title,
+            CanRemediate: remediateTargetStep is not null,
+            RemediateTargetStepId: remediateTargetStep?.Id,
+            RemediateTargetStepTitle: remediateTargetStep?.Title,
+            ArtifactPaths: artifactPaths);
+    }
+
+    /// <summary>
+    /// 人类在受信任 UI 审阅 Escalated 现场后显式豁免/批准放行：
+    /// 记录经人类背书的门禁放行执行记录（附候选指纹与审计元数据），若紧邻下一步为交付前人工审批（如 human_visual_approval）且启用联动确认则一并完成签发并推进至交付步骤。
+    /// </summary>
+    public WorkflowEscalationOverrideResult OverrideEscalatedStep(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        int nextSequence,
+        string? candidateFingerprint,
+        string? note,
+        string approvedBy,
+        string approvalSource,
+        bool autoApproveImmediatePreDeliveryApproval = true,
+        DateTimeOffset? nowUtc = null,
+        string? fallbackStepId = null,
+        IReadOnlyList<WorkflowStepExecutionRecord>? executions = null)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+
+        if (run.Status != WorkflowRunStatus.Escalated)
+        {
+            return new WorkflowEscalationOverrideResult(
+                false,
+                null,
+                null,
+                null,
+                null,
+                null,
+                [new WorkflowDiagnostic("RUN_NOT_ESCALATED", $"仅 Escalated 状态的工作流运行支持人类豁免放行，当前状态：{run.Status}。")]);
+        }
+
+        string? escalatedStepId = ResolveEscalatedStepId(run, graph, executions, fallbackStepId);
+        if (string.IsNullOrWhiteSpace(escalatedStepId) || graph.FindStep(escalatedStepId) is not { } escalatedStep)
+        {
+            return new WorkflowEscalationOverrideResult(
+                false,
+                null,
+                null,
+                null,
+                null,
+                null,
+                [new WorkflowDiagnostic("NO_ESCALATED_STEP", "无法定位触发升级的步骤，无法执行人类豁免放行。")]);
+        }
+
+        (string? overrideTargetId, WorkflowEdgeKind overrideEdgeKind) = ResolveEscalationOverrideTarget(escalatedStep, graph);
+        if (string.IsNullOrWhiteSpace(overrideTargetId) || graph.FindStep(overrideTargetId) is not { } overrideTargetStep)
+        {
+            return new WorkflowEscalationOverrideResult(
+                false,
+                null,
+                null,
+                null,
+                null,
+                null,
+                [new WorkflowDiagnostic("NO_OVERRIDE_TARGET", $"已升级步骤 '{escalatedStep.Id}' 没有可放行的下游步骤。")]);
+        }
+
+        bool chainPreDeliveryApproval = autoApproveImmediatePreDeliveryApproval
+            && IsPreDeliveryApprovalTarget(graph, overrideTargetStep)
+            && !string.IsNullOrWhiteSpace(overrideTargetStep.OnApprove)
+            && graph.FindStep(overrideTargetStep.OnApprove) is not null;
+
+        CompiledWorkflowStep nextActiveStep = chainPreDeliveryApproval
+            ? graph.GetStepRequired(overrideTargetStep.OnApprove!)
+            : overrideTargetStep;
+
+        int requiredNewExecs = 2 + (chainPreDeliveryApproval ? 1 : 0);
+        // 人类显式豁免放行允许 +4 步缓冲，避免在接近 maxTotalSteps 时被硬锁死而无法交付。
+        int humanOverrideStepCap = graph.MaxTotalSteps + 4;
+        if (run.TotalStepsExecuted + requiredNewExecs > humanOverrideStepCap)
+        {
+            return new WorkflowEscalationOverrideResult(
+                false,
+                null,
+                null,
+                null,
+                null,
+                null,
+                [new WorkflowDiagnostic("MAX_TOTAL_STEPS_EXCEEDED", $"已达到最大步数上限（含人类豁免缓冲 {humanOverrideStepCap}），无法继续放行。")]);
+        }
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        int seq = Math.Max(1, nextSequence);
+        string normalizedApprover = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
+        string normalizedSource = string.IsNullOrWhiteSpace(approvalSource) ? "user:ui" : approvalSource.Trim();
+        string trimmedNote = note?.Trim() ?? string.Empty;
+        string overrideSummary = string.IsNullOrWhiteSpace(trimmedNote)
+            ? $"人类在升级裁决中批准放行步骤 '{escalatedStep.Id}'（→ {nextActiveStep.Id}）。"
+            : $"人类在升级裁决中批准放行步骤 '{escalatedStep.Id}'：{trimmedNote}";
+
+        // 清理该升级门禁域的循环计数与残留审查槽状态
+        string escalatedLoopKey = BuildLoopKey(escalatedStep.SubflowDomainId, escalatedStep.Id);
+        run.LoopDomainIterations[escalatedLoopKey] = 0;
+        if (!string.IsNullOrWhiteSpace(escalatedStep.SubflowDomainId))
+        {
+            ClearDomainReviewAndAttemptStates(run, escalatedStep.SubflowDomainId);
+        }
+
+        int overrideAttempt = run.StepGlobalAttempts.TryGetValue(escalatedStep.Id, out int prevEsc) ? prevEsc + 1 : 1;
+        run.StepGlobalAttempts[escalatedStep.Id] = overrideAttempt;
+        run.TotalStepsExecuted++;
+
+        WorkflowStepOutput overrideOutput = new()
+        {
+            StepId = escalatedStep.Id,
+            GlobalAttempt = overrideAttempt,
+            LoopIteration = 0,
+            Summary = overrideSummary,
+            Verdict = "human_override_pass",
+            CandidateFingerprint = candidateFingerprint,
+            Fields = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["humanOverride"] = "true",
+                ["approvedBy"] = normalizedApprover,
+                ["approvalSource"] = normalizedSource
+            }
+        };
+        run.StepOutputs[escalatedStep.Id] = overrideOutput;
+
+        WorkflowStepExecutionRecord overrideExec = new()
+        {
+            ExecutionId = WorkflowIdGenerator.NewExecutionId(),
+            RunId = run.RunId,
+            Sequence = seq++,
+            StepId = escalatedStep.Id,
+            StepKind = escalatedStep.Kind,
+            SubflowInstanceId = escalatedStep.SubflowInstanceId,
+            SubflowDomainId = escalatedStep.SubflowDomainId,
+            RoundIndex = Math.Max(1, run.CurrentRound),
+            GlobalAttempt = overrideAttempt,
+            LoopIteration = 0,
+            StepToken = WorkflowIdGenerator.NewStepToken(),
+            Status = WorkflowStepExecutionStatus.Completed,
+            CandidateFingerprint = candidateFingerprint,
+            Verdict = "human_override_pass",
+            NextStepId = overrideTargetStep.Id,
+            TransitionEdgeKind = overrideEdgeKind.ToString(),
+            Output = overrideOutput,
+            StartedAtUtc = now,
+            EndedAtUtc = now
+        };
+
+        WorkflowStepExecutionRecord? autoApprovedExec = null;
+        if (chainPreDeliveryApproval)
+        {
+            int appAttempt = run.StepGlobalAttempts.TryGetValue(overrideTargetStep.Id, out int prevApp) ? prevApp + 1 : 1;
+            run.StepGlobalAttempts[overrideTargetStep.Id] = appAttempt;
+            run.StepDomainAttempts[overrideTargetStep.Id] = run.StepDomainAttempts.TryGetValue(overrideTargetStep.Id, out int prevAppDom) ? prevAppDom + 1 : 1;
+            run.TotalStepsExecuted++;
+
+            string appSummary = string.IsNullOrWhiteSpace(trimmedNote)
+                ? $"人类在升级裁决中联动批准交付前审批步骤 '{overrideTargetStep.Id}'。"
+                : trimmedNote;
+            WorkflowStepOutput appOutput = new()
+            {
+                StepId = overrideTargetStep.Id,
+                GlobalAttempt = appAttempt,
+                LoopIteration = 0,
+                Summary = appSummary,
+                Verdict = "approved",
+                CandidateFingerprint = candidateFingerprint,
+                Fields = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["humanOverride"] = "true",
+                    ["approvedBy"] = normalizedApprover,
+                    ["approvalSource"] = normalizedSource
+                }
+            };
+            run.StepOutputs[overrideTargetStep.Id] = appOutput;
+
+            autoApprovedExec = new WorkflowStepExecutionRecord
+            {
+                ExecutionId = WorkflowIdGenerator.NewExecutionId(),
+                RunId = run.RunId,
+                Sequence = seq++,
+                StepId = overrideTargetStep.Id,
+                StepKind = WorkflowStepKind.Approval,
+                SubflowInstanceId = overrideTargetStep.SubflowInstanceId,
+                SubflowDomainId = overrideTargetStep.SubflowDomainId,
+                RoundIndex = Math.Max(1, run.CurrentRound),
+                GlobalAttempt = appAttempt,
+                LoopIteration = 0,
+                StepToken = WorkflowIdGenerator.NewStepToken(),
+                Status = WorkflowStepExecutionStatus.Completed,
+                CandidateFingerprint = candidateFingerprint,
+                Verdict = "approved",
+                NextStepId = nextActiveStep.Id,
+                TransitionEdgeKind = WorkflowEdgeKind.OnApprove.ToString(),
+                Output = appOutput,
+                StartedAtUtc = now,
+                EndedAtUtc = now
+            };
+        }
+
+        bool passedPreDeliveryApproval = chainPreDeliveryApproval
+            || (escalatedStep.Kind == WorkflowStepKind.Approval && IsPreDeliveryApprovalTarget(graph, escalatedStep))
+            || (escalatedStep.Kind == WorkflowStepKind.Verify && IsPreDeliveryReviewGate(escalatedStep, overrideTargetStep));
+
+        run.CurrentStepId = nextActiveStep.Id;
+        run.ActiveSubflowDomainId = nextActiveStep.SubflowDomainId;
+        run.OutcomeSummary = null;
+        run.LastError = null;
+        run.CompletedAtUtc = null;
+        run.UpdatedAtUtc = now;
+
+        if (nextActiveStep.Kind == WorkflowStepKind.Parallel)
+        {
+            List<CompiledWorkflowParallelBranch> activeBranches = ResolveActiveParallelBranches(
+                run,
+                graph,
+                nextActiveStep,
+                out List<CompiledWorkflowParallelBranch> skippedBranches);
+            foreach (CompiledWorkflowParallelBranch sb in skippedBranches)
+            {
+                run.StepOutputs[sb.CompiledBranchId] = new WorkflowStepOutput
+                {
+                    StepId = sb.CompiledBranchId,
+                    GlobalAttempt = 0,
+                    LoopIteration = 0,
+                    Summary = $"并行分支 '{sb.BranchId}' 因 when 条件跳过。",
+                    Verdict = "skipped"
+                };
+            }
+
+            if (activeBranches.Count == 0)
+            {
+                return new WorkflowEscalationOverrideResult(
+                    false,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    [new WorkflowDiagnostic("PARALLEL_NO_ACTIVE_BRANCHES", $"下游并行步骤 '{nextActiveStep.Id}' 无活跃分支，无法放行。")]);
+            }
+
+            (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDir) =
+                ActivateParallelStep(run, graph, nextActiveStep, activeBranches, ref seq, now);
+
+            return new WorkflowEscalationOverrideResult(
+                true,
+                run,
+                overrideExec,
+                autoApprovedExec,
+                parentExec,
+                parallelDir,
+                [],
+                branchExecs,
+                passedPreDeliveryApproval);
+        }
+
+        int nextAttempt = run.StepGlobalAttempts.TryGetValue(nextActiveStep.Id, out int prevNext) ? prevNext + 1 : 1;
+        run.StepGlobalAttempts[nextActiveStep.Id] = nextAttempt;
+        run.StepDomainAttempts[nextActiveStep.Id] = run.StepDomainAttempts.TryGetValue(nextActiveStep.Id, out int prevNextDom) ? prevNextDom + 1 : 1;
+        run.TotalStepsExecuted++;
+
+        string nextLoopKey = BuildLoopKey(nextActiveStep.SubflowDomainId, nextActiveStep.Id);
+        int nextLoopIter = run.LoopDomainIterations.TryGetValue(nextLoopKey, out int nli) ? nli : 0;
+
+        string nextExecId = WorkflowIdGenerator.NewExecutionId();
+        string nextToken = WorkflowIdGenerator.NewStepToken();
+        string? nextNonce = nextActiveStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
+
+        run.Status = MapStepToRunStatus(nextActiveStep);
+        run.CurrentExecutionId = nextExecId;
+        run.CurrentStepToken = nextToken;
+        run.ApprovalNonce = nextNonce;
+
+        WorkflowStepExecutionRecord nextExec = new()
+        {
+            ExecutionId = nextExecId,
+            RunId = run.RunId,
+            Sequence = seq,
+            StepId = nextActiveStep.Id,
+            StepKind = nextActiveStep.Kind,
+            SubflowInstanceId = nextActiveStep.SubflowInstanceId,
+            SubflowDomainId = nextActiveStep.SubflowDomainId,
+            RoundIndex = Math.Max(1, run.CurrentRound),
+            GlobalAttempt = nextAttempt,
+            LoopIteration = nextLoopIter,
+            StepToken = nextToken,
+            Status = MapStepToExecutionStatus(nextActiveStep),
+            AdapterName = nextActiveStep.Adapter ?? run.AdapterName,
+            Model = ResolveStepExecutionModel(run, graph, nextActiveStep),
+            StartedAtUtc = now
+        };
+
+        return new WorkflowEscalationOverrideResult(
+            true,
+            run,
+            overrideExec,
+            autoApprovedExec,
+            nextExec,
+            BuildDirective(run, nextExec, nextActiveStep),
+            [],
+            NextBranchExecutions: null,
+            PassedPreDeliveryApproval: passedPreDeliveryApproval);
+    }
+
+    private static string? ResolveEscalatedStepId(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        IReadOnlyList<WorkflowStepExecutionRecord>? executions,
+        string? explicitFallbackStepId)
+    {
+        if (!string.IsNullOrWhiteSpace(run.CurrentStepId) && graph.FindStep(run.CurrentStepId) is not null)
+        {
+            return run.CurrentStepId.Trim();
+        }
+
+        if (executions is { Count: > 0 })
+        {
+            WorkflowStepExecutionRecord? directEscalation = executions
+                .OrderByDescending(e => e.Sequence)
+                .FirstOrDefault(e =>
+                    string.Equals(e.NextStepId, WorkflowTargets.Escalate, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(e.StepId)
+                    && graph.FindStep(e.StepId) is not null);
+            if (directEscalation is not null)
+            {
+                return directEscalation.StepId;
+            }
+
+            string? latestStep = executions
+                .OrderByDescending(e => e.Sequence)
+                .Select(e => e.StepId)
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id) && graph.FindStep(id) is not null);
+            if (!string.IsNullOrWhiteSpace(latestStep))
+            {
+                return latestStep;
+            }
+        }
+
+        return ResolveEscalatedFallbackStepId(run, graph, explicitFallbackStepId);
+    }
+
+    private static (string? TargetStepId, WorkflowEdgeKind EdgeKind) ResolveEscalationOverrideTarget(
+        CompiledWorkflowStep step,
+        CompiledWorkflowGraph graph)
+    {
+        (string? rawTarget, WorkflowEdgeKind edgeKind) = step.Kind switch
+        {
+            WorkflowStepKind.Verify => (step.OnPass, WorkflowEdgeKind.OnPass),
+            WorkflowStepKind.Approval => (step.OnApprove, WorkflowEdgeKind.OnApprove),
+            WorkflowStepKind.Agent or WorkflowStepKind.Parallel => (step.Next, WorkflowEdgeKind.Next),
+            WorkflowStepKind.Deliver => (step.Id, WorkflowEdgeKind.Next),
+            _ => (null, WorkflowEdgeKind.Next)
+        };
+
+        if (string.IsNullOrWhiteSpace(rawTarget)
+            || WorkflowTargets.IsBuiltinTerminal(rawTarget)
+            || rawTarget.StartsWith("$exit:", StringComparison.Ordinal)
+            || graph.FindStep(rawTarget) is null)
+        {
+            return (null, edgeKind);
+        }
+
+        return (rawTarget.Trim(), edgeKind);
+    }
+
+    private static string? ResolveEscalationRemediateTarget(
+        CompiledWorkflowStep step,
+        CompiledWorkflowGraph graph)
+    {
+        string? rawTarget = step.Kind switch
+        {
+            WorkflowStepKind.Verify => step.OnFail,
+            WorkflowStepKind.Approval => step.OnReject,
+            WorkflowStepKind.Deliver => step.OnMergeFail,
+            _ => null
+        };
+
+        if (string.IsNullOrWhiteSpace(rawTarget)
+            || WorkflowTargets.IsBuiltinTerminal(rawTarget)
+            || rawTarget.StartsWith("$exit:", StringComparison.Ordinal)
+            || graph.FindStep(rawTarget) is null)
+        {
+            return null;
+        }
+
+        return rawTarget.Trim();
+    }
+
+    private static bool IsPreDeliveryApprovalTarget(CompiledWorkflowGraph graph, CompiledWorkflowStep approvalStep)
+    {
+        if (approvalStep.Kind != WorkflowStepKind.Approval || string.IsNullOrWhiteSpace(approvalStep.OnApprove))
+        {
+            return false;
+        }
+
+        Dictionary<string, CompiledWorkflowStep> stepMap = graph.Steps.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        Queue<string> queue = new();
+        queue.Enqueue(approvalStep.OnApprove.Trim());
+
+        while (queue.Count > 0)
+        {
+            string curId = queue.Dequeue();
+            if (!visited.Add(curId) || !stepMap.TryGetValue(curId, out CompiledWorkflowStep? cur))
+            {
+                continue;
+            }
+
+            if (cur.Kind == WorkflowStepKind.Deliver
+                && cur.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly)
+            {
+                return true;
+            }
+
+            bool isWriteStep = cur.Kind == WorkflowStepKind.Agent
+                && (cur.EvidenceKind == WorkflowEvidenceKind.Code || cur.Workspace == WorkflowWorkspaceMode.Isolated);
+            if (isWriteStep)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in cur.OutgoingEdges)
+            {
+                if (edge.Kind is WorkflowEdgeKind.OnFail or WorkflowEdgeKind.OnReject or WorkflowEdgeKind.OnMaxIterations or WorkflowEdgeKind.OnMergeFail)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(edge.ToStepId) && stepMap.ContainsKey(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPreDeliveryReviewGate(CompiledWorkflowStep verifyStep, CompiledWorkflowStep overrideTargetStep)
+    {
+        bool hasReviewCheck = verifyStep.Checks.Any(c => c.Kind is WorkflowCheckKind.Verdict or WorkflowCheckKind.ReviewerIndependent);
+        return hasReviewCheck
+            && overrideTargetStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Approval;
+    }
+
+    private static List<string> CollectEscalationArtifactPaths(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        IReadOnlyList<WorkflowStepExecutionRecord>? executions,
+        CompiledWorkflowStep escalatedStep,
+        CompiledWorkflowStep? overrideTargetStep)
+    {
+        List<string> paths = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return;
+            }
+
+            string trimmed = rawPath.Trim();
+            if (trimmed.Contains("{{", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (seen.Add(trimmed))
+            {
+                paths.Add(trimmed);
+            }
+        }
+
+        if (executions is { Count: > 0 })
+        {
+            foreach (WorkflowStepExecutionRecord exec in executions.OrderByDescending(e => e.Sequence))
+            {
+                if (exec.Output is not null)
+                {
+                    TryAdd(exec.Output.ArtifactPath);
+                    foreach (string ap in exec.Output.Artifacts.Values)
+                    {
+                        TryAdd(ap);
+                    }
+                }
+            }
+        }
+
+        foreach (WorkflowStepOutput stepOut in run.StepOutputs.Values)
+        {
+            TryAdd(stepOut.ArtifactPath);
+            foreach (string ap in stepOut.Artifacts.Values)
+            {
+                TryAdd(ap);
+            }
+        }
+
+        if (overrideTargetStep is not null && overrideTargetStep.ArtifactPaths.Count > 0)
+        {
+            Dictionary<string, string> inputs;
+            try
+            {
+                inputs = string.IsNullOrWhiteSpace(run.InputsJson)
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : JsonSerializer.Deserialize<Dictionary<string, string>>(run.InputsJson, BoardJsonOptions.McpCompact)
+                      ?? new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+            catch
+            {
+                inputs = new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+            WorkflowTemplateContext ctx = new()
+            {
+                RunId = run.RunId,
+                WorkflowId = run.WorkflowId,
+                StorageDir = run.StorageDirPath ?? string.Empty,
+                RunRound = run.CurrentRound,
+                Inputs = inputs,
+                Steps = run.StepOutputs
+            };
+            foreach (string tpl in overrideTargetStep.ArtifactPaths)
+            {
+                TryAdd(WorkflowTemplateRenderer.Render(tpl, ctx));
+            }
+        }
+
+        _ = graph;
+        _ = escalatedStep;
+        return paths;
     }
 
     private static string? ResolveEscalatedFallbackStepId(

@@ -2418,6 +2418,37 @@ public sealed class WorkflowApplicationService
         };
     }
 
+    public static object? BuildEscalationPayload(WorkflowTaskRunSnapshot snapshot)
+    {
+        WorkflowEscalationSummary? summary = WorkflowRuntimeEngine.DescribeEscalation(
+            snapshot.Run,
+            snapshot.Graph,
+            snapshot.Executions);
+        if (summary is null)
+        {
+            return null;
+        }
+
+        return new
+        {
+            escalatedStepId = summary.EscalatedStepId,
+            escalatedStepTitle = summary.EscalatedStepTitle,
+            escalatedStepKind = summary.EscalatedStepKind,
+            reason = summary.Reason,
+            canApproveOverride = summary.CanApproveOverride,
+            overrideTargetStepId = summary.OverrideTargetStepId,
+            overrideTargetStepTitle = summary.OverrideTargetStepTitle,
+            autoApproveApprovalStepId = summary.AutoApproveApprovalStepId,
+            finalApproveTargetStepId = summary.FinalApproveTargetStepId,
+            finalApproveTargetStepTitle = summary.FinalApproveTargetStepTitle,
+            canRemediate = summary.CanRemediate,
+            remediateTargetStepId = summary.RemediateTargetStepId,
+            remediateTargetStepTitle = summary.RemediateTargetStepTitle,
+            artifactPaths = summary.ArtifactPaths,
+            storageDirPath = snapshot.Run.StorageDirPath
+        };
+    }
+
     public static object BuildSanitizedTaskBoundRunSnapshotPayload(WorkflowTaskRunSnapshot snapshot, string? repoId = null)
     {
         return new
@@ -2427,6 +2458,7 @@ public sealed class WorkflowApplicationService
             maxTotalSteps = snapshot.Graph.MaxTotalSteps,
             graphPreview = snapshot.Graph.BuildPreview(),
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            escalation = BuildEscalationPayload(snapshot),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
         };
     }
@@ -2445,6 +2477,7 @@ public sealed class WorkflowApplicationService
             graphPreview = snapshot.Graph.BuildPreview(),
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
             pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, repoId ?? snapshot.Run.RepoId, auditSource),
+            escalation = BuildEscalationPayload(snapshot),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
         };
     }
