@@ -1415,7 +1415,9 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$workflowId", (object?)item.WorkflowId ?? DBNull.Value);
         command.Parameters.AddWithValue("$workflowRunId", (object?)item.WorkflowRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("$waitKind", (int)item.WaitKind);
-        string? sessionRecordsJson = item.SessionRecords.Count > 0 ? JsonSerializer.Serialize(item.SessionRecords) : null;
+        string? sessionRecordsJson = item.SessionRecords.Count > 0
+            ? JsonSerializer.Serialize(item.SessionRecords.Select(PersistedTaskSessionRecord.FromModel).ToList())
+            : null;
         command.Parameters.AddWithValue("$sessionRecordsJson", (object?)sessionRecordsJson ?? DBNull.Value);
         string? workflowInputsJson = item.WorkflowInputs is { Count: > 0 } ? JsonSerializer.Serialize(item.WorkflowInputs) : null;
         command.Parameters.AddWithValue("$workflowInputsJson", (object?)workflowInputsJson ?? DBNull.Value);
@@ -1590,6 +1592,23 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         }
     }
 
+    private sealed record PersistedTaskSessionRecord(
+        string SessionId,
+        string AdapterName,
+        string Model,
+        string? StepId = null,
+        DateTimeOffset CreatedAtUtc = default,
+        string? Purpose = null,
+        bool IsReadOnly = false,
+        string? OrchestratorTokenHash = null)
+    {
+        public static PersistedTaskSessionRecord FromModel(TaskSessionRecord r) =>
+            new(r.SessionId, r.AdapterName, r.Model, r.StepId, r.CreatedAtUtc, r.Purpose, r.IsReadOnly, r.OrchestratorTokenHash);
+
+        public TaskSessionRecord ToModel() =>
+            new(SessionId, AdapterName, Model, StepId, CreatedAtUtc, Purpose, IsReadOnly, OrchestratorTokenHash);
+    }
+
     private List<TaskSessionRecord> ReadSessionRecordsJson(SqliteDataReader reader, int ordinal, long taskId)
     {
         if (reader.IsDBNull(ordinal))
@@ -1599,18 +1618,18 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
 
         try
         {
-            List<TaskSessionRecord>? parsed = JsonSerializer.Deserialize<List<TaskSessionRecord>>(reader.GetString(ordinal));
+            List<PersistedTaskSessionRecord>? parsed = JsonSerializer.Deserialize<List<PersistedTaskSessionRecord>>(reader.GetString(ordinal));
             if (parsed is null || parsed.Count == 0)
             {
                 return [];
             }
 
             List<TaskSessionRecord> result = new(parsed.Count);
-            foreach (TaskSessionRecord item in parsed)
+            foreach (PersistedTaskSessionRecord item in parsed)
             {
                 if (!string.IsNullOrWhiteSpace(item.SessionId))
                 {
-                    result.Add(item);
+                    result.Add(item.ToModel());
                 }
             }
             return result;

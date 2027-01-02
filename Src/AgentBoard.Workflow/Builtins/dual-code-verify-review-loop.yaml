@@ -173,7 +173,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮代码【评审员 A】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮代码【评审员 A】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`（R2+ 优先结合注入增量 Diff/`.patch` 复核）
           专项维度：规范一致性、类型/接口契约、边界与向后兼容、范围合规（AllowedScopes/ExcludedScopes）、测试覆盖与全 VCS/多 Harness 契约一致性。
 
@@ -209,7 +209,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮代码【评审员 B】（`{{subflow.instanceId}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮代码【评审员 B】（`{{subflow.instanceId}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`（R2+ 优先结合注入增量 Diff/`.patch` 复核）
           专项维度：并发可见性、锁序与死锁、状态持久化原子性、异常路径/副作用重入/资源释放、故障恢复边界及性能退化与隐藏逻辑回归。
 
@@ -245,7 +245,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮代码【独立综合单审】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮代码【独立综合单审】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，Candidate `{{steps.run_tests.candidateFingerprint}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`（R2+ 优先结合注入增量 Diff/`.patch` 复核）
           全维度覆盖：规范一致性/接口契约/向后兼容/范围合规（AllowedScopes/ExcludedScopes）/测试与全 VCS 多 Harness 一致性 + 并发可见性/锁序/状态一致性/持久化原子性 + 异常重入/资源释放/性能退化与逻辑回归。
 

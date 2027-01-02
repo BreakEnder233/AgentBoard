@@ -1654,6 +1654,111 @@ public sealed class WorkflowSessionSlotsAndDeltaReviewTests : IDisposable
         Assert.DoesNotContain(planImplRes.Diagnostics, d => d.Code == "SESSION_SLOT_WORKSPACE_MODE_PINGPONG");
     }
 
+    // 行为: Requeue 必须清理被取消会话对应的 SessionSlots 避免重排后复用已取消会话；评审步拉起失败时绝不可提前落盘 ReviewCheckpoints 导致重试收空 Diff；工作流完工后 Reopen 必须选择作者可写会话而非只读评审会话
+    [Fact]
+    public async Task RequeueClearsCancelledSlot_FailedReviewLaunchSkipsCheckpoint_AndWorkflowReopenPicksAuthor()
+    {
+        using Pkg2TestHarness h = new(Path.Combine(_tempRoot, "requeue-cp-reopen"));
+        const string yaml = """
+            schemaVersion: 1
+            id: requeue-cp-reopen
+            name: Requeue清槽、评审检查点后置与重开选作者测试
+            kind: workflow
+            entry: impl
+            maxTotalSteps: 20
+            steps:
+              - id: impl
+                kind: agent
+                workspace: isolated
+                session: reuse
+                sessionKey: author
+                evidenceKind: code
+                prompt: 实现功能
+                next: review
+              - id: review
+                kind: agent
+                workspace: read_only
+                session: reuse
+                sessionKey: reviewer
+                evidenceKind: review
+                includeDiff: since_last_review
+                prompt: 独立审查
+                next: deliver
+              - id: deliver
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("requeue-cp-reopen", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "Requeue与Reopen端到端防护",
+            WorkflowId = "repo:requeue-cp-reopen",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+        string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+        WorkflowRunRecord runImpl1 = h.WorkflowRepo.GetRun(runId)!;
+        string cancelledAuthorSid = runImpl1.SessionSlots["author"].SessionId;
+
+        // 1) Requeue 中止当前 impl 会话：SessionSlots["author"] 必须被清理，重排后拉起全新会话
+        await h.Coordinator.RequeueTaskAsync(task.Id, "模拟重置回排队", CancellationToken.None);
+        WorkflowRunRecord afterRequeue = h.WorkflowRepo.GetRun(runId)!;
+        Assert.False(afterRequeue.SessionSlots.ContainsKey("author"));
+
+        TaskItem claimedAgain = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimedAgain, CancellationToken.None);
+        WorkflowRunRecord runImpl2 = h.WorkflowRepo.GetRun(runId)!;
+        string liveAuthorSid = runImpl2.SessionSlots["author"].SessionId;
+        Assert.NotEqual(cancelledAuthorSid, liveAuthorSid);
+
+        // 2) 进入 review 时令拉起抛异常：ReviewCheckpoints 绝不可被提前写入
+        h.PrimaryAdapter.ThrowOnLaunchPredicate = req => req.SessionTitle.Contains("[Flow:review]", StringComparison.Ordinal);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = runImpl2.CurrentStepToken!,
+                Summary = "impl done"
+            }, CancellationToken.None));
+
+        WorkflowRunRecord afterReviewFail = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Empty(afterReviewFail.ReviewCheckpoints);
+
+        // 恢复拉起并 resume_failed_step，成功进入 review 后才应写入 ReviewCheckpoints
+        h.PrimaryAdapter.ThrowOnLaunchPredicate = null;
+        await h.Coordinator.RetryTaskAsync(task.Id, Enum_WorkflowRetryMode.ResumeFailedStep, CancellationToken.None, eventMessageOverride: "重试拉起 review");
+        TaskItem claimedReview = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimedReview, CancellationToken.None);
+
+        WorkflowRunRecord runReview = h.WorkflowRepo.GetRun(runId)!;
+        Assert.Equal("review", runReview.CurrentStepId);
+        string reviewerSid = runReview.SessionSlots["reviewer"].SessionId;
+        Assert.NotEqual(liveAuthorSid, reviewerSid);
+        Assert.True(runReview.ReviewCheckpoints.ContainsKey("review"));
+
+        // 3) 推进 review -> deliver 完工（此时 task.SessionId 停留在只读 reviewerSid）
+        Assert.True((await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = runReview.CurrentStepToken!,
+            Summary = "review pass",
+            Verdict = "pass"
+        }, CancellationToken.None)).Succeeded);
+
+        TaskItem doneTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Done, doneTask.Status);
+        Assert.Equal(reviewerSid, doneTask.SessionId);
+        Assert.True(doneTask.SessionLaunchedReadOnly);
+
+        // 执行 Reopen：必须精准选中可写作者 liveAuthorSid，绝不能把只读评审 reviewerSid 当作者续跑！
+        TaskItem reopened = await h.Coordinator.ReopenTaskAsync(task.Id, "返工修复缺陷", resumePreviousSession: true, cancellationToken: CancellationToken.None);
+        Assert.Equal(liveAuthorSid, reopened.ReopenResumeSessionId);
+        Assert.NotEqual(reviewerSid, reopened.ReopenResumeSessionId);
+    }
+
     private static void ClearReadOnlyAttributes(string root)
     {
         foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))

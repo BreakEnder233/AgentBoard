@@ -108,6 +108,7 @@ public static class WorkflowPromptComposer
 
         Dictionary<string, string> rootInputs = ResolveRootInputs(run, graph);
         int globalAttempt = run.StepGlobalAttempts.TryGetValue(step.Id, out int ga) ? ga : 1;
+        int domainAttempt = run.StepDomainAttempts.TryGetValue(step.Id, out int da) && da > 0 ? da : globalAttempt;
         string loopKey = WorkflowRuntimeEngine.BuildLoopKey(step.SubflowDomainId, step.Id);
         int loopIteration = run.LoopDomainIterations.TryGetValue(loopKey, out int li) ? li : 0;
 
@@ -150,6 +151,7 @@ public static class WorkflowPromptComposer
                     ? domain.ParentDomainId
                     : ResolveSafeWorkflowBareId(graph.WorkflowId),
                 StepGlobalAttempt = globalAttempt,
+                StepDomainAttempt = domainAttempt,
                 StepLoopIteration = loopIteration,
                 AuditSubagentGuidance = options.AuditSubagentGuidance,
                 SubagentGuidance = options.SubagentGuidance,
@@ -188,6 +190,7 @@ public static class WorkflowPromptComposer
                 ? step.SubflowInstanceId
                 : fallbackInstanceId,
             StepGlobalAttempt = globalAttempt,
+            StepDomainAttempt = domainAttempt,
             StepLoopIteration = loopIteration,
             AuditSubagentGuidance = options.AuditSubagentGuidance,
             SubagentGuidance = options.SubagentGuidance,
@@ -958,7 +961,7 @@ public static class WorkflowPromptComposer
             return string.Empty;
         }
 
-        const int maxDirectiveBytes = 480;
+        const int maxDirectiveBytes = 2048;
         StringBuilder sb = new();
         int usedBytes = 0;
 

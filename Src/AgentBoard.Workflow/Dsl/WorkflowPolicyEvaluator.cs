@@ -1220,7 +1220,16 @@ public static class WorkflowPolicyEvaluator
                 }
             }
 
-            // 4) 领域能力（排除 code_verify / independent_review）：仅认 trustLevel ∈ {builtin, verified} Subflow 的非失败出口边
+            // 3.5) kind: approval -> human_approval（仅沿 OnApprove 边授予）
+            if (step.Kind == WorkflowStepKind.Approval)
+            {
+                foreach (CfgEdge edge in outgoing.Where(e => e.Kind == WorkflowEdgeKind.OnApprove))
+                {
+                    Grant(edge, WorkflowPolicyCapabilities.HumanApproval);
+                }
+            }
+
+            // 4) 领域能力（排除 code_verify / independent_review / human_approval）：仅认 trustLevel ∈ {builtin, verified} Subflow 的非失败出口边
             if (!string.IsNullOrWhiteSpace(step.SubflowDomainId)
                 && graph.SubflowDomains.TryGetValue(step.SubflowDomainId, out CompiledSubflowDomain? domain)
                 && domain.Brick?.Capabilities is { Count: > 0 }

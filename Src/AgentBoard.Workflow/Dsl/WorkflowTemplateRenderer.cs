@@ -13,6 +13,7 @@ public static class WorkflowTemplateRenderer
         "step.id",
         "step.localId",
         "step.globalAttempt",
+        "step.domainAttempt",
         "step.loopIteration",
         "run.id",
         "run.storageDir",
@@ -238,6 +239,7 @@ public sealed class WorkflowTemplateContext
     public string StepLocalId { get; init; } = string.Empty;
     public string SubflowInstanceId { get; init; } = string.Empty;
     public int StepGlobalAttempt { get; init; }
+    public int StepDomainAttempt { get; init; }
     public int StepLoopIteration { get; init; }
     public string AuditSubagentGuidance { get; init; } = string.Empty;
     public string SubagentGuidance { get; init; } = string.Empty;
@@ -265,6 +267,10 @@ public sealed class WorkflowTemplateContext
                 return true;
             case "step.globalAttempt":
                 value = StepGlobalAttempt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case "step.domainAttempt":
+                value = (StepDomainAttempt > 0 ? StepDomainAttempt : StepGlobalAttempt)
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture);
                 return true;
             case "step.loopIteration":
                 value = StepLoopIteration.ToString(System.Globalization.CultureInfo.InvariantCulture);

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace AgentBoard.Core.Models;
 
 /// <summary>
@@ -9,4 +11,6 @@ public sealed record TaskSessionRecord(
     string Model,
     string? StepId = null,
     DateTimeOffset CreatedAtUtc = default,
-    string? Purpose = null);
+    string? Purpose = null,
+    bool IsReadOnly = false,
+    [property: JsonIgnore] string? OrchestratorTokenHash = null);

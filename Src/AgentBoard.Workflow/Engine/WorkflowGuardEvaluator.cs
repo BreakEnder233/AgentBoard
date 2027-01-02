@@ -46,6 +46,7 @@ public sealed class WorkflowCheckEvaluationContext
     public string? CurrentSessionId { get; init; }
     public string? ImplementationSessionId { get; init; }
     public string? ImplementationStepId { get; init; }
+    public IReadOnlySet<string>? ImplementationSessionIds { get; init; }
     public IReadOnlyDictionary<string, string?>? StepSessionIds { get; init; }
     public IReadOnlyDictionary<string, string?>? StepCandidateFingerprints { get; init; }
     public IReadOnlyDictionary<string, string?>? StepAuditorIds { get; init; }
@@ -1249,6 +1250,17 @@ public static partial class WorkflowGuardEvaluator
                 "REVIEWER_NOT_INDEPENDENT");
         }
 
+        if (string.IsNullOrWhiteSpace(item.AgainstStepId)
+            && context.ImplementationSessionIds is { Count: > 0 }
+            && context.ImplementationSessionIds.Contains(context.CurrentSessionId.Trim()))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                $"审查会话（{context.CurrentSessionId}）与本运行中的代码/写入实现会话复用了同一 SessionId，违反独立审查要求。",
+                "REVIEWER_NOT_INDEPENDENT");
+        }
+
         if (requireCandidateMatch)
         {
             string? reviewerFp = context.ReviewerCandidateFingerprint ?? context.ReviewedCandidateFingerprint;
@@ -1445,8 +1457,11 @@ public static partial class WorkflowGuardEvaluator
             }
 
             string trimmedRevSession = revSessionId.Trim();
-            if (!string.IsNullOrWhiteSpace(implSessionId)
-                && string.Equals(trimmedRevSession, implSessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+            if ((!string.IsNullOrWhiteSpace(implSessionId)
+                    && string.Equals(trimmedRevSession, implSessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+                || (string.IsNullOrWhiteSpace(item.AgainstStepId)
+                    && context.ImplementationSessionIds is { Count: > 0 }
+                    && context.ImplementationSessionIds.Contains(trimmedRevSession)))
             {
                 return new WorkflowCheckItemOutcome(
                     WorkflowCheckKind.ReviewerIndependent,

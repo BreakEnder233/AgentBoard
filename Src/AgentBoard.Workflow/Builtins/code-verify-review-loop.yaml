@@ -99,7 +99,7 @@ steps:
     governanceBridge: record_review
     includeDiff: since_last_review
     prompt: |
-      你正在对已通过托管测试的干净候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮独立代码审查（上限 {{inputs.maxReviewRounds}} 轮）。
+      你正在对已通过托管测试的干净候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.domainAttempt}} 轮独立代码审查（上限 {{inputs.maxReviewRounds}} 轮）。
 
       审查准则：{{inputs.criteria}}
 

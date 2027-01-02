@@ -11,6 +11,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Protocol;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Server.Services;
@@ -54,6 +55,7 @@ public sealed class ParentEscalationCoordinator : IDisposable
     private readonly TaskLedgerService? _ledgerService;
     private readonly IWorkflowRunRepository? _workflowRunRepository;
     private readonly TaskSteeringService? _steeringService;
+    private readonly string? _userHomeDirectory;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly CancellationToken _disposeToken;
     private int _disposed;
@@ -161,7 +163,8 @@ public sealed class ParentEscalationCoordinator : IDisposable
         IVcsWorkspaceProvider? vcsProvider = null,
         TaskLedgerService? ledgerService = null,
         IWorkflowRunRepository? workflowRunRepository = null,
-        TaskSteeringService? steeringService = null)
+        TaskSteeringService? steeringService = null,
+        string? userHomeDirectory = null)
     {
         _ = wakeHub;
         _boardService = boardService;
@@ -175,6 +178,7 @@ public sealed class ParentEscalationCoordinator : IDisposable
         _ledgerService = ledgerService;
         _workflowRunRepository = workflowRunRepository;
         _steeringService = steeringService;
+        _userHomeDirectory = string.IsNullOrWhiteSpace(userHomeDirectory) ? null : Path.GetFullPath(userHomeDirectory.Trim());
         _disposeToken = _disposeCts.Token;
     }
 
@@ -2096,12 +2100,19 @@ public sealed class ParentEscalationCoordinator : IDisposable
                 ? $"已自动拉起父单仲裁会话（{launched.SessionId}，适配器：{adapter.Name}）评估子工单 #{escalation.ChildTaskId}。"
                 : $"原设计师会话不可直接追发，已自动拉起父单仲裁会话（{launched.SessionId}）评估子工单 #{escalation.ChildTaskId}。";
 
+        (string arbPlaintextToken, string arbTokenHash) = OrchestratorTokenHelper.IssueToken();
         _boardService.RegisterAssociatedSession(
             parent.Id,
             launched.SessionId,
             launchNotice,
             adapterName: adapter.Name,
-            purpose: "Arbitration");
+            purpose: "Arbitration",
+            orchestratorTokenHash: arbTokenHash);
+        TryProvisionLocalArbitrationOrchestratorToken(
+            launched.SessionId,
+            _boardService.Config.RepositoryId,
+            parent.Id,
+            arbPlaintextToken);
         _boardService.AppendTaskNotice(
             escalation.ChildTaskId,
             $"已自动拉起父单 #{parent.Id} 仲裁会话进行评估裁决，请等待裁决结果。");
@@ -2112,6 +2123,97 @@ public sealed class ParentEscalationCoordinator : IDisposable
             launched.SessionId,
             escalation.ChildTaskId);
         return true;
+    }
+
+    private static readonly Lock ArbitrationTokenStoreLock = new();
+
+    private void TryProvisionLocalArbitrationOrchestratorToken(
+        string sessionId,
+        string repoId,
+        long parentTaskId,
+        string plaintextToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(plaintextToken))
+        {
+            return;
+        }
+
+        try
+        {
+            string? explicitHome = _userHomeDirectory;
+            if (string.IsNullOrWhiteSpace(explicitHome))
+            {
+                explicitHome = Environment.GetEnvironmentVariable(ProtocolConsts.ENV_USER_HOME);
+            }
+            if (string.IsNullOrWhiteSpace(explicitHome))
+            {
+                explicitHome = Environment.GetEnvironmentVariable(ProtocolConsts.ENV_HOME);
+            }
+            if (string.IsNullOrWhiteSpace(explicitHome))
+            {
+                return;
+            }
+
+            string userHome = Path.GetFullPath(explicitHome.Trim());
+            string storePath = Path.Combine(userHome, ProtocolConsts.ORCHESTRATOR_TOKENS_FILE_NAME);
+
+            lock (ArbitrationTokenStoreLock)
+            {
+                Directory.CreateDirectory(userHome);
+                CliOrchestratorTokenStoreDto store = new();
+                if (File.Exists(storePath))
+                {
+                    try
+                    {
+                        string existingJson = File.ReadAllText(storePath, Encoding.UTF8);
+                        store = JsonSerializer.Deserialize(existingJson, CliProtocolJsonContext.Default.CliOrchestratorTokenStoreDto)
+                            ?? new CliOrchestratorTokenStoreDto();
+                        store.BySession ??= new Dictionary<string, List<CliOrchestratorTokenEntryDto>>(StringComparer.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        store = new CliOrchestratorTokenStoreDto();
+                    }
+                }
+
+                string sessionKey = sessionId.Trim();
+                List<CliOrchestratorTokenEntryDto> entries;
+                if (store.BySession.TryGetValue(sessionKey, out List<CliOrchestratorTokenEntryDto>? existingBucket)
+                    && existingBucket is not null)
+                {
+                    entries = existingBucket;
+                }
+                else
+                {
+                    entries = [];
+                    store.BySession[sessionKey] = entries;
+                }
+
+                entries.RemoveAll(e =>
+                    string.Equals(e.Token, plaintextToken, StringComparison.Ordinal)
+                    || e.TaskId == parentTaskId);
+                entries.Add(new CliOrchestratorTokenEntryDto
+                {
+                    Token = plaintextToken,
+                    RepoId = repoId,
+                    TaskId = parentTaskId,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow
+                });
+                if (entries.Count > 64)
+                {
+                    entries.RemoveRange(0, entries.Count - 64);
+                }
+
+                string serialized = JsonSerializer.Serialize(store, CliProtocolJsonContext.Default.CliOrchestratorTokenStoreDto);
+                string tmpPath = $"{storePath}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
+                File.Move(tmpPath, storePath, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "为父单 #{ParentTaskId} 仲裁会话 {SessionId} 写入本机协调者令牌缓存失败（不影响服务端哈希登记）", parentTaskId, sessionId);
+        }
     }
 
     private void RecordOrchestratorEventDispatched(

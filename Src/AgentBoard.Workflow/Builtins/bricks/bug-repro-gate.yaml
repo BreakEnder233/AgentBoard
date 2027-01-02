@@ -50,6 +50,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    sessionKey: author
     model: "{{inputs.reproModel}}"
     skills:
       - builtin:bug-reproducer

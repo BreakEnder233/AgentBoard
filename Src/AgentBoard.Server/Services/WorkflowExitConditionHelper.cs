@@ -24,7 +24,8 @@ public sealed record WorkflowExecutionHistoryScan(
     HashSet<string> PreviousAuditorIds,
     List<WorkflowStepExecutionRecord> CompletedVerifyTestQueueExecs,
     Dictionary<string, string?>? StepCandidateFingerprints = null,
-    Dictionary<string, string?>? StepAuditorIds = null);
+    Dictionary<string, string?>? StepAuditorIds = null,
+    HashSet<string>? ImplementationSessionIds = null);
 
 /// <summary>
 /// 从当前 advance 请求或历史最近完成步骤中统一提取的提交证据。
@@ -143,6 +144,8 @@ public static class WorkflowExitConditionHelper
         WorkflowStepExecutionRecord? latestCompleted = null;
         WorkflowStepExecutionRecord? latestCompletedReview = null;
         WorkflowStepExecutionRecord? latestCompletedImpl = null;
+        WorkflowStepExecutionRecord? latestNonReviewFallback = null;
+        HashSet<string> implementationSessionIds = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, string?> stepSessionIds = new(StringComparer.Ordinal);
         Dictionary<string, string?> stepCandidateFingerprints = new(StringComparer.Ordinal);
         Dictionary<string, string?> stepAuditorIds = new(StringComparer.Ordinal);
@@ -208,24 +211,44 @@ public static class WorkflowExitConditionHelper
                 {
                     latestCompletedReview = ex;
                 }
-                else if (exStep.EvidenceKind == WorkflowEvidenceKind.Code
-                    || exStep.Workspace == WorkflowWorkspaceMode.Isolated
-                    || !string.Equals(exStep.Id, currentStepId, StringComparison.Ordinal))
+                else
                 {
-                    latestCompletedImpl = ex;
+                    bool isWritableImpl = exStep.EvidenceKind == WorkflowEvidenceKind.Code
+                        || exStep.Workspace == WorkflowWorkspaceMode.Isolated;
+                    if (isWritableImpl)
+                    {
+                        latestCompletedImpl = ex;
+                        if (!string.IsNullOrWhiteSpace(ex.SessionId))
+                        {
+                            implementationSessionIds.Add(ex.SessionId.Trim());
+                        }
+                    }
+                    else if (!string.Equals(exStep.Id, currentStepId, StringComparison.Ordinal))
+                    {
+                        // 仅当整条运行历史无任何写入/代码实现步（如纯方案/只读文档流）时，回退至最近的非审查作者步，
+                        // 严禁用只读辅助步（如 upload_visual_proof / benchmark_atomic）覆写已存在的写码实现会话！
+                        latestNonReviewFallback = ex;
+                    }
                 }
             }
+        }
+
+        WorkflowStepExecutionRecord? effectiveImpl = latestCompletedImpl ?? latestNonReviewFallback;
+        if (implementationSessionIds.Count == 0 && !string.IsNullOrWhiteSpace(effectiveImpl?.SessionId))
+        {
+            implementationSessionIds.Add(effectiveImpl.SessionId.Trim());
         }
 
         return new WorkflowExecutionHistoryScan(
             latestCompleted,
             latestCompletedReview,
-            latestCompletedImpl,
+            effectiveImpl,
             stepSessionIds,
             previousAuditorIds,
             completedVerifyTestQueueExecs,
             stepCandidateFingerprints,
-            stepAuditorIds);
+            stepAuditorIds,
+            implementationSessionIds);
     }
 
     /// <summary>

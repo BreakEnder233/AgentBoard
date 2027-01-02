@@ -158,7 +158,7 @@ public static class OrchestratorAccessGuard
         }
 
         // 7) 校验不可伪造协调者能力令牌（恒定时间 SHA-256 哈希比对）
-        if (!VerifyOrchestratorCapabilityToken(caller.OrchestratorToken, targetTask, parentTask, runTokenHash))
+        if (!VerifyOrchestratorCapabilityToken(caller.OrchestratorToken, targetTask, parentTask, runTokenHash, callerSessionId))
         {
             throw new GovernanceGateException(
                 CliErrorCodes.ORCHESTRATOR_TOKEN_INVALID,
@@ -285,7 +285,8 @@ public static class OrchestratorAccessGuard
                 foreach (TaskSessionRecord rec in parentTask.SessionRecords)
                 {
                     if (!string.IsNullOrWhiteSpace(rec.SessionId)
-                        && IsOrchestratorSessionRecordPurpose(rec.Purpose)
+                        && (IsOrchestratorSessionRecordPurpose(rec.Purpose)
+                            || string.Equals(rec.Purpose?.Trim(), "Arbitration", StringComparison.OrdinalIgnoreCase))
                         && string.Equals(rec.SessionId.Trim(), callerSessionId, StringComparison.OrdinalIgnoreCase))
                     {
                         return OrchestratorIdentity.KindParentSession;
@@ -327,7 +328,8 @@ public static class OrchestratorAccessGuard
         string? plaintextToken,
         TaskItem targetTask,
         TaskItem? parentTask,
-        string? runTokenHash)
+        string? runTokenHash,
+        string? callerSessionId = null)
     {
         if (string.IsNullOrWhiteSpace(plaintextToken))
         {
@@ -353,6 +355,24 @@ public static class OrchestratorAccessGuard
             && OrchestratorTokenHelper.VerifyToken(plaintextToken, runTokenHash))
         {
             matched = true;
+        }
+
+        if (!matched
+            && parentTask?.SessionRecords is { Count: > 0 }
+            && !string.IsNullOrWhiteSpace(callerSessionId))
+        {
+            foreach (TaskSessionRecord rec in parentTask.SessionRecords)
+            {
+                if (!string.IsNullOrWhiteSpace(rec.SessionId)
+                    && string.Equals(rec.SessionId.Trim(), callerSessionId.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(rec.Purpose?.Trim(), "Arbitration", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(rec.OrchestratorTokenHash)
+                    && OrchestratorTokenHelper.VerifyToken(plaintextToken, rec.OrchestratorTokenHash))
+                {
+                    matched = true;
+                    break;
+                }
+            }
         }
 
         return matched;

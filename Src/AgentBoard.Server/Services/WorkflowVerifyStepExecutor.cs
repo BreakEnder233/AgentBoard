@@ -1136,6 +1136,7 @@ public sealed class WorkflowVerifyStepExecutor
             CurrentSessionId = reviewerSessionId,
             ImplementationSessionId = historyScan.LatestCompletedImpl?.SessionId,
             ImplementationStepId = historyScan.LatestCompletedImpl?.StepId,
+            ImplementationSessionIds = historyScan.ImplementationSessionIds,
             StepSessionIds = effectiveStepSessionIds,
             StepCandidateFingerprints = effectiveStepCandidateFingerprints,
             StepAuditorIds = historyScan.StepAuditorIds,

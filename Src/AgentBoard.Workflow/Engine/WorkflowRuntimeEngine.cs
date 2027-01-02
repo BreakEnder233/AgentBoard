@@ -328,6 +328,7 @@ public sealed class WorkflowRuntimeEngine
             TotalStepsExecuted = 0,
             CurrentRound = Math.Max(1, options.InitialRound),
             StepGlobalAttempts = new Dictionary<string, int>(StringComparer.Ordinal),
+            StepDomainAttempts = new Dictionary<string, int>(StringComparer.Ordinal),
             LoopDomainIterations = new Dictionary<string, int>(StringComparer.Ordinal),
             StepOutputs = new Dictionary<string, WorkflowStepOutput>(StringComparer.Ordinal),
             ActiveParallelBranches = [],
@@ -393,6 +394,7 @@ public sealed class WorkflowRuntimeEngine
                 run.ApprovalNonce = approvalNonce;
                 run.TotalStepsExecuted += 1;
                 run.StepGlobalAttempts[step.Id] = run.StepGlobalAttempts.TryGetValue(step.Id, out int prev) ? prev + 1 : 1;
+                run.StepDomainAttempts[step.Id] = run.StepDomainAttempts.TryGetValue(step.Id, out int prevDom) ? prevDom + 1 : 1;
 
                 WorkflowStepExecutionRecord exec = new()
                 {
@@ -1031,6 +1033,7 @@ public sealed class WorkflowRuntimeEngine
             run.RoundStartCheckpointId = null;
             run.ReviewCheckpoints.Clear();
             run.ReviewBranchStates.Clear();
+            run.StepDomainAttempts.Clear();
             List<string> reviewSlotKeys = run.SessionSlots
                 .Where(kv => kv.Value.IsReviewRole)
                 .Select(kv => kv.Key)
@@ -1085,6 +1088,7 @@ public sealed class WorkflowRuntimeEngine
 
                 int nextGlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int prevAttempt) ? prevAttempt + 1 : 1;
                 run.StepGlobalAttempts[nextStep.Id] = nextGlobalAttempt;
+                run.StepDomainAttempts[nextStep.Id] = run.StepDomainAttempts.TryGetValue(nextStep.Id, out int prevDomAttempt) ? prevDomAttempt + 1 : 1;
                 run.TotalStepsExecuted++;
 
                 string nextLoopKey = BuildLoopKey(nextStep.SubflowDomainId, nextStep.Id);
@@ -1232,6 +1236,7 @@ public sealed class WorkflowRuntimeEngine
     {
         int parentAttempt = run.StepGlobalAttempts.TryGetValue(parallelStep.Id, out int pPrev) ? pPrev + 1 : 1;
         run.StepGlobalAttempts[parallelStep.Id] = parentAttempt;
+        run.StepDomainAttempts[parallelStep.Id] = run.StepDomainAttempts.TryGetValue(parallelStep.Id, out int pDomPrev) ? pDomPrev + 1 : 1;
 
         string parentExecId = WorkflowIdGenerator.NewExecutionId();
         string parentToken = WorkflowIdGenerator.NewStepToken();
@@ -1260,6 +1265,7 @@ public sealed class WorkflowRuntimeEngine
         {
             int branchAttempt = run.StepGlobalAttempts.TryGetValue(branch.CompiledBranchId, out int bPrev) ? bPrev + 1 : 1;
             run.StepGlobalAttempts[branch.CompiledBranchId] = branchAttempt;
+            run.StepDomainAttempts[branch.CompiledBranchId] = run.StepDomainAttempts.TryGetValue(branch.CompiledBranchId, out int bDomPrev) ? bDomPrev + 1 : 1;
 
             string branchExecId = WorkflowIdGenerator.NewExecutionId();
             string branchToken = WorkflowIdGenerator.NewStepToken();
@@ -1771,16 +1777,44 @@ public sealed class WorkflowRuntimeEngine
 
         if (wasEscalated)
         {
-            // 从 Escalated（如双审/验证达到 maxIterations 升级）无损恢复时：
-            // 清零当前门禁循环域计数，若为带具体失败修订目标（如 revise / fix_tests）的 Verify 节点，直接切入修订步骤续跑，保留全部工作树、分支与前轮评审报告。
+            // 从 Escalated（如双审/验证/交付达到 maxIterations 升级）无损恢复时：
+            // 清零当前门禁循环域计数、域内步次计数与过期的审查分支/检查点状态；
+            // 若为带具体失败修订目标（Verify.onFail / Deliver.onMergeFail）的节点，直接切入修订步骤续跑，保留全部工作树、分支与前轮评审报告。
             string escalatedLoopKey = BuildLoopKey(step.SubflowDomainId, step.Id);
             run.LoopDomainIterations[escalatedLoopKey] = 0;
+
+            string? escalatedDomain = step.SubflowDomainId;
+            if (!string.IsNullOrWhiteSpace(escalatedDomain))
+            {
+                ClearDomainReviewAndAttemptStates(run, escalatedDomain);
+            }
+            else
+            {
+                run.StepDomainAttempts.Remove(step.Id);
+                run.ReviewCheckpoints.Remove(step.Id);
+                List<string> rootBranchKeys = run.ReviewBranchStates
+                    .Where(kv => string.IsNullOrWhiteSpace(kv.Value.SubflowDomainId))
+                    .Select(kv => kv.Key)
+                    .ToList();
+                foreach (string key in rootBranchKeys)
+                {
+                    run.ReviewBranchStates.Remove(key);
+                }
+            }
 
             if (step.Kind == WorkflowStepKind.Verify
                 && !string.IsNullOrWhiteSpace(step.OnFail)
                 && graph.FindStep(step.OnFail) is { } remediationStep)
             {
                 step = remediationStep;
+                run.CurrentStepId = step.Id;
+                run.ActiveSubflowDomainId = step.SubflowDomainId;
+            }
+            else if (step.Kind == WorkflowStepKind.Deliver
+                && !string.IsNullOrWhiteSpace(step.OnMergeFail)
+                && graph.FindStep(step.OnMergeFail) is { } mergeFixStep)
+            {
+                step = mergeFixStep;
                 run.CurrentStepId = step.Id;
                 run.ActiveSubflowDomainId = step.SubflowDomainId;
             }
@@ -1838,6 +1872,7 @@ public sealed class WorkflowRuntimeEngine
 
         int nextAttempt = run.StepGlobalAttempts.TryGetValue(step.Id, out int prev) ? prev + 1 : 1;
         run.StepGlobalAttempts[step.Id] = nextAttempt;
+        run.StepDomainAttempts[step.Id] = run.StepDomainAttempts.TryGetValue(step.Id, out int prevDomResume) ? prevDomResume + 1 : 1;
         run.TotalStepsExecuted++;
 
         string loopKey = BuildLoopKey(step.SubflowDomainId, step.Id);
@@ -2066,54 +2101,71 @@ public sealed class WorkflowRuntimeEngine
                 continue;
             }
 
-            // Entering subflow domain from outside -> reset LoopDomainIterations & domain review states!
+            // Entering subflow domain from outside -> reset LoopDomainIterations, StepDomainAttempts & domain review states!
             resetDomains.Add(domainId);
-            string exactPrefix = $"{domainId}::";
-            string nestedPrefix = $"{domainId}/";
-            string colonPrefix = $"{domainId}:";
-            List<string> keysToRemove = run.LoopDomainIterations.Keys
-                .Where(k => k.StartsWith(exactPrefix, StringComparison.Ordinal) || k.StartsWith(nestedPrefix, StringComparison.Ordinal))
-                .ToList();
-            foreach (string key in keysToRemove)
-            {
-                run.LoopDomainIterations.Remove(key);
-            }
-
-            List<string> reviewCpKeys = run.ReviewCheckpoints.Keys
-                .Where(k => string.Equals(k, domainId, StringComparison.Ordinal)
-                    || k.StartsWith(nestedPrefix, StringComparison.Ordinal)
-                    || k.StartsWith(colonPrefix, StringComparison.Ordinal))
-                .ToList();
-            foreach (string key in reviewCpKeys)
-            {
-                run.ReviewCheckpoints.Remove(key);
-            }
-
-            List<string> branchStateKeys = run.ReviewBranchStates
-                .Where(kv => string.Equals(kv.Value.SubflowDomainId, domainId, StringComparison.Ordinal)
-                    || (!string.IsNullOrEmpty(kv.Value.SubflowDomainId) && kv.Value.SubflowDomainId.StartsWith(nestedPrefix, StringComparison.Ordinal))
-                    || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal))
-                .Select(kv => kv.Key)
-                .ToList();
-            foreach (string key in branchStateKeys)
-            {
-                run.ReviewBranchStates.Remove(key);
-            }
-
-            List<string> reviewSlotKeys = run.SessionSlots
-                .Where(kv => kv.Value.IsReviewRole
-                    && (string.Equals(kv.Key, domainId, StringComparison.Ordinal)
-                        || kv.Key.StartsWith(colonPrefix, StringComparison.Ordinal)
-                        || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal)))
-                .Select(kv => kv.Key)
-                .ToList();
-            foreach (string key in reviewSlotKeys)
-            {
-                run.SessionSlots.Remove(key);
-            }
+            ClearDomainReviewAndAttemptStates(run, domainId);
         }
 
         return resetDomains;
+    }
+
+    private static void ClearDomainReviewAndAttemptStates(WorkflowRunRecord run, string domainId)
+    {
+        string exactPrefix = $"{domainId}::";
+        string nestedPrefix = $"{domainId}/";
+        string colonPrefix = $"{domainId}:";
+
+        List<string> keysToRemove = run.LoopDomainIterations.Keys
+            .Where(k => k.StartsWith(exactPrefix, StringComparison.Ordinal) || k.StartsWith(nestedPrefix, StringComparison.Ordinal))
+            .ToList();
+        foreach (string key in keysToRemove)
+        {
+            run.LoopDomainIterations.Remove(key);
+        }
+
+        List<string> domainAttemptKeys = run.StepDomainAttempts.Keys
+            .Where(k => string.Equals(k, domainId, StringComparison.Ordinal) || k.StartsWith(nestedPrefix, StringComparison.Ordinal))
+            .ToList();
+        foreach (string key in domainAttemptKeys)
+        {
+            run.StepDomainAttempts.Remove(key);
+        }
+
+        List<string> reviewCpKeys = run.ReviewCheckpoints.Keys
+            .Where(k => string.Equals(k, domainId, StringComparison.Ordinal)
+                || k.StartsWith(nestedPrefix, StringComparison.Ordinal)
+                || k.StartsWith(colonPrefix, StringComparison.Ordinal))
+            .ToList();
+        foreach (string key in reviewCpKeys)
+        {
+            run.ReviewCheckpoints.Remove(key);
+        }
+
+        List<string> branchStateKeys = run.ReviewBranchStates
+            .Where(kv => string.Equals(kv.Value.SubflowDomainId, domainId, StringComparison.Ordinal)
+                || (!string.IsNullOrEmpty(kv.Value.SubflowDomainId) && kv.Value.SubflowDomainId.StartsWith(nestedPrefix, StringComparison.Ordinal))
+                || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (string key in branchStateKeys)
+        {
+            run.ReviewBranchStates.Remove(key);
+        }
+
+        List<string> reviewSlotKeys = run.SessionSlots
+            .Where(kv => kv.Value.IsReviewRole
+                && (string.Equals(kv.Value.SubflowDomainId, domainId, StringComparison.Ordinal)
+                    || (!string.IsNullOrEmpty(kv.Value.SubflowDomainId) && kv.Value.SubflowDomainId.StartsWith(nestedPrefix, StringComparison.Ordinal))
+                    || string.Equals(kv.Key, domainId, StringComparison.Ordinal)
+                    || kv.Key.StartsWith(colonPrefix, StringComparison.Ordinal)
+                    || kv.Key.StartsWith(nestedPrefix, StringComparison.Ordinal)
+                    || string.Equals(kv.Key, "__implicit_review_readonly", StringComparison.Ordinal)))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (string key in reviewSlotKeys)
+        {
+            run.SessionSlots.Remove(key);
+        }
     }
 
     private static WorkflowRunStatus MapStepToRunStatus(CompiledWorkflowStep step) => step.Kind switch

@@ -127,6 +127,7 @@ steps:
           - failed
           - needs_changes
           - rejected
+          - blocked
         maxBlockingFindings: 0
         description: 仅当 Verdict 为 PASS 且 blockingFindings <= 0 时通过
     onPass: passed

@@ -305,10 +305,103 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             compiled.Graph.WorkflowId);
     }
 
-    private static bool ShouldEnforceReadOnlyBaselineGuard(CompiledWorkflowStep step)
+    private static bool ShouldEnforceReadOnlyBaselineGuard(CompiledWorkflowStep step, WorkflowWorkspaceMode effectiveWorkspace)
     {
-        return step.Workspace == WorkflowWorkspaceMode.ReadOnly
+        return effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly
             || step.Kind == WorkflowStepKind.Decision;
+    }
+
+    /// <summary>
+    /// 为工作流工单原单重开（reopen）精准解析历史可写作者会话 ID，
+    /// 绝不把只读独立评审会话或只读辅助步骤会话误当成可写作者热续跑。
+    /// </summary>
+    public string? TryResolvePreferredReopenAuthorSessionId(long taskId, string? workflowRunId)
+    {
+        WorkflowRunRecord? run = !string.IsNullOrWhiteSpace(workflowRunId)
+            ? _workflowRepository.GetRun(workflowRunId.Trim())
+            : _workflowRepository.GetLatestRunByTaskId(taskId);
+        if (run is null)
+        {
+            return null;
+        }
+
+        // 1. 优先非评审且非只读的显式 author 槽或最近使用的可写槽位
+        if (run.SessionSlots.TryGetValue("author", out WorkflowSessionSlot? authorSlot)
+            && !authorSlot.IsReviewRole
+            && authorSlot.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly
+            && !string.IsNullOrWhiteSpace(authorSlot.SessionId))
+        {
+            return authorSlot.SessionId.Trim();
+        }
+
+        WorkflowSessionSlot? latestWritableSlot = run.SessionSlots.Values
+            .Where(s => !s.IsReviewRole
+                && s.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly
+                && !string.IsNullOrWhiteSpace(s.SessionId))
+            .OrderByDescending(s => s.LastUsedAtUtc)
+            .FirstOrDefault();
+        if (latestWritableSlot is not null)
+        {
+            return latestWritableSlot.SessionId.Trim();
+        }
+
+        // 2. 回退：倒序扫描历史执行记录，按编译图筛选最近一次非只读且非评审的 Agent 施工步骤会话
+        CompiledWorkflowGraph? graph = null;
+        try
+        {
+            graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+        }
+        catch
+        {
+            // 编译图异常时安全降级返回 null（交由 TaskBoardService 兜底筛选）
+        }
+
+        if (graph is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
+        for (int i = executions.Count - 1; i >= 0; i--)
+        {
+            WorkflowStepExecutionRecord ex = executions[i];
+            if (string.IsNullOrWhiteSpace(ex.SessionId))
+            {
+                continue;
+            }
+
+            CompiledWorkflowStep? exStep = graph.FindStep(ex.StepId);
+            if (exStep is null || exStep.Kind != WorkflowStepKind.Agent)
+            {
+                continue;
+            }
+
+            if (exStep.Workspace == WorkflowWorkspaceMode.ReadOnly || IsIndependentReviewRoleStep(graph, exStep))
+            {
+                continue;
+            }
+
+            return ex.SessionId.Trim();
+        }
+
+        return null;
+    }
+
+    private static void RemoveSessionSlotsBySessionIds(WorkflowRunRecord run, IReadOnlySet<string> sessionIds)
+    {
+        if (sessionIds.Count == 0 || run.SessionSlots.Count == 0)
+        {
+            return;
+        }
+
+        List<string> staleSlotKeys = run.SessionSlots
+            .Where(kv => !string.IsNullOrWhiteSpace(kv.Value.SessionId) && sessionIds.Contains(kv.Value.SessionId.Trim()))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (string key in staleSlotKeys)
+        {
+            run.SessionSlots.Remove(key);
+        }
     }
 
     public void AttachTaskCoordinator(TaskExecutionCoordinator taskCoordinator)
@@ -1356,8 +1449,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ?? currentExecSnapshot.Model
                 ?? detail.Task.Model;
 
-            // 6-VCS InteractiveCli 只读步骤（含 kind: decision 默认只读防线）零篡改强校验：严禁在 read_only / decision 步骤改动源码树。
-            if (ShouldEnforceReadOnlyBaselineGuard(currentStep) && _governanceService is not null)
+            // 6-VCS InteractiveCli 只读步骤（含 kind: decision 与无隔离工作区的 inherit 默认只读防线）零篡改强校验：严禁在 read_only / decision 步骤改动源码树。
+            WorkflowWorkspaceMode advanceEffectiveWorkspace = currentStep.Workspace == WorkflowWorkspaceMode.Inherit
+                ? (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) ? WorkflowWorkspaceMode.Isolated : WorkflowWorkspaceMode.ReadOnly)
+                : currentStep.Workspace;
+            if (ShouldEnforceReadOnlyBaselineGuard(currentStep, advanceEffectiveWorkspace) && _governanceService is not null)
             {
                 string roScopeKey = $"wf:{initialRun.RunId}:{initialRun.CurrentExecutionId}";
                 ReadOnlyWorkspaceVerificationResult roCheck = _governanceService.VerifyReadOnlyWorkspaceUntampered(
@@ -2847,6 +2943,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 int expectedGraphVersion = run.GraphVersion;
                 string? prevExecId = run.CurrentExecutionId;
                 List<string> prevBranchIds = [];
+                HashSet<string> cancelledSlotSessions = new(StringComparer.OrdinalIgnoreCase);
 
                 // 终结当前执行记录及活跃并行分支为 Cancelled
                 if (!string.IsNullOrWhiteSpace(prevExecId))
@@ -2854,6 +2951,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     WorkflowStepExecutionRecord? prevExec = _workflowRepository.GetStepExecution(prevExecId);
                     if (prevExec is not null && !IsStepExecutionTerminal(prevExec))
                     {
+                        if (!string.IsNullOrWhiteSpace(prevExec.SessionId))
+                        {
+                            cancelledSlotSessions.Add(prevExec.SessionId.Trim());
+                        }
                         prevExec.Status = WorkflowStepExecutionStatus.Cancelled;
                         prevExec.Verdict = "cancelled";
                         prevExec.Error = effectiveReason;
@@ -2866,10 +2967,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 {
                     if (!ab.IsTerminal)
                     {
+                        if (!string.IsNullOrWhiteSpace(ab.SessionId))
+                        {
+                            cancelledSlotSessions.Add(ab.SessionId.Trim());
+                        }
                         prevBranchIds.Add(ab.ExecutionId);
                         WorkflowStepExecutionRecord? bExec = _workflowRepository.GetStepExecution(ab.ExecutionId);
                         if (bExec is not null && !IsStepExecutionTerminal(bExec))
                         {
+                            if (!string.IsNullOrWhiteSpace(bExec.SessionId))
+                            {
+                                cancelledSlotSessions.Add(bExec.SessionId.Trim());
+                            }
                             bExec.Status = WorkflowStepExecutionStatus.Cancelled;
                             bExec.Verdict = "cancelled";
                             bExec.Error = effectiveReason;
@@ -2878,6 +2987,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         }
                     }
                 }
+
+                RemoveSessionSlotsBySessionIds(run, cancelledSlotSessions);
 
                 run.ActiveParallelBranches.Clear();
                 run.ApprovalNonce = null;
@@ -3754,6 +3865,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         }
                     }
 
+                    RemoveSessionSlotsBySessionIds(activeRun, cancelledSessionIds);
                     _workflowRepository.UpdateRun(activeRun);
                 }
 
@@ -4946,16 +5058,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     stepAttempt: exec.GlobalAttempt,
                     cancellationToken: cancellationToken).ConfigureAwait(false)
                 : null;
-
-            if (hasActiveIsolatedWorkspace && step.IncludeDiff == WorkflowDiffMode.SinceLastReview)
-            {
-                await TrySaveReviewCheckpointSafeAsync(
-                    task,
-                    run,
-                    reviewScopeKey,
-                    exec.GlobalAttempt,
-                    cancellationToken).ConfigureAwait(false);
-            }
+            bool shouldSaveReviewCheckpointAfterCommit = hasActiveIsolatedWorkspace
+                && step.IncludeDiff == WorkflowDiffMode.SinceLastReview;
 
             // 2) 组装提示词（保留 HadWorktreeBeforeStep 触发首次 null → isolated 非 InPlace 自动升级 fresh，同时渲染新 worktreePath）
             (string? renderedStepAdapter, string? renderedStepModel) =
@@ -4980,15 +5084,20 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 diffMarkdownOverride: diffMarkdown,
                 steeringNotesOverride: consumedSteeringNotes);
 
+            // 运行期归一化残余 Inherit：有活跃隔离工作区视为 Isolated，否则严格收敛为 ReadOnly（绝不允许在主仓根目录获得无保护写权限）
+            WorkflowWorkspaceMode effectiveWorkspace = step.Workspace == WorkflowWorkspaceMode.Inherit
+                ? (hasActiveIsolatedWorkspace ? WorkflowWorkspaceMode.Isolated : WorkflowWorkspaceMode.ReadOnly)
+                : step.Workspace;
+
             // read_only 有活跃隔离工作区时直接观察 task.WorktreePath，否则观察 RepositoryRoot
-            string effectiveWorkingDir = step.Workspace switch
+            string effectiveWorkingDir = effectiveWorkspace switch
             {
                 WorkflowWorkspaceMode.ReadOnly => hasActiveIsolatedWorkspace ? worktreePath! : _boardService.Config.RepositoryRoot,
                 WorkflowWorkspaceMode.Isolated => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath! : _boardService.Config.RepositoryRoot,
                 _ => hasActiveIsolatedWorkspace ? worktreePath! : _boardService.Config.RepositoryRoot
             };
 
-            if (ShouldEnforceReadOnlyBaselineGuard(step))
+            if (ShouldEnforceReadOnlyBaselineGuard(step, effectiveWorkspace))
             {
                 _governanceService?.RecordReadOnlyWorkspaceBaseline(
                     task.Id,
@@ -5030,7 +5139,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 .Select(m => m.Id)
                 .Where(id => id > 0)
                 .ToList();
-            bool shouldConsumeUnreadOnSuccess = step.Workspace != WorkflowWorkspaceMode.ReadOnly
+            bool shouldConsumeUnreadOnSuccess = effectiveWorkspace != WorkflowWorkspaceMode.ReadOnly
                 && _messageService is not null
                 && injectedMessageIds.Count > 0;
 
@@ -5044,6 +5153,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 targetAdapterName,
                 effectiveModel,
                 effectiveWorkingDir,
+                effectiveWorkspace,
                 forceFreshSession,
                 isParallelBranch: false,
                 siblingClaimedSessionIds: null);
@@ -5053,12 +5163,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             // 原单重开热续跑（Option B · 工作流首步作者会话）：若当前为重开后首个可写非评审步骤且存在可安全续跑的原会话，优先热续跑并写入槽位。
             if (slotResolution.ReusableSlot is null
                 && !forceFreshSession
-                && step.Workspace != WorkflowWorkspaceMode.ReadOnly
+                && effectiveWorkspace != WorkflowWorkspaceMode.ReadOnly
                 && !slotResolution.IsReviewRole
                 && !string.IsNullOrWhiteSpace(task.ReopenResumeSessionId))
             {
                 string reopenSid = task.ReopenResumeSessionId.Trim();
-                bool canResume = adapter.CanResumeSessionInWorkingDirectory(reopenSid, effectiveWorkingDir);
+                string reopenAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, reopenSid);
+                bool adapterMatches = string.Equals(reopenAdapterName, targetAdapterName, StringComparison.OrdinalIgnoreCase);
+                bool canResume = adapterMatches && adapter.CanResumeSessionInWorkingDirectory(reopenSid, effectiveWorkingDir);
                 if (canResume && adapter.Capabilities.SupportsLiveProbe)
                 {
                     try
@@ -5080,11 +5192,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _boardService.ClearReopenResumeSessionId(task.Id);
                 if (canResume)
                 {
+                    // 原单重开属于全新工作流运行首步，发送完整 VolatileStepPrompt（含步级技能与退出门禁），绝不套用 2KB Delta 裁剪版
                     string reopenDeltaBody = BuildReuseDeltaBodyForStep(
                         composed,
                         stepActionFooter,
                         run.CurrentStepToken,
-                        resumeContextFooter);
+                        resumeContextFooter,
+                        useReuseDelta: false);
                     string reopenHeader =
                         $"[AgentBoard 工作流原单重开返工 #{Math.Max(1, task.ReopenCount)}] 工单 #{task.Id}（新运行 `{run.RunId}` / 步骤 `{step.Id}`）\n" +
                         $"- 打回原因：{(string.IsNullOrWhiteSpace(task.ReopenReason) ? "父单或人工打回精修" : task.ReopenReason.Trim())}\n" +
@@ -5124,7 +5238,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                 || latestRun.IsTerminal
                                 || latestExec is null
                                 || IsStepExecutionTerminal(latestExec)
-                                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
+                                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                                || latestTask is null
+                                || TaskStateMachine.IsTerminal(latestTask.Status)
+                                || (latestTask.Status == Enum_TaskStatus.Waiting && latestTask.WaitKind == Enum_WaitKind.UserPaused))
                             {
                                 return (false, latestRun ?? run);
                             }
@@ -5141,11 +5258,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                 SessionId = reopenSid,
                                 AdapterName = targetAdapterName,
                                 WorkingDir = effectiveWorkingDir,
-                                WorkspaceMode = step.Workspace,
+                                WorkspaceMode = effectiveWorkspace,
                                 Model = effectiveModel,
                                 TurnCount = 1,
                                 StablePrefixSha256 = slotResolution.StablePrefixSha256,
                                 IsReviewRole = false,
+                                SubflowDomainId = step.SubflowDomainId,
                                 CreatedAtUtc = now,
                                 LastUsedAtUtc = now
                             };
@@ -5155,14 +5273,19 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             latestRun.UpdatedAtUtc = now;
                             _workflowRepository.UpdateRun(latestRun);
 
-                            if (latestTask is not null && !TaskStateMachine.IsTerminal(latestTask.Status))
-                            {
-                                latestTask.SessionId = reopenSid;
-                                latestTask.SessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
-                                latestTask.SessionLaunchedReadOnly = false;
-                                latestTask.UpdatedAtUtc = now;
-                                repo.UpdateTask(latestTask);
-                            }
+                            latestTask.SessionId = reopenSid;
+                            latestTask.SessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
+                            latestTask.SessionLaunchedReadOnly = false;
+                            TaskBoardService.RecordReusedSessionInTransaction(
+                                latestTask,
+                                reopenSid,
+                                targetAdapterName,
+                                effectiveModel,
+                                step.Id,
+                                now,
+                                isReadOnly: false);
+                            latestTask.UpdatedAtUtc = now;
+                            repo.UpdateTask(latestTask);
 
                             repo.AppendEvent(
                                 task.Id,
@@ -5174,6 +5297,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                         if (updatedReopen)
                         {
+                            _sessionWorkingDirs[reopenSid] = effectiveWorkingDir;
+                            if (shouldSaveReviewCheckpointAfterCommit)
+                            {
+                                await TrySaveReviewCheckpointSafeAsync(task, currentRunReopen, reviewScopeKey, exec.GlobalAttempt, cancellationToken)
+                                    .ConfigureAwait(false);
+                            }
                             if (shouldConsumeUnreadOnSuccess)
                             {
                                 _messageService!.MarkMessagesRead(task.Id, injectedMessageIds);
@@ -5192,7 +5321,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 {
                     _boardService.AppendTaskNotice(
                         task.Id,
-                        $"工作流原单重开步骤 '{step.Id}' 无法热续跑原会话 {reopenSid}（适配器 {adapter.Name} 不支持或工作目录变更），已自动降级携带完整返工上下文冷启新会话。");
+                        $"工作流原单重开步骤 '{step.Id}' 无法热续跑原会话 {reopenSid}（适配器不匹配、不支持或工作目录变更），已自动降级携带完整返工上下文冷启新会话。");
                 }
             }
 
@@ -5209,7 +5338,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     reusableSlot.TurnCount + 1,
                     slotResolution.EffectiveMaxTurns,
                     reuseDeltaBodyPrompt,
-                    step.Workspace != WorkflowWorkspaceMode.ReadOnly ? injectedUnreadMessages : null);
+                    effectiveWorkspace != WorkflowWorkspaceMode.ReadOnly ? injectedUnreadMessages : null);
 
                 bool sent;
                 try
@@ -5241,7 +5370,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             || latestRun.IsTerminal
                             || latestExec is null
                             || IsStepExecutionTerminal(latestExec)
-                            || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
+                            || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                            || latestTask is null
+                            || TaskStateMachine.IsTerminal(latestTask.Status)
+                            || (latestTask.Status == Enum_TaskStatus.Waiting && latestTask.WaitKind == Enum_WaitKind.UserPaused))
                         {
                             return (false, latestRun ?? run);
                         }
@@ -5257,6 +5389,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             latestSlot.TurnCount++;
                             latestSlot.LastUsedAtUtc = now;
                             latestSlot.StablePrefixSha256 = slotResolution.StablePrefixSha256;
+                            if (string.IsNullOrWhiteSpace(latestSlot.SubflowDomainId) && !string.IsNullOrWhiteSpace(step.SubflowDomainId))
+                            {
+                                latestSlot.SubflowDomainId = step.SubflowDomainId;
+                            }
                         }
                         else
                         {
@@ -5266,11 +5402,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                 SessionId = reusableSlot.SessionId,
                                 AdapterName = targetAdapterName,
                                 WorkingDir = effectiveWorkingDir,
-                                WorkspaceMode = step.Workspace,
+                                WorkspaceMode = effectiveWorkspace,
                                 Model = effectiveModel,
                                 TurnCount = reusableSlot.TurnCount + 1,
                                 StablePrefixSha256 = slotResolution.StablePrefixSha256,
                                 IsReviewRole = slotResolution.IsReviewRole,
+                                SubflowDomainId = step.SubflowDomainId,
                                 CreatedAtUtc = reusableSlot.CreatedAtUtc,
                                 LastUsedAtUtc = now
                             };
@@ -5282,21 +5419,21 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         latestRun.UpdatedAtUtc = now;
                         _workflowRepository.UpdateRun(latestRun);
 
-                        if (latestTask is not null && !TaskStateMachine.IsTerminal(latestTask.Status))
-                        {
-                            string reusedStepTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
-                            bool isStepReadOnly = step.Workspace == WorkflowWorkspaceMode.ReadOnly;
-                            if (!string.Equals(latestTask.SessionId, reusableSlot.SessionId, StringComparison.Ordinal)
-                                || !string.Equals(latestTask.SessionTitle, reusedStepTitle, StringComparison.Ordinal)
-                                || latestTask.SessionLaunchedReadOnly != isStepReadOnly)
-                            {
-                                latestTask.SessionId = reusableSlot.SessionId;
-                                latestTask.SessionTitle = reusedStepTitle;
-                                latestTask.SessionLaunchedReadOnly = isStepReadOnly;
-                                latestTask.UpdatedAtUtc = now;
-                                repo.UpdateTask(latestTask);
-                            }
-                        }
+                        string reusedStepTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(latestTask, step.LocalStepId);
+                        bool isStepReadOnly = effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly;
+                        latestTask.SessionId = reusableSlot.SessionId;
+                        latestTask.SessionTitle = reusedStepTitle;
+                        latestTask.SessionLaunchedReadOnly = isStepReadOnly;
+                        TaskBoardService.RecordReusedSessionInTransaction(
+                            latestTask,
+                            reusableSlot.SessionId,
+                            targetAdapterName,
+                            effectiveModel,
+                            step.Id,
+                            now,
+                            isReadOnly: isStepReadOnly);
+                        latestTask.UpdatedAtUtc = now;
+                        repo.UpdateTask(latestTask);
 
                         repo.AppendEvent(
                             task.Id,
@@ -5308,6 +5445,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                     if (updated)
                     {
+                        _sessionWorkingDirs[reusableSlot.SessionId] = effectiveWorkingDir;
+                        if (shouldSaveReviewCheckpointAfterCommit)
+                        {
+                            await TrySaveReviewCheckpointSafeAsync(task, currentRun, reviewScopeKey, exec.GlobalAttempt, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
                         if (shouldConsumeUnreadOnSuccess)
                         {
                             _messageService!.MarkMessagesRead(task.Id, injectedMessageIds);
@@ -5318,7 +5461,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     {
                         _resourceLockManager.ReleaseByExecution(run.RunId, exec.ExecutionId);
                         _logger.LogWarning(
-                            "工作流运行 {RunId} 步骤 '{StepId}'（Exec={ExecId}）在追发原会话期间已终结或步骤已切换，放弃覆盖写回",
+                            "工作流运行 {RunId} 步骤 '{StepId}'（Exec={ExecId}）在追发原会话期间已终结、暂停或步骤已切换，放弃覆盖写回",
                             run.RunId,
                             step.Id,
                             exec.ExecutionId);
@@ -5333,8 +5476,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             }
 
             // 4) 新开独立会话（fresh / 首次 null→isolated / 跨 Adapter / 跨 Model / 工作目录变更 / 槽位轮转 / 追发返回 false 透明冷启）
+            // 账本去重与防漏记：
+            // - 被轮转退役的旧槽记录一次 slot_rotate；
+            // - 若上一活跃会话 task.SessionId 与 retiredSlot 不同，且它不属于 run.SessionSlots 中仍在保活的槽位（如刚结束的 Fresh 审图会话），
+            //   则单独补记一次 handoff（避免既双计活跃槽、又在轮转时漏记上一轮 Fresh 会话）；
+            // - handoff 耗时以该会话对应的前序执行记录 StartedAtUtc 计算，而非刚被 wf advance 刷新的 task.UpdatedAtUtc。
+            HashSet<string> collectedSessionIds = new(StringComparer.OrdinalIgnoreCase);
             if (retiredSlotForUsage is not null && !string.IsNullOrWhiteSpace(retiredSlotForUsage.SessionId))
             {
+                string retiredSid = retiredSlotForUsage.SessionId.Trim();
+                collectedSessionIds.Add(retiredSid);
                 long retiredDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - retiredSlotForUsage.LastUsedAtUtc).TotalMilliseconds);
                 await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
                     _taskLedgerService,
@@ -5342,7 +5493,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     _logger,
                     task.Id,
                     retiredSlotForUsage.AdapterName,
-                    retiredSlotForUsage.SessionId,
+                    retiredSid,
                     retiredSlotForUsage.Model,
                     phase: $"workflow:{step.LocalStepId}:slot_rotate",
                     durationMs: retiredDurationMs,
@@ -5350,26 +5501,43 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     repoId: _boardService.Config.RepositoryId,
                     backfillShutdownToken: _disposeCts.Token).ConfigureAwait(false);
             }
-            else if (!string.IsNullOrWhiteSpace(task.SessionId))
+
+            if (!string.IsNullOrWhiteSpace(task.SessionId))
             {
-                long handoffDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - task.UpdatedAtUtc).TotalMilliseconds);
-                await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
-                    _taskLedgerService,
-                    _adapterRegistry,
-                    _logger,
-                    task.Id,
-                    TaskBoardService.ResolveCurrentSessionAdapter(task),
-                    task.SessionId,
-                    ResolveCurrentSessionModel(task),
-                    phase: $"workflow:{step.LocalStepId}:handoff",
-                    durationMs: handoffDurationMs,
-                    cancellationToken,
-                    repoId: _boardService.Config.RepositoryId,
-                    backfillShutdownToken: _disposeCts.Token).ConfigureAwait(false);
+                string prevSid = task.SessionId.Trim();
+                bool isStillActiveInSlot = run.SessionSlots.Values.Any(s =>
+                    !string.IsNullOrWhiteSpace(s.SessionId)
+                    && string.Equals(s.SessionId.Trim(), prevSid, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(retiredSlotForUsage?.SessionId?.Trim(), prevSid, StringComparison.OrdinalIgnoreCase));
+                if (!collectedSessionIds.Contains(prevSid) && !isStillActiveInSlot)
+                {
+                    DateTimeOffset prevStartedAt = _workflowRepository.GetStepExecutions(run.RunId)
+                        .Where(e => !string.Equals(e.ExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                            && !string.IsNullOrWhiteSpace(e.SessionId)
+                            && string.Equals(e.SessionId.Trim(), prevSid, StringComparison.OrdinalIgnoreCase))
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => e.StartedAtUtc)
+                        .FirstOrDefault();
+                    DateTimeOffset durationAnchor = prevStartedAt != default ? prevStartedAt : task.UpdatedAtUtc;
+                    long handoffDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - durationAnchor).TotalMilliseconds);
+                    await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+                        _taskLedgerService,
+                        _adapterRegistry,
+                        _logger,
+                        task.Id,
+                        TaskBoardService.ResolveCurrentSessionAdapter(task, prevSid),
+                        prevSid,
+                        ResolveCurrentSessionModel(task),
+                        phase: $"workflow:{step.LocalStepId}:handoff",
+                        durationMs: handoffDurationMs,
+                        cancellationToken,
+                        repoId: _boardService.Config.RepositoryId,
+                        backfillShutdownToken: _disposeCts.Token).ConfigureAwait(false);
+                }
             }
 
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
-            bool skipHydrationForDiffReview = step.Workspace == WorkflowWorkspaceMode.ReadOnly
+            bool skipHydrationForDiffReview = effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly
                 && step.EvidenceKind == WorkflowEvidenceKind.Review
                 && step.IncludeDiff != WorkflowDiffMode.None;
             HydratedContextPack? hydratedContext = skipHydrationForDiffReview
@@ -5390,15 +5558,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _boardService.Config,
                 step.Id,
                 volatileStepBodyPrompt,
-                worktreePath: step.Workspace == WorkflowWorkspaceMode.ReadOnly ? null : worktreePath,
-                branchName: step.Workspace == WorkflowWorkspaceMode.ReadOnly ? (hasActiveIsolatedWorkspace ? branchName : null) : branchName,
-                workspaceMode: step.Workspace.ToString().ToLowerInvariant(),
+                worktreePath: effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly ? null : worktreePath,
+                branchName: effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly ? (hasActiveIsolatedWorkspace ? branchName : null) : branchName,
+                workspaceMode: effectiveWorkspace.ToString().ToLowerInvariant(),
                 tagPromptHints: tagHints,
                 promptProfile: promptProfile,
                 hydratedContext: hydratedContext,
                 vcsCapabilities: _vcsProvider.Capabilities,
                 stableWorkflowPrefix: composed.StablePrefix,
-                readOnlyWorkingDir: step.Workspace == WorkflowWorkspaceMode.ReadOnly && hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
+                readOnlyWorkingDir: effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly && hasActiveIsolatedWorkspace ? effectiveWorkingDir : null,
                 externalTaskSpecPath: externalTaskSpecPath,
                 isReviewStep: step.EvidenceKind == WorkflowEvidenceKind.Review);
 
@@ -5417,7 +5585,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 RepositoryId = _boardService.Config.RepositoryId,
                 WorktreePath = effectiveWorkingDir,
                 ModelOverride = targetModelOverride,
-                ReadOnlyModeKind = step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                ReadOnlyModeKind = effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly
                     ? Enum_ReadOnlyModeKind.InteractiveCli
                     : Enum_ReadOnlyModeKind.None,
                 PromptTempDirectory = promptTempDir,
@@ -5434,7 +5602,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 : slotResolution.RejectionReason;
 
             DateTimeOffset boundAt = DateTimeOffset.UtcNow;
-            (bool updatedAfterLaunch, WorkflowRunRecord currentRunAfterLaunch, string? persistedSlotKey) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            (bool updatedAfterLaunch, WorkflowRunRecord currentRunAfterLaunch, string? persistedSlotKey, bool companionSlotApplied) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
                 WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
                 WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
@@ -5448,7 +5616,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     || TaskStateMachine.IsTerminal(latestTask.Status)
                     || (latestTask.Status == Enum_TaskStatus.Waiting && latestTask.WaitKind == Enum_WaitKind.UserPaused))
                 {
-                    return (false, latestRun ?? run, (string?)null);
+                    return (false, latestRun ?? run, (string?)null, false);
                 }
 
                 TaskBoardService.ApplyExecutionContextInTransaction(
@@ -5462,7 +5630,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     model: effectiveModel,
                     stepId: step.Id,
                     nowUtc: boundAt,
-                    sessionLaunchedReadOnly: step.Workspace == WorkflowWorkspaceMode.ReadOnly);
+                    sessionLaunchedReadOnly: effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly);
 
                 latestExec.SessionId = launched.SessionId;
                 latestExec.AdapterName = targetAdapterName;
@@ -5471,16 +5639,45 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _workflowRepository.UpdateStepExecution(latestExec);
 
                 string? writeSlotKey = null;
+                bool usedCompanion = slotResolution.UsedReadOnlyCompanionSlot;
                 if (shouldPersistSlot)
                 {
                     writeSlotKey = slotResolution.ResolvedSlotKey!;
                     // 并发/事务兜底：ReadOnly 步骤绝不覆写同一 slotKey 下已有的可写（非 ReadOnly）会话槽，防止乒乓击穿。
-                    if (step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                    if (effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly
                         && !writeSlotKey.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
                         && latestRun.SessionSlots.TryGetValue(writeSlotKey, out WorkflowSessionSlot? existingAtWrite)
                         && existingAtWrite.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly)
                     {
                         writeSlotKey += ReadOnlyCompanionSlotSuffix;
+                        usedCompanion = true;
+                    }
+                    // 对称保护：当可写步骤升级覆盖原 ReadOnly 主槽时，将原只读会话无损迁移至 `<key>::readonly`（若尚未存在），避免后续只读步二次冷启。
+                    else if (effectiveWorkspace != WorkflowWorkspaceMode.ReadOnly
+                        && !writeSlotKey.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
+                        && latestRun.SessionSlots.TryGetValue(writeSlotKey, out WorkflowSessionSlot? existingReadOnly)
+                        && existingReadOnly.WorkspaceMode == WorkflowWorkspaceMode.ReadOnly
+                        && !existingReadOnly.IsReviewRole)
+                    {
+                        string companionKey = writeSlotKey + ReadOnlyCompanionSlotSuffix;
+                        if (!latestRun.SessionSlots.ContainsKey(companionKey))
+                        {
+                            latestRun.SessionSlots[companionKey] = new WorkflowSessionSlot
+                            {
+                                SlotKey = companionKey,
+                                SessionId = existingReadOnly.SessionId,
+                                AdapterName = existingReadOnly.AdapterName,
+                                WorkingDir = existingReadOnly.WorkingDir,
+                                WorkspaceMode = existingReadOnly.WorkspaceMode,
+                                Model = existingReadOnly.Model,
+                                TurnCount = existingReadOnly.TurnCount,
+                                StablePrefixSha256 = existingReadOnly.StablePrefixSha256,
+                                IsReviewRole = false,
+                                SubflowDomainId = existingReadOnly.SubflowDomainId,
+                                CreatedAtUtc = existingReadOnly.CreatedAtUtc,
+                                LastUsedAtUtc = existingReadOnly.LastUsedAtUtc
+                            };
+                        }
                     }
 
                     latestRun.SessionSlots[writeSlotKey] = new WorkflowSessionSlot
@@ -5489,11 +5686,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         SessionId = launched.SessionId,
                         AdapterName = targetAdapterName,
                         WorkingDir = effectiveWorkingDir,
-                        WorkspaceMode = step.Workspace,
+                        WorkspaceMode = effectiveWorkspace,
                         Model = effectiveModel,
                         TurnCount = 1,
                         StablePrefixSha256 = slotResolution.StablePrefixSha256,
                         IsReviewRole = slotResolution.IsReviewRole,
+                        SubflowDomainId = step.SubflowDomainId,
                         CreatedAtUtc = boundAt,
                         LastUsedAtUtc = boundAt
                     };
@@ -5508,7 +5706,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         $"工作流步骤 '{step.Id}' 未复用角色槽位 '{displaySlotKey}'（原因：{effectiveMissReason}），已冷启新会话 {launched.SessionId}。",
                         $"StepId={step.Id}; SlotKey={displaySlotKey}; RejectionReason={effectiveMissReason}; SessionId={launched.SessionId}");
                 }
-                else if (slotResolution.UsedReadOnlyCompanionSlot && !string.IsNullOrWhiteSpace(writeSlotKey))
+                else if (usedCompanion && !string.IsNullOrWhiteSpace(writeSlotKey))
                 {
                     repo.AppendEvent(
                         task.Id,
@@ -5522,7 +5720,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 latestRun.Model = effectiveModel;
                 latestRun.UpdatedAtUtc = boundAt;
                 _workflowRepository.UpdateRun(latestRun);
-                return (true, latestRun, writeSlotKey);
+                return (true, latestRun, writeSlotKey, usedCompanion);
             }, r => r.Item1 ? $"workflow_step_dispatched:{taskId}" : null);
 
             if (updatedAfterLaunch)
@@ -5537,7 +5735,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         effectiveMissReason,
                         launched.SessionId);
                 }
-                else if (slotResolution.UsedReadOnlyCompanionSlot)
+                else if (companionSlotApplied)
                 {
                     _logger.LogInformation(
                         "工作流步骤 '{StepId}'（工单 #{TaskId}，ReadOnly）因主槽位已被可写会话占用，已隔离至只读伴生槽 '{SlotKey}'（SessionId={SessionId}）",
@@ -5548,6 +5746,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
 
                 _sessionWorkingDirs[launched.SessionId] = effectiveWorkingDir;
+                if (shouldSaveReviewCheckpointAfterCommit)
+                {
+                    await TrySaveReviewCheckpointSafeAsync(task, currentRunAfterLaunch, reviewScopeKey, exec.GlobalAttempt, cancellationToken)
+                        .ConfigureAwait(false);
+                }
                 if (shouldConsumeUnreadOnSuccess)
                 {
                     _messageService!.MarkMessagesRead(task.Id, injectedMessageIds);
@@ -5665,6 +5868,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         WorkflowRunRecord? run,
         CompiledWorkflowStep step,
         WorkflowTemplateContext templateContext,
+        WorkflowWorkspaceMode effectiveWorkspace,
         bool isParallelBranch,
         bool isReviewRole,
         out bool usedReadOnlyCompanionSlot)
@@ -5679,7 +5883,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             {
                 // 防乒乓覆写：若显式 sessionKey 已被可写（非 ReadOnly）会话占用，而当前步为 ReadOnly，
                 // 自动路由至独立的只读伴生槽 `<key>::readonly`，保留原可写槽不被覆写，同时让同类只读步跨轮自复用。
-                if (step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                if (effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly
                     && run is not null
                     && !rendered.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
                     && run.SessionSlots.TryGetValue(rendered, out WorkflowSessionSlot? existingPrimary)
@@ -5699,7 +5903,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             return null;
         }
 
-        if (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
+        if (effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly)
         {
             return isReviewRole ? "__implicit_review_readonly" : "__implicit_readonly";
         }
@@ -5748,10 +5952,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 currentStep,
                 _promptBuilder.BuildComposeOptions(task));
 
+            WorkflowWorkspaceMode selfRefreshEffectiveWorkspace = currentStep.Workspace == WorkflowWorkspaceMode.Inherit
+                ? (!string.IsNullOrWhiteSpace(task.WorktreePath) ? WorkflowWorkspaceMode.Isolated : WorkflowWorkspaceMode.ReadOnly)
+                : currentStep.Workspace;
             string? slotKey = ResolveEffectiveSlotKey(
                 initialRun,
                 currentStep,
                 stepTplCtx,
+                selfRefreshEffectiveWorkspace,
                 isParallelBranch: false,
                 isReviewRole: false,
                 out _);
@@ -5881,6 +6089,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string targetAdapterName,
         string effectiveModel,
         string effectiveWorkingDir,
+        WorkflowWorkspaceMode effectiveWorkspace,
         bool forceFreshSession,
         bool isParallelBranch,
         HashSet<string>? siblingClaimedSessionIds)
@@ -5890,6 +6099,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             run,
             step,
             composed.TemplateContext,
+            effectiveWorkspace,
             isParallelBranch,
             isReviewRole,
             out bool usedReadOnlyCompanionSlot);
@@ -5902,18 +6112,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "session_fresh_or_forced", usedReadOnlyCompanionSlot);
         }
 
-        // 条件 2: adapter.Capabilities.SupportsSessionResume == true
-        if (!adapter.Capabilities.SupportsSessionResume)
-        {
-            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "adapter_no_resume", usedReadOnlyCompanionSlot);
-        }
-
-        // 条件 3: resolvedSlotKey 非空且命中 run.SessionSlots
+        // 条件 2: resolvedSlotKey 非空且命中 run.SessionSlots（先于 adapter_no_resume 检查，避免不支持续跑的适配器在首次冷启时刷屏告警）
         if (string.IsNullOrWhiteSpace(resolvedSlotKey)
             || !run.SessionSlots.TryGetValue(resolvedSlotKey, out WorkflowSessionSlot? slot)
             || string.IsNullOrWhiteSpace(slot.SessionId))
         {
             return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "slot_miss", usedReadOnlyCompanionSlot);
+        }
+
+        // 条件 3: adapter.Capabilities.SupportsSessionResume == true
+        if (!adapter.Capabilities.SupportsSessionResume)
+        {
+            return new SlotResolutionResult(resolvedSlotKey, isReviewRole, effectiveMaxTurns, currentStablePrefixSha256, null, null, "adapter_no_resume", usedReadOnlyCompanionSlot);
         }
 
         // 条件 4: 有界轮转 slot.TurnCount < effectiveMaxTurns
@@ -5935,7 +6145,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         // 条件 7: ReadOnly/Writable 模式匹配且 WorkingDir 一致
-        bool workspaceModeMatch = (slot.WorkspaceMode == WorkflowWorkspaceMode.ReadOnly) == (step.Workspace == WorkflowWorkspaceMode.ReadOnly);
+        bool workspaceModeMatch = (slot.WorkspaceMode == WorkflowWorkspaceMode.ReadOnly) == (effectiveWorkspace == WorkflowWorkspaceMode.ReadOnly);
         bool workingDirMatch = UserBoardConfigStore.PathsEqual(slot.WorkingDir, effectiveWorkingDir);
         if (!workspaceModeMatch || !workingDirMatch)
         {
@@ -5985,9 +6195,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         ComposedWorkflowStepPrompt composed,
         string stepActionFooter,
         string? expectedStepToken,
-        string? resumeContextFooter)
+        string? resumeContextFooter,
+        bool useReuseDelta = true)
     {
-        string core = !string.IsNullOrWhiteSpace(composed.ReuseDeltaVolatileStepPrompt)
+        string core = useReuseDelta && !string.IsNullOrWhiteSpace(composed.ReuseDeltaVolatileStepPrompt)
             ? composed.ReuseDeltaVolatileStepPrompt
             : composed.VolatileStepPrompt;
 
@@ -6237,15 +6448,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 
-            if (hasActiveIsolatedWorkspace && diffCacheByMode.ContainsKey(WorkflowDiffMode.SinceLastReview))
-            {
-                await TrySaveReviewCheckpointSafeAsync(
-                    task,
-                    run,
-                    parallelReviewScopeKey,
-                    parentExec.GlobalAttempt,
-                    cancellationToken).ConfigureAwait(false);
-            }
+            bool shouldSaveParallelReviewCheckpointAfterCommit = hasActiveIsolatedWorkspace
+                && diffCacheByMode.ContainsKey(WorkflowDiffMode.SinceLastReview);
 
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
             bool anyBranchNeedsHydration = resolvedBranches.Any(rb =>
@@ -6355,6 +6559,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     rb.AdapterName,
                     rb.Model,
                     effectiveWorkingDir,
+                    WorkflowWorkspaceMode.ReadOnly,
                     forceFreshSession,
                     isParallelBranch: true,
                     siblingClaimedSessionIds: siblingClaimedSessionIds);
@@ -6495,7 +6700,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     || IsStepExecutionTerminal(latestParent)
                     || !string.Equals(latestRun.CurrentExecutionId, parentExec.ExecutionId, StringComparison.Ordinal)
                     || latestTask is null
-                    || TaskStateMachine.IsTerminal(latestTask.Status))
+                    || TaskStateMachine.IsTerminal(latestTask.Status)
+                    || (latestTask.Status == Enum_TaskStatus.Waiting && latestTask.WaitKind == Enum_WaitKind.UserPaused))
                 {
                     return (false, latestRun ?? run);
                 }
@@ -6574,12 +6780,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             || !string.IsNullOrWhiteSpace(item.Plan.BranchDef.SessionKey))
                         {
                             string writeSlotKey = slotKey;
+                            bool usedBranchCompanion = item.Plan.SlotResolution.UsedReadOnlyCompanionSlot;
                             if (item.Plan.BranchDef.Workspace == WorkflowWorkspaceMode.ReadOnly
                                 && !writeSlotKey.EndsWith(ReadOnlyCompanionSlotSuffix, StringComparison.Ordinal)
                                 && latestRun.SessionSlots.TryGetValue(writeSlotKey, out WorkflowSessionSlot? existingAtWrite)
                                 && existingAtWrite.WorkspaceMode != WorkflowWorkspaceMode.ReadOnly)
                             {
                                 writeSlotKey += ReadOnlyCompanionSlotSuffix;
+                                usedBranchCompanion = true;
                             }
 
                             latestRun.SessionSlots[writeSlotKey] = new WorkflowSessionSlot
@@ -6593,6 +6801,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                 TurnCount = 1,
                                 StablePrefixSha256 = item.Plan.SlotResolution.StablePrefixSha256,
                                 IsReviewRole = item.Plan.SlotResolution.IsReviewRole,
+                                SubflowDomainId = item.Plan.BranchDef.SubflowDomainId,
                                 CreatedAtUtc = boundAt,
                                 LastUsedAtUtc = boundAt
                             };
@@ -6607,6 +6816,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                                     Enum_EventKind.SystemNotice,
                                     $"并行分支 '{item.Plan.BranchDef.CompiledBranchId}' 未复用角色槽位 '{writeSlotKey}'（原因：{branchMissReason}），已冷启新会话 {sid}。",
                                     $"StepId={item.Plan.BranchDef.CompiledBranchId}; SlotKey={writeSlotKey}; RejectionReason={branchMissReason}; SessionId={sid}");
+                            }
+                            else if (usedBranchCompanion)
+                            {
+                                repo.AppendEvent(
+                                    task.Id,
+                                    Enum_EventKind.SystemNotice,
+                                    $"并行分支 '{item.Plan.BranchDef.CompiledBranchId}'（只读）主槽位已被可写会话占用，已自动隔离至只读伴生槽 '{writeSlotKey}'（会话 {sid}）。",
+                                    $"StepId={item.Plan.BranchDef.CompiledBranchId}; SlotKey={writeSlotKey}; CompanionSlot=true; SessionId={sid}");
                             }
                         }
                     }
@@ -6637,6 +6854,15 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 foreach (ParallelBranchDispatchOutcome item in outcomes)
                 {
                     _sessionWorkingDirs[item.SessionId!] = effectiveWorkingDir;
+                }
+                if (shouldSaveParallelReviewCheckpointAfterCommit)
+                {
+                    await TrySaveReviewCheckpointSafeAsync(
+                        task,
+                        currentRunAfterLaunch,
+                        parallelReviewScopeKey,
+                        parentExec.GlobalAttempt,
+                        cancellationToken).ConfigureAwait(false);
                 }
                 StateProbe.UpdateFromRun(taskId, currentRunAfterLaunch, graph);
             }
@@ -7483,12 +7709,27 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         .OrderByDescending(e => e.Sequence)
                         .Select(e => e.StepId)
                         .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id) && compiledGraph.FindStep(id) is not null);
+
+                    // 清理失败执行记录所对应的故障会话槽，避免 resume_failed_step 再次追发到刚崩溃的会话
+                    HashSet<string> failedSessionIds = new(StringComparer.OrdinalIgnoreCase);
+                    if (!wasEscalated && !string.IsNullOrWhiteSpace(run.CurrentExecutionId))
+                    {
+                        WorkflowStepExecutionRecord? failedExec = existingExecs
+                            .FirstOrDefault(e => string.Equals(e.ExecutionId, run.CurrentExecutionId, StringComparison.Ordinal));
+                        if (!string.IsNullOrWhiteSpace(failedExec?.SessionId))
+                        {
+                            failedSessionIds.Add(failedExec.SessionId.Trim());
+                        }
+                    }
+
                     WorkflowStartResult resumed = _engine.ResumeFailedStep(run, compiledGraph, nextSeq, now, fallbackStepId);
                     if (!resumed.Succeeded || resumed.Run is null || resumed.InitialExecution is null)
                     {
                         throw new InvalidOperationException(
                             $"无法从失败/升级步骤恢复工作流 '{run.RunId}'：{FormatDiagnostics(resumed.Diagnostics)}");
                     }
+
+                    RemoveSessionSlotsBySessionIds(resumed.Run, failedSessionIds);
 
                     _workflowRepository.InsertStepExecution(resumed.InitialExecution);
                     if (resumed.BranchExecutions is { Count: > 0 })

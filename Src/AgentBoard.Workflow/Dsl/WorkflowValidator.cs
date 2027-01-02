@@ -2318,11 +2318,9 @@ public static partial class WorkflowValidator
 
         void TrackSlotWorkspace(string slotKey, string stepId, WorkflowWorkspaceMode workspace, WorkflowSessionMode session)
         {
-            if (session == WorkflowSessionMode.Fresh)
-            {
-                return;
-            }
-
+            // 注意：即使显式声明 session: fresh，只要同时配置了 sessionKey，运行期仍会写入对应槽位；
+            // 因此显式 sessionKey 步骤均须纳入读写乒乓校验。
+            _ = session;
             if (workspace is not (WorkflowWorkspaceMode.ReadOnly or WorkflowWorkspaceMode.Isolated))
             {
                 return;
@@ -2350,7 +2348,9 @@ public static partial class WorkflowValidator
             {
                 string key = step.SessionKey.Trim();
                 bool isIndependentReviewer =
-                    (step.Workspace == WorkflowWorkspaceMode.ReadOnly && step.EvidenceKind == WorkflowEvidenceKind.Review)
+                    (step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                        && (step.EvidenceKind == WorkflowEvidenceKind.Review
+                            || step.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit))
                     || multiReviewerStepIds.Contains(step.Id);
                 bool isAuthorRole =
                     step.Workspace == WorkflowWorkspaceMode.Isolated

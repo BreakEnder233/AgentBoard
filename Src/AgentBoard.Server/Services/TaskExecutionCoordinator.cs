@@ -2194,13 +2194,24 @@ public sealed class TaskExecutionCoordinator : IDisposable
         CancellationToken cancellationToken = default)
     {
         _ = cancellationToken;
+        string? preferredWorkflowAuthorSid = null;
+        if (resumePreviousSession && _workflowCoordinator is not null)
+        {
+            TaskItem? snapshot = _boardService.GetTaskDetail(taskId)?.Task;
+            if (snapshot is not null && snapshot.ExecutionMode == Enum_ExecutionMode.Workflow)
+            {
+                preferredWorkflowAuthorSid = _workflowCoordinator.TryResolvePreferredReopenAuthorSessionId(taskId, snapshot.WorkflowRunId);
+            }
+        }
+
         TaskItem reopened = _boardService.ReopenTask(
             taskId,
             reason,
             resumePreviousSession: resumePreviousSession,
             fromTaskId: fromTaskId,
             expectedRevision: expectedRevision,
-            actor: actor);
+            actor: actor,
+            preferredResumeSessionIdOverride: preferredWorkflowAuthorSid);
         return Task.FromResult(reopened);
     }
 

@@ -127,7 +127,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮【评审员 A】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮【评审员 A】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
           专项维度：规范一致性、类型/接口契约、参数/配置槽位与默认值兼容、范围边界（AllowedScopes/ExcludedScopes）及测试覆盖与可验证性。
 
@@ -163,7 +163,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮【评审员 B】（`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮【评审员 B】（`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
           专项维度：并发可见性、锁序与死锁、跨线程/跨轮状态一致性与持久化原子性、异常路径/副作用重入/资源释放、性能退化与内存分配放大。
 
@@ -199,7 +199,7 @@ steps:
         governanceBridgeEnabled: "{{inputs.recordReviewOnPass}}"
         includeDiff: "{{inputs.includeDiff}}"
         prompt: |
-          第 {{step.globalAttempt}} 轮【独立综合单审】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+          第 {{step.domainAttempt}} 轮【独立综合单审】（`{{subflow.instanceId}}`，模式 `{{inputs.reviewMode}}`，上限 {{inputs.maxReviewRounds}} 轮）。
           待评审目标：`{{inputs.artifact}}` | 准则：{{inputs.criteria}} | Diff：`{{inputs.includeDiff}}`
           全维度覆盖：规范一致性/接口契约/范围边界（AllowedScopes/ExcludedScopes）/测试覆盖 + 并发可见性/锁序/状态一致性/持久化原子性 + 异常重入/资源释放/性能退化与回归隐患。
 

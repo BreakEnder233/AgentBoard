@@ -68,6 +68,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ApprovalNonce TEXT NULL,
                     TotalStepsExecuted INTEGER NOT NULL,
                     StepGlobalAttemptsJson TEXT NOT NULL,
+                    StepDomainAttemptsJson TEXT NOT NULL DEFAULT '{}',
                     LoopDomainIterationsJson TEXT NOT NULL,
                     StepOutputsJson TEXT NOT NULL,
                     ActiveParallelBranchesJson TEXT NOT NULL DEFAULT '[]',
@@ -225,7 +226,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("ReviewBranchStatesJson", "TEXT NOT NULL DEFAULT '{}'"),
             ("CreatorSessionId", "TEXT NULL"),
             ("CreatorAdapterName", "TEXT NULL"),
-            ("OrchestratorTokenHash", "TEXT NULL")
+            ("OrchestratorTokenHash", "TEXT NULL"),
+            ("StepDomainAttemptsJson", "TEXT NOT NULL DEFAULT '{}'")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -361,7 +363,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
                     EffectiveDispatchMode, IsolationGuarantee,
                     SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson,
-                    CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
+                    CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash, StepDomainAttemptsJson
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
@@ -374,7 +376,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     $parentRunId, $rootRunId, $delegationDepth, $allocatedMaxTokens, $allocatedMaxCostUsd,
                     $effectiveDispatchMode, $isolationGuarantee,
                     $sessionSlotsJson, $reviewCheckpointsJson, $reviewBranchStatesJson,
-                    $creatorSessionId, $creatorAdapterName, $orchestratorTokenHash
+                    $creatorSessionId, $creatorAdapterName, $orchestratorTokenHash, $stepDomainAttemptsJson
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -440,7 +442,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ReviewBranchStatesJson = $reviewBranchStatesJson,
                     CreatorSessionId = $creatorSessionId,
                     CreatorAdapterName = $creatorAdapterName,
-                    OrchestratorTokenHash = $orchestratorTokenHash
+                    OrchestratorTokenHash = $orchestratorTokenHash,
+                    StepDomainAttemptsJson = $stepDomainAttemptsJson
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -519,7 +522,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ReviewBranchStatesJson = $reviewBranchStatesJson,
                     CreatorSessionId = $creatorSessionId,
                     CreatorAdapterName = $creatorAdapterName,
-                    OrchestratorTokenHash = $orchestratorTokenHash
+                    OrchestratorTokenHash = $orchestratorTokenHash,
+                    StepDomainAttemptsJson = $stepDomainAttemptsJson
                 {casCondition};
                 """);
             BindRunParameters(cmd, run);
@@ -1164,7 +1168,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         ParentRunId, RootRunId, DelegationDepth, AllocatedMaxTokens, AllocatedMaxCostUsd,
         EffectiveDispatchMode, IsolationGuarantee,
         SessionSlotsJson, ReviewCheckpointsJson, ReviewBranchStatesJson,
-        CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash
+        CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash, StepDomainAttemptsJson
         """;
 
     private const string ExecutionSelectColumns = """
@@ -1232,6 +1236,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$creatorSessionId", (object?)run.CreatorSessionId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$creatorAdapterName", (object?)run.CreatorAdapterName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$orchestratorTokenHash", (object?)run.OrchestratorTokenHash ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$stepDomainAttemptsJson", JsonSerializer.Serialize(run.StepDomainAttempts ?? new Dictionary<string, int>(StringComparer.Ordinal), BoardJsonOptions.McpCompact));
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
@@ -1243,6 +1248,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         string? sessionSlotsJson = reader.IsDBNull(46) ? null : reader.GetString(46);
         string? reviewCheckpointsJson = reader.IsDBNull(47) ? null : reader.GetString(47);
         string? reviewBranchStatesJson = reader.IsDBNull(48) ? null : reader.GetString(48);
+        string? domainAttemptsJson = reader.FieldCount > 52 && !reader.IsDBNull(52) ? reader.GetString(52) : null;
 
         return new WorkflowRunRecord
         {
@@ -1263,6 +1269,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ApprovalNonce = reader.IsDBNull(14) ? null : reader.GetString(14),
             TotalStepsExecuted = reader.GetInt32(15),
             StepGlobalAttempts = DeserializeDict<int>(attemptsJson),
+            StepDomainAttempts = DeserializeDict<int>(domainAttemptsJson),
             LoopDomainIterations = DeserializeDict<int>(loopsJson),
             StepOutputs = DeserializeDict<WorkflowStepOutput>(outputsJson),
             StorageDirPath = reader.IsDBNull(19) ? null : reader.GetString(19),

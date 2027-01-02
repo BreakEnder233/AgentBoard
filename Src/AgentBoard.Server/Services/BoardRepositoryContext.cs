@@ -289,7 +289,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             TaskLedgerService,
             WorkflowRunRepository,
-            SteeringService);
+            SteeringService,
+            userHomeDirectory);
         GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
         WorkflowCoordinator.OrchestratorEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
         MessageService.MessageSent += ParentEscalationCoordinator.OnTaskMessageSent;

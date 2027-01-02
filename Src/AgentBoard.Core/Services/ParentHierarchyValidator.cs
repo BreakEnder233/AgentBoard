@@ -1,3 +1,4 @@
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Core.Services;
@@ -47,6 +48,7 @@ public static class ParentHierarchyValidator
 
         int existingChildrenCount = taskById.Values.Count(t =>
             t.ParentTaskId == parentTaskId &&
+            t.Status != Enum_TaskStatus.Cancelled &&
             (!childTaskId.HasValue || t.Id != childTaskId.Value));
         if (existingChildrenCount >= Math.Max(1, maxSubtasksPerParent))
         {

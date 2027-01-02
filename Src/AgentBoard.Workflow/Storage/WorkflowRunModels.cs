@@ -68,6 +68,7 @@ public sealed class WorkflowSessionSlot
     public int TurnCount { get; set; } = 1;
     public string? StablePrefixSha256 { get; set; }
     public bool IsReviewRole { get; set; }
+    public string? SubflowDomainId { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
     public DateTimeOffset LastUsedAtUtc { get; set; }
 }
@@ -107,6 +108,7 @@ public sealed class WorkflowRunRecord
     public string? ApprovalNonce { get; set; }
     public int TotalStepsExecuted { get; set; }
     public Dictionary<string, int> StepGlobalAttempts { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, int> StepDomainAttempts { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> LoopDomainIterations { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, WorkflowStepOutput> StepOutputs { get; set; } = new(StringComparer.Ordinal);
     public List<WorkflowActiveParallelBranch> ActiveParallelBranches { get; set; } = [];

@@ -29,6 +29,7 @@ public static class WorkflowPolicyCapabilities
 {
     public const string CodeVerify = "code_verify";
     public const string IndependentReview = "independent_review";
+    public const string HumanApproval = "human_approval";
 
     public static bool IsStrictlyDerivedCoreCapability(string? capability)
     {
@@ -39,7 +40,8 @@ public static class WorkflowPolicyCapabilities
 
         string trimmed = capability.Trim();
         return string.Equals(trimmed, CodeVerify, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, IndependentReview, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(trimmed, IndependentReview, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, HumanApproval, StringComparison.OrdinalIgnoreCase);
     }
 }
 

@@ -75,7 +75,7 @@ steps:
     model: "{{inputs.reviewModel}}"
     evidenceKind: review
     prompt: |
-      你正在执行独立审查循环的第 {{step.globalAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
+      你正在执行独立审查循环的第 {{step.domainAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`，上限 {{inputs.maxReviewRounds}} 轮）。
 
       待审查目标：`{{inputs.artifact}}`
       审查准则：{{inputs.criteria}}
@@ -127,7 +127,7 @@ steps:
   - id: fix
     title: 根据审查意见修订
     kind: agent
-    workspace: inherit
+    workspace: read_only
     session: reuse
     sessionKey: author
     model: "{{inputs.fixModel}}"

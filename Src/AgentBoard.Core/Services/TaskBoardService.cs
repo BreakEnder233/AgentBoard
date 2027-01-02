@@ -2107,7 +2107,8 @@ public sealed class TaskBoardService
         long? fromTaskId = null,
         long? expectedRevision = null,
         string? actor = null,
-        string? revisionOperationName = null)
+        string? revisionOperationName = null,
+        string? preferredResumeSessionIdOverride = null)
     {
         if (string.IsNullOrWhiteSpace(reason))
         {
@@ -2165,7 +2166,9 @@ public sealed class TaskBoardService
                 }
 
                 candidateResumeSessionId = resumePreviousSession
-                    ? ResolvePreferredReopenWorkerSessionId(task)
+                    ? (!string.IsNullOrWhiteSpace(preferredResumeSessionIdOverride)
+                        ? preferredResumeSessionIdOverride.Trim()
+                        : ResolvePreferredReopenWorkerSessionId(task))
                     : null;
 
                 string? previousWorkflowRunId = task.WorkflowRunId;
@@ -2320,7 +2323,7 @@ public sealed class TaskBoardService
         }
     }
 
-    internal static string? ResolvePreferredReopenWorkerSessionId(TaskItem task)
+    public static string? ResolvePreferredReopenWorkerSessionId(TaskItem task)
     {
         static bool IsNonWorkerPurpose(string? purpose) =>
             !string.IsNullOrWhiteSpace(purpose) &&
@@ -2331,6 +2334,28 @@ public sealed class TaskBoardService
              string.Equals(purpose, "External", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(purpose, "Creator", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(purpose, "Arbitration", StringComparison.OrdinalIgnoreCase));
+
+        static bool IsReadOnlyOrReviewStepId(string? stepId)
+        {
+            if (string.IsNullOrWhiteSpace(stepId))
+            {
+                return false;
+            }
+
+            string normalized = stepId.Trim().ToLowerInvariant();
+            string leaf = normalized.Contains('/', StringComparison.Ordinal)
+                ? normalized[(normalized.LastIndexOf('/') + 1)..]
+                : normalized;
+
+            return leaf is "review" or "audit_review" or "visual_blind_review" or "adversarial_critique"
+                    or "upload_visual_proof" or "explore" or "draft_plan" or "revise_plan"
+                    or "summarize_subtasks" or "record_audit_consensus" or "write_walkthrough"
+                    or "hotspot_scan" or "deep_diagnosis" or "benchmark_atomic" or "archive_round"
+                    or "pareto_decide" or "final_hygiene"
+                || leaf.StartsWith("reviewer", StringComparison.Ordinal)
+                || leaf.EndsWith("_review", StringComparison.Ordinal)
+                || leaf.EndsWith("_reviewer", StringComparison.Ordinal);
+        }
 
         static bool IsEligibleWorkerSid(TaskItem item, string? rawSid)
         {
@@ -2351,10 +2376,17 @@ public sealed class TaskBoardService
                 return false;
             }
 
+            if (item.SessionLaunchedReadOnly
+                && !string.IsNullOrWhiteSpace(item.SessionId)
+                && string.Equals(trimmed, item.SessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             foreach (TaskSessionRecord rec in item.SessionRecords)
             {
-                if (string.Equals(rec.SessionId, trimmed, StringComparison.OrdinalIgnoreCase) &&
-                    IsNonWorkerPurpose(rec.Purpose))
+                if (string.Equals(rec.SessionId, trimmed, StringComparison.OrdinalIgnoreCase)
+                    && (IsNonWorkerPurpose(rec.Purpose) || rec.IsReadOnly || IsReadOnlyOrReviewStepId(rec.StepId)))
                 {
                     return false;
                 }
@@ -2363,8 +2395,8 @@ public sealed class TaskBoardService
             return true;
         }
 
-        // 1. 优先当前主 SessionId（最贴近最后一次施工/交付会话）
-        if (IsEligibleWorkerSid(task, task.SessionId))
+        // 1. 优先当前主 SessionId（仅限非只读、非评审施工会话）
+        if (!task.SessionLaunchedReadOnly && IsEligibleWorkerSid(task, task.SessionId))
         {
             return task.SessionId!.Trim();
         }
@@ -2379,7 +2411,7 @@ public sealed class TaskBoardService
             }
         }
 
-        // 3. 兜底扫描 SessionIds
+        // 3. 兜底扫描 SessionIds（排除只读/评审会话）
         for (int i = task.SessionIds.Count - 1; i >= 0; i--)
         {
             if (IsEligibleWorkerSid(task, task.SessionIds[i]))
@@ -3095,7 +3127,8 @@ public sealed class TaskBoardService
             string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim(),
             string.IsNullOrWhiteSpace(model) ? task.Model : model.Trim(),
             string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
-            now);
+            now,
+            isReadOnly: sessionLaunchedReadOnly);
         if (!string.IsNullOrWhiteSpace(branchName))
         {
             task.BranchName = branchName;
@@ -3154,7 +3187,8 @@ public sealed class TaskBoardService
                 string.IsNullOrWhiteSpace(entry.AdapterName) ? task.AdapterName : entry.AdapterName.Trim(),
                 string.IsNullOrWhiteSpace(entry.Model) ? task.Model : entry.Model.Trim(),
                 string.IsNullOrWhiteSpace(entry.StepId) ? null : entry.StepId.Trim(),
-                now);
+                now,
+                isReadOnly: true);
         }
 
         if (string.IsNullOrWhiteSpace(task.SessionId))
@@ -4062,7 +4096,8 @@ public sealed class TaskBoardService
         string sessionId,
         string? notice = null,
         string? adapterName = null,
-        string? purpose = null)
+        string? purpose = null,
+        string? orchestratorTokenHash = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -4082,7 +4117,7 @@ public sealed class TaskBoardService
             string? normalizedPurpose = string.IsNullOrWhiteSpace(purpose) ? null : purpose.Trim();
             DateTimeOffset now = DateTimeOffset.UtcNow;
             RecordAssociatedSession(task, trimmed);
-            EnsureSessionRecord(task, trimmed, resolvedAdapter, task.Model, stepId: null, now, normalizedPurpose);
+            EnsureSessionRecord(task, trimmed, resolvedAdapter, task.Model, stepId: null, now, normalizedPurpose, orchestratorTokenHash);
             task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
@@ -5847,7 +5882,8 @@ public sealed class TaskBoardService
         string model,
         string? stepId,
         DateTimeOffset createdAtUtc,
-        string? purpose = null)
+        string? purpose = null,
+        string? orchestratorTokenHash = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -5856,19 +5892,51 @@ public sealed class TaskBoardService
 
         string trimmed = sessionId.Trim();
         string? normalizedPurpose = string.IsNullOrWhiteSpace(purpose) ? null : purpose.Trim();
+        string? normalizedTokenHash = string.IsNullOrWhiteSpace(orchestratorTokenHash) ? null : orchestratorTokenHash.Trim();
         int existingIndex = task.SessionRecords.FindIndex(r =>
             string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
         {
             TaskSessionRecord existing = task.SessionRecords[existingIndex];
-            if (!string.IsNullOrWhiteSpace(normalizedPurpose) && string.IsNullOrWhiteSpace(existing.Purpose))
+            string? effectivePurpose = !string.IsNullOrWhiteSpace(normalizedPurpose) && string.IsNullOrWhiteSpace(existing.Purpose)
+                ? normalizedPurpose
+                : existing.Purpose;
+            string? effectiveTokenHash = !string.IsNullOrWhiteSpace(normalizedTokenHash)
+                ? normalizedTokenHash
+                : existing.OrchestratorTokenHash;
+            if (!string.Equals(effectivePurpose, existing.Purpose, StringComparison.Ordinal)
+                || !string.Equals(effectiveTokenHash, existing.OrchestratorTokenHash, StringComparison.Ordinal))
             {
-                task.SessionRecords[existingIndex] = existing with { Purpose = normalizedPurpose };
+                task.SessionRecords[existingIndex] = existing with
+                {
+                    Purpose = effectivePurpose,
+                    OrchestratorTokenHash = effectiveTokenHash
+                };
             }
             return;
         }
 
-        task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, createdAtUtc, normalizedPurpose));
+        task.SessionRecords.Add(new TaskSessionRecord(
+            trimmed,
+            adapterName,
+            model,
+            stepId,
+            createdAtUtc,
+            normalizedPurpose,
+            IsReadOnly: false,
+            OrchestratorTokenHash: normalizedTokenHash));
+    }
+
+    public static void RecordReusedSessionInTransaction(
+        TaskItem task,
+        string? sessionId,
+        string adapterName,
+        string model,
+        string? stepId,
+        DateTimeOffset nowUtc,
+        bool isReadOnly = false)
+    {
+        UpsertSessionRecord(task, sessionId, adapterName, model, stepId, nowUtc, purpose: null, isReadOnly: isReadOnly);
     }
 
     private static void UpsertSessionRecord(
@@ -5878,7 +5946,8 @@ public sealed class TaskBoardService
         string model,
         string? stepId,
         DateTimeOffset nowUtc,
-        string? purpose = null)
+        string? purpose = null,
+        bool? isReadOnly = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
@@ -5898,11 +5967,12 @@ public sealed class TaskBoardService
             string? effectivePurpose = !string.IsNullOrWhiteSpace(normalizedPurpose)
                 ? normalizedPurpose
                 : (string.IsNullOrWhiteSpace(existing.Purpose) ? null : existing.Purpose);
-            task.SessionRecords[existingIndex] = new TaskSessionRecord(trimmed, adapterName, model, stepId, originalCreated, effectivePurpose);
+            bool effectiveReadOnly = isReadOnly ?? existing.IsReadOnly;
+            task.SessionRecords[existingIndex] = new TaskSessionRecord(trimmed, adapterName, model, stepId, originalCreated, effectivePurpose, effectiveReadOnly);
         }
         else
         {
-            task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, nowUtc, normalizedPurpose));
+            task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, nowUtc, normalizedPurpose, isReadOnly ?? false));
         }
     }
 
