@@ -648,6 +648,7 @@ public sealed class TaskBoardService
                             AdapterName = spec.AdapterName,
                             Model = spec.Model,
                             VerifyPreset = spec.VerifyPreset,
+                            ReviewTimeoutSeconds = spec.ReviewTimeoutSeconds,
                             BaseBranchOverride = spec.BaseBranchOverride,
                             DependencyIds = resolvedDeps,
                             TagIds = [.. spec.TagIds],
@@ -965,6 +966,17 @@ public sealed class TaskBoardService
                 task.VerifyPreset = request.VerifyPreset.Trim();
             }
 
+            if (request.ClearReviewTimeoutSeconds)
+            {
+                task.ReviewTimeoutSeconds = null;
+            }
+            else if (request.ReviewTimeoutSeconds.HasValue)
+            {
+                task.ReviewTimeoutSeconds = ReviewTimeoutPolicy.NormalizeOptionalReviewTimeoutSeconds(
+                    request.ReviewTimeoutSeconds,
+                    nameof(request.ReviewTimeoutSeconds));
+            }
+
             long? previousParentId = task.ParentTaskId;
             if (request.ClearParentTaskId)
             {
@@ -1220,6 +1232,8 @@ public sealed class TaskBoardService
             || !string.IsNullOrWhiteSpace(request.AdapterName)
             || !string.IsNullOrWhiteSpace(request.Model)
             || !string.IsNullOrWhiteSpace(request.VerifyPreset)
+            || request.ClearReviewTimeoutSeconds
+            || request.ReviewTimeoutSeconds.HasValue
             || request.ClearBaseBranchOverride
             || request.BaseBranchOverride is not null
             || request.ParentTaskId.HasValue
@@ -1242,6 +1256,13 @@ public sealed class TaskBoardService
         if (request.Priority.HasValue)
         {
             ValidateTitleAndPriority("valid", request.Priority.Value);
+        }
+
+        if (!request.ClearReviewTimeoutSeconds && request.ReviewTimeoutSeconds.HasValue)
+        {
+            _ = ReviewTimeoutPolicy.NormalizeOptionalReviewTimeoutSeconds(
+                request.ReviewTimeoutSeconds,
+                nameof(request.ReviewTimeoutSeconds));
         }
 
         List<long>? distinctReplaceTags = request.TagIds?.Distinct().ToList();
@@ -1472,6 +1493,16 @@ public sealed class TaskBoardService
                     if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
                     {
                         task.VerifyPreset = request.VerifyPreset.Trim();
+                    }
+                    if (request.ClearReviewTimeoutSeconds)
+                    {
+                        task.ReviewTimeoutSeconds = null;
+                    }
+                    else if (request.ReviewTimeoutSeconds.HasValue)
+                    {
+                        task.ReviewTimeoutSeconds = ReviewTimeoutPolicy.NormalizeOptionalReviewTimeoutSeconds(
+                            request.ReviewTimeoutSeconds,
+                            nameof(request.ReviewTimeoutSeconds));
                     }
 
                     if (parentChanged)
@@ -5311,6 +5342,9 @@ public sealed class TaskBoardService
         string resolvedPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset)
             ? request.VerifyPreset.Trim()
             : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT;
+        int? normalizedReviewTimeoutSeconds = ReviewTimeoutPolicy.NormalizeOptionalReviewTimeoutSeconds(
+            request.ReviewTimeoutSeconds,
+            nameof(request.ReviewTimeoutSeconds));
 
         string? normalizedIssueKey = string.IsNullOrWhiteSpace(request.ScheduledIssueKey)
             ? null
@@ -5359,6 +5393,7 @@ public sealed class TaskBoardService
             Model = resolvedModel,
             ModelSource = resolvedModelSource,
             VerifyPreset = resolvedPreset,
+            ReviewTimeoutSeconds = normalizedReviewTimeoutSeconds,
             CreatorSessionId = string.IsNullOrWhiteSpace(request.CreatorSessionId) ? null : request.CreatorSessionId.Trim(),
             CreatorAdapterName = string.IsNullOrWhiteSpace(request.CreatorAdapterName) ? null : request.CreatorAdapterName.Trim(),
             OrchestratorTokenHash = !string.IsNullOrWhiteSpace(orchestratorTokenHashOverride)

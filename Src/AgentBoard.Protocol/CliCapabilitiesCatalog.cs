@@ -574,6 +574,7 @@ public static class CliCapabilitiesCatalog
                 ["workflowRecipe"] = Prop("object", "--recipe|--recipe-file|--workflow-recipe", description: "Dynamic Recipe JSON (mode: chain|extend)"),
                 ["allowedScopes"] = Prop("array", "--allowed-scopes"),
                 ["excludedScopes"] = Prop("array", "--excluded-scopes"),
+                ["reviewTimeoutSeconds"] = Prop("integer", "--review-timeout-seconds|--review-timeout", description: "Per-task soft review/audit timeout threshold in seconds"),
                 ["publishImmediately"] = Prop("boolean", "--publish", defaultVal: "false")
             }),
             "agentboard task create -t \"Fix bug\" --recipe-file recipe.json --publish --key create-fix-1"),
@@ -597,6 +598,8 @@ public static class CliCapabilitiesCatalog
                 ["priority"] = Prop("integer", "--priority"),
                 ["allowedScopes"] = Prop("array", "--allowed-scopes"),
                 ["excludedScopes"] = Prop("array", "--excluded-scopes"),
+                ["reviewTimeoutSeconds"] = Prop("integer", "--review-timeout-seconds|--review-timeout", description: "Per-task soft review/audit timeout threshold in seconds (0 clears override)"),
+                ["clearReviewTimeoutSeconds"] = Prop("boolean", "--clear-review-timeout-seconds|--clear-review-timeout", defaultVal: "false"),
                 ["expectedRevision"] = Prop("integer", "--if-revision|--expected-revision")
             }),
             "agentboard task update 61 -t \"Updated title\" --if-revision 3 --key upd-61-r3"),

@@ -22,7 +22,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
         WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256,
         CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash,
-        ReopenCount, ReopenReason, ReopenResumeSessionId, PreviousMergedCommitsJson
+        ReopenCount, ReopenReason, ReopenResumeSessionId, PreviousMergedCommitsJson, ReviewTimeoutSeconds
         """;
 
     private readonly string _connectionString;
@@ -538,6 +538,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ReopenReason", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ReopenResumeSessionId", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "PreviousMergedCommitsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ReviewTimeoutSeconds", "INTEGER NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
@@ -713,7 +714,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
                         WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride, SessionLaunchedReadOnly, Revision, HasWorkflowRecipe, CompiledRecipeSha256,
                         CreatorSessionId, CreatorAdapterName, OrchestratorTokenHash,
-                        ReopenCount, ReopenReason, ReopenResumeSessionId, PreviousMergedCommitsJson
+                        ReopenCount, ReopenReason, ReopenResumeSessionId, PreviousMergedCommitsJson, ReviewTimeoutSeconds
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -727,7 +728,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
                         $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride, $sessionLaunchedReadOnly, $revision, $hasWorkflowRecipe, $compiledRecipeSha256,
                         $creatorSessionId, $creatorAdapterName, $orchestratorTokenHash,
-                        $reopenCount, $reopenReason, $reopenResumeSessionId, $previousMergedCommitsJson
+                        $reopenCount, $reopenReason, $reopenResumeSessionId, $previousMergedCommitsJson, $reviewTimeoutSeconds
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -821,6 +822,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         ReopenReason = $reopenReason,
                         ReopenResumeSessionId = $reopenResumeSessionId,
                         PreviousMergedCommitsJson = $previousMergedCommitsJson,
+                        ReviewTimeoutSeconds = $reviewTimeoutSeconds,
                         Revision = Revision + 1
                     WHERE Id = $id;
                     """);
@@ -1429,6 +1431,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$reopenResumeSessionId", (object?)item.ReopenResumeSessionId ?? DBNull.Value);
         string? prevMergedJson = item.PreviousMergedCommits.Count > 0 ? JsonSerializer.Serialize(item.PreviousMergedCommits) : null;
         command.Parameters.AddWithValue("$previousMergedCommitsJson", (object?)prevMergedJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("$reviewTimeoutSeconds", (object?)item.ReviewTimeoutSeconds ?? DBNull.Value);
     }
 
     private TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1559,7 +1562,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             ReopenCount = reader.IsDBNull(66) ? 0 : reader.GetInt32(66),
             ReopenReason = reader.IsDBNull(67) ? null : reader.GetString(67),
             ReopenResumeSessionId = reader.IsDBNull(68) ? null : reader.GetString(68),
-            PreviousMergedCommits = ReadStringListJson(reader, 69, taskId, "PreviousMergedCommitsJson")
+            PreviousMergedCommits = ReadStringListJson(reader, 69, taskId, "PreviousMergedCommitsJson"),
+            ReviewTimeoutSeconds = reader.IsDBNull(70) ? null : reader.GetInt32(70)
         };
     }
 

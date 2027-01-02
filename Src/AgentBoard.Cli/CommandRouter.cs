@@ -1832,6 +1832,7 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
                 ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
                 ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset", "preset"));
+                ParsedCommandArgs.SetIfNotNull(payload, "reviewTimeoutSeconds", args.GetInt("review-timeout-seconds", "review-timeout"));
                 ParsedCommandArgs.SetIfNotNull(payload, "baseBranchOverride", args.GetRawString("base-branch", "base-branch-override"));
                 return PrintInvokeResult(await client.InvokeToolAsync("board_create_task", payload, ct).ConfigureAwait(false), context);
 
@@ -1867,6 +1868,8 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
                 ParsedCommandArgs.SetIfNotNull(payload, "useDefaultModel", args.GetBool("use-default-model"));
                 ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset", "preset"));
+                ParsedCommandArgs.SetIfNotNull(payload, "reviewTimeoutSeconds", args.GetInt("review-timeout-seconds", "review-timeout"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearReviewTimeoutSeconds", args.GetBool("clear-review-timeout-seconds", "clear-review-timeout"));
                 ParsedCommandArgs.SetIfNotNull(payload, "baseBranchOverride", args.GetRawString("base-branch", "base-branch-override"));
                 ParsedCommandArgs.SetIfNotNull(payload, "clearBaseBranchOverride", args.GetBool("clear-base-branch-override"));
                 ParsedCommandArgs.SetIfNotNull(payload, "dependencyIds", args.GetLongList("dependency-ids"));

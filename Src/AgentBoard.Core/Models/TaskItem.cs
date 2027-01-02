@@ -27,6 +27,7 @@ public sealed class TaskItem
     public string Model { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
     public string? ModelSource { get; set; }
     public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
+    public int? ReviewTimeoutSeconds { get; set; }
     public string? SessionId { get; set; }
     public string? SessionTitle { get; set; }
     public string? CreatorSessionId { get; set; }

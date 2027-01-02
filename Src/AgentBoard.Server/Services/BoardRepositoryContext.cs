@@ -314,7 +314,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             processRunner,
             GovernanceService,
             scopedLoggerFactory.CreateLogger<IndependentDiffReviewService>(),
-            TaskLedgerService);
+            TaskLedgerService,
+            ParentEscalationCoordinator.TryNotifyCreatorReviewTimeoutAsync);
 
         ParentIndependentAuditService = new ParentIndependentAuditService(
             BoardService,
@@ -323,7 +324,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             processRunner,
             GovernanceService,
             scopedLoggerFactory.CreateLogger<ParentIndependentAuditService>(),
-            TaskLedgerService);
+            TaskLedgerService,
+            ParentEscalationCoordinator.TryNotifyCreatorReviewTimeoutAsync);
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,

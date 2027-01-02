@@ -288,7 +288,7 @@ internal sealed class ParsedCommandArgs
                 or "initialize-git" or "create-initial-commit" or "activate" or "allow-agent-self-expand-scope"
                 or "allow-excluded-override" or "allow-dirty-inplace"
                 or "clear-parent-task-id" or "clear-workflow-id" or "clear-workflow-inputs" or "clear-workflow-recipe"
-                or "clear-walkthrough-doc-path" or "clear-base-branch-override" or "use-default-model"
+                or "clear-walkthrough-doc-path" or "clear-base-branch-override" or "clear-review-timeout-seconds" or "clear-review-timeout" or "use-default-model"
                 or "clear-parent-id" or "clear-default-model" or "clear-default-verify-preset"
                 or "clear-default-require-walkthrough" or "clear-default-workflow-id"
                 or "clear-default-workflow-inputs" or "clear-prompt-hint" or "clear-precheck-command"

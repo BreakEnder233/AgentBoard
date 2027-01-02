@@ -823,7 +823,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         IndependentDiffReviewResult freshRes = await diffSvc.ReviewCandidateAsync(board.GetTaskDetail(task.Id)!.Task, snap, CancellationToken.None);
         Assert.True(freshRes.Passed);
 
-        // 2) Unknown 状态超时（TimeoutSeconds=1）且无结论文件时必须触发 CancelSessionAsync，且在 RequirePassedVerdict=false 下按非强制放行；显式 NeedsChanges 仍拒收
+        // 2) 显式开启 CancelOnTimeout=true 时：Unknown 状态超时（TimeoutSeconds=1）且无结论文件必须触发 CancelSessionAsync，且在 RequirePassedVerdict=false 下按非强制放行；显式 NeedsChanges 仍拒收
         adapter.Mode = EdgeCaseDiffReviewAdapter.BehaviorMode.StickUnknown;
         adapter.CancelCalls = 0;
         TaskItem task2 = board.CreateTask(new CreateTaskRequest { Title = "Unknown超时放行单", AutoMerge = true, AllowedScopes = ["app.txt"], PublishImmediately = true });
@@ -834,9 +834,11 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         VcsCandidateSnapshot snap2 = await dirVcs.CaptureCandidateAsync(board.GetTaskDetail(task2.Id)!.Task, CancellationToken.None);
         config.IndependentDiffReview.TimeoutSeconds = 1;
         config.IndependentDiffReview.PollIntervalMs = 20;
+        config.IndependentDiffReview.CancelOnTimeout = true;
         IndependentDiffReviewResult unknownTimedOut = await diffSvc.ReviewCandidateAsync(board.GetTaskDetail(task2.Id)!.Task, snap2, CancellationToken.None);
         Assert.True(unknownTimedOut.Passed);
         Assert.True(adapter.CancelCalls >= 1);
+        config.IndependentDiffReview.CancelOnTimeout = false;
 
         adapter.Mode = EdgeCaseDiffReviewAdapter.BehaviorMode.WriteNeedsChangesOnPoll;
         IndependentDiffReviewResult explicitReject = await diffSvc.ReviewCandidateAsync(board.GetTaskDetail(task2.Id)!.Task, snap2, CancellationToken.None);

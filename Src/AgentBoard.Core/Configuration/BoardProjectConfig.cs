@@ -421,6 +421,24 @@ public sealed class IndependentDiffReviewConfig
     public int PollIntervalMs { get; set; } = 1000;
     public int MaxDiffBytes { get; set; } = 64 * 1024;
     public bool RequirePassedVerdict { get; set; } = true;
+
+    /// <summary>
+    /// 超过软超时阈值后是否强制截断/中止审查与审计会话。
+    /// 默认 <c>false</c>：不截断审查会话，仅向开单会话发送超时提醒并继续等待审查自然完成；
+    /// 显式设为 <c>true</c> 时保留到达超时即强杀并返回 TIMEOUT 错误的旧行为。
+    /// </summary>
+    public bool CancelOnTimeout { get; set; } = false;
+
+    /// <summary>
+    /// 未显式设置工单级 <c>ReviewTimeoutSeconds</c> 时，是否根据工单改动文件数、Diff 体积、子单数与视觉资产特征自动延长软超时阈值。
+    /// 默认 <c>true</c>。
+    /// </summary>
+    public bool AutoExtendTimeoutByTask { get; set; } = true;
+
+    /// <summary>
+    /// 不截断模式下，首次提醒后是否按固定秒数周期续发提醒（0 表示每跨越当前阈值仅通知一次，不重复刷屏）。
+    /// </summary>
+    public int TimeoutReminderIntervalSeconds { get; set; } = 0;
 }
 
 /// <summary>

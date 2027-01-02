@@ -864,6 +864,7 @@ public static class McpToolCatalog
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
+                        reviewTimeoutSeconds = new { type = "integer" },
                         baseBranchOverride = new { type = "string" }
                     }
                 }
@@ -911,6 +912,7 @@ public static class McpToolCatalog
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
                                     verifyPreset = new { type = "string" },
+                                    reviewTimeoutSeconds = new { type = "integer" },
                                     baseBranchOverride = new { type = "string" }
                                 }
                             }
@@ -964,6 +966,8 @@ public static class McpToolCatalog
                         model = new { type = "string" },
                         useDefaultModel = new { type = "boolean" },
                         verifyPreset = new { type = "string" },
+                        reviewTimeoutSeconds = new { type = "integer" },
+                        clearReviewTimeoutSeconds = new { type = "boolean" },
                         baseBranchOverride = new { type = "string" },
                         clearBaseBranchOverride = new { type = "boolean" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },

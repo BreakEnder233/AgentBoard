@@ -20,6 +20,8 @@ public sealed class BatchUpdateTasksRequest
     public string? Model { get; set; }
     public bool UseDefaultModel { get; set; }
     public string? VerifyPreset { get; set; }
+    public int? ReviewTimeoutSeconds { get; set; }
+    public bool ClearReviewTimeoutSeconds { get; set; }
     public string? BaseBranchOverride { get; set; }
     public bool ClearBaseBranchOverride { get; set; }
     public long? ParentTaskId { get; set; }

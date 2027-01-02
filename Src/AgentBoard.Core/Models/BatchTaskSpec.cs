@@ -22,6 +22,7 @@ public sealed class BatchTaskSpec
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
     public string? VerifyPreset { get; set; }
+    public int? ReviewTimeoutSeconds { get; set; }
     public string? BaseBranchOverride { get; set; }
     public List<long> ExistingDependencyIds { get; set; } = [];
     public List<string> DependsOnTempKeys { get; set; } = [];

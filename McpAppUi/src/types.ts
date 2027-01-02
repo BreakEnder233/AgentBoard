@@ -240,6 +240,7 @@ export interface ScheduledTaskItem {
   model: string;
   modelSource?: string | null;
   verifyPreset: string;
+  reviewTimeoutSeconds?: number | null;
   tagIds: number[];
   publishImmediately: boolean;
   precheckCommand?: string | null;
@@ -296,6 +297,7 @@ export interface TaskItem {
   model: string;
   modelSource?: string | null;
   verifyPreset: string;
+  reviewTimeoutSeconds?: number | null;
   sessionId?: string | null;
   sessionTitle?: string | null;
   sessionIds?: string[];
@@ -370,6 +372,8 @@ export interface BatchUpdateTasksPayload {
   model?: string;
   useDefaultModel?: boolean;
   verifyPreset?: string;
+  reviewTimeoutSeconds?: number | null;
+  clearReviewTimeoutSeconds?: boolean;
   baseBranchOverride?: string;
   clearBaseBranchOverride?: boolean;
   parentTaskId?: number;
@@ -477,6 +481,7 @@ export interface TestRunProfileSummary {
   runId: string;
   taskId: number;
   verifyPreset: string;
+  reviewTimeoutSeconds?: number | null;
   recordedAtUtc: string;
   totalCases: number;
   passedCases: number;
@@ -498,6 +503,7 @@ export interface TestRunTrendPoint {
   runId: string;
   taskId: number;
   verifyPreset: string;
+  reviewTimeoutSeconds?: number | null;
   wallDurationMs: number;
   cumulativeCaseDurationMs: number;
   effectiveParallelism: number;
@@ -589,6 +595,7 @@ export interface TestRunRecord {
   taskTitle: string;
   kind: string;
   verifyPreset: string;
+  reviewTimeoutSeconds?: number | null;
   filter?: string | null;
   status: string;
   queuePosition: number;

@@ -54,6 +54,7 @@ public sealed class ParentIndependentAuditService
     private readonly IProcessRunner _processRunner;
     private readonly TaskGovernanceService _governanceService;
     private readonly TaskLedgerService? _ledgerService;
+    private readonly Func<ReviewTimeoutNotification, CancellationToken, Task>? _onReviewTimeoutNotification;
     private readonly ILogger<ParentIndependentAuditService> _logger;
 
     public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
@@ -66,7 +67,8 @@ public sealed class ParentIndependentAuditService
         IProcessRunner processRunner,
         TaskGovernanceService governanceService,
         ILogger<ParentIndependentAuditService>? logger = null,
-        TaskLedgerService? ledgerService = null)
+        TaskLedgerService? ledgerService = null,
+        Func<ReviewTimeoutNotification, CancellationToken, Task>? onReviewTimeoutNotification = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
@@ -75,6 +77,7 @@ public sealed class ParentIndependentAuditService
         _governanceService = governanceService ?? throw new ArgumentNullException(nameof(governanceService));
         _logger = logger ?? NullLogger<ParentIndependentAuditService>.Instance;
         _ledgerService = ledgerService;
+        _onReviewTimeoutNotification = onReviewTimeoutNotification;
     }
 
     public async Task<ParentIndependentAuditResult> RunAuditRoundAsync(
@@ -300,7 +303,18 @@ public sealed class ParentIndependentAuditService
         AdapterLaunchResult? launched = null;
         AdapterSessionStatus? lastStatus = null;
         bool timedOut = false;
-        int auditTimeoutSec = ResolveAuditTimeoutSeconds(reviewCfg);
+        int effectiveAuditDiffBytes = ReviewTimeoutPolicy.MeasureEffectiveDiffBytes(boundedDiff);
+        ReviewTimeoutResolution effectiveAuditTimeout = ReviewTimeoutPolicy.ResolveEffectiveParentAuditTimeout(
+            parent,
+            reviewCfg,
+            effectiveSubtasks.Count,
+            aggregatedFiles.Count,
+            effectiveAuditDiffBytes,
+            visualCtx);
+        int auditTimeoutSec = effectiveAuditTimeout.TimeoutSeconds;
+        int reminderSequence = 0;
+        int lastNotifiedThresholdSec = 0;
+        DateTimeOffset? lastNotifiedAtUtc = null;
         Stopwatch auditStopwatch = Stopwatch.StartNew();
 
         try
@@ -345,9 +359,9 @@ public sealed class ParentIndependentAuditService
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             int pollMs = Math.Clamp(reviewCfg.PollIntervalMs, 20, 5000);
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(auditTimeoutSec);
+            DateTimeOffset pollStartedUtc = DateTimeOffset.UtcNow;
 
-            while (DateTimeOffset.UtcNow < deadline)
+            while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -365,6 +379,75 @@ public sealed class ParentIndependentAuditService
                     break;
                 }
 
+                DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+                double elapsedSec = (nowUtc - pollStartedUtc).TotalSeconds;
+                if (elapsedSec >= effectiveAuditTimeout.TimeoutSeconds)
+                {
+                    BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+                    reviewCfg = _boardService.Config.IndependentDiffReview;
+                    TaskItem latestParent = _boardService.GetTaskDetail(parent.Id)?.Task ?? parent;
+                    effectiveAuditTimeout = ReviewTimeoutPolicy.ResolveEffectiveParentAuditTimeout(
+                        latestParent,
+                        reviewCfg,
+                        effectiveSubtasks.Count,
+                        aggregatedFiles.Count,
+                        effectiveAuditDiffBytes,
+                        visualCtx);
+                    auditTimeoutSec = effectiveAuditTimeout.TimeoutSeconds;
+
+                    if (elapsedSec >= effectiveAuditTimeout.TimeoutSeconds)
+                    {
+                        int elapsedWholeSec = Math.Max(1, (int)Math.Floor(elapsedSec));
+                        if (reviewCfg.CancelOnTimeout)
+                        {
+                            timedOut = true;
+                            reminderSequence++;
+                            await EmitAuditTimeoutNoticeAsync(
+                                latestParent,
+                                nextRound,
+                                maxRounds,
+                                launched.SessionId,
+                                adapter.Name,
+                                string.IsNullOrWhiteSpace(resolvedModel) ? latestParent.Model : resolvedModel,
+                                elapsedWholeSec,
+                                effectiveAuditTimeout,
+                                aggregatedFiles.Count,
+                                effectiveAuditDiffBytes,
+                                visualCtx,
+                                cancelledByTimeout: true,
+                                reminderSequence,
+                                cancellationToken).ConfigureAwait(false);
+                            break;
+                        }
+
+                        int reminderIntervalSec = Math.Max(0, reviewCfg.TimeoutReminderIntervalSeconds);
+                        bool shouldNotify = reminderSequence == 0
+                            || effectiveAuditTimeout.TimeoutSeconds > lastNotifiedThresholdSec
+                            || (reminderIntervalSec > 0 && lastNotifiedAtUtc.HasValue && (nowUtc - lastNotifiedAtUtc.Value).TotalSeconds >= reminderIntervalSec);
+                        if (shouldNotify)
+                        {
+                            reminderSequence++;
+                            lastNotifiedThresholdSec = effectiveAuditTimeout.TimeoutSeconds;
+                            lastNotifiedAtUtc = nowUtc;
+                            await EmitAuditTimeoutNoticeAsync(
+                                latestParent,
+                                nextRound,
+                                maxRounds,
+                                launched.SessionId,
+                                adapter.Name,
+                                string.IsNullOrWhiteSpace(resolvedModel) ? latestParent.Model : resolvedModel,
+                                elapsedWholeSec,
+                                effectiveAuditTimeout,
+                                aggregatedFiles.Count,
+                                effectiveAuditDiffBytes,
+                                visualCtx,
+                                cancelledByTimeout: false,
+                                reminderSequence,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+
                 await Task.Delay(pollMs, cancellationToken).ConfigureAwait(false);
             }
 
@@ -374,9 +457,9 @@ public sealed class ParentIndependentAuditService
 
             if (!IsTerminalRunState(lastStatus?.RunState))
             {
-                if (DateTimeOffset.UtcNow >= deadline && !hasFinishedOutcome)
+                if (timedOut && hasFinishedOutcome)
                 {
-                    timedOut = true;
+                    timedOut = false;
                 }
 
                 try
@@ -1281,6 +1364,89 @@ public sealed class ParentIndependentAuditService
             AggregateFingerprint: null,
             NextStepHint: nextStepHint,
             AuditRound: null);
+    }
+
+    private async Task EmitAuditTimeoutNoticeAsync(
+        TaskItem parent,
+        int roundNumber,
+        int maxRounds,
+        string? auditSessionId,
+        string adapterName,
+        string resolvedModel,
+        int elapsedSeconds,
+        ReviewTimeoutResolution effectiveTimeout,
+        int aggregatedFileCount,
+        int diffBytes,
+        VisualAuditInspectionContext visualCtx,
+        bool cancelledByTimeout,
+        int reminderSequence,
+        CancellationToken cancellationToken)
+    {
+        _logger.LogWarning(
+            "父单 #{ParentTaskId} 第 {Round}/{MaxRounds} 轮独立审计已运行 {ElapsedSeconds}s，超过软超时阈值 {TimeoutSeconds}s（Source={Source}, Reason={Reason}, SessionId={SessionId}, Model={Model}, CancelOnTimeout={CancelOnTimeout}, ReminderSeq={Seq}）",
+            parent.Id,
+            roundNumber,
+            maxRounds,
+            elapsedSeconds,
+            effectiveTimeout.TimeoutSeconds,
+            effectiveTimeout.Source,
+            effectiveTimeout.Reason,
+            auditSessionId ?? "<none>",
+            resolvedModel,
+            cancelledByTimeout,
+            reminderSequence);
+
+        if (!cancelledByTimeout)
+        {
+            int suggestedSec = ReviewTimeoutPolicy.SuggestNextTimeoutSeconds(effectiveTimeout.TimeoutSeconds, elapsedSeconds);
+            _boardService.AppendTaskNotice(
+                parent.Id,
+                $"第 {roundNumber}/{maxRounds} 轮父单独立审计已运行 {elapsedSeconds}s，超过软超时阈值 {effectiveTimeout.TimeoutSeconds}s（{effectiveTimeout.Reason}）；已按不截断策略继续等待审计自然完成，并通知开单会话注意后续调节（可设置 `--review-timeout-seconds {suggestedSec}`）。");
+        }
+
+        if (_onReviewTimeoutNotification is null)
+        {
+            return;
+        }
+
+        ReviewTimeoutNotification notification = new(
+            TaskId: parent.Id,
+            ParentTaskId: parent.ParentTaskId,
+            TaskTitle: parent.Title,
+            Phase: "parent_independent_audit",
+            RoundNumber: roundNumber,
+            MaxRounds: maxRounds,
+            ReviewSessionId: auditSessionId,
+            AdapterName: adapterName,
+            Model: resolvedModel,
+            ElapsedSeconds: elapsedSeconds,
+            TimeoutSeconds: effectiveTimeout.TimeoutSeconds,
+            TimeoutSource: effectiveTimeout.Source,
+            TimeoutReason: effectiveTimeout.Reason,
+            ChangedFileCount: aggregatedFileCount,
+            DiffBytes: diffBytes,
+            HasVisualAssets: visualCtx.HasVisualAssets,
+            VisualEvidenceCount: visualCtx.EvidenceFiles.Count,
+            CancelledByTimeout: cancelledByTimeout,
+            ReminderSequence: reminderSequence);
+
+        try
+        {
+            using CancellationTokenSource notifyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            notifyCts.CancelAfter(TimeSpan.FromSeconds(15));
+            await _onReviewTimeoutNotification(notification, notifyCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "父单 #{ParentTaskId} 独立审计超时提醒回调执行失败（已忽略，不影响继续等待审计完成）",
+                parent.Id);
+        }
     }
 
     public static int ResolveAuditTimeoutSeconds(IndependentDiffReviewConfig reviewCfg)

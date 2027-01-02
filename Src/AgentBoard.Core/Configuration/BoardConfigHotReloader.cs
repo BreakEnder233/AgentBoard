@@ -527,7 +527,10 @@ public static class BoardConfigHotReloader
             AuditTimeoutSeconds = source.AuditTimeoutSeconds,
             PollIntervalMs = source.PollIntervalMs,
             MaxDiffBytes = source.MaxDiffBytes,
-            RequirePassedVerdict = source.RequirePassedVerdict
+            RequirePassedVerdict = source.RequirePassedVerdict,
+            CancelOnTimeout = source.CancelOnTimeout,
+            AutoExtendTimeoutByTask = source.AutoExtendTimeoutByTask,
+            TimeoutReminderIntervalSeconds = source.TimeoutReminderIntervalSeconds
         };
     }
 

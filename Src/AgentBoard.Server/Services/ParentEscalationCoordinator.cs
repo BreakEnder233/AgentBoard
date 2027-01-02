@@ -3815,6 +3815,260 @@ public sealed class ParentEscalationCoordinator : IDisposable
         return singleLine.Length <= maxChars ? singleLine : $"{singleLine[..maxChars]}…";
     }
 
+    /// <summary>
+    /// 独立 Diff 审查 / 父单独立审计超过软超时阈值时，在不截断审查会话的前提下向开单会话发送轻量提醒，
+    /// 让开单/编排会话及时感知超时情况并在后续自行调节单工单或仓库超时配置：
+    /// 1) 优先投递工单直接开单会话（<c>task.CreatorSessionId</c>），若不可达再回退非终态父单常驻主管会话；
+    /// 2) 严格遵循全 5 大 Harness 能力边界（Running 态仅 <c>SupportsLiveSteering</c> 走插话，Idle 态仅 <c>SupportsSessionResume</c> 走续发），
+    ///    严禁双开并发会话，亦绝不为此类轻量提醒额外拉起父单 Arbitration 仲裁会话；
+    /// 3) 全候选不可追发时安全降级为工单 SystemNotice（及无唤醒副作用的父单系统 Notice 留存），绝不抛异常阻断审查流程。
+    /// </summary>
+    public async Task<bool> TryNotifyCreatorReviewTimeoutAsync(
+        ReviewTimeoutNotification notification,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(notification);
+        if (IsDisposed || _boardService.Runtime.HibernateActive)
+        {
+            return false;
+        }
+
+        TaskItem? task = _boardService.GetTaskDetail(notification.TaskId)?.Task;
+        if (task is null)
+        {
+            return false;
+        }
+
+        TaskItem? parent = task.ParentTaskId.HasValue
+            ? _boardService.GetTaskDetail(task.ParentTaskId.Value)?.Task
+            : null;
+        if (parent is not null && TaskStateMachine.IsTerminal(parent.Status))
+        {
+            parent = null;
+        }
+
+        HashSet<string> forbiddenSessions = CollectActiveChildWorkerSessionIds(task);
+        if (!string.IsNullOrWhiteSpace(notification.ReviewSessionId))
+        {
+            forbiddenSessions.Add(notification.ReviewSessionId.Trim());
+        }
+
+        List<(string SessionId, string AdapterName, string SourceKind)> candidates = [];
+        HashSet<string> seenSessionIds = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string? rawSid, string? rawAdapterName, string sourceKind)
+        {
+            if (string.IsNullOrWhiteSpace(rawSid))
+            {
+                return;
+            }
+
+            string sid = rawSid.Trim();
+            if (forbiddenSessions.Contains(sid) || !seenSessionIds.Add(sid))
+            {
+                return;
+            }
+
+            string adapterName = !string.IsNullOrWhiteSpace(rawAdapterName)
+                ? rawAdapterName.Trim()
+                : _boardService.Config.DefaultAdapter;
+            candidates.Add((sid, adapterName, sourceKind));
+        }
+
+        // 1. 优先工单自身开单会话（CreatorSessionId）
+        AddCandidate(task.CreatorSessionId, task.CreatorAdapterName, "TaskCreator");
+
+        // 2. 回退非终态父单的常驻主管会话（OrchestratorBindWait / SourceDesign / ParentCreator / 非 Arbitration 主会话）
+        if (parent is not null)
+        {
+            for (int i = parent.SessionRecords.Count - 1; i >= 0; i--)
+            {
+                TaskSessionRecord rec = parent.SessionRecords[i];
+                if (IsPersistentOrchestratorPurpose(rec.Purpose))
+                {
+                    AddCandidate(
+                        rec.SessionId,
+                        !string.IsNullOrWhiteSpace(rec.AdapterName) ? rec.AdapterName : parent.AdapterName,
+                        rec.Purpose!.Trim());
+                }
+            }
+
+            AddCandidate(parent.CreatorSessionId, parent.CreatorAdapterName, "ParentCreator");
+
+            if (!string.IsNullOrWhiteSpace(parent.SessionId))
+            {
+                TaskSessionRecord? primaryRec = FindSessionRecord(parent, parent.SessionId.Trim());
+                if (primaryRec is null || !string.Equals(primaryRec.Purpose, "Arbitration", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddCandidate(
+                        parent.SessionId,
+                        TaskBoardService.ResolveCurrentSessionAdapter(parent, parent.SessionId.Trim()),
+                        "ParentSession");
+                }
+            }
+        }
+
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        string? degradedReason = null;
+
+        foreach ((string sid, string adapterName, string sourceKind) in candidates)
+        {
+            if (!TryResolveAdapterForCandidate(adapterName, strictCapabilityCheck: true, out IHarnessAdapter? adapter, out string? skipReason) ||
+                adapter is null)
+            {
+                degradedReason ??= skipReason;
+                continue;
+            }
+
+            AdapterSessionStatus? status = await TryGetSessionStatusSafeAsync(adapter, sid, linkedCts.Token).ConfigureAwait(false);
+            if (IsDisposed || _boardService.Runtime.HibernateActive)
+            {
+                return false;
+            }
+
+            if (status?.RunState == Enum_SessionRunState.NotFound)
+            {
+                degradedReason ??= "SessionNotFound";
+                continue;
+            }
+
+            bool isRunning = status?.RunState == Enum_SessionRunState.Running;
+            if (isRunning && !adapter.Capabilities.SupportsLiveSteering)
+            {
+                degradedReason ??= "SessionRunningNoLiveSteering";
+                continue;
+            }
+
+            if (!isRunning && !adapter.Capabilities.SupportsSessionResume)
+            {
+                degradedReason ??= "AdapterNoResume";
+                continue;
+            }
+
+            string prompt = BuildReviewTimeoutCreatorPrompt(notification, adapter.Capabilities.PromptProfile);
+            bool sent = false;
+            try
+            {
+                sent = isRunning
+                    ? await adapter.SendLiveSteeringPromptAsync(sid, prompt, linkedCts.Token).ConfigureAwait(false)
+                    : await adapter.SendPromptToSessionAsync(sid, prompt, linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _disposeToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "向开单/协调者会话 {SessionId}（Adapter={Adapter}, Source={Source}）发送工单 #{TaskId} 审查超时提醒失败",
+                    sid,
+                    adapter.Name,
+                    sourceKind,
+                    notification.TaskId);
+                degradedReason ??= "SendPromptException";
+                continue;
+            }
+
+            if (sent)
+            {
+                string channelLabel = isRunning ? "实时插话" : "直接追发";
+                _boardService.AppendTaskNotice(
+                    notification.TaskId,
+                    $"已通过 {adapter.Name}（{channelLabel}）向开单/协调者会话（{sid} / {sourceKind}）发送审查超时提醒（已运行 {notification.ElapsedSeconds}s / 阈值 {notification.TimeoutSeconds}s，{(notification.CancelledByTimeout ? "已按配置截断" : "未截断，继续等待审查完成")}）。");
+                _logger.LogInformation(
+                    "已通过 {Adapter}（{Channel}）向开单/协调者会话 {SessionId}（{Source}）发送工单 #{TaskId} 审查超时提醒（Phase={Phase}, Elapsed={Elapsed}s, Threshold={Threshold}s, Cancelled={Cancelled}）",
+                    adapter.Name,
+                    channelLabel,
+                    sid,
+                    sourceKind,
+                    notification.TaskId,
+                    notification.Phase,
+                    notification.ElapsedSeconds,
+                    notification.TimeoutSeconds,
+                    notification.CancelledByTimeout);
+                return true;
+            }
+
+            degradedReason ??= "SendPromptFailed";
+        }
+
+        // 所有外部开单会话均不可直达 -> 绝不新拉起 Arbitration 会话，安全降级写入留存通知（非唤醒父单 Notice + 本单 SystemNotice）
+        string effectiveDegradedReason = degradedReason ?? (candidates.Count == 0 ? "NoCreatorSession" : "NoReachableCreatorSession");
+        string fallbackNoticeText = BuildReviewTimeoutCreatorPrompt(notification, HarnessPromptProfile.Generic);
+
+        if (parent is not null && _messageService is not null)
+        {
+            try
+            {
+                _messageService.SendMessage(parent.Id, new SendTaskMessageRequest
+                {
+                    FromTaskId = null,
+                    SenderRole = Enum_MessageSenderRole.System,
+                    Kind = Enum_MessageKind.Notice,
+                    Content = fallbackNoticeText
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "向父单 #{ParentTaskId} 写入审查超时留存 Notice 失败（忽略非致命异常）", parent.Id);
+            }
+        }
+
+        _boardService.AppendTaskNotice(
+            notification.TaskId,
+            $"工单 #{notification.TaskId} 审查超时提醒未能直达开单会话（已安全降级：{effectiveDegradedReason}，{(notification.CancelledByTimeout ? "已按配置截断" : "未截断审查会话，继续等待完成")}）。",
+            detail: $"ReviewTimeoutNoticeDegraded; Reason={effectiveDegradedReason}; Phase={notification.Phase}; Elapsed={notification.ElapsedSeconds}s; Threshold={notification.TimeoutSeconds}s");
+        _logger.LogInformation(
+            "工单 #{TaskId} 审查超时提醒安全降级留存（Reason={Reason}, Phase={Phase}, Elapsed={Elapsed}s, Threshold={Threshold}s）",
+            notification.TaskId,
+            effectiveDegradedReason,
+            notification.Phase,
+            notification.ElapsedSeconds,
+            notification.TimeoutSeconds);
+        return false;
+    }
+
+    internal string BuildReviewTimeoutCreatorPrompt(
+        ReviewTimeoutNotification notification,
+        HarnessPromptProfile? promptProfile = null)
+    {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        string repoId = _boardService.Config.RepositoryId;
+        string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId)
+            ? string.Empty
+            : $" --repo {repoId}";
+        string phaseLabel = string.Equals(notification.Phase, "parent_independent_audit", StringComparison.OrdinalIgnoreCase)
+            ? (notification.RoundNumber.HasValue && notification.MaxRounds.HasValue
+                ? $"父单第 {notification.RoundNumber}/{notification.MaxRounds} 轮独立审计"
+                : "父单独立审计")
+            : "独立 Diff 审查";
+        string parentTag = notification.ParentTaskId.HasValue ? $" (父单 #{notification.ParentTaskId.Value})" : string.Empty;
+        int suggestedSec = ReviewTimeoutPolicy.SuggestNextTimeoutSeconds(notification.TimeoutSeconds, notification.ElapsedSeconds);
+        string diffKbText = notification.DiffBytes >= 1024
+            ? $"{notification.DiffBytes / 1024.0:0.#} KB"
+            : $"{notification.DiffBytes} B";
+        string visualPart = notification.HasVisualAssets
+            ? (notification.VisualEvidenceCount > 0 ? $"，含视觉资产与 {notification.VisualEvidenceCount} 张实图" : "，含视觉资产")
+            : string.Empty;
+        string sessionPart = !string.IsNullOrWhiteSpace(notification.ReviewSessionId)
+            ? $"Session={notification.ReviewSessionId}，"
+            : string.Empty;
+        string modelPart = !string.IsNullOrWhiteSpace(notification.Model)
+            ? $"Model={notification.Model}"
+            : $"Adapter={notification.AdapterName}";
+
+        StringBuilder sb = new();
+        sb.AppendLine($"[AgentBoard:ReviewTimeoutNotice] #{notification.TaskId}《{TruncateForSummary(notification.TaskTitle, 44)}》{parentTag}");
+        sb.AppendLine($"- {phaseLabel}已运行 {notification.ElapsedSeconds}s，超过软超时阈值 {notification.TimeoutSeconds}s（{notification.TimeoutReason}；{sessionPart}{modelPart}）。");
+        sb.AppendLine(notification.CancelledByTimeout
+            ? "- 当前处理：已按仓库 `cancelOnTimeout=true` 策略中止本轮审查。"
+            : "- 当前处理：**未截断/未强杀审查会话**，系统将继续等待其完整产出结论，无需人工打断。");
+        sb.AppendLine($"- 本单规模：{notification.ChangedFileCount} 个文件，Diff {diffKbText}{visualPart}。");
+        sb.AppendLine($"- 后续自助调节：如需为本单或同类大单单独延长超时，可执行 `agentboard task update {notification.TaskId} --review-timeout-seconds {suggestedSec}{repoFlag}`（开单时亦支持 `--review-timeout-seconds`），或按需调整 `.agentboard.json` 中的 `independentDiffReview.timeoutSeconds` / `auditTimeoutSeconds`（支持热重载）。");
+        return sb.ToString().TrimEnd();
+    }
+
     private static string FormatKindLabel(string? kind) =>
         (kind ?? string.Empty).Trim().ToUpperInvariant() switch
         {

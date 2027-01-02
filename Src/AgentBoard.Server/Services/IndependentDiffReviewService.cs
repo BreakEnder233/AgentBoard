@@ -37,6 +37,7 @@ public sealed class IndependentDiffReviewService
     private readonly IProcessRunner _processRunner;
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskLedgerService? _ledgerService;
+    private readonly Func<ReviewTimeoutNotification, CancellationToken, Task>? _onReviewTimeoutNotification;
     private readonly ILogger<IndependentDiffReviewService> _logger;
 
     public Func<TimeSpan, CancellationToken, Task> DispatchRetryDelayAsync { get; set; } =
@@ -49,7 +50,8 @@ public sealed class IndependentDiffReviewService
         IProcessRunner processRunner,
         TaskGovernanceService? governanceService = null,
         ILogger<IndependentDiffReviewService>? logger = null,
-        TaskLedgerService? ledgerService = null)
+        TaskLedgerService? ledgerService = null,
+        Func<ReviewTimeoutNotification, CancellationToken, Task>? onReviewTimeoutNotification = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
@@ -58,6 +60,7 @@ public sealed class IndependentDiffReviewService
         _governanceService = governanceService;
         _logger = logger ?? NullLogger<IndependentDiffReviewService>.Instance;
         _ledgerService = ledgerService;
+        _onReviewTimeoutNotification = onReviewTimeoutNotification;
     }
 
     public async Task<IndependentDiffReviewResult> ReviewCandidateAsync(
@@ -136,6 +139,13 @@ public sealed class IndependentDiffReviewService
 
         string diffSummary = await BuildBoundedDiffAsync(task, preCandidate, Math.Max(2048, cfg.MaxDiffBytes), cancellationToken)
             .ConfigureAwait(false);
+        int effectiveDiffBytes = ReviewTimeoutPolicy.MeasureEffectiveDiffBytes(diffSummary);
+        ReviewTimeoutResolution effectiveTimeout = ReviewTimeoutPolicy.ResolveEffectiveDiffReviewTimeout(
+            task,
+            cfg,
+            candidatePaths.Count,
+            effectiveDiffBytes,
+            visualCtx);
         string prompt = BuildDiffReviewPrompt(task, preCandidate, diffSummary, verdictFilePath, visualCtx);
 
         string effectiveModelOverride = string.IsNullOrWhiteSpace(resolvedModel)
@@ -145,6 +155,9 @@ public sealed class IndependentDiffReviewService
         AdapterLaunchResult? launched = null;
         AdapterSessionStatus? lastStatus = null;
         bool timedOut = false;
+        int reminderSequence = 0;
+        int lastNotifiedThresholdSec = 0;
+        DateTimeOffset? lastNotifiedAtUtc = null;
         Stopwatch reviewStopwatch = Stopwatch.StartNew();
 
         try
@@ -189,11 +202,10 @@ public sealed class IndependentDiffReviewService
                 delayAsync: DispatchRetryDelayAsync,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            int timeoutSec = Math.Max(1, cfg.TimeoutSeconds);
             int pollMs = Math.Clamp(cfg.PollIntervalMs, 20, 5000);
-            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSec);
+            DateTimeOffset pollStartedUtc = DateTimeOffset.UtcNow;
 
-            while (DateTimeOffset.UtcNow < deadline)
+            while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -214,6 +226,70 @@ public sealed class IndependentDiffReviewService
                     break;
                 }
 
+                DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+                double elapsedSec = (nowUtc - pollStartedUtc).TotalSeconds;
+                if (elapsedSec >= effectiveTimeout.TimeoutSeconds)
+                {
+                    // 越界前先热刷新仓库配置与工单最新 ReviewTimeoutSeconds，支持运行中动态延长超时而不误触发提醒/截断。
+                    BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+                    cfg = _boardService.Config.IndependentDiffReview;
+                    TaskItem latestTask = _boardService.GetTaskDetail(task.Id)?.Task ?? task;
+                    effectiveTimeout = ReviewTimeoutPolicy.ResolveEffectiveDiffReviewTimeout(
+                        latestTask,
+                        cfg,
+                        candidatePaths.Count,
+                        effectiveDiffBytes,
+                        visualCtx);
+
+                    if (elapsedSec >= effectiveTimeout.TimeoutSeconds)
+                    {
+                        int elapsedWholeSec = Math.Max(1, (int)Math.Floor(elapsedSec));
+                        if (cfg.CancelOnTimeout)
+                        {
+                            timedOut = true;
+                            reminderSequence++;
+                            await EmitReviewTimeoutNoticeAsync(
+                                latestTask,
+                                launched.SessionId,
+                                adapter.Name,
+                                resolvedModel,
+                                elapsedWholeSec,
+                                effectiveTimeout,
+                                candidatePaths.Count,
+                                effectiveDiffBytes,
+                                visualCtx,
+                                cancelledByTimeout: true,
+                                reminderSequence,
+                                cancellationToken).ConfigureAwait(false);
+                            break;
+                        }
+
+                        int reminderIntervalSec = Math.Max(0, cfg.TimeoutReminderIntervalSeconds);
+                        bool shouldNotify = reminderSequence == 0
+                            || effectiveTimeout.TimeoutSeconds > lastNotifiedThresholdSec
+                            || (reminderIntervalSec > 0 && lastNotifiedAtUtc.HasValue && (nowUtc - lastNotifiedAtUtc.Value).TotalSeconds >= reminderIntervalSec);
+                        if (shouldNotify)
+                        {
+                            reminderSequence++;
+                            lastNotifiedThresholdSec = effectiveTimeout.TimeoutSeconds;
+                            lastNotifiedAtUtc = nowUtc;
+                            await EmitReviewTimeoutNoticeAsync(
+                                latestTask,
+                                launched.SessionId,
+                                adapter.Name,
+                                resolvedModel,
+                                elapsedWholeSec,
+                                effectiveTimeout,
+                                candidatePaths.Count,
+                                effectiveDiffBytes,
+                                visualCtx,
+                                cancelledByTimeout: false,
+                                reminderSequence,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+
                 await Task.Delay(pollMs, cancellationToken).ConfigureAwait(false);
             }
 
@@ -223,9 +299,9 @@ public sealed class IndependentDiffReviewService
 
             if (!IsTerminalRunState(lastStatus?.RunState))
             {
-                if (DateTimeOffset.UtcNow >= deadline && !hasFinishedOutcome)
+                if (timedOut && hasFinishedOutcome)
                 {
-                    timedOut = true;
+                    timedOut = false;
                 }
 
                 try
@@ -374,7 +450,7 @@ public sealed class IndependentDiffReviewService
         }
 
         string timeoutOrMissingReason = timedOut
-            ? $"独立 Diff 审查会话在 {Math.Max(1, cfg.TimeoutSeconds)} 秒内未输出结论。"
+            ? $"独立 Diff 审查会话在 {effectiveTimeout.TimeoutSeconds} 秒内未输出结论（{effectiveTimeout.Reason}）。"
             : "独立 Diff 审查会话结束但未生成有效 Passed/NeedsChanges 结论。";
         if (cfg.RequirePassedVerdict)
         {
@@ -396,6 +472,85 @@ public sealed class IndependentDiffReviewService
             [],
             launched?.SessionId,
             preFingerprint);
+    }
+
+    private async Task EmitReviewTimeoutNoticeAsync(
+        TaskItem task,
+        string? reviewSessionId,
+        string adapterName,
+        string resolvedModel,
+        int elapsedSeconds,
+        ReviewTimeoutResolution effectiveTimeout,
+        int changedFileCount,
+        int diffBytes,
+        VisualAuditInspectionContext visualCtx,
+        bool cancelledByTimeout,
+        int reminderSequence,
+        CancellationToken cancellationToken)
+    {
+        _logger.LogWarning(
+            "工单 #{TaskId} 独立 Diff 审查已运行 {ElapsedSeconds}s，超过软超时阈值 {TimeoutSeconds}s（Source={Source}, Reason={Reason}, SessionId={SessionId}, Model={Model}, CancelOnTimeout={CancelOnTimeout}, ReminderSeq={Seq}）",
+            task.Id,
+            elapsedSeconds,
+            effectiveTimeout.TimeoutSeconds,
+            effectiveTimeout.Source,
+            effectiveTimeout.Reason,
+            reviewSessionId ?? "<none>",
+            resolvedModel,
+            cancelledByTimeout,
+            reminderSequence);
+
+        if (!cancelledByTimeout)
+        {
+            int suggestedSec = ReviewTimeoutPolicy.SuggestNextTimeoutSeconds(effectiveTimeout.TimeoutSeconds, elapsedSeconds);
+            _boardService.AppendTaskNotice(
+                task.Id,
+                $"独立 Diff 审查已运行 {elapsedSeconds}s，超过软超时阈值 {effectiveTimeout.TimeoutSeconds}s（{effectiveTimeout.Reason}）；已按不截断策略继续等待审查自然完成，并通知开单会话注意后续调节（可针对大单设置 `--review-timeout-seconds {suggestedSec}`）。");
+        }
+
+        if (_onReviewTimeoutNotification is null)
+        {
+            return;
+        }
+
+        ReviewTimeoutNotification notification = new(
+            TaskId: task.Id,
+            ParentTaskId: task.ParentTaskId,
+            TaskTitle: task.Title,
+            Phase: "independent_diff_review",
+            RoundNumber: null,
+            MaxRounds: null,
+            ReviewSessionId: reviewSessionId,
+            AdapterName: adapterName,
+            Model: resolvedModel,
+            ElapsedSeconds: elapsedSeconds,
+            TimeoutSeconds: effectiveTimeout.TimeoutSeconds,
+            TimeoutSource: effectiveTimeout.Source,
+            TimeoutReason: effectiveTimeout.Reason,
+            ChangedFileCount: changedFileCount,
+            DiffBytes: diffBytes,
+            HasVisualAssets: visualCtx.HasVisualAssets,
+            VisualEvidenceCount: visualCtx.EvidenceFiles.Count,
+            CancelledByTimeout: cancelledByTimeout,
+            ReminderSequence: reminderSequence);
+
+        try
+        {
+            using CancellationTokenSource notifyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            notifyCts.CancelAfter(TimeSpan.FromSeconds(15));
+            await _onReviewTimeoutNotification(notification, notifyCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "工单 #{TaskId} 独立 Diff 审查超时提醒回调执行失败（已忽略，不影响继续等待审查完成）",
+                task.Id);
+        }
     }
 
     private (string AdapterName, string Model) ResolveReviewerAdapterAndModel(

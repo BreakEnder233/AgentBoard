@@ -207,6 +207,10 @@ public static class BoardConfigLoader
         config.StepLabelRules ??= [];
         config.NonCodeDocPatterns ??= [];
         config.IndependentDiffReview ??= new IndependentDiffReviewConfig();
+        if (config.IndependentDiffReview.TimeoutReminderIntervalSeconds < 0)
+        {
+            config.IndependentDiffReview.TimeoutReminderIntervalSeconds = 0;
+        }
         config.VisualAudit ??= new VisualAuditConfig();
         config.VisualAudit.AssetPathPatterns ??= [];
         config.VisualAudit.EvidencePathPatterns ??= [];
