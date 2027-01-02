@@ -154,8 +154,29 @@ public sealed class TaskMergeOrchestrator
                 Func<VcsPreCommitGuardContext, Task<string?>> effectiveGuard = async ctx =>
                 {
                     // 先等待并行独立 Diff 审查完成并落库 RecordReview，再执行 preCommitGuard（含 Stage 3 策略账本终验），
-                    // 避免在独立审查尚未写库前就误判缺失 independent_review。
-                    IndependentDiffReviewResult reviewRes = await parallelReviewTask.ConfigureAwait(false);
+                    // 避免在独立审查尚未写库前就误判缺失 independent_review；等待外部 LLM 审查期间释放本地测试队列抢占权。
+                    IndependentDiffReviewResult reviewRes;
+                    bool markedExternalReviewWait = false;
+                    if (!parallelReviewTask.IsCompleted)
+                    {
+                        _boardService.Runtime.SetMergeWaitingExternalReview(task.Id, true);
+                        markedExternalReviewWait = true;
+                        _testQueueService?.NotifyConcurrencyLimitChanged();
+                    }
+
+                    try
+                    {
+                        reviewRes = await parallelReviewTask.ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (markedExternalReviewWait)
+                        {
+                            _boardService.Runtime.SetMergeWaitingExternalReview(task.Id, false);
+                            _testQueueService?.NotifyConcurrencyLimitChanged();
+                        }
+                    }
+
                     completedReviewInGuard = reviewRes;
                     if (!reviewRes.Passed)
                     {

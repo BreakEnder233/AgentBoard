@@ -451,6 +451,81 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return new WorkflowSimulatedRouting(step.Id, step.Kind, resolvedAdapter, resolvedModel, [.. step.SkillRefs], note);
     }
 
+    /// <summary>
+    /// 组装工单启动与治理策略预检共享的有效工作流输入：
+    /// 1) 保留工单显式传入的 <see cref="TaskItem.WorkflowInputs"/>；
+    /// 2) 未显式指定 <c>verifyPreset</c> 时继承 <see cref="TaskItem.VerifyPreset"/>；
+    /// 3) 当工单显式指定模型（<see cref="TaskItem.ModelSource"/> 非 <c>default</c>）且未在 <c>workflowInputs</c> 中覆盖时，
+    ///    自动向 <c>implementModel</c>/<c>fixModel</c> 透传工单模型，并向 <c>reviewModel</c> 在不降级模板默认评审档位的前提下透传
+    ///    （防止 <c>--model pro</c> 被 <c>builtin:direct-feature</c> 默认 <c>flash</c> 静默降级）。
+    /// </summary>
+    public static Dictionary<string, string> BuildEffectiveTaskWorkflowInputs(
+        CompiledWorkflowGraph graph,
+        TaskItem task)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(task);
+
+        Dictionary<string, string> effective = task.WorkflowInputs is { Count: > 0 }
+            ? new Dictionary<string, string>(task.WorkflowInputs, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (graph.Inputs.ContainsKey("verifyPreset")
+            && !effective.ContainsKey("verifyPreset")
+            && !string.IsNullOrWhiteSpace(task.VerifyPreset))
+        {
+            effective["verifyPreset"] = task.VerifyPreset.Trim();
+        }
+
+        bool hasExplicitTaskModel = !string.IsNullOrWhiteSpace(task.Model)
+            && !string.IsNullOrWhiteSpace(task.ModelSource)
+            && !string.Equals(task.ModelSource.Trim(), BoardCoreConsts.MODEL_SOURCE_DEFAULT, StringComparison.OrdinalIgnoreCase);
+
+        if (hasExplicitTaskModel)
+        {
+            string explicitModel = TaskModelSourceHelper.TryParseTierModelSource(task.ModelSource, out string tierKey)
+                ? tierKey
+                : task.Model.Trim();
+
+            foreach (string codingInputKey in new[] { "implementModel", "fixModel" })
+            {
+                if (graph.Inputs.ContainsKey(codingInputKey) && !effective.ContainsKey(codingInputKey))
+                {
+                    effective[codingInputKey] = explicitModel;
+                }
+            }
+
+            if (graph.Inputs.TryGetValue("reviewModel", out WorkflowInputSpec? reviewInput)
+                && !effective.ContainsKey("reviewModel"))
+            {
+                int defaultRank = GetModelTierRank(reviewInput.Default);
+                int taskRank = GetModelTierRank(explicitModel);
+                if (defaultRank <= 0 || taskRank <= 0 || taskRank >= defaultRank)
+                {
+                    effective["reviewModel"] = explicitModel;
+                }
+            }
+        }
+
+        return effective;
+    }
+
+    private static int GetModelTierRank(string? modelOrTier)
+    {
+        if (string.IsNullOrWhiteSpace(modelOrTier))
+        {
+            return 0;
+        }
+
+        return modelOrTier.Trim().ToLowerInvariant() switch
+        {
+            "lite" => 1,
+            "flash" => 2,
+            "pro" => 3,
+            _ => 0
+        };
+    }
+
     public IReadOnlyList<WorkflowDiagnostic> BuildSimulationGovernancePrecheck(
         CompiledWorkflowGraph graph,
         IReadOnlyDictionary<string, string>? inputs)
@@ -826,15 +901,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     ?? _boardService.Config.ResolveTaskStoragePath(detail.Task.Id);
                 Directory.CreateDirectory(storageDir);
 
-                Dictionary<string, string> startInputs = detail.Task.WorkflowInputs is { Count: > 0 }
-                    ? new Dictionary<string, string>(detail.Task.WorkflowInputs, StringComparer.Ordinal)
-                    : new Dictionary<string, string>(StringComparer.Ordinal);
-                if (graph.Inputs.ContainsKey("verifyPreset")
-                    && !startInputs.ContainsKey("verifyPreset")
-                    && !string.IsNullOrWhiteSpace(detail.Task.VerifyPreset))
-                {
-                    startInputs["verifyPreset"] = detail.Task.VerifyPreset.Trim();
-                }
+                Dictionary<string, string> startInputs = BuildEffectiveTaskWorkflowInputs(graph, detail.Task);
 
                 WorkflowStartResult startResult = _engine.StartRun(graph, new WorkflowStartOptions
                 {

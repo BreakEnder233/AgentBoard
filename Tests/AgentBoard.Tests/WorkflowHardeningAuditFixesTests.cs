@@ -819,4 +819,112 @@ public sealed class WorkflowHardeningAuditFixesTests : IDisposable
             });
         Assert.True(ledgerEval.Passed, string.Join("; ", ledgerEval.Violations.Select(v => v.Message)));
     }
+
+    // 行为: 隔离工作区下合并队列进入外部 LLM Diff 审查等待时释放测试队列抢占权；InPlaceBackup 单工作区仍严格互斥
+    [Fact]
+    public void HasExecutableMergeWork_ReleasesTestQueueDuringExternalDiffReview_ExceptInPlaceWorkspace()
+    {
+        string dbPath = Path.Combine(_tempRoot, "merge-review-starvation.db");
+        string repoRoot = Path.Combine(_tempRoot, "merge-repo");
+        Directory.CreateDirectory(repoRoot);
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "merge-starvation-repo",
+            RepositoryName = "MergeStarvationRepo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = Path.Combine(_tempRoot, "merge-data")
+        };
+        SqliteTaskRepository repo = new(dbPath);
+        repo.Initialize();
+        BoardChangeNotifier notifier = new();
+        BoardRuntimeController runtime = new(cfg, notifier);
+        TaskBoardService board = new(repo, cfg, notifier, runtimeController: runtime);
+
+        runtime.SetWorkspaceIsolationState(Enum_WorkspaceIsolationMode.Isolated, usesInPlaceWorkspace: false, reason: null);
+        Assert.True(runtime.TryBeginActiveMerge(101));
+        Assert.True(board.HasExecutableMergeWork());
+
+        // 隔离工作区等待外部 LLM 审查期间释放测试队列，不再饥饿常规测试
+        runtime.SetMergeWaitingExternalReview(101, true);
+        Assert.True(runtime.IsMergeWaitingExternalReview);
+        Assert.False(board.HasExecutableMergeWork());
+
+        // 审查结束恢复抢占
+        runtime.SetMergeWaitingExternalReview(101, false);
+        Assert.True(board.HasExecutableMergeWork());
+
+        // InPlaceBackup 模式仅有一份工作区，即便在等待外部审查也必须保持严格互斥
+        runtime.SetWorkspaceIsolationState(Enum_WorkspaceIsolationMode.InPlaceBackup, usesInPlaceWorkspace: true, reason: "in-place");
+        runtime.SetMergeWaitingExternalReview(101, true);
+        Assert.True(board.HasExecutableMergeWork());
+
+        // 合并结束自动清理外部审查等待标记
+        runtime.SetActiveMergeTaskId(null);
+        Assert.False(runtime.IsMergeWaitingExternalReview);
+        Assert.False(board.HasExecutableMergeWork());
+
+        using (SqliteConnection c = new(new SqliteConnectionStringBuilder { DataSource = dbPath, Cache = SqliteCacheMode.Shared }.ToString()))
+        {
+            SqliteConnection.ClearPool(c);
+        }
+    }
+
+    // 行为: BuildEffectiveTaskWorkflowInputs 在工单显式指定 --model pro 时自动透传给 direct-feature 的 implementModel/reviewModel（不降级高档默认评审且尊重显式 workflowInputs）
+    [Fact]
+    public void BuildEffectiveTaskWorkflowInputs_InheritsExplicitTaskModel_WithoutDowngradingHigherReviewDefault()
+    {
+        WorkflowLibraryStore store = new();
+        CompiledWorkflowGraph direct = store.LoadAndCompile("builtin:direct-feature").Graph!;
+        CompiledWorkflowGraph staged = store.LoadAndCompile("builtin:staged-branch-delivery").Graph!;
+
+        // 1) 工单显式 --model pro（tier:pro）套用 builtin:direct-feature -> implement/review 自动升级为 pro，explore 保持 lite
+        TaskItem proDirectTask = new()
+        {
+            Id = 123,
+            Title = "pro direct",
+            Model = "gemini-pro-preview",
+            ModelSource = TaskModelSourceHelper.FormatTierModelSource("pro")
+        };
+        Dictionary<string, string> proDirectInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(direct, proDirectTask);
+        Assert.Equal("pro", proDirectInputs["implementModel"]);
+        Assert.Equal("pro", proDirectInputs["reviewModel"]);
+        Assert.False(proDirectInputs.ContainsKey("exploreModel"));
+
+        // 2) 工单使用默认模型（ModelSource=default）-> 保持 direct-feature 默认 flash，不强行覆盖
+        TaskItem defaultDirectTask = new()
+        {
+            Id = 124,
+            Title = "default direct",
+            Model = "gemini-pro-preview",
+            ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT
+        };
+        Dictionary<string, string> defaultDirectInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(direct, defaultDirectTask);
+        Assert.False(defaultDirectInputs.ContainsKey("implementModel"));
+        Assert.False(defaultDirectInputs.ContainsKey("reviewModel"));
+
+        // 3) 显式 workflowInputs 优先级高于工单级 --model
+        TaskItem overrideTask = new()
+        {
+            Id = 125,
+            Title = "explicit workflowInputs",
+            Model = "gemini-pro-preview",
+            ModelSource = TaskModelSourceHelper.FormatTierModelSource("pro"),
+            WorkflowInputs = new Dictionary<string, string>(StringComparer.Ordinal) { ["implementModel"] = "flash" }
+        };
+        Dictionary<string, string> overrideInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(direct, overrideTask);
+        Assert.Equal("flash", overrideInputs["implementModel"]);
+        Assert.Equal("pro", overrideInputs["reviewModel"]);
+
+        // 4) 工单显式 --model flash 套用 staged-branch-delivery -> implement=flash，但 reviewModel 默认 pro 严禁被静默降级为 flash
+        TaskItem flashStagedTask = new()
+        {
+            Id = 126,
+            Title = "flash staged",
+            Model = "gemini-flash",
+            ModelSource = TaskModelSourceHelper.FormatTierModelSource("flash")
+        };
+        Dictionary<string, string> flashStagedInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(staged, flashStagedTask);
+        Assert.Equal("flash", flashStagedInputs["implementModel"]);
+        Assert.False(flashStagedInputs.ContainsKey("reviewModel"));
+    }
 }

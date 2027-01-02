@@ -28,6 +28,7 @@ public sealed class BoardRuntimeController
     private bool _queuesPaused;
     private bool _hibernateActive;
     private long? _activeMergeTaskId;
+    private long? _mergeWaitingExternalReviewTaskId;
     private long? _mergeLockTaskId;
     private int _effectiveMaxConcurrency;
     private int _effectiveMaxConcurrentTestRuns;
@@ -202,6 +203,35 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public bool IsMergeWaitingExternalReview
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _activeMergeTaskId.HasValue
+                    && _mergeWaitingExternalReviewTaskId.HasValue
+                    && _mergeWaitingExternalReviewTaskId.Value == _activeMergeTaskId.Value;
+            }
+        }
+    }
+
+    public void SetMergeWaitingExternalReview(long taskId, bool waiting)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            long? next = waiting && _activeMergeTaskId == taskId ? taskId : null;
+            changed = _mergeWaitingExternalReviewTaskId != next;
+            _mergeWaitingExternalReviewTaskId = next;
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("merge_external_review_wait_changed");
+        }
+    }
+
     public void SetActiveMergeTaskId(long? taskId)
     {
         bool changed;
@@ -209,6 +239,10 @@ public sealed class BoardRuntimeController
         {
             changed = _activeMergeTaskId != taskId;
             _activeMergeTaskId = taskId;
+            if (!taskId.HasValue || _mergeWaitingExternalReviewTaskId != taskId)
+            {
+                _mergeWaitingExternalReviewTaskId = null;
+            }
         }
 
         if (changed)
@@ -233,6 +267,7 @@ public sealed class BoardRuntimeController
 
             changed = _activeMergeTaskId != taskId;
             _activeMergeTaskId = taskId;
+            _mergeWaitingExternalReviewTaskId = null;
         }
 
         if (changed)

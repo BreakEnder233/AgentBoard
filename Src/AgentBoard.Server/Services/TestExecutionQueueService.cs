@@ -44,6 +44,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private readonly Dictionary<long, TestFailureEvidence> _latestFailureEvidence = [];
     private readonly Dictionary<string, TestRunFailureAnalysis> _runFailureAnalysis = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task> _activeExecutionTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string> _lastBottleneckAdvisoryByTask = new();
     private long _nextEnqueueSequence;
     private bool _disposing;
 
@@ -1990,20 +1991,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
             if (bottleneckAdvisories.Count > 0 && entry.TaskId > 0)
             {
-                try
+                string advisorySig = string.Join(
+                    "|",
+                    bottleneckAdvisories
+                        .Select(d => $"{d.Code}:{d.Title}")
+                        .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+                bool isDuplicateForTask = _lastBottleneckAdvisoryByTask.TryGetValue(entry.TaskId, out string? prevSig)
+                    && string.Equals(prevSig, advisorySig, StringComparison.OrdinalIgnoreCase);
+                if (!isDuplicateForTask)
                 {
-                    string noticeMessage = $"[TestBottleneckAdvisory] 托管测试（{entry.RunId}）发现 {bottleneckAdvisories.Count} 项耗时短板提示：{string.Join("；", bottleneckAdvisories.Select(d => d.Title))}";
-                    string noticeDetail = string.Join(
-                        Environment.NewLine,
-                        bottleneckAdvisories.Select(d =>
-                            string.IsNullOrWhiteSpace(d.Suggestion)
-                                ? $"[{d.Code}] {d.Title}：{d.Message}"
-                                : $"[{d.Code}] {d.Title}：{d.Message} 建议：{d.Suggestion}"));
-                    _boardService.AppendTaskNotice(entry.TaskId, noticeMessage, noticeDetail);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "写入托管测试耗时短板提示事件失败（RunId={RunId}, TaskId={TaskId}），已降级忽略", entry.RunId, entry.TaskId);
+                    _lastBottleneckAdvisoryByTask[entry.TaskId] = advisorySig;
+                    try
+                    {
+                        string noticeMessage = $"[TestBottleneckAdvisory] 托管测试（{entry.RunId}）发现 {bottleneckAdvisories.Count} 项耗时短板提示：{string.Join("；", bottleneckAdvisories.Select(d => d.Title))}";
+                        string noticeDetail = string.Join(
+                            Environment.NewLine,
+                            bottleneckAdvisories.Select(d =>
+                                string.IsNullOrWhiteSpace(d.Suggestion)
+                                    ? $"[{d.Code}] {d.Title}：{d.Message}"
+                                    : $"[{d.Code}] {d.Title}：{d.Message} 建议：{d.Suggestion}"));
+                        _boardService.AppendTaskNotice(entry.TaskId, noticeMessage, noticeDetail);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "写入托管测试耗时短板提示事件失败（RunId={RunId}, TaskId={TaskId}），已降级忽略", entry.RunId, entry.TaskId);
+                    }
                 }
             }
 

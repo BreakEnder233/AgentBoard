@@ -687,7 +687,20 @@ public sealed class TaskDeliveryGateService
                 suggestedActions: ["请指定有效的静态 WorkflowId 或通过校验的 Dynamic Recipe"]);
         }
 
-        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx, effectivePolicy);
+        WorkflowPolicyContext effectiveGraphPolicyCtx = new()
+        {
+            Config = policyCtx.Config,
+            Stage = policyCtx.Stage,
+            AllowedScopes = policyCtx.AllowedScopes,
+            ChangedPaths = policyCtx.ChangedPaths,
+            TaskTags = policyCtx.TaskTags,
+            WorkflowInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(graph, task),
+            TaskVerifyPreset = policyCtx.TaskVerifyPreset,
+            ExecutionMode = policyCtx.ExecutionMode,
+            DefaultModel = policyCtx.DefaultModel
+        };
+
+        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, effectiveGraphPolicyCtx, effectivePolicy);
         if (!eval.Passed)
         {
             ThrowPolicyViolationException(task, eval, requireSpliceCode: context.IsScopeOrTagExpansionOnActiveTask);
@@ -760,7 +773,20 @@ public sealed class TaskDeliveryGateService
                 suggestedActions: [$"缺失能力清单: {missingList}", "请先为工单配置或热插桩满足策略能力的 Verified Brick 后再申请扩范围"]);
         }
 
-        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, policyCtx, effectivePolicy);
+        WorkflowPolicyContext effectiveGraphPolicyCtx = new()
+        {
+            Config = policyCtx.Config,
+            Stage = policyCtx.Stage,
+            AllowedScopes = policyCtx.AllowedScopes,
+            ChangedPaths = policyCtx.ChangedPaths,
+            TaskTags = policyCtx.TaskTags,
+            WorkflowInputs = WorkflowCoordinator.BuildEffectiveTaskWorkflowInputs(graph, task),
+            TaskVerifyPreset = policyCtx.TaskVerifyPreset,
+            ExecutionMode = policyCtx.ExecutionMode,
+            DefaultModel = policyCtx.DefaultModel
+        };
+
+        WorkflowPolicyEvaluationResult eval = WorkflowPolicyEvaluator.EvaluateGraph(graph, effectiveGraphPolicyCtx, effectivePolicy);
         if (!eval.Passed)
         {
             ThrowPolicyViolationException(

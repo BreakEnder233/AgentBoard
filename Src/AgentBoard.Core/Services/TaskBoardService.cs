@@ -3802,6 +3802,13 @@ public sealed class TaskBoardService
     {
         if (_runtimeController.ActiveMergeTaskId.HasValue)
         {
+            // 隔离工作区模式下，在途合并若已完成测试验证、正纯等待外部 LLM Diff 审查，则不抢占本地测试队列槽位；
+            // InPlaceBackup 单工作区模式保持严格独占互斥。
+            if (_runtimeController.IsMergeWaitingExternalReview && !_runtimeController.UsesInPlaceWorkspace)
+            {
+                return false;
+            }
+
             return true;
         }
 
